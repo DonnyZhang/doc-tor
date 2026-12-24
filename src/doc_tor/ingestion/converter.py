@@ -12,9 +12,16 @@ from typing import Any, Protocol
 import yaml
 from bs4 import BeautifulSoup, Tag
 
+from doc_tor.ingestion.markitdown_converter import MarkItDownConverter, supports_markitdown
 from doc_tor.models.document import DocumentFormat
 
 _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", re.DOTALL)
+_BINARY_FORMATS = (
+    DocumentFormat.PDF,
+    DocumentFormat.DOCX,
+    DocumentFormat.PPTX,
+    DocumentFormat.XLSX,
+)
 
 EXTENSION_TO_FORMAT: dict[str, DocumentFormat] = {
     ".md": DocumentFormat.MARKDOWN,
@@ -370,7 +377,7 @@ class XlsxConverter:
 class ConverterRegistry:
     """Registry mapping document formats and extensions to converter instances."""
 
-    def __init__(self, register_defaults: bool = True) -> None:
+    def __init__(self, register_defaults: bool = True, prefer_markitdown: bool = False) -> None:
         self._converters: dict[DocumentFormat, FormatConverter] = {}
         if register_defaults:
             for converter in (
@@ -385,6 +392,10 @@ class ConverterRegistry:
                 XlsxConverter(),
             ):
                 self.register(converter)
+            if prefer_markitdown and supports_markitdown():
+                markitdown_converter = MarkItDownConverter()
+                for fmt in _BINARY_FORMATS:
+                    self._converters[fmt] = markitdown_converter
 
     def register(self, converter: FormatConverter) -> None:
         for fmt in converter.supported_formats:
@@ -411,7 +422,17 @@ class ConverterRegistry:
         if detected == DocumentFormat.UNKNOWN:
             detected = DocumentFormat.TEXT
         converter = self.get(detected)
-        markdown, metadata = converter.convert(data, filename=filename)
+        try:
+            markdown, metadata = converter.convert(data, filename=filename)
+        except ImportError:
+            if (
+                detected in _BINARY_FORMATS
+                and not isinstance(converter, MarkItDownConverter)
+                and supports_markitdown()
+            ):
+                markdown, metadata = MarkItDownConverter().convert(data, filename=filename)
+            else:
+                raise
         return detected, markdown, metadata
 
     def convert_file(self, path: Path) -> tuple[DocumentFormat, str, dict[str, Any]]:

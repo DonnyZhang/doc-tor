@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 
+from doc_tor.ingestion.url_loader import UrlFetchError
 from doc_tor.models.document import Document, DocumentFormat
 from doc_tor.pipeline import KnowledgeBase
 
@@ -25,6 +26,13 @@ class TextIngestRequest(BaseModel):
     compile_wiki: bool = True
 
 
+class UrlIngestRequest(BaseModel):
+    url: str
+    title: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    compile_wiki: bool = True
+
+
 @router.post("/ingest")
 def ingest_text(payload: TextIngestRequest, request: Request) -> dict[str, Any]:
     kb = _kb(request)
@@ -35,6 +43,22 @@ def ingest_text(payload: TextIngestRequest, request: Request) -> dict[str, Any]:
         metadata=payload.metadata,
         compile_wiki=payload.compile_wiki,
     )
+
+
+@router.post("/ingest-url")
+def ingest_url(payload: UrlIngestRequest, request: Request) -> dict[str, Any]:
+    kb = _kb(request)
+    try:
+        return kb.ingest_url(
+            url=payload.url,
+            title=payload.title,
+            metadata=payload.metadata,
+            compile_wiki=payload.compile_wiki,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except UrlFetchError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @router.post("/upload")

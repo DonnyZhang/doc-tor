@@ -8,3 +8,7 @@ updated_at: '2026-12-24T16:38:35.144406+00:00'
 # Wiki Activity Log
 
 - **[2026-12-24 16:38:35 UTC] `init`** | actor=`doc-tor` | pages=`index`, `schema`, `concepts/architecture` — Initialized docs/ LLM Wiki with governance schema and migrated architecture page.
+
+- **[2026-12-24 17:15:25 UTC] `stamp`** | actor=`doc-tor` | pages=`concepts/architecture` — Add MarkItDown extra and Jina Reader URL ingestion
+
+- **[2026-12-24 17:19:58 UTC] `stamp`** | actor=`doc-tor` | pages=`concepts/architecture` — Add pluggable reranker, LLM/embedding presets, and Quartz 5 Pages workflow

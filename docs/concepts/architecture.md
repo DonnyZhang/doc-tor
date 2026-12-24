@@ -2,16 +2,16 @@
 title: Architecture
 type: concept
 created_at: '2026-12-24T16:38:35.132902+00:00'
-updated_at: '2026-12-24T16:38:35.132902+00:00'
-revision: 1
+updated_at: '2026-12-24T17:19:58.026413+00:00'
+revision: 3
 body_hash: 928fd60772d6a869
 updated_by: doc-tor
 origin: manual
 sources:
 - path: pyproject.toml
-  content_hash: 38773763970e06af340d6ccf8e2d39208ada9cee6eb64f047955b037fa2de287
+  content_hash: 8449f4a8eb76d93f95122c55b4990663f8bba3cf6ef2dab4bfe7dc534aafd25e
 - path: src/doc_tor/pipeline.py
-  content_hash: 7e756233640cd5d0bd4e2129e1b5d4e1b63cfa7412ef2ae5ac218e900ae35a2b
+  content_hash: cc78824e3518d682cf62224b337924f4f59554731a02f3bea04fb9184330d3f3
 - path: src/doc_tor/wiki/linter.py
   content_hash: 6a2182b965153054343ebfbfa7a8b07e3dcc4670b6bae0518d90e5aaab3b827d
 changelog:
@@ -19,6 +19,16 @@ changelog:
   at: '2026-12-24T16:38:35.132902+00:00'
   by: doc-tor
   note: Migrate architecture documentation into governed docs/concepts/architecture.md.
+  body_hash: 928fd60772d6a869
+- rev: 2
+  at: '2026-12-24T17:15:25.916175+00:00'
+  by: doc-tor
+  note: Add MarkItDown extra and Jina Reader URL ingestion
+  body_hash: 928fd60772d6a869
+- rev: 3
+  at: '2026-12-24T17:19:58.026413+00:00'
+  by: doc-tor
+  note: Add pluggable reranker, LLM/embedding presets, and Quartz 5 Pages workflow
   body_hash: 928fd60772d6a869
 ---
 

@@ -14,7 +14,9 @@ from doc_tor.ingestion.converter import (
     TextConverter,
     XlsxConverter,
 )
+from doc_tor.ingestion.markitdown_converter import MarkItDownConverter, supports_markitdown
 from doc_tor.ingestion.parser import DocumentParser, compute_content_hash, parse_sections
+from doc_tor.ingestion.url_loader import JinaReaderClient, UrlFetchError
 
 __all__ = [
     "Chunker",
@@ -25,12 +27,16 @@ __all__ = [
     "FormatConverter",
     "HeadingAwareChunker",
     "HtmlConverter",
+    "JinaReaderClient",
     "JsonConverter",
+    "MarkItDownConverter",
     "MarkdownConverter",
     "PdfConverter",
     "PptxConverter",
     "TextConverter",
+    "UrlFetchError",
     "XlsxConverter",
     "compute_content_hash",
     "parse_sections",
+    "supports_markitdown",
 ]

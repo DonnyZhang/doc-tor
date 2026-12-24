@@ -10,6 +10,7 @@ from doc_tor.config import Settings
 from doc_tor.ingestion.chunker import HeadingAwareChunker
 from doc_tor.ingestion.converter import EXTENSION_TO_FORMAT, ConverterRegistry
 from doc_tor.ingestion.parser import DocumentParser
+from doc_tor.ingestion.url_loader import JinaReaderClient
 from doc_tor.llm import (
     EmbeddingProvider,
     LLMProvider,
@@ -22,6 +23,7 @@ from doc_tor.ontology.extractor import OntologyExtractor
 from doc_tor.ontology.manager import OntologyManager
 from doc_tor.retrieval.hybrid import HybridRetriever
 from doc_tor.retrieval.rag import RAGEngine
+from doc_tor.retrieval.reranker import Reranker, create_reranker
 from doc_tor.storage.database import Database
 from doc_tor.storage.fts import SQLiteFTSIndex
 from doc_tor.storage.graph import OntologyGraphStore
@@ -40,6 +42,8 @@ class KnowledgeBase:
         embedder: EmbeddingProvider | None = None,
         vector_store: VectorStore | None = None,
         registry: ConverterRegistry | None = None,
+        url_loader: JinaReaderClient | None = None,
+        reranker: Reranker | None = None,
     ) -> None:
         self.settings = settings or Settings()
         self.settings.ensure_dirs()
@@ -58,7 +62,14 @@ class KnowledgeBase:
         else:
             self.vector_store = SQLiteVectorStore(self.db)
 
-        self.registry = registry or ConverterRegistry()
+        self.registry = registry or ConverterRegistry(
+            prefer_markitdown=self.settings.prefer_markitdown
+        )
+        self.url_loader = url_loader or JinaReaderClient(
+            base_url=self.settings.jina_reader_base_url,
+            api_key=self.settings.jina_api_key,
+            timeout=self.settings.jina_timeout,
+        )
         self.parser = DocumentParser(self.registry)
         self.chunker = HeadingAwareChunker(
             chunk_size=self.settings.chunk_size,
@@ -69,12 +80,14 @@ class KnowledgeBase:
             graph_store=self.graph_store,
             extractor=OntologyExtractor(self.llm),
         )
+        self.reranker = reranker if reranker is not None else create_reranker(self.settings)
         self.retriever = HybridRetriever(
             db=self.db,
             fts=self.fts,
             vector_store=self.vector_store,
             embedder=self.embedder,
             graph_store=self.graph_store,
+            reranker=self.reranker,
         )
         self.rag = RAGEngine(
             retriever=self.retriever,
@@ -187,6 +200,23 @@ class KnowledgeBase:
         parsed = self.parser.parse_text(content=content, title=title, fmt=fmt, metadata=metadata)
         return self._index_parsed(parsed, compile_wiki=compile_wiki)
 
+    def ingest_url(
+        self,
+        url: str,
+        title: str | None = None,
+        compile_wiki: bool = True,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        fetched_title, markdown, fetch_meta = self.url_loader.fetch(url)
+        parsed = self.parser.parse_text(
+            content=markdown,
+            title=title or fetched_title,
+            fmt=DocumentFormat.MARKDOWN,
+            source_path=url,
+            metadata={**fetch_meta, **(metadata or {})},
+        )
+        return self._index_parsed(parsed, compile_wiki=compile_wiki)
+
     def ingest_directory(
         self,
         path: Path,
@@ -234,9 +264,11 @@ class KnowledgeBase:
         mode: SearchMode = SearchMode.HYBRID,
         top_k: int = 5,
         doc_ids: list[str] | None = None,
+        rerank: bool = True,
     ) -> list[RetrievalHit]:
         return self.retriever.search(
-            RetrievalQuery(query=query, mode=mode, top_k=top_k, doc_ids=doc_ids)
+            RetrievalQuery(query=query, mode=mode, top_k=top_k, doc_ids=doc_ids),
+            rerank=rerank,
         )
 
     def ask(
@@ -246,8 +278,24 @@ class KnowledgeBase:
         top_k: int = 5,
         save_to_wiki: bool = False,
         note_title: str | None = None,
+        rerank: bool = True,
     ) -> RAGResponse:
-        response = self.rag.ask(question=question, top_k=top_k, mode=mode)
+        if rerank:
+            response = self.rag.ask(question=question, top_k=top_k, mode=mode)
+        else:
+            class _NoRerankRetriever:
+                def __init__(self, inner: HybridRetriever) -> None:
+                    self._inner = inner
+
+                def search(self, query: RetrievalQuery) -> list[RetrievalHit]:
+                    return self._inner.search(query, rerank=False)
+
+            no_rerank_rag = RAGEngine(
+                retriever=_NoRerankRetriever(self.retriever),  # type: ignore[arg-type]
+                llm=self.llm,
+                graph_store=self.graph_store,
+            )
+            response = no_rerank_rag.ask(question=question, top_k=top_k, mode=mode)
         if save_to_wiki:
             self.wiki.save_rag_note(response, title=note_title)
         return response

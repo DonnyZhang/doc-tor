@@ -1,0 +1,81 @@
+name: Deploy Wiki (Quartz)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "docs/**"
+      - "quartz/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # Pin Quartz v4.5.2 (last v4 release using quartz.config.ts / quartz.layout.ts;
+      # Quartz v5 switched to quartz.config.yaml and npm plugin packages).
+      - name: Checkout Quartz
+        uses: actions/checkout@v7
+        with:
+          repository: jackyzha0/quartz
+          ref: v4.5.2
+          path: .quartz
+          fetch-depth: 1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: .quartz/package-lock.json
+
+      - name: Copy Quartz configuration and Wiki content
+        run: |
+          cp quartz/quartz.config.ts .quartz/quartz.config.ts
+          cp quartz/quartz.layout.ts .quartz/quartz.layout.ts
+          rm -rf .quartz/content
+          mkdir -p .quartz/content
+          cp -r docs/. .quartz/content/
+          find .quartz/content -name ".gitkeep" -delete
+
+      - name: Install Quartz dependencies
+        working-directory: .quartz
+        run: npm ci
+
+      - name: Build Wiki with Quartz
+        working-directory: .quartz
+        run: npx quartz build
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: .quartz/public
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

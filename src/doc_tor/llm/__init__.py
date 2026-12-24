@@ -6,53 +6,86 @@ from doc_tor.config import DEFAULT_OPENAI_BASE_URL, Settings
 from doc_tor.llm.base import EmbeddingProvider, LLMProvider
 from doc_tor.llm.local import HashingEmbeddingProvider, HeuristicLLMProvider, tokenize_multilingual
 from doc_tor.llm.openai_compat import OpenAICompatibleEmbedding, OpenAICompatibleLLM
+from doc_tor.llm.presets import (
+    LLM_PRESETS,
+    RERANKER_PRESETS,
+    ProviderPreset,
+    apply_llm_preset,
+    list_presets,
+    resolve_preset,
+)
 
 
 def create_llm_provider(settings: Settings) -> LLMProvider:
     """Instantiate the configured LLM provider with offline fallback in auto mode."""
-    if settings.llm_provider == "local":
+    effective = apply_llm_preset(settings)
+    if effective.llm_provider == "local":
         return HeuristicLLMProvider()
 
-    base_url = settings.llm_base_url or DEFAULT_OPENAI_BASE_URL
+    base_url = effective.llm_base_url or DEFAULT_OPENAI_BASE_URL
     is_custom_url = base_url.rstrip("/") != DEFAULT_OPENAI_BASE_URL
-    if settings.llm_provider == "openai" or settings.llm_api_key or is_custom_url:
+    preset_name = getattr(effective, "llm_preset", None)
+    has_preset = bool(preset_name and preset_name.strip())
+    if (
+        effective.llm_provider == "openai"
+        or effective.llm_api_key
+        or is_custom_url
+        or has_preset
+    ):
         return OpenAICompatibleLLM(
             base_url=base_url,
-            model=settings.llm_model,
-            api_key=settings.llm_api_key,
+            model=effective.llm_model,
+            api_key=effective.llm_api_key,
         )
     return HeuristicLLMProvider()
 
 
 def create_embedding_provider(settings: Settings) -> EmbeddingProvider:
     """Instantiate the configured embedding provider with offline fallback in auto mode."""
-    if settings.embedding_provider == "local":
-        return HashingEmbeddingProvider(dimension=settings.embedding_dim)
+    effective = apply_llm_preset(settings)
+    if effective.embedding_provider == "local":
+        return HashingEmbeddingProvider(dimension=effective.embedding_dim)
 
-    base_url = settings.embedding_base_url or settings.llm_base_url or DEFAULT_OPENAI_BASE_URL
-    api_key = settings.embedding_api_key or settings.llm_api_key
+    preset_name = getattr(effective, "llm_preset", None)
+    preset = resolve_preset(preset_name) if preset_name and preset_name.strip() else None
+    if (
+        effective.embedding_provider == "auto"
+        and preset is not None
+        and preset.default_embedding_model is None
+        and not settings.embedding_base_url
+    ):
+        return HashingEmbeddingProvider(dimension=effective.embedding_dim)
+
+    base_url = effective.embedding_base_url or effective.llm_base_url or DEFAULT_OPENAI_BASE_URL
+    api_key = effective.embedding_api_key or effective.llm_api_key
     is_custom_emb_url = bool(
-        settings.embedding_base_url
-        and settings.embedding_base_url.rstrip("/") != DEFAULT_OPENAI_BASE_URL
+        effective.embedding_base_url
+        and effective.embedding_base_url.rstrip("/") != DEFAULT_OPENAI_BASE_URL
     )
-    if settings.embedding_provider == "openai" or api_key or is_custom_emb_url:
+    if effective.embedding_provider == "openai" or api_key or is_custom_emb_url:
         return OpenAICompatibleEmbedding(
             base_url=base_url,
-            model=settings.embedding_model,
-            dimension=settings.embedding_dim,
+            model=effective.embedding_model,
+            dimension=effective.embedding_dim,
             api_key=api_key,
         )
-    return HashingEmbeddingProvider(dimension=settings.embedding_dim)
+    return HashingEmbeddingProvider(dimension=effective.embedding_dim)
 
 
 __all__ = [
+    "LLM_PRESETS",
+    "RERANKER_PRESETS",
     "EmbeddingProvider",
     "HashingEmbeddingProvider",
     "HeuristicLLMProvider",
     "LLMProvider",
     "OpenAICompatibleEmbedding",
     "OpenAICompatibleLLM",
+    "ProviderPreset",
+    "apply_llm_preset",
     "create_embedding_provider",
     "create_llm_provider",
+    "list_presets",
+    "resolve_preset",
     "tokenize_multilingual",
 ]
