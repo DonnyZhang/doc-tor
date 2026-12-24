@@ -1,0 +1,112 @@
+"""Ontology schema, entity instance, neighbor traversal, and link routes."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel, Field
+
+from doc_tor.models.ontology import EntityInstance, OntologyType, RelationLink
+from doc_tor.pipeline import KnowledgeBase
+
+router = APIRouter(prefix="/ontology", tags=["ontology"])
+
+
+def _kb(request: Request) -> KnowledgeBase:
+    return request.app.state.kb
+
+
+class AddEntityRequest(BaseModel):
+    name: str
+    entity_type: str = "Concept"
+    aliases: list[str] = Field(default_factory=list)
+    properties: dict[str, Any] = Field(default_factory=dict)
+    summary: str = ""
+    source_doc_ids: list[str] = Field(default_factory=list)
+    source_chunk_ids: list[str] = Field(default_factory=list)
+
+
+class AddLinkRequest(BaseModel):
+    source_entity_id: str
+    relation_type: str
+    target_entity_id: str
+    properties: dict[str, Any] = Field(default_factory=dict)
+    weight: float = 1.0
+    evidence_chunk_id: str | None = None
+
+
+class NeighborsResponse(BaseModel):
+    entity: EntityInstance
+    neighbors: list[EntityInstance]
+    links: list[RelationLink]
+
+
+@router.get("/types", response_model=list[OntologyType])
+def list_types(request: Request) -> list[OntologyType]:
+    return _kb(request).ontology.list_types()
+
+
+@router.post("/types", response_model=OntologyType)
+def register_type(payload: OntologyType, request: Request) -> OntologyType:
+    return _kb(request).ontology.register_type(payload)
+
+
+@router.get("/entities", response_model=list[EntityInstance])
+def list_entities(
+    request: Request,
+    entity_type: str | None = Query(default=None),
+) -> list[EntityInstance]:
+    return _kb(request).ontology.list_entities(entity_type=entity_type)
+
+
+@router.post("/entities", response_model=EntityInstance)
+def add_entity(payload: AddEntityRequest, request: Request) -> EntityInstance:
+    return _kb(request).ontology.add_entity(
+        name=payload.name,
+        entity_type=payload.entity_type,
+        aliases=payload.aliases,
+        properties=payload.properties,
+        summary=payload.summary,
+        source_doc_ids=payload.source_doc_ids,
+        source_chunk_ids=payload.source_chunk_ids,
+    )
+
+
+@router.get("/entities/{entity_id}/neighbors", response_model=NeighborsResponse)
+def get_neighbors(
+    entity_id: str,
+    request: Request,
+    depth: int = Query(default=1, ge=1, le=4),
+) -> NeighborsResponse:
+    kb = _kb(request)
+    entity = kb.ontology.get_entity(entity_id)
+    if entity is None:
+        raise HTTPException(status_code=404, detail="Entity not found")
+    neighbors, links = kb.ontology.get_neighbors(entity_id, depth=depth)
+    return NeighborsResponse(entity=entity, neighbors=neighbors, links=links)
+
+
+@router.get("/links", response_model=list[RelationLink])
+def list_links(
+    request: Request,
+    entity_id: str | None = Query(default=None),
+) -> list[RelationLink]:
+    return _kb(request).ontology.list_links(entity_id=entity_id)
+
+
+@router.post("/links", response_model=RelationLink)
+def add_link(payload: AddLinkRequest, request: Request) -> RelationLink:
+    kb = _kb(request)
+    if kb.ontology.get_entity(payload.source_entity_id) is None:
+        raise HTTPException(status_code=404, detail="Source entity not found")
+    if kb.ontology.get_entity(payload.target_entity_id) is None:
+        raise HTTPException(status_code=404, detail="Target entity not found")
+    return kb.ontology.add_link(
+        source_entity_id=payload.source_entity_id,
+        relation_type=payload.relation_type,
+        target_entity_id=payload.target_entity_id,
+        properties=payload.properties,
+        weight=payload.weight,
+        evidence_chunk_id=payload.evidence_chunk_id,
+    )

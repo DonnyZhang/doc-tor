@@ -1,0 +1,231 @@
+"""KnowledgeBase facade wiring ingestion, storage, ontology, RAG, and LLM Wiki."""
+
+from __future__ import annotations
+
+import uuid
+from pathlib import Path
+from typing import Any
+
+from doc_tor.config import Settings
+from doc_tor.ingestion.chunker import HeadingAwareChunker
+from doc_tor.ingestion.converter import EXTENSION_TO_FORMAT, ConverterRegistry
+from doc_tor.ingestion.parser import DocumentParser
+from doc_tor.llm import (
+    EmbeddingProvider,
+    LLMProvider,
+    create_embedding_provider,
+    create_llm_provider,
+)
+from doc_tor.models.document import Document, DocumentFormat, ParsedDocument, utc_now
+from doc_tor.models.retrieval import RAGResponse, RetrievalHit, RetrievalQuery, SearchMode
+from doc_tor.ontology.extractor import OntologyExtractor
+from doc_tor.ontology.manager import OntologyManager
+from doc_tor.retrieval.hybrid import HybridRetriever
+from doc_tor.retrieval.rag import RAGEngine
+from doc_tor.storage.database import Database
+from doc_tor.storage.fts import SQLiteFTSIndex
+from doc_tor.storage.graph import OntologyGraphStore
+from doc_tor.storage.vector import LanceDBVectorStore, SQLiteVectorStore, VectorStore
+from doc_tor.wiki.compiler import WikiCompiler
+from doc_tor.wiki.store import WikiStore
+
+
+class KnowledgeBase:
+    """Primary entry point coordinating all doc-tor subsystems."""
+
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        llm: LLMProvider | None = None,
+        embedder: EmbeddingProvider | None = None,
+        vector_store: VectorStore | None = None,
+        registry: ConverterRegistry | None = None,
+    ) -> None:
+        self.settings = settings or Settings()
+        self.settings.ensure_dirs()
+
+        self.db = Database(self.settings.db_path)
+        self.fts = SQLiteFTSIndex(self.db)
+        self.graph_store = OntologyGraphStore(self.db)
+
+        self.llm = llm or create_llm_provider(self.settings)
+        self.embedder = embedder or create_embedding_provider(self.settings)
+
+        if vector_store is not None:
+            self.vector_store: VectorStore = vector_store
+        elif self.settings.vector_backend == "lancedb":
+            self.vector_store = LanceDBVectorStore(self.settings.lancedb_dir)
+        else:
+            self.vector_store = SQLiteVectorStore(self.db)
+
+        self.registry = registry or ConverterRegistry()
+        self.parser = DocumentParser(self.registry)
+        self.chunker = HeadingAwareChunker(
+            chunk_size=self.settings.chunk_size,
+            chunk_overlap=self.settings.chunk_overlap,
+        )
+
+        self.ontology = OntologyManager(
+            graph_store=self.graph_store,
+            extractor=OntologyExtractor(self.llm),
+        )
+        self.retriever = HybridRetriever(
+            db=self.db,
+            fts=self.fts,
+            vector_store=self.vector_store,
+            embedder=self.embedder,
+            graph_store=self.graph_store,
+        )
+        self.rag = RAGEngine(
+            retriever=self.retriever,
+            llm=self.llm,
+            graph_store=self.graph_store,
+        )
+        self.wiki_store = WikiStore(self.settings.wiki_dir)
+        self.wiki = WikiCompiler(
+            wiki_store=self.wiki_store,
+            db=self.db,
+            graph_store=self.graph_store,
+            llm=self.llm,
+        )
+
+    def initialize(self) -> None:
+        """Create directories, initialize SQLite tables, seed ontology types, and init Wiki."""
+        self.settings.ensure_dirs()
+        self.db.initialize()
+        self.ontology.seed_default_types()
+        self.wiki_store.ensure_initialized()
+
+    def close(self) -> None:
+        self.db.close()
+
+    def _index_parsed(self, parsed: ParsedDocument, compile_wiki: bool = True) -> dict[str, Any]:
+        existing = self.db.get_document_by_hash(parsed.content_hash)
+        now = utc_now()
+        doc_id = existing.id if existing else str(uuid.uuid4())
+        doc = Document(
+            id=doc_id,
+            title=parsed.title,
+            source_path=parsed.source_path,
+            format=parsed.format,
+            content_hash=parsed.content_hash,
+            markdown=parsed.markdown,
+            metadata=parsed.metadata,
+            created_at=existing.created_at if existing else now,
+            updated_at=now,
+        )
+        self.db.upsert_document(doc)
+
+        chunks = self.chunker.chunk(doc, sections=parsed.sections)
+        self.db.replace_chunks(doc.id, chunks)
+        self.fts.index_chunks(doc, chunks)
+
+        if chunks:
+            vectors = self.embedder.embed([c.content for c in chunks])
+            self.vector_store.upsert(chunks, vectors)
+        else:
+            self.vector_store.delete_document(doc.id)
+
+        extraction = self.ontology.extract_and_store(doc, chunks)
+
+        wiki_pages: list[str] = []
+        if compile_wiki:
+            source_page = self.wiki.compile_document(doc.id)
+            wiki_pages.append(source_page.slug)
+            for ent in extraction.entities:
+                ent_page = self.wiki.compile_entity(ent.id)
+                wiki_pages.append(ent_page.slug)
+            self.wiki_store.rebuild_index()
+            self.wiki_store.append_log(
+                "ingest",
+                f"Ingested '{doc.title}' ({len(chunks)} chunks, "
+                f"{len(extraction.entities)} entities, {len(extraction.links)} links).",
+            )
+
+        return {
+            "document_id": doc.id,
+            "title": doc.title,
+            "format": doc.format.value,
+            "chunks": len(chunks),
+            "entities": len(extraction.entities),
+            "links": len(extraction.links),
+            "wiki_pages": wiki_pages,
+            "deduplicated": existing is not None,
+        }
+
+    def ingest_file(self, path: Path, compile_wiki: bool = True) -> dict[str, Any]:
+        target = Path(path)
+        if not target.is_file():
+            raise FileNotFoundError(f"File not found: {target}")
+        parsed = self.parser.parse_file(target)
+        return self._index_parsed(parsed, compile_wiki=compile_wiki)
+
+    def ingest_bytes(
+        self,
+        data: bytes,
+        filename: str,
+        fmt: DocumentFormat | None = None,
+        compile_wiki: bool = True,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        parsed = self.parser.parse_bytes(
+            data=data, filename=filename, fmt=fmt, extra_metadata=metadata
+        )
+        return self._index_parsed(parsed, compile_wiki=compile_wiki)
+
+    def ingest_text(
+        self,
+        content: str,
+        title: str,
+        fmt: DocumentFormat = DocumentFormat.MARKDOWN,
+        compile_wiki: bool = True,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        parsed = self.parser.parse_text(content=content, title=title, fmt=fmt, metadata=metadata)
+        return self._index_parsed(parsed, compile_wiki=compile_wiki)
+
+    def ingest_directory(
+        self,
+        path: Path,
+        recursive: bool = True,
+        compile_wiki: bool = True,
+    ) -> list[dict[str, Any]]:
+        root = Path(path)
+        if not root.is_dir():
+            raise NotADirectoryError(f"Directory not found: {root}")
+        iterator = root.rglob("*") if recursive else root.glob("*")
+        supported = set(EXTENSION_TO_FORMAT.keys())
+        files = sorted(p for p in iterator if p.is_file() and p.suffix.lower() in supported)
+        results: list[dict[str, Any]] = []
+        for file_path in files:
+            results.append(self.ingest_file(file_path, compile_wiki=compile_wiki))
+        return results
+
+    def delete_document(self, doc_id: str) -> bool:
+        self.vector_store.delete_document(doc_id)
+        self.graph_store.remove_document_references(doc_id)
+        return self.db.delete_document(doc_id)
+
+    def search(
+        self,
+        query: str,
+        mode: SearchMode = SearchMode.HYBRID,
+        top_k: int = 5,
+        doc_ids: list[str] | None = None,
+    ) -> list[RetrievalHit]:
+        return self.retriever.search(
+            RetrievalQuery(query=query, mode=mode, top_k=top_k, doc_ids=doc_ids)
+        )
+
+    def ask(
+        self,
+        question: str,
+        mode: SearchMode = SearchMode.HYBRID,
+        top_k: int = 5,
+        save_to_wiki: bool = False,
+        note_title: str | None = None,
+    ) -> RAGResponse:
+        response = self.rag.ask(question=question, top_k=top_k, mode=mode)
+        if save_to_wiki:
+            self.wiki.save_rag_note(response, title=note_title)
+        return response
