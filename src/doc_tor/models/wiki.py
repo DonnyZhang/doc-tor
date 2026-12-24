@@ -13,10 +13,20 @@ class WikiPageType(StrEnum):
     """Types of pages stored in the local Markdown Wiki."""
 
     INDEX = "index"
+    SCHEMA = "schema"
     LOG = "log"
     SOURCE = "source"
     ENTITY = "entity"
     CONCEPT = "concept"
+
+
+class WikiLintCategory(StrEnum):
+    """Categories of LLM Wiki governance lint rules."""
+
+    STRUCTURE = "structure"
+    PROVENANCE = "provenance"
+    FRESHNESS = "freshness"
+    CHANGE_TRACKING = "change_tracking"
 
 
 class WikiPage(BaseModel):
@@ -35,6 +45,9 @@ class WikiLintIssue(BaseModel):
     """Diagnostic issue reported by the Wiki linter."""
 
     severity: Literal["warning", "error"]
+    rule_id: str
+    category: WikiLintCategory
     code: str
     page_slug: str
     message: str
+    suggestion: str = ""

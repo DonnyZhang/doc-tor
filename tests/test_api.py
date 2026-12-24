@@ -83,7 +83,18 @@ def test_api_lifecycle_and_endpoints(settings: Settings) -> None:
         assert pages.status_code == 200
         assert len(pages.json()) >= 2
         assert client.post("/api/v1/wiki/compile").status_code == 200
-        assert client.get("/api/v1/wiki/lint").status_code == 200
+        lint_resp = client.get("/api/v1/wiki/lint")
+        assert lint_resp.status_code == 200
+        assert lint_resp.json() == []
+        prov_lint = client.get("/api/v1/wiki/lint?category=provenance")
+        assert prov_lint.status_code == 200
+        assert prov_lint.json() == []
+        stamp_resp = client.post(
+            "/api/v1/wiki/stamp",
+            json={"slug": "sources/api-guide", "note": "manual review", "actor": "api-test"},
+        )
+        assert stamp_resp.status_code == 200
+        assert stamp_resp.json()["frontmatter"]["revision"] >= 2
         assert client.get("/api/v1/wiki/pages/sources/api-guide").status_code == 200
 
         # Delete document

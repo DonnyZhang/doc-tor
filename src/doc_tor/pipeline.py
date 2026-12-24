@@ -87,6 +87,7 @@ class KnowledgeBase:
             db=self.db,
             graph_store=self.graph_store,
             llm=self.llm,
+            max_age_days=self.settings.wiki_stale_days,
         )
 
     def initialize(self) -> None:
@@ -140,6 +141,8 @@ class KnowledgeBase:
                 "ingest",
                 f"Ingested '{doc.title}' ({len(chunks)} chunks, "
                 f"{len(extraction.entities)} entities, {len(extraction.links)} links).",
+                pages=wiki_pages,
+                actor="doc-tor/ingest",
             )
 
         return {
@@ -193,9 +196,21 @@ class KnowledgeBase:
         root = Path(path)
         if not root.is_dir():
             raise NotADirectoryError(f"Directory not found: {root}")
+        resolved_root = root.resolve()
+        excluded_roots: list[Path] = []
+        for candidate in (self.settings.wiki_dir.resolve(), self.settings.data_dir.resolve()):
+            if resolved_root != candidate and not resolved_root.is_relative_to(candidate):
+                excluded_roots.append(candidate)
+
         iterator = root.rglob("*") if recursive else root.glob("*")
         supported = set(EXTENSION_TO_FORMAT.keys())
-        files = sorted(p for p in iterator if p.is_file() and p.suffix.lower() in supported)
+        files = sorted(
+            p
+            for p in iterator
+            if p.is_file()
+            and p.suffix.lower() in supported
+            and not any(p.resolve().is_relative_to(ex) for ex in excluded_roots)
+        )
         results: list[dict[str, Any]] = []
         for file_path in files:
             results.append(self.ingest_file(file_path, compile_wiki=compile_wiki))
@@ -204,7 +219,14 @@ class KnowledgeBase:
     def delete_document(self, doc_id: str) -> bool:
         self.vector_store.delete_document(doc_id)
         self.graph_store.remove_document_references(doc_id)
-        return self.db.delete_document(doc_id)
+        deleted = self.db.delete_document(doc_id)
+        if deleted and (self.settings.wiki_dir / "log.md").exists():
+            self.wiki_store.append_log(
+                "delete_document",
+                f"Deleted document '{doc_id}' from knowledge base.",
+                actor="doc-tor",
+            )
+        return deleted
 
     def search(
         self,

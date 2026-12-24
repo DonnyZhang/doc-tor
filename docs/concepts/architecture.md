@@ -1,6 +1,32 @@
+---
+title: Architecture
+type: concept
+created_at: '2026-12-24T16:38:35.132902+00:00'
+updated_at: '2026-12-24T16:38:35.132902+00:00'
+revision: 1
+body_hash: 928fd60772d6a869
+updated_by: doc-tor
+origin: manual
+sources:
+- path: pyproject.toml
+  content_hash: 38773763970e06af340d6ccf8e2d39208ada9cee6eb64f047955b037fa2de287
+- path: src/doc_tor/pipeline.py
+  content_hash: 7e756233640cd5d0bd4e2129e1b5d4e1b63cfa7412ef2ae5ac218e900ae35a2b
+- path: src/doc_tor/wiki/linter.py
+  content_hash: 6a2182b965153054343ebfbfa7a8b07e3dcc4670b6bae0518d90e5aaab3b827d
+changelog:
+- rev: 1
+  at: '2026-12-24T16:38:35.132902+00:00'
+  by: doc-tor
+  note: Migrate architecture documentation into governed docs/concepts/architecture.md.
+  body_hash: 928fd60772d6a869
+---
+
 # Architecture
 
-`doc-tor` is organized as a modular, local-first Python package under `src/doc_tor/` with a single `KnowledgeBase` facade coordinating ingestion, hybrid indexing, ontology management, RAG retrieval, and LLM Wiki compilation.
+`doc-tor` is organized as a modular, local-first Python package under `src/doc_tor/` with a single `KnowledgeBase` facade coordinating ingestion, hybrid indexing, ontology management, RAG retrieval, and the governed LLM Wiki in `docs/`.
+
+See [[schema|LLM Wiki Governance & Lint Schema]] for directory layout, metadata contracts, and the 21 Lint rules protecting provenance, freshness, and change tracking.
 
 ## Module Overview
 
@@ -12,7 +38,7 @@ flowchart TD
     KB --> ING["Ingestion Pipeline<br/>converter -> parser -> chunker"]
     KB --> ONT["Ontology Manager<br/>schema & extractor"]
     KB --> RET["Hybrid Retriever & RAG<br/>RRF + citations"]
-    KB --> WIKI["LLM Wiki<br/>WikiStore & WikiCompiler"]
+    KB --> WIKI["LLM Wiki (docs/)<br/>WikiStore, WikiCompiler, WikiLinter"]
 
     ING --> DB["SQLite Database<br/>documents & chunks"]
     ING --> FTS["SQLite FTS5<br/>BM25 full-text"]
@@ -30,8 +56,8 @@ flowchart TD
 
 ## Key Subsystems
 
-- **`doc_tor.config`**: `Settings` via `pydantic-settings` (`DOC_TOR_*` env vars).
-- **`doc_tor.models`**: Pydantic v2 domain models (`Document`, `Chunk`, `OntologyType`, `EntityInstance`, `RelationLink`, `RetrievalHit`, `RAGResponse`, `WikiPage`, `WikiLintIssue`).
+- **`doc_tor.config`**: `Settings` via `pydantic-settings` (`DOC_TOR_*` env vars), defaulting `wiki_dir` to `docs/`.
+- **`doc_tor.models`**: Pydantic v2 domain models (`Document`, `Chunk`, `OntologyType`, `EntityInstance`, `RelationLink`, `RetrievalHit`, `RAGResponse`, `WikiPage`, `WikiLintCategory`, `WikiLintIssue`).
 - **`doc_tor.ingestion`**:
   - `ConverterRegistry` maps extensions to `FormatConverter` implementations returning `(canonical_markdown, metadata)`.
   - `DocumentParser` extracts heading hierarchy (`Section`) and SHA-256 `content_hash`.
@@ -50,8 +76,9 @@ flowchart TD
   - `HybridRetriever` fuses `fulltext`, `vector`, and `graph` channels via Reciprocal Rank Fusion (`k = 60`).
   - `RAGEngine` synthesizes cited responses with ontology entity context.
 - **`doc_tor.wiki`**:
-  - `WikiStore` writes Obsidian-compatible Markdown files with YAML frontmatter, Unicode/CJK-safe slugs, `index.md`, and append-only `log.md`.
-  - `WikiCompiler` compiles source/entity pages, saves RAG concept notes, and lints for broken `[[wikilinks]]`, orphan pages, and missing frontmatter.
+  - `WikiStore` writes Obsidian-compatible Markdown files in `docs/` with YAML frontmatter, Unicode/CJK-safe slugs, `body_hash`, `revision`, `changelog`, `schema.md`, `index.md`, and append-only `log.md`.
+  - `WikiCompiler` compiles source/entity pages and RAG concept notes with structured `sources` provenance.
+  - `WikiLinter` enforces 21 governance rules across `structure`, `provenance`, `freshness`, and `change_tracking`.
 
 ## Extension Points
 
@@ -85,3 +112,9 @@ export DOC_TOR_LLM_MODEL=qwen2.5:7b
 export DOC_TOR_EMBEDDING_BASE_URL=http://localhost:11434/v1
 export DOC_TOR_EMBEDDING_MODEL=nomic-embed-text
 ```
+
+## Provenance Sources
+
+- `pyproject.toml`
+- `src/doc_tor/pipeline.py`
+- `src/doc_tor/wiki/linter.py`

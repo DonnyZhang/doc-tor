@@ -12,8 +12,31 @@ A hybrid document knowledge base that can convert formats, parse, chunk, and ind
   - **Ontology Graph** persisted in SQLite and traversed via NetworkX.
   - **Reciprocal Rank Fusion (RRF)** blending full-text, vector, and graph channels.
 - **Ontology Management & Extraction**: Default starter schema (`Concept`, `Person`, `Organization`, `Technology`, `Document`, `Event`), custom types, entity instances with properties/aliases, typed directed links, LLM JSON extraction, and deterministic offline heuristic extraction.
-- **Grounded RAG & LLM Wiki**: Produces cited answers (`[1]`, `[2]`, ...) enriched with ontology entities, compiles cross-linked Obsidian-compatible Markdown Wiki pages (`sources/`, `entities/`, `concepts/`, `index.md`, `log.md`), and includes a Wiki linter.
+- **Grounded RAG & Governed LLM Wiki (`docs/`)**:
+  - Produces cited answers (`[1]`, `[2]`, ...) enriched with ontology entities.
+  - Stores the Obsidian-compatible Markdown LLM Wiki in `docs/` (`sources/`, `entities/`, `concepts/`, `schema.md`, `index.md`, `log.md`) so knowledge stays version-controlled alongside code.
+  - Enforces 21 Lint rules across **Provenance** (防出处混乱), **Freshness/Sync** (防更新不及时), and **Change Tracking** (防缺少变更跟踪), plus `doc-tor wiki stamp` for stamping manual edits.
 - **FastAPI Backend + Typer CLI**: Run locally with zero API keys (offline fallbacks) or plug in any OpenAI-compatible endpoint (OpenAI, DeepSeek, Ollama, vLLM).
+
+## LLM Wiki (`docs/`)
+
+The repository's `docs/` directory serves as the default LLM Wiki (`DOC_TOR_WIKI_DIR=docs`):
+
+- [docs/index.md](docs/index.md) — Auto-compiled index of sources, entities, concepts, and operations
+- [docs/schema.md](docs/schema.md) — Governance contract, frontmatter schema, and all 21 Lint rules
+- [docs/log.md](docs/log.md) — Append-only activity log (`init`, `ingest`, `compile`, `rag_note`, `stamp`, `delete_document`)
+- [docs/concepts/architecture.md](docs/concepts/architecture.md) — Architecture concept page backed by source file SHA-256 hashes
+
+```bash
+# Lint the Wiki across structure, provenance, freshness, and change tracking
+uv run doc-tor wiki lint --strict
+
+# Filter Lint by category: structure | provenance | freshness | change_tracking
+uv run doc-tor wiki lint --category provenance
+
+# Stamp a manually edited page (updates revision, body_hash, changelog, and log.md)
+uv run doc-tor wiki stamp concepts/architecture --note "Update module diagram" --actor "your-name"
+```
 
 ## Quickstart
 
@@ -21,23 +44,23 @@ A hybrid document knowledge base that can convert formats, parse, chunk, and ind
 # Install dependencies (including dev tools)
 uv sync --dev
 
-# Initialize a local knowledge base (.doc-tor/ by default)
+# Initialize local database (.doc-tor/) and LLM Wiki (docs/)
 uv run doc-tor init
 
-# Ingest a file or directory
+# Ingest a file or directory (docs/ and .doc-tor/ are automatically skipped)
 uv run doc-tor ingest README.md
 
 # Search across full-text, vector, and graph channels
 uv run doc-tor search "ontology" --mode hybrid
 
-# Ask a grounded RAG question (optionally save to Wiki)
+# Ask a grounded RAG question (optionally save to docs/concepts/)
 uv run doc-tor ask "What is doc-tor?" --save-to-wiki
 
 # Manage ontology and Wiki
 uv run doc-tor ontology types
 uv run doc-tor ontology entities
 uv run doc-tor wiki build
-uv run doc-tor wiki lint
+uv run doc-tor wiki lint --strict
 
 # Start the FastAPI server
 uv run doc-tor serve --host 127.0.0.1 --port 8000
@@ -56,16 +79,19 @@ uv sync --extra all       # All optional extras
 
 Copy `.env.example` to `.env` and adjust as needed. All variables use the `DOC_TOR_` prefix.
 
+- `DOC_TOR_WIKI_DIR=docs` (default): version-controlled LLM Wiki location. Passing a custom `--data-dir <dir>` without `--wiki-dir` automatically isolates the Wiki under `<dir>/docs`.
+- `DOC_TOR_WIKI_STALE_DAYS=30`: staleness TTL threshold for `SYNC006`.
 - In `auto` mode (default), `doc-tor` uses deterministic local hashing embeddings and heuristic RAG synthesis when no API key or custom `base_url` is set.
 - To connect **OpenAI / DeepSeek / Ollama / vLLM**, set `DOC_TOR_LLM_BASE_URL`, `DOC_TOR_LLM_MODEL`, and (if required) `DOC_TOR_LLM_API_KEY`.
 
-See [docs/architecture.md](docs/architecture.md) for module layout and extension points.
-
 ## Development
+
+GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs these checks on pushes to `main` and pull requests:
 
 ```bash
 uv run ruff check src tests
 uv run pytest -v
+uv run doc-tor wiki lint --strict
 ```
 
 ## License

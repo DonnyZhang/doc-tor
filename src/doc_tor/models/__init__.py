@@ -23,7 +23,7 @@ from doc_tor.models.retrieval import (
     RetrievalQuery,
     SearchMode,
 )
-from doc_tor.models.wiki import WikiLintIssue, WikiPage, WikiPageType
+from doc_tor.models.wiki import WikiLintCategory, WikiLintIssue, WikiPage, WikiPageType
 
 __all__ = [
     "Chunk",
@@ -42,6 +42,7 @@ __all__ = [
     "RetrievalQuery",
     "SearchMode",
     "Section",
+    "WikiLintCategory",
     "WikiLintIssue",
     "WikiPage",
     "WikiPageType",

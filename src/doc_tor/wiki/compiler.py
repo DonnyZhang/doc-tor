@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Any
+
 from doc_tor.ingestion.parser import parse_sections
 from doc_tor.llm.base import LLMProvider
 from doc_tor.models.document import utc_now
 from doc_tor.models.retrieval import RAGResponse
-from doc_tor.models.wiki import WikiLintIssue, WikiPage, WikiPageType
+from doc_tor.models.wiki import WikiLintCategory, WikiLintIssue, WikiPage, WikiPageType
 from doc_tor.storage.database import Database
 from doc_tor.storage.graph import OntologyGraphStore
+from doc_tor.wiki.linter import WikiLinter
 from doc_tor.wiki.store import WikiStore, extract_wikilinks, slugify
 
 
@@ -21,11 +25,15 @@ class WikiCompiler:
         db: Database,
         graph_store: OntologyGraphStore,
         llm: LLMProvider,
+        max_age_days: int = 30,
+        workspace_root: Path | None = None,
     ) -> None:
         self.wiki_store = wiki_store
         self.db = db
         self.graph_store = graph_store
         self.llm = llm
+        self.max_age_days = max_age_days
+        self.workspace_root = workspace_root
 
     def _source_slug(self, title: str) -> str:
         return f"sources/{slugify(title)}"
@@ -42,24 +50,21 @@ class WikiCompiler:
             raise ValueError(f"Document not found: {doc_id}")
 
         sections = parse_sections(doc.markdown, default_title=doc.title)
-        entities = [
-            e
-            for e in self.graph_store.list_entities()
-            if doc.id in e.source_doc_ids and e.entity_type != "Document"
-        ]
+        entities = [e for e in self.graph_store.list_entities() if doc.id in e.source_doc_ids]
 
         excerpt = doc.markdown.strip()[:450]
         if len(doc.markdown.strip()) > 450:
             excerpt += "..."
 
+        source_ref = doc.source_path or f"inline:{doc.id}"
         lines = [
             f"# {doc.title}",
             "",
             f"- **Format**: `{doc.format.value}`",
             f"- **Document ID**: `{doc.id}`",
+            f"- **Source Ref**: `{source_ref}`",
+            f"- **Content SHA-256**: `{doc.content_hash[:16]}...`",
         ]
-        if doc.source_path:
-            lines.append(f"- **Source Path**: `{doc.source_path}`")
         if doc.metadata.get("tags"):
             lines.append(f"- **Tags**: {doc.metadata['tags']}")
 
@@ -82,12 +87,15 @@ class WikiCompiler:
             lines.append("")
 
         body = "\n".join(lines)
+        slug = self._source_slug(doc.title)
         page = WikiPage(
-            slug=self._source_slug(doc.title),
+            slug=slug,
             title=doc.title,
             page_type=WikiPageType.SOURCE,
             frontmatter={
+                "origin": "ingested",
                 "doc_id": doc.id,
+                "source_ref": source_ref,
                 "format": doc.format.value,
                 "content_hash": doc.content_hash,
             },
@@ -95,8 +103,14 @@ class WikiCompiler:
             links=extract_wikilinks(body),
             updated_at=utc_now(),
         )
-        self.wiki_store.write_page(page)
-        return page
+        self.wiki_store.write_page(
+            page,
+            change_note=(
+                f"Compiled source page from document '{doc.title}' ({doc.content_hash[:12]})"
+            ),
+            actor="doc-tor/compiler",
+        )
+        return self.wiki_store.read_page(slug) or page
 
     def compile_entity(self, entity_id: str) -> WikiPage:
         entity = self.graph_store.get_entity(entity_id)
@@ -105,6 +119,25 @@ class WikiCompiler:
 
         all_entities = {e.id: e for e in self.graph_store.list_entities()}
         links = self.graph_store.list_links(entity_id=entity.id)
+
+        backing_docs = []
+        seen_doc_ids: set[str] = set()
+        for doc_id in entity.source_doc_ids:
+            if doc_id in seen_doc_ids:
+                continue
+            doc = self.db.get_document(doc_id)
+            if doc is not None:
+                seen_doc_ids.add(doc_id)
+                backing_docs.append(doc)
+
+        source_entries = [
+            {
+                "slug": self._source_slug(doc.title),
+                "doc_id": doc.id,
+                "content_hash": doc.content_hash,
+            }
+            for doc in backing_docs
+        ]
 
         lines = [
             f"# {entity.name}",
@@ -143,28 +176,37 @@ class WikiCompiler:
                         f"- [[{self._entity_slug(src.name)}|{src.name}]] → **{lnk.relation_type}**"
                     )
 
-        if entity.source_doc_ids:
+        if backing_docs:
             lines.extend(["", "## Sources", ""])
-            for doc_id in entity.source_doc_ids:
-                doc = self.db.get_document(doc_id)
-                if doc:
-                    lines.append(f"- [[{self._source_slug(doc.title)}|{doc.title}]]")
+            for doc in backing_docs:
+                lines.append(
+                    f"- [[{self._source_slug(doc.title)}|{doc.title}]] "
+                    f"(`sha256:{doc.content_hash[:12]}`)"
+                )
 
         body = "\n".join(lines)
+        slug = self._entity_slug(entity.name)
         page = WikiPage(
-            slug=self._entity_slug(entity.name),
+            slug=slug,
             title=entity.name,
             page_type=WikiPageType.ENTITY,
             frontmatter={
                 "entity_id": entity.id,
                 "entity_type": entity.entity_type,
+                "entity_updated_at": entity.updated_at.isoformat(),
+                "origin": "compiled" if source_entries else "manual",
+                "sources": source_entries,
             },
             body=body,
             links=extract_wikilinks(body),
             updated_at=utc_now(),
         )
-        self.wiki_store.write_page(page)
-        return page
+        self.wiki_store.write_page(
+            page,
+            change_note=f"Compiled entity '{entity.name}' [{entity.entity_type}]",
+            actor="doc-tor/compiler",
+        )
+        return self.wiki_store.read_page(slug) or page
 
     def compile_all(self) -> list[WikiPage]:
         compiled: list[WikiPage] = []
@@ -179,11 +221,28 @@ class WikiCompiler:
         self.wiki_store.append_log(
             "compile",
             f"Compiled {len(docs)} source(s) and {len(entities)} entity page(s).",
+            pages=[p.slug for p in compiled],
+            actor="doc-tor/compiler",
         )
         return compiled
 
     def save_rag_note(self, response: RAGResponse, title: str | None = None) -> WikiPage:
         note_title = (title or response.question).strip()
+        sources_by_doc: dict[str, dict[str, Any]] = {}
+        for cit in response.citations:
+            if cit.document_id not in sources_by_doc:
+                doc = self.db.get_document(cit.document_id)
+                sources_by_doc[cit.document_id] = {
+                    "slug": self._source_slug(cit.document_title),
+                    "doc_id": cit.document_id,
+                    "content_hash": doc.content_hash if doc is not None else "",
+                    "chunk_ids": [],
+                }
+            chunk_ids = sources_by_doc[cit.document_id]["chunk_ids"]
+            if cit.chunk_id not in chunk_ids:
+                chunk_ids.append(cit.chunk_id)
+
+        source_entries = list(sources_by_doc.values())
         lines = [
             f"# {note_title}",
             "",
@@ -210,84 +269,46 @@ class WikiCompiler:
                 )
 
         body = "\n".join(lines)
+        slug = self._concept_slug(note_title)
         page = WikiPage(
-            slug=self._concept_slug(note_title),
+            slug=slug,
             title=note_title,
             page_type=WikiPageType.CONCEPT,
             frontmatter={
-                "question": response.question,
                 "origin": "rag",
+                "question": response.question,
+                "citation_count": len(response.citations),
+                "sources": source_entries,
             },
             body=body,
             links=extract_wikilinks(body),
             updated_at=utc_now(),
         )
-        self.wiki_store.write_page(page)
+        self.wiki_store.write_page(
+            page,
+            change_note=f"Synthesized RAG concept note for question: {response.question[:60]}",
+            actor="doc-tor/rag",
+        )
         self.wiki_store.rebuild_index()
-        self.wiki_store.append_log("rag_note", f"Saved RAG concept note '{note_title}'.")
-        return page
+        self.wiki_store.append_log(
+            "rag_note",
+            f"Saved RAG concept note '{note_title}'.",
+            pages=[slug],
+            actor="doc-tor/rag",
+        )
+        return self.wiki_store.read_page(slug) or page
 
-    def lint(self) -> list[WikiLintIssue]:
-        """Validate Wiki integrity: broken wikilinks, orphan pages, missing frontmatter."""
-        pages = self.wiki_store.list_pages()
-        by_slug = {p.slug: p for p in pages}
-        by_basename: dict[str, str] = {}
-        for p in pages:
-            by_basename.setdefault(p.slug.rsplit("/", 1)[-1].lower(), p.slug)
-            by_basename.setdefault(p.title.strip().lower(), p.slug)
-
-        incoming_counts: dict[str, int] = {p.slug: 0 for p in pages}
-        issues: list[WikiLintIssue] = []
-
-        for page in pages:
-            # 1. Check required frontmatter keys
-            for key in ("title", "type"):
-                if key not in page.frontmatter or not page.frontmatter[key]:
-                    issues.append(
-                        WikiLintIssue(
-                            severity="warning",
-                            code="missing_frontmatter",
-                            page_slug=page.slug,
-                            message=f"Missing required frontmatter key '{key}'.",
-                        )
-                    )
-
-            # 2. Check wikilink targets and track incoming links
-            for target in page.links:
-                normalized = target.removesuffix(".md").strip("/")
-                resolved: str | None = None
-                if normalized in by_slug:
-                    resolved = normalized
-                elif normalized.lower() in by_basename:
-                    resolved = by_basename[normalized.lower()]
-
-                if resolved is None:
-                    issues.append(
-                        WikiLintIssue(
-                            severity="error",
-                            code="broken_link",
-                            page_slug=page.slug,
-                            message=f"Broken wikilink '[[{target}]]'.",
-                        )
-                    )
-                elif resolved != page.slug and page.page_type not in {
-                    WikiPageType.INDEX,
-                    WikiPageType.LOG,
-                }:
-                    incoming_counts[resolved] = incoming_counts.get(resolved, 0) + 1
-
-        # 3. Check orphan content pages (no incoming link from another content page)
-        for page in pages:
-            if page.page_type in {WikiPageType.INDEX, WikiPageType.LOG}:
-                continue
-            if incoming_counts.get(page.slug, 0) == 0:
-                issues.append(
-                    WikiLintIssue(
-                        severity="warning",
-                        code="orphan_page",
-                        page_slug=page.slug,
-                        message="Page has no incoming links from other content pages.",
-                    )
-                )
-
-        return issues
+    def lint(
+        self,
+        max_age_days: int | None = None,
+        category: WikiLintCategory | None = None,
+    ) -> list[WikiLintIssue]:
+        """Validate Wiki integrity across structure, provenance, freshness, and tracking."""
+        linter = WikiLinter(
+            wiki_store=self.wiki_store,
+            db=self.db,
+            graph_store=self.graph_store,
+            max_age_days=self.max_age_days,
+            workspace_root=self.workspace_root,
+        )
+        return linter.lint(max_age_days=max_age_days, category=category)

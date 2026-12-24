@@ -1,12 +1,14 @@
 """Configuration settings for doc-tor."""
 
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
+DEFAULT_DATA_DIR = Path(".doc-tor")
+DEFAULT_WIKI_DIR = Path("docs")
 
 
 class Settings(BaseSettings):
@@ -19,7 +21,9 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    data_dir: Path = Field(default=Path(".doc-tor"))
+    data_dir: Path = Field(default=DEFAULT_DATA_DIR)
+    wiki_dir: Path = Field(default=DEFAULT_WIKI_DIR)
+    wiki_stale_days: int = Field(default=30, ge=1)
     chunk_size: int = Field(default=800, ge=64)
     chunk_overlap: int = Field(default=120, ge=0)
     vector_backend: Literal["sqlite", "lancedb"] = "sqlite"
@@ -35,6 +39,17 @@ class Settings(BaseSettings):
     embedding_model: str = "text-embedding-3-small"
     embedding_dim: int = Field(default=256, ge=16)
 
+    @model_validator(mode="after")
+    def _resolve_wiki_dir(self) -> Self:
+        """Isolate wiki_dir under custom data_dir unless wiki_dir was explicitly set."""
+        if (
+            "wiki_dir" not in self.model_fields_set
+            and "data_dir" in self.model_fields_set
+            and self.data_dir != DEFAULT_DATA_DIR
+        ):
+            self.wiki_dir = self.data_dir / "docs"
+        return self
+
     @property
     def db_path(self) -> Path:
         return self.data_dir / "knowledge.db"
@@ -42,10 +57,6 @@ class Settings(BaseSettings):
     @property
     def raw_dir(self) -> Path:
         return self.data_dir / "raw"
-
-    @property
-    def wiki_dir(self) -> Path:
-        return self.data_dir / "wiki"
 
     @property
     def lancedb_dir(self) -> Path:

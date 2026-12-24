@@ -11,6 +11,7 @@ import uvicorn
 
 from doc_tor.config import Settings
 from doc_tor.models.retrieval import SearchMode
+from doc_tor.models.wiki import WikiLintCategory, WikiPageType
 from doc_tor.pipeline import KnowledgeBase
 
 app = typer.Typer(
@@ -19,7 +20,7 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 ontology_app = typer.Typer(help="Manage ontology types, entities, and links.")
-wiki_app = typer.Typer(help="Compile, inspect, and lint the Markdown LLM Wiki.")
+wiki_app = typer.Typer(help="Compile, inspect, stamp, and lint the Markdown LLM Wiki.")
 app.add_typer(ontology_app, name="ontology")
 app.add_typer(wiki_app, name="wiki")
 
@@ -27,19 +28,35 @@ DataDirOption = Annotated[
     Path | None,
     typer.Option("--data-dir", "-d", help="Path to local doc-tor data directory."),
 ]
+WikiDirOption = Annotated[
+    Path | None,
+    typer.Option(
+        "--wiki-dir",
+        "-W",
+        help="Path to Markdown LLM Wiki directory (default: docs).",
+    ),
+]
 
 
-def _open_kb(data_dir: Path | None) -> KnowledgeBase:
-    settings = Settings(data_dir=data_dir) if data_dir is not None else Settings()
+def _open_kb(data_dir: Path | None, wiki_dir: Path | None = None) -> KnowledgeBase:
+    kwargs: dict[str, Path] = {}
+    if data_dir is not None:
+        kwargs["data_dir"] = data_dir
+    if wiki_dir is not None:
+        kwargs["wiki_dir"] = wiki_dir
+    settings = Settings(**kwargs)
     kb = KnowledgeBase(settings)
     kb.initialize()
     return kb
 
 
 @app.command()
-def init(data_dir: DataDirOption = None) -> None:
+def init(
+    data_dir: DataDirOption = None,
+    wiki_dir: WikiDirOption = None,
+) -> None:
     """Initialize local database, directories, default ontology schema, and Wiki."""
-    kb = _open_kb(data_dir)
+    kb = _open_kb(data_dir, wiki_dir=wiki_dir)
     try:
         types = kb.ontology.list_types()
         typer.echo(
@@ -57,9 +74,10 @@ def ingest(
     recursive: Annotated[bool, typer.Option("--recursive/--no-recursive")] = True,
     no_wiki: Annotated[bool, typer.Option("--no-wiki", help="Skip Wiki compilation.")] = False,
     data_dir: DataDirOption = None,
+    wiki_dir: WikiDirOption = None,
 ) -> None:
     """Convert, parse, chunk, index, and extract ontology from a file or directory."""
-    kb = _open_kb(data_dir)
+    kb = _open_kb(data_dir, wiki_dir=wiki_dir)
     try:
         if path.is_dir():
             results = kb.ingest_directory(path, recursive=recursive, compile_wiki=not no_wiki)
@@ -112,9 +130,10 @@ def ask(
         bool, typer.Option("--save-to-wiki", help="Save the answer as a Wiki concept note.")
     ] = False,
     data_dir: DataDirOption = None,
+    wiki_dir: WikiDirOption = None,
 ) -> None:
     """Ask a grounded question over the hybrid knowledge base."""
-    kb = _open_kb(data_dir)
+    kb = _open_kb(data_dir, wiki_dir=wiki_dir)
     try:
         response = kb.ask(question, mode=mode, top_k=top_k, save_to_wiki=save_to_wiki)
         typer.echo(response.answer)
@@ -214,9 +233,12 @@ def ontology_add_link(
 
 
 @wiki_app.command("build")
-def wiki_build(data_dir: DataDirOption = None) -> None:
+def wiki_build(
+    data_dir: DataDirOption = None,
+    wiki_dir: WikiDirOption = None,
+) -> None:
     """Recompile all source and entity Wiki pages and rebuild index.md."""
-    kb = _open_kb(data_dir)
+    kb = _open_kb(data_dir, wiki_dir=wiki_dir)
     try:
         pages = kb.wiki.compile_all()
         typer.echo(f"Compiled {len(pages)} Wiki page(s) into {kb.settings.wiki_dir}")
@@ -225,9 +247,12 @@ def wiki_build(data_dir: DataDirOption = None) -> None:
 
 
 @wiki_app.command("list")
-def wiki_list(data_dir: DataDirOption = None) -> None:
+def wiki_list(
+    data_dir: DataDirOption = None,
+    wiki_dir: WikiDirOption = None,
+) -> None:
     """List all Markdown pages in the local Wiki."""
-    kb = _open_kb(data_dir)
+    kb = _open_kb(data_dir, wiki_dir=wiki_dir)
     try:
         for page in kb.wiki_store.list_pages():
             typer.echo(f"- {page.slug} [{page.page_type.value}]: {page.title}")
@@ -235,19 +260,109 @@ def wiki_list(data_dir: DataDirOption = None) -> None:
         kb.close()
 
 
-@wiki_app.command("lint")
-def wiki_lint(data_dir: DataDirOption = None) -> None:
-    """Validate Wiki pages for broken wikilinks, orphans, and missing frontmatter."""
-    kb = _open_kb(data_dir)
+@wiki_app.command("stamp")
+def wiki_stamp(
+    slug: Annotated[str | None, typer.Argument(help="Wiki page slug to stamp.")] = None,
+    note: Annotated[str, typer.Option("--note", "-n", help="Change summary note.")] = ...,
+    actor: Annotated[str, typer.Option("--actor", help="Actor recorded in changelog.")] = "manual",
+    all_pages: Annotated[
+        bool, typer.Option("--all", help="Stamp all modified/untracked non-log pages.")
+    ] = False,
+    refresh_hashes: Annotated[bool, typer.Option("--refresh-hashes/--no-refresh-hashes")] = True,
+    data_dir: DataDirOption = None,
+    wiki_dir: WikiDirOption = None,
+) -> None:
+    """Stamp change-tracking metadata and refresh source hashes for Wiki page(s)."""
+    if not slug and not all_pages:
+        typer.echo("Error: provide a page slug or pass --all.", err=True)
+        raise typer.Exit(code=1)
+
+    kb = _open_kb(data_dir, wiki_dir=wiki_dir)
     try:
-        issues = kb.wiki.lint()
+        if all_pages:
+            stamp_rules = {
+                "CHG001",
+                "CHG002",
+                "CHG003",
+                "CHG005",
+                "SYNC001",
+                "SYNC006",
+                "SYNC007",
+            }
+            issues = kb.wiki.lint()
+            target_slugs = sorted(
+                {i.page_slug for i in issues if i.rule_id in stamp_rules and i.page_slug != "log"}
+            )
+            if not target_slugs:
+                typer.echo("All Wiki pages are already stamped and in sync.")
+                return
+            for target_slug in target_slugs:
+                page = kb.wiki_store.read_page(target_slug)
+                if page is None or page.page_type == WikiPageType.LOG:
+                    continue
+                updated = kb.wiki_store.stamp_page(
+                    target_slug,
+                    note=note,
+                    actor=actor,
+                    refresh_source_hashes=refresh_hashes,
+                )
+                typer.echo(
+                    f"Stamped '{updated.slug}' at revision {updated.frontmatter.get('revision')}."
+                )
+            return
+
+        assert slug is not None
+        try:
+            updated = kb.wiki_store.stamp_page(
+                slug,
+                note=note,
+                actor=actor,
+                refresh_source_hashes=refresh_hashes,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+        typer.echo(f"Stamped '{updated.slug}' at revision {updated.frontmatter.get('revision')}.")
+    finally:
+        kb.close()
+
+
+@wiki_app.command("lint")
+def wiki_lint(
+    category: Annotated[
+        WikiLintCategory | None,
+        typer.Option("--category", "-c", help="Filter issues by governance category."),
+    ] = None,
+    max_age_days: Annotated[
+        int | None,
+        typer.Option("--max-age-days", min=1, help="Override staleness TTL in days."),
+    ] = None,
+    strict: Annotated[
+        bool,
+        typer.Option("--strict", help="Exit with status 1 on warnings as well as errors."),
+    ] = False,
+    data_dir: DataDirOption = None,
+    wiki_dir: WikiDirOption = None,
+) -> None:
+    """Validate Wiki structure, provenance, freshness, and change tracking."""
+    kb = _open_kb(data_dir, wiki_dir=wiki_dir)
+    try:
+        issues = kb.wiki.lint(max_age_days=max_age_days, category=category)
         if not issues:
             typer.echo("Wiki lint passed: no issues found.")
             return
+        errors = sum(1 for i in issues if i.severity == "error")
+        warnings = sum(1 for i in issues if i.severity == "warning")
         for issue in issues:
             typer.echo(
-                f"[{issue.severity.upper()}] {issue.code} ({issue.page_slug}): {issue.message}"
+                f"[{issue.severity.upper()}] {issue.rule_id} {issue.code} "
+                f"({issue.page_slug}): {issue.message}"
             )
+            if issue.suggestion:
+                typer.echo(f"  hint: {issue.suggestion}")
+        typer.echo(f"Found {errors} error(s) and {warnings} warning(s).")
+        if errors > 0 or (strict and warnings > 0):
+            raise typer.Exit(code=1)
     finally:
         kb.close()
 

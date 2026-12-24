@@ -55,3 +55,64 @@ def test_cli_full_workflow(tmp_path: Path) -> None:
 
     res = runner.invoke(app, ["wiki", "lint", "--data-dir", data_dir])
     assert res.exit_code == 0, res.output
+
+
+def test_cli_wiki_lint_strict_and_stamp(tmp_path: Path) -> None:
+    data_dir = str(tmp_path / "kb")
+    wiki_dir = tmp_path / "custom-docs"
+    sample = tmp_path / "doc.md"
+    sample.write_text("# Sample\n\nUses [[Graph]].", encoding="utf-8")
+
+    assert (
+        runner.invoke(app, ["init", "--data-dir", data_dir, "--wiki-dir", str(wiki_dir)]).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(
+            app, ["ingest", str(sample), "--data-dir", data_dir, "--wiki-dir", str(wiki_dir)]
+        ).exit_code
+        == 0
+    )
+    clean_res = runner.invoke(
+        app,
+        ["wiki", "lint", "--strict", "--data-dir", data_dir, "--wiki-dir", str(wiki_dir)],
+    )
+    assert clean_res.exit_code == 0, clean_res.output
+    assert "Wiki lint passed" in clean_res.output
+
+    # Edit source page directly to trigger CHG002
+    src_page = wiki_dir / "sources" / "sample.md"
+    src_page.write_text(
+        src_page.read_text(encoding="utf-8") + "\nDirect unlogged edit.\n",
+        encoding="utf-8",
+    )
+    fail_res = runner.invoke(
+        app,
+        ["wiki", "lint", "--strict", "--data-dir", data_dir, "--wiki-dir", str(wiki_dir)],
+    )
+    assert fail_res.exit_code == 1
+    assert "CHG002" in fail_res.output
+
+    # Recover via wiki stamp
+    stamp_res = runner.invoke(
+        app,
+        [
+            "wiki",
+            "stamp",
+            "sources/sample",
+            "--note",
+            "record direct edit",
+            "--data-dir",
+            data_dir,
+            "--wiki-dir",
+            str(wiki_dir),
+        ],
+    )
+    assert stamp_res.exit_code == 0, stamp_res.output
+    assert "revision 2" in stamp_res.output
+
+    recovered = runner.invoke(
+        app,
+        ["wiki", "lint", "--strict", "--data-dir", data_dir, "--wiki-dir", str(wiki_dir)],
+    )
+    assert recovered.exit_code == 0, recovered.output
