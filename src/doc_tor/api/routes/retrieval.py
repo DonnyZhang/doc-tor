@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
 
+from doc_tor.llm import RERANKER_PRESETS, list_presets
 from doc_tor.models.retrieval import RAGResponse, RetrievalHit, SearchMode
 from doc_tor.pipeline import KnowledgeBase
 
@@ -20,6 +23,7 @@ class SearchRequest(BaseModel):
     mode: SearchMode = SearchMode.HYBRID
     top_k: int = Field(default=5, ge=1, le=50)
     doc_ids: list[str] | None = None
+    rerank: bool = True
 
 
 class AskRequest(BaseModel):
@@ -30,6 +34,14 @@ class AskRequest(BaseModel):
     note_title: str | None = None
 
 
+@router.get("/presets")
+def get_presets() -> dict[str, Any]:
+    return {
+        "llm": [p.model_dump() for p in list_presets()],
+        "reranker": RERANKER_PRESETS,
+    }
+
+
 @router.post("/search", response_model=list[RetrievalHit])
 def search(payload: SearchRequest, request: Request) -> list[RetrievalHit]:
     return _kb(request).search(
@@ -37,6 +49,7 @@ def search(payload: SearchRequest, request: Request) -> list[RetrievalHit]:
         mode=payload.mode,
         top_k=payload.top_k,
         doc_ids=payload.doc_ids,
+        rerank=payload.rerank,
     )
 
 

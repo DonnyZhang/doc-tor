@@ -10,6 +10,8 @@ import typer
 import uvicorn
 
 from doc_tor.config import Settings
+from doc_tor.ingestion.url_loader import UrlFetchError
+from doc_tor.llm import LLM_PRESETS, RERANKER_PRESETS
 from doc_tor.models.retrieval import SearchMode
 from doc_tor.models.wiki import WikiLintCategory, WikiPageType
 from doc_tor.pipeline import KnowledgeBase
@@ -96,17 +98,47 @@ def ingest(
         kb.close()
 
 
+@app.command("ingest-url")
+def ingest_url(
+    url: Annotated[str, typer.Argument(help="HTTP(S) URL to fetch via Jina Reader and ingest.")],
+    title: Annotated[str | None, typer.Option("--title", "-t", help="Override document title.")] = (
+        None
+    ),
+    no_wiki: Annotated[bool, typer.Option("--no-wiki", help="Skip Wiki compilation.")] = False,
+    data_dir: DataDirOption = None,
+    wiki_dir: WikiDirOption = None,
+) -> None:
+    """Fetch a web URL via Jina Reader, parse, index, and extract ontology."""
+    kb = _open_kb(data_dir, wiki_dir=wiki_dir)
+    try:
+        try:
+            res = kb.ingest_url(url, title=title, compile_wiki=not no_wiki)
+        except (ValueError, UrlFetchError) as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+
+        typer.echo(
+            f"Ingested '{res['title']}' [{res['format']}] -> "
+            f"{res['chunks']} chunk(s), {res['entities']} entity(ies), {res['links']} link(s)"
+        )
+    finally:
+        kb.close()
+
+
 @app.command()
 def search(
     query: Annotated[str, typer.Argument(help="Search query text.")],
     mode: Annotated[SearchMode, typer.Option("--mode", "-m")] = SearchMode.HYBRID,
     top_k: Annotated[int, typer.Option("--top-k", "-k", min=1, max=50)] = 5,
+    rerank: Annotated[
+        bool, typer.Option("--rerank/--no-rerank", help="Apply configured reranker.")
+    ] = True,
     data_dir: DataDirOption = None,
 ) -> None:
     """Search the knowledge base using hybrid, fulltext, vector, or graph mode."""
     kb = _open_kb(data_dir)
     try:
-        hits = kb.search(query, mode=mode, top_k=top_k)
+        hits = kb.search(query, mode=mode, top_k=top_k, rerank=rerank)
         if not hits:
             typer.echo("No results found.")
             return
@@ -119,6 +151,33 @@ def search(
                 typer.echo(f"    entities: {', '.join(hit.matched_entities)}")
     finally:
         kb.close()
+
+
+@app.command()
+def presets() -> None:
+    """List free-tier and local OpenAI-compatible LLM, embedding, and reranker presets."""
+    typer.echo("LLM / Embedding Presets (DOC_TOR_LLM_PRESET):")
+    for preset in LLM_PRESETS.values():
+        auth = "API key required" if preset.requires_api_key else "keyless/local"
+        emb = preset.default_embedding_model or "none (local hashing fallback)"
+        typer.echo(f"  - {preset.name} ({preset.display_name}) [{auth}]")
+        typer.echo(f"      base_url:  {preset.base_url}")
+        typer.echo(f"      llm_model: {preset.default_llm_model}")
+        typer.echo(f"      embedding: {emb}")
+        if preset.free_tier_note:
+            typer.echo(f"      note:      {preset.free_tier_note}")
+
+    typer.echo("\nReranker Presets (DOC_TOR_RERANKER_PROVIDER=http):")
+    for name, info in RERANKER_PRESETS.items():
+        typer.echo(f"  - {name} ({info['display_name']})")
+        typer.echo(f"      base_url: {info['base_url']}")
+        typer.echo(f"      model:    {info['default_model']}")
+        if info.get("free_tier_note"):
+            typer.echo(f"      note:     {info['free_tier_note']}")
+
+    typer.echo(
+        "\nNote: GitHub Models is intentionally excluded (shut down on 2026-07-30)."
+    )
 
 
 @app.command()

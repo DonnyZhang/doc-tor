@@ -50,6 +50,9 @@ uv run doc-tor init
 # Ingest a file or directory (docs/ and .doc-tor/ are automatically skipped)
 uv run doc-tor ingest README.md
 
+# Ingest a web URL via Jina Reader (also available as POST /api/v1/documents/ingest-url)
+uv run doc-tor ingest-url https://example.com
+
 # Search across full-text, vector, and graph channels
 uv run doc-tor search "ontology" --mode hybrid
 
@@ -62,6 +65,9 @@ uv run doc-tor ontology entities
 uv run doc-tor wiki build
 uv run doc-tor wiki lint --strict
 
+# List built-in free-tier & local LLM/embedding/reranker presets
+uv run doc-tor presets
+
 # Start the FastAPI server
 uv run doc-tor serve --host 127.0.0.1 --port 8000
 ```
@@ -69,10 +75,11 @@ uv run doc-tor serve --host 127.0.0.1 --port 8000
 ## Optional Extras
 
 ```bash
-uv sync --extra pdf       # PDF support via pypdf
-uv sync --extra office    # DOCX, PPTX, XLSX support
-uv sync --extra lancedb   # Optional LanceDB vector backend
-uv sync --extra all       # All optional extras
+uv sync --extra pdf         # PDF support via pypdf
+uv sync --extra office      # DOCX, PPTX, XLSX support
+uv sync --extra markitdown  # Universal conversion via Microsoft MarkItDown
+uv sync --extra lancedb     # Optional LanceDB vector backend
+uv sync --extra all         # All optional extras
 ```
 
 ## Configuration
@@ -81,8 +88,16 @@ Copy `.env.example` to `.env` and adjust as needed. All variables use the `DOC_T
 
 - `DOC_TOR_WIKI_DIR=docs` (default): version-controlled LLM Wiki location. Passing a custom `--data-dir <dir>` without `--wiki-dir` automatically isolates the Wiki under `<dir>/docs`.
 - `DOC_TOR_WIKI_STALE_DAYS=30`: staleness TTL threshold for `SYNC006`.
+- `DOC_TOR_PREFER_MARKITDOWN=false`: when `true` and the `markitdown` extra is installed, routes binary documents (PDF/DOCX/PPTX/XLSX) through MarkItDown instead of individual optional converters.
+- `DOC_TOR_JINA_READER_BASE_URL=https://r.jina.ai`, `DOC_TOR_JINA_API_KEY`, `DOC_TOR_JINA_TIMEOUT=30.0`: configure Jina Reader for URL ingestion (`doc-tor ingest-url` and `POST /api/v1/documents/ingest-url`).
+- `DOC_TOR_LLM_PRESET`: free-tier or local OpenAI-compatible preset (`gemini`, `openrouter`, `groq`, `cloudflare`, `siliconflow`, `ollama`, `lmstudio`). Run `doc-tor presets` (or `GET /api/v1/presets`) to view defaults and notes. Explicit `DOC_TOR_LLM_BASE_URL` / `DOC_TOR_LLM_MODEL` override preset values. (GitHub Models is intentionally excluded since it shut down on 2026-07-30.)
+- `DOC_TOR_RERANKER_PROVIDER` (`none | auto | http | lexical`), `DOC_TOR_RERANKER_BASE_URL`, `DOC_TOR_RERANKER_API_KEY`, `DOC_TOR_RERANKER_MODEL`, `DOC_TOR_RERANKER_TIMEOUT`: optional reranking stage after hybrid RRF fusion (supports Jina AI, SiliconFlow, and Cohere-compatible `/rerank` endpoints, plus deterministic offline `lexical` mode). Toggle per request via `--rerank/--no-rerank` or `"rerank": false` in `POST /api/v1/search`.
 - In `auto` mode (default), `doc-tor` uses deterministic local hashing embeddings and heuristic RAG synthesis when no API key or custom `base_url` is set.
 - To connect **OpenAI / DeepSeek / Ollama / vLLM**, set `DOC_TOR_LLM_BASE_URL`, `DOC_TOR_LLM_MODEL`, and (if required) `DOC_TOR_LLM_API_KEY`.
+
+## Publishing the Wiki (Quartz v4.5.2 + GitHub Pages)
+
+The repository includes a GitHub Actions workflow ([`.github/workflows/pages.yml`](.github/workflows/pages.yml)) and Quartz config (`quartz/quartz.config.ts`, `quartz/quartz.layout.ts`, pinned to Quartz `v4.5.2`) to publish `docs/` with search, explorer, backlinks, and an interactive graph view. Enable **Settings → Pages → Source: GitHub Actions** to deploy automatically on pushes to `main`.
 
 ## Development
 

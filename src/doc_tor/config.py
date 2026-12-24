@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     vector_backend: Literal["sqlite", "lancedb"] = "sqlite"
 
     llm_provider: Literal["auto", "openai", "local"] = "auto"
+    llm_preset: str | None = None
     llm_base_url: str = DEFAULT_OPENAI_BASE_URL
     llm_api_key: str | None = None
     llm_model: str = "gpt-4o-mini"
@@ -38,6 +39,17 @@ class Settings(BaseSettings):
     embedding_api_key: str | None = None
     embedding_model: str = "text-embedding-3-small"
     embedding_dim: int = Field(default=256, ge=16)
+
+    reranker_provider: Literal["none", "auto", "http", "lexical"] = "none"
+    reranker_base_url: str | None = None
+    reranker_api_key: str | None = None
+    reranker_model: str = "jina-reranker-v2-base-multilingual"
+    reranker_timeout: float = Field(default=30.0, gt=0)
+
+    prefer_markitdown: bool = False
+    jina_reader_base_url: str = "https://r.jina.ai"
+    jina_api_key: str | None = None
+    jina_timeout: float = Field(default=30.0, gt=0)
 
     @model_validator(mode="after")
     def _resolve_wiki_dir(self) -> Self:

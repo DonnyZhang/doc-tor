@@ -6,6 +6,7 @@ from collections import defaultdict
 
 from doc_tor.llm.base import EmbeddingProvider
 from doc_tor.models.retrieval import RetrievalHit, RetrievalQuery, SearchMode
+from doc_tor.retrieval.reranker import NoOpReranker, Reranker
 from doc_tor.storage.database import Database
 from doc_tor.storage.fts import SQLiteFTSIndex
 from doc_tor.storage.graph import OntologyGraphStore
@@ -31,6 +32,7 @@ class HybridRetriever:
         graph_store: OntologyGraphStore,
         rrf_k: int = DEFAULT_RRF_K,
         weights: dict[str, float] | None = None,
+        reranker: Reranker | None = None,
     ) -> None:
         self.db = db
         self.fts = fts
@@ -39,6 +41,7 @@ class HybridRetriever:
         self.graph_store = graph_store
         self.rrf_k = rrf_k
         self.weights = dict(weights or DEFAULT_WEIGHTS)
+        self.reranker = reranker
 
     def _graph_search(
         self,
@@ -87,7 +90,7 @@ class HybridRetriever:
         entity_map = {cid: sorted(names) for cid, names in chunk_entities.items()}
         return normalized, entity_map
 
-    def search(self, query: RetrievalQuery) -> list[RetrievalHit]:
+    def search(self, query: RetrievalQuery, rerank: bool = True) -> list[RetrievalHit]:
         candidate_k = max(query.top_k * 3, 15)
         channels: dict[str, list[tuple[str, float]]] = {}
         entity_map: dict[str, list[str]] = {}
@@ -129,14 +132,17 @@ class HybridRetriever:
         if not fused_scores:
             return []
 
-        top_chunk_ids = [
-            cid
-            for cid, _ in sorted(fused_scores.items(), key=lambda item: -item[1])[: query.top_k]
+        should_rerank = (
+            rerank and self.reranker is not None and not isinstance(self.reranker, NoOpReranker)
+        )
+        ranked_chunk_ids = [
+            cid for cid, _ in sorted(fused_scores.items(), key=lambda item: -item[1])
         ]
-        chunk_records = self.db.get_chunks_by_ids(top_chunk_ids)
+        selected_chunk_ids = ranked_chunk_ids if should_rerank else ranked_chunk_ids[: query.top_k]
+        chunk_records = self.db.get_chunks_by_ids(selected_chunk_ids)
 
         hits: list[RetrievalHit] = []
-        for cid in top_chunk_ids:
+        for cid in selected_chunk_ids:
             record = chunk_records.get(cid)
             if record is None:
                 continue
@@ -153,4 +159,6 @@ class HybridRetriever:
                     matched_entities=entity_map.get(cid, []),
                 )
             )
-        return hits
+        if should_rerank and self.reranker is not None:
+            return self.reranker.rerank(query.query, hits, top_k=query.top_k)
+        return hits[: query.top_k]

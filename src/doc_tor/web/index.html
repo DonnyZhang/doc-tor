@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>快速入门 | doc-tor 文档知识库</title>
+    <meta
+      name="description"
+      content="doc-tor 混合文档知识库控制台：格式转换、分块索引、全文+向量+图谱混合检索、本体建模、RAG 问答与 LLM Wiki 治理。"
+    />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%233186ff' d='M12 2L4 20l8-4 8 4L12 2z'/%3E%3Cpath fill='%235cc6fc' fill-opacity='.65' d='M12 2l8 18-8-4V2z'/%3E%3C/svg%3E"
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Noto+Sans+SC:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/static/styles.css" />
+    <script>
+      (() => {
+        try {
+          const pref = localStorage.getItem("doc-tor-theme") || "light";
+          const dark =
+            pref === "dark" ||
+            (pref === "auto" &&
+              window.matchMedia("(prefers-color-scheme: dark)").matches);
+          document.documentElement.dataset.theme = dark ? "dark" : "light";
+          document.documentElement.dataset.themePref = pref;
+        } catch {}
+      })();
+    </script>
+  </head>
+  <body>
+    <a class="skip-link visually-hidden" href="#page-title" data-i18n="skip_to_content">
+      跳至主要内容
+    </a>
+
+    <!-- Fixed 3-row frosted header replicating https://antigravity.google/docs/getting-started/ -->
+    <header class="site-header" id="site-header">
+      <div class="header-main">
+        <div class="header-left">
+          <button
+            type="button"
+            class="icon-btn mobile-menu-btn"
+            id="mobile-menu-btn"
+            aria-label="打开导航菜单"
+            aria-expanded="false"
+            aria-controls="sidebar-pane"
+          >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h16" />
+            </svg>
+          </button>
+          <a href="#/getting-started" class="brand-link" id="brand-link">
+            <svg class="brand-mark" width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M4.5 18.5 10.6 5.2c.55-1.2 2.25-1.2 2.8 0l6.1 13.3c.48 1.05-.6 2.13-1.6 1.56l-5.12-2.9a1.55 1.55 0 0 0-1.56 0l-5.12 2.9c-1 .57-2.08-.51-1.6-1.56Z" fill="url(#doc-tor-logo-grad)" />
+              <defs>
+                <linearGradient id="doc-tor-logo-grad" x1="4" y1="20" x2="20" y2="4" gradientUnits="userSpaceOnUse">
+                  <stop stop-color="#3186ff" />
+                  <stop offset="0.58" stop-color="#5cc6fc" />
+                  <stop offset="1" stop-color="#2562d9" />
+                </linearGradient>
+              </defs>
+            </svg>
+            <span class="brand-wordmark">doc-tor</span>
+          </a>
+        </div>
+
+        <button
+          type="button"
+          class="search-trigger"
+          id="search-trigger"
+          aria-label="搜索文档与知识库"
+        >
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="7" />
+            <path d="m20 20-3.5-3.5" />
+          </svg>
+          <span class="search-trigger-text" data-i18n="search_placeholder">搜索</span>
+          <kbd class="search-kbd">CTRL K</kbd>
+        </button>
+
+        <div class="header-right">
+          <a href="/docs" target="_blank" rel="noopener" class="pill-btn pill-outlined hide-compact" id="swagger-link">
+            <span data-i18n="open_api_docs">API 文档</span>
+            <span aria-hidden="true">↗</span>
+          </a>
+          <button type="button" class="pill-btn pill-primary" id="quick-ingest-btn">
+            <span data-i18n="ingest_cta">摄取文档</span>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3v12m0 0-4-4m4 4 4-4M4 19h16" />
+            </svg>
+          </button>
+
+          <span class="header-divider hide-compact" aria-hidden="true"></span>
+
+          <label class="select-pill" for="theme-select">
+            <span class="visually-hidden" data-i18n="select_theme">选择主题</span>
+            <svg class="select-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41" />
+            </svg>
+            <select id="theme-select" aria-label="选择主题">
+              <option value="light" data-i18n="theme_light">浅色</option>
+              <option value="dark" data-i18n="theme_dark">深色</option>
+              <option value="auto" data-i18n="theme_auto">自动</option>
+            </select>
+          </label>
+
+          <label class="select-pill" for="lang-select">
+            <span class="visually-hidden" data-i18n="select_lang">选择语言</span>
+            <svg class="select-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m5 8 6 6m-7 0 6-6 2-3M2 5h12M7 2h1m14 20-5-10-5 10m2-4h6" />
+            </svg>
+            <select id="lang-select" aria-label="选择语言">
+              <option value="zh-CN">ZH-CN</option>
+              <option value="en">EN</option>
+            </select>
+          </label>
+        </div>
+      </div>
+
+      <nav class="subnav-bar" aria-label="主导航">
+        <div class="subnav-pills" id="subnav-pills">
+          <a href="#/getting-started" class="subnav-pill" data-section="getting-started" data-i18n="nav_getting_started">快速入门</a>
+          <a href="#/documents" class="subnav-pill" data-section="documents" data-i18n="nav_documents">文档摄取</a>
+          <a href="#/retrieval" class="subnav-pill" data-section="retrieval" data-i18n="nav_retrieval">检索与 RAG</a>
+          <a href="#/ontology" class="subnav-pill" data-section="ontology" data-i18n="nav_ontology">本体图谱</a>
+          <a href="#/wiki" class="subnav-pill" data-section="wiki" data-i18n="nav_wiki">LLM Wiki</a>
+          <a href="#/presets" class="subnav-pill" data-section="presets" data-i18n="nav_presets">模型预设</a>
+        </div>
+        <div class="subnav-utils hide-compact">
+          <a href="#/wiki/schema" class="subnav-util-link" data-i18n="nav_schema">治理规范</a>
+          <a href="#/wiki/log" class="subnav-util-link" data-i18n="nav_changelog">变更日志</a>
+        </div>
+      </nav>
+
+      <div class="announcement-row" id="announcement-row">
+        <div class="announcement-pill" role="status" aria-live="polite">
+          <span class="announcement-dot" aria-hidden="true"></span>
+          <a href="#/wiki" class="announcement-link" id="announcement-text">
+            doc-tor API 正在连接...
+          </a>
+          <button type="button" class="announcement-close" id="announcement-close" aria-label="关闭通知">
+            ×
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Mobile backdrop for drawer -->
+    <div class="sidebar-backdrop" id="sidebar-backdrop" hidden></div>
+
+    <!-- 3-Column Docs Shell -->
+    <div class="docs-shell">
+      <aside class="sidebar-pane" id="sidebar-pane" aria-label="侧边导航">
+        <div class="sidebar-inner" id="sidebar-inner"></div>
+      </aside>
+
+      <main class="main-pane" id="main-pane">
+        <div class="main-container">
+          <div class="content-topbar">
+            <nav class="breadcrumb" id="breadcrumb" aria-label="面包屑"></nav>
+            <div class="topbar-actions">
+              <button
+                type="button"
+                class="pill-btn pill-primary pill-compact"
+                id="markdown-menu-btn"
+                popovertarget="markdown-menu"
+                aria-controls="markdown-menu"
+              >
+                <span data-i18n="markdown_btn">Markdown</span>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </button>
+              <ul id="markdown-menu" class="popover-menu" popover="auto">
+                <li>
+                  <button type="button" class="popover-menu-item" id="action-copy-md">
+                    <span data-i18n="menu_copy_md">复制 Markdown</span>
+                  </button>
+                </li>
+                <li>
+                  <button type="button" class="popover-menu-item" id="action-view-raw">
+                    <span data-i18n="menu_view_raw">查看原始 Markdown</span>
+                  </button>
+                </li>
+                <li>
+                  <a href="/openapi.json" target="_blank" rel="noopener" class="popover-menu-item">
+                    <span data-i18n="menu_openapi">查看 OpenAPI Schema ↗</span>
+                  </a>
+                </li>
+              </ul>
+            </div>
+          </div>
+
+          <article class="doc-article" id="doc-article"></article>
+        </div>
+      </main>
+
+      <aside class="toc-pane" aria-label="本页目录">
+        <div class="toc-inner">
+          <h2 class="toc-title" data-i18n="on_this_page">本页目录</h2>
+          <nav class="toc-nav" id="toc-nav" aria-label="目录链接"></nav>
+        </div>
+      </aside>
+    </div>
+
+    <!-- Command & Quick Search Dialog (Ctrl+K) -->
+    <dialog id="search-dialog" class="modal-dialog search-dialog" closedby="any" aria-labelledby="search-dialog-title">
+      <div class="search-dialog-header">
+        <h1 id="search-dialog-title" class="visually-hidden" data-i18n="search_dialog_title">搜索知识库与页面</h1>
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="7" />
+          <path d="m20 20-3.5-3.5" />
+        </svg>
+        <input
+          type="search"
+          id="cmd-search-input"
+          class="cmd-search-input"
+          placeholder="搜索页面、Wiki 或输入关键词执行混合检索..."
+          autocomplete="off"
+          autofocus
+        />
+        <form method="dialog">
+          <button type="submit" class="kbd-btn" aria-label="关闭搜索">ESC</button>
+        </form>
+      </div>
+      <div class="search-dialog-body" id="cmd-search-results"></div>
+      <div class="search-dialog-footer">
+        <span><kbd>↵</kbd> <span data-i18n="cmd_open">打开</span></span>
+        <span><kbd>ESC</kbd> <span data-i18n="cmd_close">关闭</span></span>
+        <span class="search-dialog-hint" data-i18n="cmd_hint">按回车执行实时混合检索</span>
+      </div>
+    </dialog>
+
+    <!-- Quick Ingest Modal -->
+    <dialog id="ingest-dialog" class="modal-dialog" closedby="any" aria-labelledby="ingest-dialog-title">
+      <div class="modal-header">
+        <h1 id="ingest-dialog-title" data-i18n="quick_ingest_title">快速摄取文档</h1>
+        <form method="dialog">
+          <button type="submit" class="icon-btn" aria-label="关闭弹窗">×</button>
+        </form>
+      </div>
+      <div class="modal-body" id="ingest-dialog-body"></div>
+    </dialog>
+
+    <!-- Raw Markdown Viewer Dialog -->
+    <dialog id="raw-dialog" class="modal-dialog modal-wide" closedby="any" aria-labelledby="raw-dialog-title">
+      <div class="modal-header">
+        <h1 id="raw-dialog-title" data-i18n="raw_md_title">原始 Markdown 内容</h1>
+        <form method="dialog">
+          <button type="submit" class="icon-btn" aria-label="关闭弹窗">×</button>
+        </form>
+      </div>
+      <div class="modal-body">
+        <pre class="code-block"><code id="raw-dialog-code"></code></pre>
+      </div>
+    </dialog>
+
+    <!-- Toast Notification -->
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <script type="module" src="/static/app.js"></script>
+  </body>
+</html>
