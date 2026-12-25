@@ -1136,6 +1136,86 @@ kbd {
   pointer-events: none;
 }
 
+.graph-node circle {
+  fill: var(--node-color, var(--surface));
+  stroke: var(--node-stroke, var(--border-strong));
+}
+
+.graph-node[data-entity-type="Person"] {
+  --node-color: #dbeafe;
+  --node-stroke: #3b82f6;
+}
+.graph-node[data-entity-type="Organization"] {
+  --node-color: #fef3c7;
+  --node-stroke: #d97706;
+}
+.graph-node[data-entity-type="Technology"] {
+  --node-color: #dcfce7;
+  --node-stroke: #16a34a;
+}
+.graph-node[data-entity-type="Concept"] {
+  --node-color: #ede9fe;
+  --node-stroke: #7c3aed;
+}
+.graph-node[data-entity-type="Document"] {
+  --node-color: #f1f5f9;
+  --node-stroke: #64748b;
+}
+.graph-node[data-entity-type="Event"] {
+  --node-color: #ffe4e6;
+  --node-stroke: #e11d48;
+}
+
+html[data-theme="dark"] .graph-node[data-entity-type="Person"] {
+  --node-color: #1e3a5f;
+  --node-stroke: #60a5fa;
+}
+html[data-theme="dark"] .graph-node[data-entity-type="Organization"] {
+  --node-color: #4a3515;
+  --node-stroke: #f59e0b;
+}
+html[data-theme="dark"] .graph-node[data-entity-type="Technology"] {
+  --node-color: #143a24;
+  --node-stroke: #4ade80;
+}
+html[data-theme="dark"] .graph-node[data-entity-type="Concept"] {
+  --node-color: #2f2053;
+  --node-stroke: #a78bfa;
+}
+html[data-theme="dark"] .graph-node[data-entity-type="Document"] {
+  --node-color: #27313f;
+  --node-stroke: #94a3b8;
+}
+html[data-theme="dark"] .graph-node[data-entity-type="Event"] {
+  --node-color: #4c1d2b;
+  --node-stroke: #fb7185;
+}
+
+.graph-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+.graph-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.graph-legend-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  border: 1.5px solid var(--dot-stroke, var(--border-strong));
+  background: var(--dot-fill, var(--surface));
+}
+
 .entity-detail {
   margin-top: 12px;
   padding: 14px 16px;

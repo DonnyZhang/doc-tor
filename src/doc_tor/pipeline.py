@@ -782,23 +782,17 @@ class KnowledgeBase:
         save_to_wiki: bool = False,
         note_title: str | None = None,
         rerank: bool = True,
+        doc_ids: list[str] | None = None,
+        history: list[dict[str, str]] | None = None,
     ) -> RAGResponse:
-        if rerank:
-            response = self.rag.ask(question=question, top_k=top_k, mode=mode)
-        else:
-            class _NoRerankRetriever:
-                def __init__(self, inner: HybridRetriever) -> None:
-                    self._inner = inner
-
-                def search(self, query: RetrievalQuery) -> list[RetrievalHit]:
-                    return self._inner.search(query, rerank=False)
-
-            no_rerank_rag = RAGEngine(
-                retriever=_NoRerankRetriever(self.retriever),  # type: ignore[arg-type]
-                llm=self.llm,
-                graph_store=self.graph_store,
-            )
-            response = no_rerank_rag.ask(question=question, top_k=top_k, mode=mode)
+        response = self.rag.ask(
+            question=question,
+            top_k=top_k,
+            mode=mode,
+            doc_ids=doc_ids,
+            rerank=rerank,
+            history=history,
+        )
         if save_to_wiki:
             self.wiki.save_rag_note(response, title=note_title)
         return response
