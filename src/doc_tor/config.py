@@ -35,12 +35,15 @@ class Settings(BaseSettings):
     llm_base_url: str = DEFAULT_OPENAI_BASE_URL
     llm_api_key: str | None = None
     llm_model: str = "gpt-4o-mini"
+    llm_timeout: float = Field(default=120.0, gt=0)
+    llm_max_retries: int = Field(default=2, ge=0)
 
     embedding_provider: Literal["auto", "openai", "local"] = "auto"
     embedding_base_url: str | None = None
     embedding_api_key: str | None = None
     embedding_model: str = "text-embedding-3-small"
     embedding_dim: int = Field(default=256, ge=16)
+    embedding_timeout: float = Field(default=60.0, gt=0)
 
     reranker_provider: Literal["none", "auto", "http", "lexical"] = "none"
     reranker_base_url: str | None = None

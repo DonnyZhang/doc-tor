@@ -317,3 +317,64 @@ def test_embedding_does_not_retry_401(monkeypatch: pytest.MonkeyPatch) -> None:
     assert exc_info.value.response.status_code == 401
     assert calls == 1
     assert sleeps == []
+
+
+def test_llm_does_not_retry_read_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    llm = OpenAICompatibleLLM(
+        base_url="https://api.example.com/v1",
+        model="test-model",
+        max_retries=2,
+        retry_backoff=0.1,
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        with pytest.raises(httpx.ReadTimeout):
+            llm.complete("slow prompt")
+    finally:
+        llm.close()
+
+    assert calls == 1
+    assert sleeps == []
+
+
+def test_llm_stream_parses_openai_sse_deltas() -> None:
+    captured_payload: dict[str, object] = {}
+    sse_body = (
+        'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'
+        'data: {"choices":[{"delta":{"content":"你好"}}]}\n\n'
+        'data: {"choices":[{"delta":{"content":"，世界"}}]}\n\n'
+        "data: not-json\n\n"
+        "data: [DONE]\n\n"
+        'data: {"choices":[{"delta":{"content":"ignored"}}]}\n\n'
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_payload.update(json.loads(request.content))
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            content=sse_body.encode("utf-8"),
+        )
+
+    llm = OpenAICompatibleLLM(
+        base_url="https://api.example.com/v1",
+        model="test-model",
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        chunks = list(llm.stream("say hi", system="be brief"))
+    finally:
+        llm.close()
+
+    assert captured_payload["stream"] is True
+    assert chunks == ["你好", "，世界"]

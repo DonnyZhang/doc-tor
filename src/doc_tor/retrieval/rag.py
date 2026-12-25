@@ -42,6 +42,25 @@ _FENCED_CODE_RE = re.compile(r"```.*?```|~~~.*?~~~", re.DOTALL)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _CITATION_RE = re.compile(r"\[(\d{1,2})\](?!\()")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？.!?])\s+|\n+")
+_ABSTENTION_PATTERNS = (
+    re.compile(r"未检索到足够|没有足够的相关依据|没有足够的依据|无法从.{0,12}(?:中)?(?:得知|确定|找到|回答)"),
+    re.compile(r"没有关于.{0,40}(?:直接)?(?:信息|说明|记录|内容)|未提及|并未提及|未提供.{0,20}信息"),
+    re.compile(
+        r"could not find enough relevant evidence|"
+        r"not enough (?:relevant )?(?:evidence|information)|"
+        r"does not (?:contain|mention|provide) (?:any )?(?:direct )?information|"
+        r"no (?:direct |relevant )?information (?:about|regarding|on)",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _looks_like_abstention(answer: str) -> bool:
+    """Return True if an LLM reply explicitly states the sources lack evidence."""
+    stripped = answer.strip()
+    if not stripped:
+        return True
+    return any(pattern.search(stripped) for pattern in _ABSTENTION_PATTERNS)
 
 
 def is_cjk_query(text: str) -> bool:
@@ -254,15 +273,16 @@ class RAGEngine:
 
         answer = self.llm.complete(prompt, system=system_prompt, temperature=0.0)
         invalid_citations = validate_citations(answer, len(citations))
+        abstained = _looks_like_abstention(answer)
         return RAGResponse(
             question=question,
             answer=answer,
             citations=citations,
             hits=hits,
             related_entities=related_entities,
-            grounded=len(invalid_citations) == 0,
+            grounded=not abstained and len(invalid_citations) == 0,
             invalid_citations=invalid_citations,
-            abstained=False,
+            abstained=abstained,
         )
 
     def stream_ask(
@@ -322,14 +342,15 @@ class RAGEngine:
                 yield {"event": "delta", "data": {"text": delta}}
 
         invalid_citations = validate_citations(answer, len(citations))
+        abstained = _looks_like_abstention(answer)
         response = RAGResponse(
             question=question,
             answer=answer,
             citations=citations,
             hits=hits,
             related_entities=related_entities,
-            grounded=len(invalid_citations) == 0,
+            grounded=not abstained and len(invalid_citations) == 0,
             invalid_citations=invalid_citations,
-            abstained=False,
+            abstained=abstained,
         )
         yield {"event": "done", "data": response.model_dump(mode="json")}

@@ -6,7 +6,7 @@ import json
 import math
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import Any
 
 import httpx
@@ -71,6 +71,9 @@ def _post_json_with_retry(
     for attempt in range(attempts + 1):
         try:
             response = client.post(url, headers=headers, json=payload)
+        except httpx.TimeoutException:
+            # Never blindly retry timed-out inference calls (would multiply wall-clock wait).
+            raise
         except httpx.TransportError:
             if attempt >= attempts:
                 raise
@@ -99,7 +102,7 @@ class _RetryingHTTPClient:
         self,
         base_url: str,
         api_key: str | None = None,
-        timeout: float = 60.0,
+        timeout: float = 120.0,
         max_retries: int = 2,
         retry_backoff: float = 0.5,
         transport: httpx.BaseTransport | None = None,
@@ -148,7 +151,7 @@ class OpenAICompatibleLLM(_RetryingHTTPClient):
         base_url: str,
         model: str,
         api_key: str | None = None,
-        timeout: float = 60.0,
+        timeout: float = 120.0,
         max_retries: int = 2,
         retry_backoff: float = 0.5,
         transport: httpx.BaseTransport | None = None,
@@ -165,13 +168,15 @@ class OpenAICompatibleLLM(_RetryingHTTPClient):
         self.model = model
         self.max_tokens = max_tokens
 
-    def complete(
+    def _build_payload(
         self,
         prompt: str,
         system: str | None = None,
         temperature: float = 0.0,
         max_tokens: int | None = None,
-    ) -> str:
+        *,
+        stream: bool = False,
+    ) -> dict[str, Any]:
         messages: list[dict[str, str]] = []
         if system:
             messages.append({"role": "system", "content": system})
@@ -185,8 +190,63 @@ class OpenAICompatibleLLM(_RetryingHTTPClient):
         effective_max_tokens = self.max_tokens if max_tokens is None else max_tokens
         if effective_max_tokens is not None:
             payload["max_tokens"] = effective_max_tokens
+        if stream:
+            payload["stream"] = True
+        return payload
+
+    def complete(
+        self,
+        prompt: str,
+        system: str | None = None,
+        temperature: float = 0.0,
+        max_tokens: int | None = None,
+    ) -> str:
+        payload = self._build_payload(
+            prompt,
+            system=system,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
         data = self._post_json(f"{self.base_url}/chat/completions", payload)
         return str(data["choices"][0]["message"]["content"]).strip()
+
+    def stream(
+        self,
+        prompt: str,
+        system: str | None = None,
+        temperature: float = 0.0,
+        max_tokens: int | None = None,
+    ) -> Iterator[str]:
+        """Stream text deltas from an OpenAI-compatible SSE /chat/completions endpoint."""
+        payload = self._build_payload(
+            prompt,
+            system=system,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            stream=True,
+        )
+        url = f"{self.base_url}/chat/completions"
+        with self._get_client().stream("POST", url, headers=self._headers(), json=payload) as resp:
+            resp.raise_for_status()
+            for raw_line in resp.iter_lines():
+                line = raw_line.strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                body = line[5:].strip()
+                if body == "[DONE]":
+                    break
+                try:
+                    event = json.loads(body)
+                except json.JSONDecodeError:
+                    continue
+                choices = event.get("choices")
+                if not isinstance(choices, list) or not choices:
+                    continue
+                delta = choices[0].get("delta")
+                if isinstance(delta, dict):
+                    content = delta.get("content")
+                    if isinstance(content, str) and content:
+                        yield content
 
     def complete_json(
         self,

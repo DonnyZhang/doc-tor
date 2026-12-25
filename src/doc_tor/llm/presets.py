@@ -25,17 +25,20 @@ LLM_PRESETS: dict[str, ProviderPreset] = {
         name="gemini",
         display_name="Google Gemini (AI Studio)",
         base_url="https://generativelanguage.googleapis.com/v1beta/openai",
-        default_llm_model="gemini-2.5-flash",
-        default_embedding_model="text-embedding-004",
+        default_llm_model="gemini-3.5-flash-lite",
+        default_embedding_model="gemini-embedding-001",
         requires_api_key=True,
-        free_tier_note="Standing free tier via Google AI Studio OpenAI-compatible API",
+        free_tier_note=(
+            "Standing free tier via Google AI Studio OpenAI-compatible API "
+            "(text: gemini-embedding-001; multimodal: gemini-embedding-2)"
+        ),
         env_key_hint="DOC_TOR_LLM_API_KEY",
     ),
     "openrouter": ProviderPreset(
         name="openrouter",
         display_name="OpenRouter",
         base_url="https://openrouter.ai/api/v1",
-        default_llm_model="meta-llama/llama-3.3-70b-instruct:free",
+        default_llm_model="google/gemma-4-31b-it:free",
         default_embedding_model=None,
         requires_api_key=True,
         free_tier_note=":free models behind one key with rate limits",

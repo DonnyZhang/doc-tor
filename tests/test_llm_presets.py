@@ -62,7 +62,7 @@ def test_apply_llm_preset_respects_explicit_overrides() -> None:
     assert effective.llm_model == "gemini-2.5-pro"
     assert effective.llm_base_url == "https://proxy.example.com/v1"
     assert effective.embedding_base_url == "https://generativelanguage.googleapis.com/v1beta/openai"
-    assert effective.embedding_model == "text-embedding-004"
+    assert effective.embedding_model == "gemini-embedding-001"
 
     # Original settings object is not mutated
     assert settings.embedding_base_url is None
@@ -79,15 +79,31 @@ def test_apply_llm_preset_fills_defaults_for_unset_fields() -> None:
 
 
 def test_create_llm_provider_ollama_keyless_and_local_override() -> None:
-    ollama_settings = Settings(llm_preset="ollama")
+    ollama_settings = Settings(llm_preset="ollama", llm_timeout=180.0, llm_max_retries=1)
     llm = create_llm_provider(ollama_settings)
     assert isinstance(llm, OpenAICompatibleLLM)
     assert llm.base_url == "http://localhost:11434/v1"
     assert llm.model == "qwen2.5:7b"
     assert llm.api_key is None
+    assert llm.timeout == 180.0
+    assert llm.max_retries == 1
 
     local_override = Settings(llm_preset="ollama", llm_provider="local")
     assert isinstance(create_llm_provider(local_override), HeuristicLLMProvider)
+
+
+def test_custom_llm_base_url_enables_embedding_provider_in_auto_mode() -> None:
+    settings = Settings(
+        llm_base_url="http://127.0.0.1:11434/v1",
+        llm_model="qwen2.5:3b",
+        embedding_model="bge-m3",
+        embedding_timeout=90.0,
+    )
+    emb = create_embedding_provider(settings)
+    assert isinstance(emb, OpenAICompatibleEmbedding)
+    assert emb.base_url == "http://127.0.0.1:11434/v1"
+    assert emb.model == "bge-m3"
+    assert emb.timeout == 90.0
 
 
 @pytest.mark.parametrize("preset", ["groq", "openrouter", "lmstudio"])
@@ -124,7 +140,7 @@ def test_create_embedding_provider_chat_only_allows_explicit_override() -> None:
             "gemini",
             "gm-test",
             "https://generativelanguage.googleapis.com/v1beta/openai",
-            "text-embedding-004",
+            "gemini-embedding-001",
         ),
         (
             "ollama",

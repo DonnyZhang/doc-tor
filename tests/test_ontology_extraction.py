@@ -335,3 +335,110 @@ def test_extractor_rejects_invalid_batch_params() -> None:
         OntologyExtractor(llm=llm, batch_max_chars=0)
     with pytest.raises(ValueError, match="max_batches"):
         OntologyExtractor(llm=llm, max_batches=0)
+
+
+def test_llm_strips_placeholder_properties() -> None:
+    doc = _make_doc("doc-placeholder", "Placeholder Test")
+    chunks = [
+        Chunk(id="p-c0", document_id=doc.id, chunk_index=0, content="StarRiver uses VecCore.")
+    ]
+    llm = _SequenceLLM(
+        [
+            {
+                "entities": [
+                    {
+                        "name": "StarRiver",
+                        "type": "Organization",
+                        "properties": {
+                            "industry": "未知",
+                            "url": "N/A",
+                            "note": "  ",
+                            "tier": "core",
+                        },
+                    },
+                    {
+                        "name": "VecCore",
+                        "type": "Technology",
+                        "properties": {"version": "unknown", "category": "vector engine"},
+                    },
+                ],
+                "links": [
+                    {
+                        "source": "StarRiver",
+                        "relation": "USES",
+                        "target": "VecCore",
+                        "properties": {"since": "暂无", "role": "primary"},
+                    }
+                ],
+            }
+        ]
+    )
+    extractor = OntologyExtractor(llm=llm)
+    result = extractor.extract(doc, chunks, DEFAULT_ONTOLOGY_TYPES)
+    by_name = {e.name: e for e in result.entities}
+    assert by_name["StarRiver"].properties == {"tier": "core"}
+    assert by_name["VecCore"].properties == {"category": "vector engine"}
+    assert len(result.links) == 1
+    assert result.links[0].properties == {"role": "primary"}
+
+
+def test_llm_resolves_document_title_links_and_normalizes_authored_by() -> None:
+    doc = _make_doc("doc-roadmap", "StarRiver 2027 Q1 迭代路线图")
+    chunks = [
+        Chunk(
+            id="rm-c0",
+            document_id=doc.id,
+            chunk_index=0,
+            content="作者：陈思琪。VecCore 将进行重索引优化。",
+        )
+    ]
+    llm = _SequenceLLM(
+        [
+            {
+                "entities": [
+                    {"name": "陈思琪", "type": "Person", "properties": {"role": "作者"}},
+                    {"name": "VecCore", "type": "Technology", "properties": {}},
+                ],
+                "links": [
+                    {
+                        "source": "陈思琪",
+                        "relation": "AUTHORED_BY",
+                        "target": "StarRiver 2027 Q1 迭代路线图",
+                    },
+                    {
+                        "source": "VecCore",
+                        "relation": "RELATES_TO",
+                        "target": "StarRiver 2027 Q1 迭代路线图",
+                    },
+                ],
+            }
+        ]
+    )
+    events: list[tuple[str, str, str, dict[str, Any]]] = []
+    extractor = OntologyExtractor(llm=llm)
+    result = extractor.extract(
+        doc,
+        chunks,
+        DEFAULT_ONTOLOGY_TYPES,
+        event_logger=lambda stage, level, msg, details: events.append((stage, level, msg, details)),
+    )
+
+    by_name = {e.name: e for e in result.entities}
+    assert "StarRiver 2027 Q1 迭代路线图" in by_name
+    assert by_name["StarRiver 2027 Q1 迭代路线图"].entity_type == "Document"
+
+    id_to_name = {e.id: e.name for e in result.entities}
+    triples = {
+        (id_to_name[lk.source_entity_id], lk.relation_type, id_to_name[lk.target_entity_id])
+        for lk in result.links
+    }
+    assert ("StarRiver 2027 Q1 迭代路线图", "AUTHORED_BY", "陈思琪") in triples
+    assert ("VecCore", "RELATES_TO", "StarRiver 2027 Q1 迭代路线图") in triples
+    assert any(
+        stage == "ontology_schema" and details.get("normalized_direction") is True
+        for stage, _level, _msg, details in events
+    )
+    assert not any(
+        stage == "ontology_extract" and details.get("unresolved_or_self_loop_links")
+        for stage, _level, _msg, details in events
+    )

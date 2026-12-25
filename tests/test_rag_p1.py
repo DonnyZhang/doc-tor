@@ -163,6 +163,24 @@ def test_rag_abstains_on_empty_hits_without_calling_llm(settings: Settings) -> N
         kb.close()
 
 
+def test_rag_detects_llm_abstention_with_hits(settings: Settings) -> None:
+    llm = _RecordingLLM(answer="根据提供的信息，没有关于生产环境 GPU 显卡型号的直接信息。[1]")
+    kb = KnowledgeBase(settings=settings, llm=llm)
+    kb.initialize()
+    try:
+        kb.ingest_text(
+            title="Platform",
+            content="GPU cluster details are omitted.",
+            compile_wiki=False,
+        )
+        resp = kb.ask("生产环境 GPU 显卡型号是什么？")
+        assert resp.abstained is True
+        assert resp.grounded is False
+        assert resp.invalid_citations == []
+    finally:
+        kb.close()
+
+
 def test_stream_ask_uses_custom_streaming_llm(settings: Settings) -> None:
     llm = _StreamingLLM(deltas=["First ", "part ", "citing [1]."])
     kb = KnowledgeBase(settings=settings, llm=llm)

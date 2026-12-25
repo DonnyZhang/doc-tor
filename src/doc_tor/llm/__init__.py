@@ -36,6 +36,8 @@ def create_llm_provider(settings: Settings) -> LLMProvider:
             base_url=base_url,
             model=effective.llm_model,
             api_key=effective.llm_api_key,
+            timeout=effective.llm_timeout,
+            max_retries=effective.llm_max_retries,
         )
     return HeuristicLLMProvider()
 
@@ -62,12 +64,23 @@ def create_embedding_provider(settings: Settings) -> EmbeddingProvider:
         effective.embedding_base_url
         and effective.embedding_base_url.rstrip("/") != DEFAULT_OPENAI_BASE_URL
     )
-    if effective.embedding_provider == "openai" or api_key or is_custom_emb_url:
+    is_custom_llm_url = bool(
+        effective.llm_base_url
+        and effective.llm_base_url.rstrip("/") != DEFAULT_OPENAI_BASE_URL
+    )
+    if (
+        effective.embedding_provider == "openai"
+        or api_key
+        or is_custom_emb_url
+        or is_custom_llm_url
+    ):
         return OpenAICompatibleEmbedding(
             base_url=base_url,
             model=effective.embedding_model,
             dimension=effective.embedding_dim,
             api_key=api_key,
+            timeout=effective.embedding_timeout,
+            max_retries=effective.llm_max_retries,
         )
     return HashingEmbeddingProvider(dimension=effective.embedding_dim)
 
