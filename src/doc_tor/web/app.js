@@ -125,14 +125,103 @@ async function copyText(text) {
   toast(t("copied"));
 }
 
+const API_TOKEN_STORAGE_KEY = "doc-tor-api-token";
+let _tokenPromptOpen = false;
+
+function getApiToken() {
+  try {
+    return (localStorage.getItem(API_TOKEN_STORAGE_KEY) || "").trim();
+  } catch {
+    return "";
+  }
+}
+
+function setApiToken(token) {
+  const cleaned = String(token || "").trim();
+  try {
+    if (cleaned) localStorage.setItem(API_TOKEN_STORAGE_KEY, cleaned);
+    else localStorage.removeItem(API_TOKEN_STORAGE_KEY);
+  } catch {}
+}
+
+function withAuthHeaders(headers = {}) {
+  const next = new Headers(headers);
+  const token = getApiToken();
+  if (token && !next.has("Authorization")) {
+    next.set("Authorization", `Bearer ${token}`);
+  }
+  return next;
+}
+
+function openApiTokenDialog({ onSaved = null } = {}) {
+  if (_tokenPromptOpen) return;
+  _tokenPromptOpen = true;
+  const zh = isZh();
+  const current = getApiToken();
+  openFormDialog(
+    zh ? "API 访问令牌 (Bearer Token)" : "API Access Token (Bearer)",
+    `<form class="form-stack" id="api-token-form">
+      <div class="field">
+        <label for="api-token-input">${zh ? "当后端启用了 DOC_TOR_API_TOKEN 时，在此填写令牌（仅保存在当前浏览器 localStorage）。" : "Enter the token when DOC_TOR_API_TOKEN is enabled (stored locally in this browser)."}</label>
+        <input id="api-token-input" name="token" type="password" class="input" placeholder="Bearer token" value="${esc(current)}" autocomplete="off" />
+      </div>
+      <div class="form-actions" style="justify-content:space-between;">
+        <button type="button" class="btn btn-ghost btn-sm" id="api-token-clear-btn">${zh ? "清除令牌" : "Clear token"}</button>
+        <div class="row-actions">
+          <button type="button" class="btn btn-sm" data-close-dialog="form-dialog">${zh ? "取消" : "Cancel"}</button>
+          <button type="submit" class="btn btn-primary btn-sm">${zh ? "保存并刷新" : "Save & reload"}</button>
+        </div>
+      </div>
+    </form>`,
+    {
+      onMount: () => {
+        const dlg = document.getElementById("form-dialog");
+        dlg?.addEventListener(
+          "close",
+          () => {
+            _tokenPromptOpen = false;
+          },
+          { once: true }
+        );
+        document.getElementById("api-token-clear-btn")?.addEventListener("click", async () => {
+          setApiToken("");
+          closeDialog("form-dialog");
+          toast(zh ? "已清除 API 令牌" : "API token cleared");
+          if (typeof onSaved === "function") await onSaved("");
+        });
+        document.getElementById("api-token-form")?.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const val = document.getElementById("api-token-input")?.value || "";
+          setApiToken(val);
+          closeDialog("form-dialog");
+          toast(zh ? "已保存 API 令牌" : "API token saved");
+          if (typeof onSaved === "function") await onSaved(val);
+          else {
+            await refreshOverviewData();
+            renderSidebar();
+            renderCurrentRoute();
+          }
+        });
+      },
+    }
+  );
+}
+
 async function api(path, options = {}) {
-  const res = await fetch(path, options);
+  const fetchOptions = {
+    ...options,
+    headers: withAuthHeaders(options.headers),
+  };
+  const res = await fetch(path, fetchOptions);
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
     try {
       const data = await res.json();
       if (data && data.detail) detail = String(data.detail);
     } catch {}
+    if (res.status === 401 && String(path).startsWith("/api/v1/")) {
+      openApiTokenDialog();
+    }
     throw new Error(detail);
   }
   return res.json();
@@ -458,7 +547,7 @@ function setWorkspaceWidth(mode) {
 async function streamRagAsk(payload, handlers) {
   const res = await fetch("/api/v1/rag/ask/stream", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: withAuthHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(payload),
   });
   if (!res.ok || !res.body) {
@@ -474,6 +563,7 @@ async function streamRagAsk(payload, handlers) {
       const data = await res.json();
       if (data && data.detail) detail = String(data.detail);
     } catch {}
+    if (res.status === 401) openApiTokenDialog();
     throw new Error(detail);
   }
 
@@ -1938,14 +2028,32 @@ function buildGraphSvg(entities, links, selectedId) {
       const sel = ent.id === selectedId ? " is-selected" : "";
       const label = ent.name.length > 14 ? `${ent.name.slice(0, 13)}…` : ent.name;
       return `
-        <g class="graph-node${sel}" data-node-id="${esc(ent.id)}" tabindex="0" role="button" aria-label="${esc(ent.name)}">
+        <g class="graph-node${sel}" data-entity-type="${esc(ent.entity_type || "")}" data-node-id="${esc(ent.id)}" tabindex="0" role="button" aria-label="${esc(ent.name)} (${esc(ent.entity_type || "")})">
           <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="10" />
           <text x="${p.x.toFixed(1)}" y="${(p.y + 24).toFixed(1)}" text-anchor="middle">${esc(label)}</text>
         </g>`;
     })
     .join("");
 
-  return `<div class="graph-wrap"><svg viewBox="0 0 ${w} ${h}" class="graph-svg" role="img" aria-label="Ontology graph">${edgeSvg}${nodeSvg}</svg></div>`;
+  const presentTypes = [...new Set(nodes.map((n) => n.entity_type).filter(Boolean))].sort();
+  const typeColorVars = {
+    Person: ["#dbeafe", "#3b82f6"],
+    Organization: ["#fef3c7", "#d97706"],
+    Technology: ["#dcfce7", "#16a34a"],
+    Concept: ["#ede9fe", "#7c3aed"],
+    Document: ["#f1f5f9", "#64748b"],
+    Event: ["#ffe4e6", "#e11d48"],
+  };
+  const legendHtml = presentTypes.length
+    ? `<div class="graph-legend">${presentTypes
+        .map((tp) => {
+          const [fill, stroke] = typeColorVars[tp] || ["var(--surface)", "var(--border-strong)"];
+          return `<span class="graph-legend-item"><span class="graph-legend-dot" style="--dot-fill:${fill};--dot-stroke:${stroke};"></span>${esc(tp)}</span>`;
+        })
+        .join("")}</div>`
+    : "";
+
+  return `<div class="graph-wrap"><svg viewBox="0 0 ${w} ${h}" class="graph-svg" role="img" aria-label="Ontology graph">${edgeSvg}${nodeSvg}</svg>${legendHtml}</div>`;
 }
 
 function openEntityDialog() {
@@ -2380,6 +2488,7 @@ async function renderDoctor(checkNetwork = false, forceFetch = true) {
         <p class="page-subtitle">${zh ? "存储统计、向量索引指纹、解析器与模型配置" : "Storage counts, vector index fingerprint, parsers, and providers"}</p>
       </div>
       <div class="page-actions">
+        <button type="button" class="btn btn-sm" id="doc-token-btn">${getApiToken() ? (zh ? "令牌已设" : "Token set") : "API Token"}</button>
         <button type="button" class="btn btn-sm" id="doc-refresh-btn">${zh ? "刷新" : "Refresh"}</button>
         <button type="button" class="btn btn-sm" id="doc-net-btn">${zh ? "联网检测" : "Check network"}</button>
         <button type="button" class="btn btn-primary btn-sm" id="doc-reindex-btn">${zh ? "重建向量索引" : "Reindex"}</button>
@@ -2434,6 +2543,15 @@ async function renderDoctor(checkNetwork = false, forceFetch = true) {
     </div>
   `;
 
+  document.getElementById("doc-token-btn")?.addEventListener("click", () => {
+    openApiTokenDialog({
+      onSaved: async () => {
+        await refreshOverviewData();
+        renderSidebar();
+        await renderDoctor(false, true);
+      },
+    });
+  });
   document.getElementById("doc-refresh-btn")?.addEventListener("click", () => renderDoctor(false, true));
   document.getElementById("doc-net-btn")?.addEventListener("click", () => renderDoctor(true, true));
   document.getElementById("doc-reindex-btn")?.addEventListener("click", async (e) => {

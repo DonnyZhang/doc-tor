@@ -2,8 +2,8 @@
 title: Architecture
 type: concept
 created_at: '2026-12-24T16:38:35.132902+00:00'
-updated_at: '2026-12-25T05:07:08.848353+00:00'
-revision: 7
+updated_at: '2026-12-25T13:36:10.306907+00:00'
+revision: 8
 body_hash: 928fd60772d6a869
 updated_by: doc-tor
 origin: manual
@@ -11,7 +11,7 @@ sources:
 - path: pyproject.toml
   content_hash: 8449f4a8eb76d93f95122c55b4990663f8bba3cf6ef2dab4bfe7dc534aafd25e
 - path: src/doc_tor/pipeline.py
-  content_hash: ad2ff2f09c5ceb765af59444c62990732f6bfab9001c18cc9c4b4386ab270f03
+  content_hash: 50eeef9d823c8393cd4d9a4f96dae120d61f191d178ca32bcc533f1a51313cd2
 - path: src/doc_tor/wiki/linter.py
   content_hash: 6a2182b965153054343ebfbfa7a8b07e3dcc4670b6bae0518d90e5aaab3b827d
 changelog:
@@ -50,6 +50,11 @@ changelog:
   at: '2026-12-25T05:07:08.848353+00:00'
   by: doc-tor
   note: Refresh pipeline.py hash after line wrap
+  body_hash: 928fd60772d6a869
+- rev: 8
+  at: '2026-12-25T13:36:10.306907+00:00'
+  by: doc-tor
+  note: Remove dead _NoRerankRetriever and unify API/facade kb.ask path
   body_hash: 928fd60772d6a869
 ---
 

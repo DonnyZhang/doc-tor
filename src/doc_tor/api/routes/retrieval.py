@@ -137,16 +137,16 @@ def ask(payload: AskRequest, request: Request) -> RAGResponse:
     if payload.conversation_id is not None:
         kb.db.add_message(payload.conversation_id, role="user", content=payload.question)
 
-    response = kb.rag.ask(
+    response = kb.ask(
         question=payload.question,
-        top_k=payload.top_k,
         mode=payload.mode,
-        doc_ids=effective_doc_ids,
+        top_k=payload.top_k,
+        save_to_wiki=payload.save_to_wiki,
+        note_title=payload.note_title,
         rerank=payload.rerank,
+        doc_ids=effective_doc_ids,
         history=history,
     )
-    if payload.save_to_wiki:
-        kb.wiki.save_rag_note(response, title=payload.note_title)
     if payload.conversation_id is not None:
         _persist_assistant_message(kb, payload.conversation_id, response)
     return response
