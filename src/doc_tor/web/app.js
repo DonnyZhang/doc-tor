@@ -17,6 +17,7 @@ const I18N = {
     nav_ontology: "本体图谱",
     nav_wiki: "LLM Wiki",
     nav_presets: "模型预设",
+    nav_doctor: "系统诊断",
     nav_schema: "治理规范",
     nav_changelog: "变更日志",
     on_this_page: "本页目录",
@@ -49,6 +50,7 @@ const I18N = {
     nav_ontology: "Ontology",
     nav_wiki: "LLM Wiki",
     nav_presets: "Presets",
+    nav_doctor: "Doctor",
     nav_schema: "Schema",
     nav_changelog: "Changelog",
     on_this_page: "On this page",
@@ -81,12 +83,15 @@ const state = {
   wikiPages: [],
   lintIssues: [],
   presets: null,
+  doctor: null,
   selectedEntityId: null,
   activeSurfaceTab: "text",
   activeLintCat: "all",
   lastRag: null,
   lastHits: null,
   lastQuery: "",
+  ragStreaming: false,
+  ragRerank: true,
   tocObserver: null,
 };
 
@@ -438,6 +443,7 @@ function renderSidebar() {
         ${linkHtml("#/retrieval", zh ? "混合检索与 RAG 问答" : "Hybrid Search & RAG", state.route === "retrieval")}
         ${linkHtml("#/ontology", zh ? "本体建模与关系图谱" : "Ontology & Graph", state.route === "ontology", String(state.entities.length))}
         ${linkHtml("#/presets", zh ? "免费与本地模型预设" : "LLM & Reranker Presets", state.route === "presets")}
+        ${linkHtml("#/doctor", zh ? "系统诊断与重索引" : "Doctor & Reindex", state.route === "doctor")}
       </ul>
     </div>
     <div class="sidebar-group">
@@ -1002,6 +1008,101 @@ function bindIngestForm(container, kind, onDone) {
 /* =====================================================================
    View 3: Hybrid Search & RAG
    ===================================================================== */
+async function streamRagAsk(payload, handlers) {
+  const res = await fetch("/api/v1/rag/ask/stream", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok || !res.body) {
+    if (res.status === 404 || res.status === 405 || res.status === 501 || !res.body) {
+      return api("/api/v1/rag/ask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    }
+    let detail = `HTTP ${res.status}`;
+    try {
+      const data = await res.json();
+      if (data && data.detail) detail = String(data.detail);
+    } catch {}
+    throw new Error(detail);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let finalResponse = null;
+
+  const dispatchBlock = (block) => {
+    const lines = block.split(/\r?\n/);
+    let eventName = "message";
+    const dataLines = [];
+    for (const line of lines) {
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trim());
+      }
+    }
+    if (!dataLines.length) return;
+    const rawData = dataLines.join("\n");
+    let data = {};
+    try {
+      data = JSON.parse(rawData);
+    } catch {
+      return;
+    }
+    if (eventName === "citations" && handlers.onCitations) {
+      handlers.onCitations(data);
+    } else if (eventName === "delta" && handlers.onDelta) {
+      handlers.onDelta(String(data.text || ""));
+    } else if (eventName === "done") {
+      finalResponse = data;
+      if (handlers.onDone) handlers.onDone(data);
+    } else if (eventName === "error") {
+      throw new Error(String(data.detail || "RAG stream error"));
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const parts = buffer.split(/\r?\n\r?\n/);
+    buffer = parts.pop() || "";
+    for (const block of parts) {
+      if (block.trim()) dispatchBlock(block);
+    }
+  }
+  if (buffer.trim()) {
+    dispatchBlock(buffer);
+  }
+  return finalResponse;
+}
+
+function renderRagStatusBadges(r, streaming, zh) {
+  const badges = [];
+  if (streaming) {
+    badges.push(
+      `<span class="chip is-blue"><span class="rag-streaming-dot" aria-hidden="true"></span> ${zh ? "正在生成..." : "Streaming..."}</span>`
+    );
+  } else if (r.abstained) {
+    badges.push(
+      `<span class="chip is-warning">${zh ? "证据不足拒答" : "Abstained"}</span>`
+    );
+  } else if (r.invalid_citations?.length) {
+    const bad = r.invalid_citations.map((n) => `[${esc(n)}]`).join(", ");
+    badges.push(
+      `<span class="chip is-error">${zh ? `越界引用: ${bad}` : `Invalid citations: ${bad}`}</span>`
+    );
+  } else if (r.grounded !== false) {
+    badges.push(`<span class="chip is-ok">${zh ? "✓ 已溯源" : "✓ Grounded"}</span>`);
+  }
+  return badges.length ? `<div class="rag-status-row">${badges.join("")}</div>` : "";
+}
+
 function renderRetrieval() {
   const zh = isZh();
   document.title = `${zh ? "检索与 RAG" : "Search & RAG"} | doc-tor`;
@@ -1010,7 +1111,7 @@ function renderRetrieval() {
   const article = document.getElementById("doc-article");
   article.innerHTML = `
     <h1 id="page-title" tabindex="-1">${zh ? "混合检索与 RAG 问答" : "Hybrid Search & RAG"}</h1>
-    <p>${zh ? "融合 SQLite FTS5 BM25 全文、向量余弦相似度与本体图谱 1 跳扩展（RRF），支持可选 HTTP / 词重叠 Reranker 重排与带编号引用的 grounded 问答。" : "Fuse SQLite FTS5 BM25, cosine vector similarity, and 1-hop ontology graph expansion via RRF with optional reranking and grounded [n] citations."}</p>
+    <p>${zh ? "融合 SQLite FTS5 BM25 全文、向量余弦相似度与本体图谱 1 跳扩展（RRF），支持可选 HTTP / 词重叠 Reranker 重排、SSE 流式输出与带编号引用的 grounded 问答。" : "Fuse SQLite FTS5 BM25, cosine vector similarity, and 1-hop ontology graph expansion via RRF with optional reranking, SSE streaming, and grounded [n] citations."}</p>
 
     <h2 id="search-box" tabindex="-1">${zh ? "检索与提问" : "Query & Ask"}</h2>
     <div class="surface-pane" style="border-block-start:1px solid var(--hairline-strong);border-radius:var(--radius);">
@@ -1035,7 +1136,7 @@ function renderRetrieval() {
           </div>
         </div>
         <div class="action-bar">
-          <label class="checkbox-label"><input type="checkbox" id="rerank-toggle" checked /> ${zh ? "启用 Reranker 重排" : "Enable reranker"}</label>
+          <label class="checkbox-label"><input type="checkbox" id="rerank-toggle" ${state.ragRerank ? "checked" : ""} /> ${zh ? "启用 Reranker" : "Enable reranker"}</label>
           <label class="checkbox-label"><input type="checkbox" id="save-wiki-toggle" /> ${zh ? "RAG 回答保存到 docs/concepts/" : "Save RAG note to docs/concepts/"}</label>
         </div>
         <div class="action-bar">
@@ -1058,7 +1159,8 @@ function renderRetrieval() {
       html += `
         <h2 id="rag-answer" tabindex="-1">${zh ? "RAG 综合回答" : "RAG Answer"}</h2>
         <div class="rag-answer-card">
-          <p class="rag-answer-text">${esc(r.answer)}</p>
+          ${renderRagStatusBadges(r, state.ragStreaming, zh)}
+          <p class="rag-answer-text" id="rag-answer-text">${esc(r.answer)}</p>
           ${
             r.related_entities?.length
               ? `<div class="action-bar">${r.related_entities
@@ -1073,7 +1175,7 @@ function renderRetrieval() {
                <div class="table-wrap"><table class="data-table"><thead><tr><th scope="col">#</th><th scope="col">${zh ? "来源文档" : "Document"}</th><th scope="col">${zh ? "摘录" : "Excerpt"}</th></tr></thead><tbody>
                ${r.citations
                  .map(
-                   (c) => `<tr><td><span class="chip is-blue">[${c.index}]</span></td><td>${esc(c.document_title)}</td><td>${esc(c.excerpt)}</td></tr>`
+                   (c) => `<tr><td><span class="chip is-blue">[${esc(c.index)}]</span></td><td>${esc(c.document_title)}</td><td>${esc(c.excerpt)}</td></tr>`
                  )
                  .join("")}
                </tbody></table></div>`
@@ -1123,22 +1225,63 @@ function renderRetrieval() {
     const topK = Number(document.getElementById("topk-input").value) || 5;
     const rerank = Boolean(document.getElementById("rerank-toggle").checked);
     const saveToWiki = Boolean(document.getElementById("save-wiki-toggle").checked);
+    state.ragRerank = rerank;
     if (!query) return;
     state.lastQuery = query;
+    const buttons = form.querySelectorAll('button[type="submit"]');
+    buttons.forEach((b) => {
+      b.disabled = true;
+    });
     try {
       if (action === "ask") {
-        state.lastRag = await api("/api/v1/rag/ask", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ question: query, mode, top_k: topK, save_to_wiki: saveToWiki }),
-        });
         state.lastHits = null;
+        state.ragStreaming = true;
+        state.lastRag = {
+          question: query,
+          answer: "",
+          citations: [],
+          hits: [],
+          related_entities: [],
+          grounded: true,
+          abstained: false,
+          invalid_citations: [],
+        };
+        renderOutput();
+
+        const payload = { question: query, mode, top_k: topK, save_to_wiki: saveToWiki, rerank };
+        const finalResp = await streamRagAsk(payload, {
+          onCitations: (data) => {
+            if (!state.lastRag) return;
+            state.lastRag.citations = data.citations || [];
+            state.lastRag.hits = data.hits || [];
+            state.lastRag.related_entities = data.related_entities || [];
+            renderOutput();
+          },
+          onDelta: (text) => {
+            if (!state.lastRag) return;
+            state.lastRag.answer += text;
+            const ansEl = document.getElementById("rag-answer-text");
+            if (ansEl) {
+              ansEl.textContent = state.lastRag.answer;
+            } else {
+              renderOutput();
+            }
+          },
+          onDone: (data) => {
+            state.lastRag = data;
+          },
+        });
+        state.ragStreaming = false;
+        if (finalResp) {
+          state.lastRag = finalResp;
+        }
         if (saveToWiki) {
           await refreshOverviewData();
           renderSidebar();
           toast(zh ? "已将 RAG 笔记保存至 docs/concepts/" : "Saved RAG note to docs/concepts/");
         }
       } else {
+        state.ragStreaming = false;
         state.lastHits = await api("/api/v1/search", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1148,7 +1291,13 @@ function renderRetrieval() {
       }
       renderOutput();
     } catch (err) {
+      state.ragStreaming = false;
+      renderOutput();
       toast(err.message);
+    } finally {
+      buttons.forEach((b) => {
+        b.disabled = false;
+      });
     }
   });
 }
@@ -1575,6 +1724,177 @@ function renderPresets() {
 }
 
 /* =====================================================================
+   View 7: System Diagnostics (Doctor) & Vector Reindex
+   ===================================================================== */
+async function renderDoctor(checkNetwork = false, forceFetch = true) {
+  const zh = isZh();
+  document.title = `${zh ? "系统诊断" : "Doctor"} | doc-tor`;
+  renderBreadcrumb(zh ? ["系统诊断", "健康检查与向量重索引"] : ["Doctor", "Diagnostics & Reindex"]);
+
+  const article = document.getElementById("doc-article");
+  const draw = (report, loadErr = null) => {
+    if (state.route !== "doctor" || !article) return;
+    if (!report) {
+      article.innerHTML = `
+        <h1 id="page-title" tabindex="-1">${zh ? "系统诊断 (Doctor)" : "System Diagnostics (Doctor)"}</h1>
+        ${
+          loadErr
+            ? `<div class="callout is-caution"><div class="callout-title">${zh ? "⚠ 诊断失败" : "⚠ Diagnostics Failed"}</div><div>${esc(loadErr.message)}</div></div>`
+            : `<div class="empty-state">${zh ? "正在收集系统诊断信息..." : "Loading system diagnostics..."}</div>`
+        }
+      `;
+      rebuildToc();
+      return;
+    }
+
+    const counts = report.counts || {};
+    const lint = report.wiki_lint || {};
+    const emb = report.embedding || {};
+    const stored = emb.stored || {};
+    const current = emb.current || {};
+    const extras = report.optional_extras || {};
+    const providers = report.providers || {};
+    const embStatus = String(emb.status || "empty");
+    const embChipClass =
+      embStatus === "ok" ? "is-ok" : embStatus === "mismatch" ? "is-error" : "is-warning";
+    const embLabel =
+      embStatus === "ok"
+        ? zh ? "匹配 (ok)" : "OK"
+        : embStatus === "mismatch"
+          ? zh ? "维度/模型不匹配 (mismatch)" : "Mismatch"
+          : zh ? "空索引 (empty)" : "Empty";
+    const storedDims = Array.isArray(stored.dims) && stored.dims.length
+      ? stored.dims.join(", ")
+      : stored.dim ?? "-";
+
+    state.currentMarkdown = `# doc-tor Doctor\n\n- embedding: ${embStatus}\n- documents: ${counts.documents ?? 0}\n- chunks: ${counts.chunks ?? 0}\n- wiki_lint: ${lint.errors ?? 0} errors / ${lint.warnings ?? 0} warnings\n`;
+
+    article.innerHTML = `
+      <h1 id="page-title" tabindex="-1">${zh ? "系统诊断与向量重索引" : "System Diagnostics & Reindex"}</h1>
+      <p>${zh ? "检查本地 SQLite 存储、LLM Wiki Lint、Embedding 指纹一致性、可选依赖安装状态与当前模型配置。" : "Inspect SQLite storage counts, Wiki lint health, embedding fingerprint parity, installed extras, and active providers."}</p>
+
+      <div class="action-bar" style="margin-block:14px 20px;">
+        <button type="button" class="pill-btn pill-primary" id="btn-reindex-vectors">${zh ? "重建向量索引 (Reindex)" : "Reindex Vectors"}</button>
+        <button type="button" class="pill-btn pill-secondary" id="btn-refresh-doctor">${zh ? "刷新诊断" : "Refresh"}</button>
+        <button type="button" class="pill-btn pill-outlined" id="btn-check-network">${zh ? "检查网络连通性" : "Check Network"}</button>
+      </div>
+
+      <h2 id="doctor-counts" tabindex="-1">${zh ? "存储与 Wiki 概览" : "Storage & Wiki Counts"}</h2>
+      <div class="stats-grid">
+        <div class="stat-card"><div class="stat-label">${zh ? "文档" : "Documents"}</div><div class="stat-value">${esc(counts.documents ?? 0)}</div></div>
+        <div class="stat-card"><div class="stat-label">${zh ? "分块" : "Chunks"}</div><div class="stat-value">${esc(counts.chunks ?? 0)}</div></div>
+        <div class="stat-card"><div class="stat-label">${zh ? "实体" : "Entities"}</div><div class="stat-value">${esc(counts.entities ?? 0)}</div></div>
+        <div class="stat-card"><div class="stat-label">${zh ? "关系连边" : "Links"}</div><div class="stat-value">${esc(counts.links ?? 0)}</div></div>
+        <div class="stat-card"><div class="stat-label">${zh ? "Wiki 页面" : "Wiki Pages"}</div><div class="stat-value">${esc(counts.wiki_pages ?? 0)}</div></div>
+        <div class="stat-card"><div class="stat-label">${zh ? "Lint 错误/警告" : "Lint Err/Warn"}</div><div class="stat-value" style="color:${lint.errors ? "var(--danger)" : lint.warnings ? "var(--caution)" : "var(--tip)"}">${esc(lint.errors ?? 0)}/${esc(lint.warnings ?? 0)}</div></div>
+      </div>
+
+      <h2 id="embedding-fingerprint" tabindex="-1">${zh ? "Embedding 指纹状态" : "Embedding Fingerprint"}</h2>
+      <div class="rag-status-row">
+        <span class="chip ${embChipClass}">${esc(embLabel)}</span>
+        ${emb.reason ? `<span>${esc(emb.reason)}</span>` : ""}
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead><tr><th scope="col">${zh ? "对比项" : "Field"}</th><th scope="col">${zh ? "已存储 (kb_meta / vectors)" : "Stored"}</th><th scope="col">${zh ? "当前配置" : "Current"}</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Provider</strong></td><td><code>${esc(stored.provider || "-")}</code></td><td><code>${esc(current.provider || "-")}</code></td></tr>
+            <tr><td><strong>Model</strong></td><td><code>${esc(stored.model || "-")}</code></td><td><code>${esc(current.model || "-")}</code></td></tr>
+            <tr><td><strong>Dimension</strong></td><td><code>${esc(storedDims)}</code></td><td><code>${esc(current.dim ?? "-")}</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="optional-extras" tabindex="-1">${zh ? "可选依赖扩展" : "Optional Extras"}</h2>
+      <div class="doctor-chips">
+        ${Object.entries(extras)
+          .map(
+            ([name, ok]) => `<span class="chip ${ok ? "is-ok" : ""}">${ok ? "✓" : "○"} ${esc(name)}</span>`
+          )
+          .join("")}
+      </div>
+
+      <h2 id="active-providers" tabindex="-1">${zh ? "当前 Provider 与路径" : "Active Providers & Paths"}</h2>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead><tr><th scope="col">${zh ? "配置项" : "Key"}</th><th scope="col">${zh ? "当前值" : "Value"}</th></tr></thead>
+          <tbody>
+            <tr><td><code>llm_provider</code></td><td><code>${esc(providers.llm_provider || "-")}</code></td></tr>
+            <tr><td><code>llm_preset</code></td><td><code>${esc(providers.llm_preset || "none")}</code></td></tr>
+            <tr><td><code>llm_model</code></td><td><code>${esc(providers.llm_model || "-")}</code></td></tr>
+            <tr><td><code>embedding_provider</code></td><td><code>${esc(providers.embedding_provider || "-")}</code></td></tr>
+            <tr><td><code>embedding_model</code></td><td><code>${esc(providers.embedding_model || "-")}</code></td></tr>
+            <tr><td><code>reranker_provider</code></td><td><code>${esc(providers.reranker_provider || "none")}</code></td></tr>
+            <tr><td><code>jina_api_key_set</code></td><td><span class="chip ${providers.jina_api_key_set ? "is-ok" : ""}">${esc(providers.jina_api_key_set ? "true" : "false")}</span></td></tr>
+            <tr><td><code>data_dir</code></td><td><code>${esc(report.data_dir || "-")}</code></td></tr>
+            <tr><td><code>db_path</code></td><td><code>${esc(report.db_path || "-")}</code></td></tr>
+            <tr><td><code>wiki_dir</code></td><td><code>${esc(report.wiki_dir || "-")}</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      ${
+        report.network
+          ? `<h2 id="network-probe" tabindex="-1">${zh ? "网络连通性探测" : "Network Probe"}</h2>
+             <div class="table-wrap"><table class="data-table"><thead><tr><th scope="col">Endpoint</th><th scope="col">URL</th><th scope="col">${zh ? "状态" : "Status"}</th></tr></thead><tbody>
+             ${Object.entries(report.network)
+               .map(
+                 ([key, info]) => `<tr>
+                   <td><code>${esc(key)}</code></td>
+                   <td><code>${esc(info.url || "-")}</code></td>
+                   <td><span class="chip ${info.ok ? "is-ok" : "is-error"}">${esc(info.ok ? `OK (${info.status ?? ""})` : info.error || "FAIL")}</span></td>
+                 </tr>`
+               )
+               .join("")}
+             </tbody></table></div>`
+          : ""
+      }
+    `;
+
+    document.getElementById("btn-refresh-doctor")?.addEventListener("click", () => {
+      renderDoctor(false, true);
+    });
+    document.getElementById("btn-check-network")?.addEventListener("click", () => {
+      renderDoctor(true, true);
+    });
+    document.getElementById("btn-reindex-vectors")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try {
+        const res = await api("/api/v1/reindex", { method: "POST" });
+        toast(
+          zh
+            ? `已完成重索引：${res.documents ?? 0} 篇文档 / ${res.chunks ?? 0} 分块 (dim=${res.embedding_dim ?? "-"})`
+            : `Reindexed ${res.documents ?? 0} doc(s) / ${res.chunks ?? 0} chunk(s) (dim=${res.embedding_dim ?? "-"})`
+        );
+        await refreshOverviewData();
+        renderSidebar();
+        await renderDoctor(false, true);
+      } catch (err) {
+        toast(`${zh ? "重索引失败：" : "Reindex failed: "}${err.message}`);
+        btn.disabled = false;
+      }
+    });
+    rebuildToc();
+  };
+
+  if (state.doctor && !forceFetch) {
+    draw(state.doctor);
+    return;
+  }
+  draw(state.doctor);
+  try {
+    const query = checkNetwork ? "?check_network=true" : "";
+    const fresh = await api(`/api/v1/doctor${query}`);
+    state.doctor = fresh;
+    draw(fresh);
+  } catch (err) {
+    draw(state.doctor, err);
+    toast(err.message);
+  }
+}
+
+/* =====================================================================
    Router & Event Wiring
    ===================================================================== */
 function parseHash() {
@@ -1585,7 +1905,7 @@ function parseHash() {
   } else if (raw.startsWith("wiki/")) {
     state.route = "wiki";
     state.wikiSlug = decodeURI(raw.slice(5));
-  } else if (["documents", "retrieval", "ontology", "wiki", "presets"].includes(raw)) {
+  } else if (["documents", "retrieval", "ontology", "wiki", "presets", "doctor"].includes(raw)) {
     state.route = raw;
     state.wikiSlug = null;
   } else {
@@ -1601,6 +1921,7 @@ function renderCurrentRoute() {
   else if (state.route === "ontology") renderOntology();
   else if (state.route === "wiki") renderWiki();
   else if (state.route === "presets") renderPresets();
+  else if (state.route === "doctor") renderDoctor();
   else renderGettingStarted();
   closeMobileDrawer();
 }
@@ -1635,6 +1956,7 @@ function renderCmdResults(q) {
     { label: zh ? "本体建模与关系图谱" : "Ontology & Graph", sub: "#/ontology", href: "#/ontology" },
     { label: zh ? "LLM Wiki 与 21 条 Lint" : "LLM Wiki & Lint", sub: "#/wiki", href: "#/wiki" },
     { label: zh ? "免费与本地模型预设" : "Model Presets", sub: "#/presets", href: "#/presets" },
+    { label: zh ? "系统诊断与重索引" : "Doctor & Reindex", sub: "#/doctor", href: "#/doctor" },
     ...state.wikiPages.map((p) => ({
       label: `${p.title}`,
       sub: `wiki: ${p.slug}`,

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import importlib.util
 import uuid
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from doc_tor.config import Settings
 from doc_tor.ingestion.chunker import HeadingAwareChunker
@@ -113,10 +116,35 @@ class KnowledgeBase:
     def close(self) -> None:
         self.db.close()
 
+    def _current_embedding_info(self) -> tuple[str, str, int]:
+        provider_name = type(self.embedder).__name__
+        raw_model = getattr(self.embedder, "model", None)
+        if raw_model:
+            model = str(raw_model)
+        elif "Hashing" in provider_name:
+            model = "hashing"
+        else:
+            model = self.settings.embedding_model
+        dim = int(getattr(self.embedder, "dimension", self.settings.embedding_dim))
+        return provider_name, model, dim
+
+    def _record_embedding_meta(self, dim: int | None) -> None:
+        provider, model, _ = self._current_embedding_info()
+        self.db.set_meta("embedding_provider", provider)
+        self.db.set_meta("embedding_model", model)
+        if dim is not None:
+            self.db.set_meta("embedding_dim", str(dim))
+
     def _index_parsed(self, parsed: ParsedDocument, compile_wiki: bool = True) -> dict[str, Any]:
         existing = self.db.get_document_by_hash(parsed.content_hash)
+        existing_by_path: Document | None = None
+        if existing is None and parsed.source_path:
+            existing_by_path = self.db.get_document_by_source_path(parsed.source_path)
+
+        updated = existing is None and existing_by_path is not None
+        prior = existing or existing_by_path
         now = utc_now()
-        doc_id = existing.id if existing else str(uuid.uuid4())
+        doc_id = prior.id if prior else str(uuid.uuid4())
         doc = Document(
             id=doc_id,
             title=parsed.title,
@@ -125,9 +153,11 @@ class KnowledgeBase:
             content_hash=parsed.content_hash,
             markdown=parsed.markdown,
             metadata=parsed.metadata,
-            created_at=existing.created_at if existing else now,
+            created_at=prior.created_at if prior else now,
             updated_at=now,
         )
+        if updated:
+            self.graph_store.remove_document_references(doc.id)
         self.db.upsert_document(doc)
 
         chunks = self.chunker.chunk(doc, sections=parsed.sections)
@@ -137,6 +167,8 @@ class KnowledgeBase:
         if chunks:
             vectors = self.embedder.embed([c.content for c in chunks])
             self.vector_store.upsert(chunks, vectors)
+            actual_dim = len(vectors[0]) if vectors else None
+            self._record_embedding_meta(actual_dim)
         else:
             self.vector_store.delete_document(doc.id)
 
@@ -144,15 +176,19 @@ class KnowledgeBase:
 
         wiki_pages: list[str] = []
         if compile_wiki:
+            if updated and existing_by_path is not None and existing_by_path.title != doc.title:
+                self.wiki.remove_document_page(doc.id, title=existing_by_path.title)
             source_page = self.wiki.compile_document(doc.id)
             wiki_pages.append(source_page.slug)
             for ent in extraction.entities:
                 ent_page = self.wiki.compile_entity(ent.id)
                 wiki_pages.append(ent_page.slug)
             self.wiki_store.rebuild_index()
+            action = "update" if updated else "ingest"
+            verb = "Updated" if updated else "Ingested"
             self.wiki_store.append_log(
-                "ingest",
-                f"Ingested '{doc.title}' ({len(chunks)} chunks, "
+                action,
+                f"{verb} '{doc.title}' ({len(chunks)} chunks, "
                 f"{len(extraction.entities)} entities, {len(extraction.links)} links).",
                 pages=wiki_pages,
                 actor="doc-tor/ingest",
@@ -167,6 +203,7 @@ class KnowledgeBase:
             "links": len(extraction.links),
             "wiki_pages": wiki_pages,
             "deduplicated": existing is not None,
+            "updated": updated,
         }
 
     def ingest_file(self, path: Path, compile_wiki: bool = True) -> dict[str, Any]:
@@ -246,17 +283,199 @@ class KnowledgeBase:
             results.append(self.ingest_file(file_path, compile_wiki=compile_wiki))
         return results
 
-    def delete_document(self, doc_id: str) -> bool:
+    def delete_document(self, doc_id: str, *, sync_wiki: bool = True) -> bool:
+        doc = self.db.get_document(doc_id)
         self.vector_store.delete_document(doc_id)
         self.graph_store.remove_document_references(doc_id)
         deleted = self.db.delete_document(doc_id)
-        if deleted and (self.settings.wiki_dir / "log.md").exists():
-            self.wiki_store.append_log(
-                "delete_document",
-                f"Deleted document '{doc_id}' from knowledge base.",
-                actor="doc-tor",
-            )
+        if deleted:
+            affected: list[str] = []
+            if doc is not None and sync_wiki and (self.settings.wiki_dir / "index.md").exists():
+                affected = self.wiki.remove_document_page(doc_id, title=doc.title)
+            if (self.settings.wiki_dir / "log.md").exists() or affected:
+                self.wiki_store.append_log(
+                    "delete_document",
+                    f"Deleted document '{doc_id}' from knowledge base.",
+                    pages=affected or None,
+                    actor="doc-tor",
+                )
         return deleted
+
+    def reindex_vectors(self, batch_size: int = 64) -> dict[str, Any]:
+        """Re-embed all stored chunks in batches and update vector store + kb_meta."""
+        if batch_size < 1:
+            raise ValueError("batch_size must be >= 1")
+
+        all_chunks = self.db.list_all_chunks()
+        existing_doc_ids = {d.id for d in self.db.list_documents()}
+        chunk_doc_ids = {c.document_id for c in all_chunks}
+        for doc_id in existing_doc_ids | chunk_doc_ids:
+            self.vector_store.delete_document(doc_id)
+
+        actual_dim: int | None = None
+        by_doc: dict[str, tuple[list[Any], list[list[float]]]] = {}
+        for start in range(0, len(all_chunks), batch_size):
+            batch = all_chunks[start : start + batch_size]
+            vectors = self.embedder.embed([c.content for c in batch])
+            if vectors and actual_dim is None:
+                actual_dim = len(vectors[0])
+            for chunk, vector in zip(batch, vectors, strict=True):
+                doc_chunks, doc_vectors = by_doc.setdefault(chunk.document_id, ([], []))
+                doc_chunks.append(chunk)
+                doc_vectors.append(vector)
+
+        # Upsert per complete document so delete-by-doc backends (e.g. LanceDB)
+        # never wipe earlier batches of a document with > batch_size chunks.
+        for doc_chunks, doc_vectors in by_doc.values():
+            self.vector_store.upsert(doc_chunks, doc_vectors)
+
+        provider, model, _ = self._current_embedding_info()
+        if actual_dim is not None:
+            self._record_embedding_meta(actual_dim)
+        return {
+            "documents": len(chunk_doc_ids),
+            "chunks": len(all_chunks),
+            "embedding_provider": provider,
+            "embedding_model": model,
+            "embedding_dim": actual_dim,
+        }
+
+    def check_embedding_fingerprint(self) -> dict[str, Any]:
+        """Compare persisted kb_meta / vector dimensions against current embedder settings."""
+        stored_provider = self.db.get_meta("embedding_provider")
+        stored_model = self.db.get_meta("embedding_model")
+        stored_dim_raw = self.db.get_meta("embedding_dim")
+        stored_dim = (
+            int(stored_dim_raw.strip())
+            if stored_dim_raw and stored_dim_raw.strip().isdigit()
+            else None
+        )
+        stored_dims = (
+            list(self.vector_store.stored_dims())
+            if hasattr(self.vector_store, "stored_dims")
+            else []
+        )
+        cur_provider, cur_model, cur_dim = self._current_embedding_info()
+        stored = {
+            "provider": stored_provider,
+            "model": stored_model,
+            "dim": stored_dim,
+            "dims": stored_dims,
+        }
+        current = {
+            "provider": cur_provider,
+            "model": cur_model,
+            "dim": cur_dim,
+        }
+
+        if stored_dims and any(dim != cur_dim for dim in stored_dims):
+            return {
+                "status": "mismatch",
+                "stored": stored,
+                "current": current,
+                "reason": (
+                    f"Stored vector dims {stored_dims} do not match "
+                    f"current embedding dim {cur_dim}."
+                ),
+            }
+        if (
+            not stored_dims
+            and not stored_provider
+            and not stored_model
+            and stored_dim is None
+        ):
+            return {"status": "empty", "stored": stored, "current": current, "reason": None}
+        if stored_dim is not None and stored_dim != cur_dim:
+            return {
+                "status": "mismatch",
+                "stored": stored,
+                "current": current,
+                "reason": f"Stored embedding dim {stored_dim} != current {cur_dim}.",
+            }
+        if stored_provider and stored_provider != cur_provider:
+            return {
+                "status": "mismatch",
+                "stored": stored,
+                "current": current,
+                "reason": (
+                    f"Stored embedding provider '{stored_provider}' "
+                    f"!= current '{cur_provider}'."
+                ),
+            }
+        if stored_model and stored_model != cur_model:
+            return {
+                "status": "mismatch",
+                "stored": stored,
+                "current": current,
+                "reason": f"Stored embedding model '{stored_model}' != current '{cur_model}'.",
+            }
+        if not stored_dims:
+            return {"status": "empty", "stored": stored, "current": current, "reason": None}
+        return {"status": "ok", "stored": stored, "current": current, "reason": None}
+
+    def _probe_url(self, url: str) -> dict[str, Any]:
+        try:
+            with httpx.Client(timeout=3.0, follow_redirects=False) as client:
+                response = client.head(url)
+                return {
+                    "url": url,
+                    "ok": response.status_code < 500,
+                    "status": response.status_code,
+                }
+        except httpx.HTTPError as exc:
+            return {"url": url, "ok": False, "error": str(exc)}
+
+    def doctor(self, check_network: bool = False) -> dict[str, Any]:
+        """Return structured health diagnostics for storage, Wiki, embeddings, and providers."""
+        lint_issues = self.wiki.lint()
+        errors = sum(1 for issue in lint_issues if issue.severity == "error")
+        warnings = len(lint_issues) - errors
+        _, emb_model, _ = self._current_embedding_info()
+
+        report: dict[str, Any] = {
+            "data_dir": str(self.settings.data_dir),
+            "db_path": str(self.settings.db_path),
+            "wiki_dir": str(self.settings.wiki_dir),
+            "counts": {
+                "documents": len(self.db.list_documents()),
+                "chunks": len(self.db.list_all_chunks()),
+                "entities": len(self.graph_store.list_entities()),
+                "links": len(self.graph_store.list_links()),
+                "wiki_pages": len(self.wiki_store.list_pages()),
+            },
+            "wiki_lint": {
+                "errors": errors,
+                "warnings": warnings,
+                "total": len(lint_issues),
+            },
+            "embedding": self.check_embedding_fingerprint(),
+            "optional_extras": {
+                name: importlib.util.find_spec(module) is not None
+                for name, module in (
+                    ("pypdf", "pypdf"),
+                    ("docx", "docx"),
+                    ("pptx", "pptx"),
+                    ("openpyxl", "openpyxl"),
+                    ("markitdown", "markitdown"),
+                    ("lancedb", "lancedb"),
+                )
+            },
+            "providers": {
+                "llm_provider": type(self.llm).__name__,
+                "llm_preset": self.settings.llm_preset,
+                "llm_model": self.settings.llm_model,
+                "embedding_provider": type(self.embedder).__name__,
+                "embedding_model": emb_model,
+                "reranker_provider": self.settings.reranker_provider,
+                "jina_api_key_set": bool(self.settings.jina_api_key),
+            },
+        }
+        if check_network:
+            report["network"] = {
+                "llm_base_url": self._probe_url(self.settings.llm_base_url),
+                "jina_reader_base_url": self._probe_url(self.settings.jina_reader_base_url),
+            }
+        return report
 
     def search(
         self,

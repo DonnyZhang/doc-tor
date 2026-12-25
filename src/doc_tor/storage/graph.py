@@ -73,11 +73,59 @@ class OntologyGraphStore:
 
     def __init__(self, db: Database) -> None:
         self.db = db
+        self._cached_graph: nx.DiGraph | None = None
+        self._cached_undirected: nx.Graph | None = None
+        self._cached_entities: list[EntityInstance] | None = None
+        self._cache_version: int = 0
+        self._graph_rebuilds: int = 0
+
+    @property
+    def cache_version(self) -> int:
+        with self.db.lock:
+            return self._cache_version
+
+    @property
+    def graph_rebuilds(self) -> int:
+        with self.db.lock:
+            return self._graph_rebuilds
+
+    def _invalidate_cache(self) -> None:
+        self._cached_graph = None
+        self._cached_undirected = None
+        self._cached_entities = None
+        self._cache_version += 1
+
+    def _ensure_graph_cache(
+        self,
+    ) -> tuple[nx.DiGraph, nx.Graph, list[EntityInstance]]:
+        if (
+            self._cached_graph is None
+            or self._cached_undirected is None
+            or self._cached_entities is None
+        ):
+            entities = self.list_entities()
+            links = self.list_links()
+            graph = nx.DiGraph()
+            for entity in entities:
+                graph.add_node(entity.id, entity=entity)
+            for link in links:
+                graph.add_edge(
+                    link.source_entity_id,
+                    link.target_entity_id,
+                    link=link,
+                    relation_type=link.relation_type,
+                    weight=link.weight,
+                )
+            self._cached_entities = entities
+            self._cached_graph = graph
+            self._cached_undirected = graph.to_undirected()
+            self._graph_rebuilds += 1
+        return self._cached_graph, self._cached_undirected, self._cached_entities
 
     # -- Ontology Types --
 
     def upsert_type(self, ontology_type: OntologyType) -> OntologyType:
-        with self.db.conn:
+        with self.db.lock, self.db.conn:
             self.db.conn.execute(
                 """
                 INSERT INTO ontology_types (
@@ -98,18 +146,21 @@ class OntologyGraphStore:
                     json.dumps(ontology_type.allowed_relations, ensure_ascii=False),
                 ),
             )
+            self._invalidate_cache()
         return ontology_type
 
     def get_type(self, name: str) -> OntologyType | None:
-        row = self.db.conn.execute(
-            "SELECT * FROM ontology_types WHERE name = ?", (name,)
-        ).fetchone()
+        with self.db.lock:
+            row = self.db.conn.execute(
+                "SELECT * FROM ontology_types WHERE name = ?", (name,)
+            ).fetchone()
         return _row_to_type(row) if row else None
 
     def list_types(self) -> list[OntologyType]:
-        rows = self.db.conn.execute(
-            "SELECT * FROM ontology_types ORDER BY name ASC"
-        ).fetchall()
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                "SELECT * FROM ontology_types ORDER BY name ASC"
+            ).fetchall()
         return [_row_to_type(r) for r in rows]
 
     # -- Entity Instances --
@@ -117,28 +168,30 @@ class OntologyGraphStore:
     def upsert_entity(self, entity: EntityInstance) -> EntityInstance:
         """Insert entity or merge aliases/properties/sources with existing (norm_name, type)."""
         norm = normalize_entity_name(entity.name)
-        existing_row = self.db.conn.execute(
-            "SELECT * FROM entities WHERE normalized_name = ? AND entity_type = ?",
-            (norm, entity.entity_type),
-        ).fetchone()
-
         now = utc_now()
-        if existing_row:
-            existing = _row_to_entity(existing_row)
-            merged_props = {**existing.properties, **entity.properties}
-            merged = existing.model_copy(
-                update={
-                    "aliases": _merge_unique(existing.aliases, entity.aliases),
-                    "properties": merged_props,
-                    "summary": entity.summary or existing.summary,
-                    "source_doc_ids": _merge_unique(existing.source_doc_ids, entity.source_doc_ids),
-                    "source_chunk_ids": _merge_unique(
-                        existing.source_chunk_ids, entity.source_chunk_ids
-                    ),
-                    "updated_at": now,
-                }
-            )
-            with self.db.conn:
+        with self.db.lock, self.db.conn:
+            existing_row = self.db.conn.execute(
+                "SELECT * FROM entities WHERE normalized_name = ? AND entity_type = ?",
+                (norm, entity.entity_type),
+            ).fetchone()
+
+            if existing_row:
+                existing = _row_to_entity(existing_row)
+                merged_props = {**existing.properties, **entity.properties}
+                merged = existing.model_copy(
+                    update={
+                        "aliases": _merge_unique(existing.aliases, entity.aliases),
+                        "properties": merged_props,
+                        "summary": entity.summary or existing.summary,
+                        "source_doc_ids": _merge_unique(
+                            existing.source_doc_ids, entity.source_doc_ids
+                        ),
+                        "source_chunk_ids": _merge_unique(
+                            existing.source_chunk_ids, entity.source_chunk_ids
+                        ),
+                        "updated_at": now,
+                    }
+                )
                 self.db.conn.execute(
                     """
                     UPDATE entities SET
@@ -160,15 +213,15 @@ class OntologyGraphStore:
                         merged.id,
                     ),
                 )
-            return merged
+                self._invalidate_cache()
+                return merged
 
-        to_insert = entity.model_copy(
-            update={
-                "id": entity.id or str(uuid.uuid4()),
-                "updated_at": now,
-            }
-        )
-        with self.db.conn:
+            to_insert = entity.model_copy(
+                update={
+                    "id": entity.id or str(uuid.uuid4()),
+                    "updated_at": now,
+                }
+            )
             self.db.conn.execute(
                 """
                 INSERT INTO entities (
@@ -191,63 +244,73 @@ class OntologyGraphStore:
                     to_insert.updated_at.isoformat(),
                 ),
             )
-        return to_insert
+            self._invalidate_cache()
+            return to_insert
 
     def get_entity(self, entity_id: str) -> EntityInstance | None:
-        row = self.db.conn.execute(
-            "SELECT * FROM entities WHERE id = ?", (entity_id,)
-        ).fetchone()
+        with self.db.lock:
+            row = self.db.conn.execute(
+                "SELECT * FROM entities WHERE id = ?", (entity_id,)
+            ).fetchone()
         return _row_to_entity(row) if row else None
 
     def get_entity_by_name(
         self, name: str, entity_type: str | None = None
     ) -> EntityInstance | None:
         norm = normalize_entity_name(name)
-        if entity_type:
-            row = self.db.conn.execute(
-                "SELECT * FROM entities WHERE normalized_name = ? AND entity_type = ?",
-                (norm, entity_type),
-            ).fetchone()
-        else:
-            row = self.db.conn.execute(
-                "SELECT * FROM entities WHERE normalized_name = ? ORDER BY updated_at DESC LIMIT 1",
-                (norm,),
-            ).fetchone()
+        with self.db.lock:
+            if entity_type:
+                row = self.db.conn.execute(
+                    "SELECT * FROM entities WHERE normalized_name = ? AND entity_type = ?",
+                    (norm, entity_type),
+                ).fetchone()
+            else:
+                row = self.db.conn.execute(
+                    "SELECT * FROM entities WHERE normalized_name = ? "
+                    "ORDER BY updated_at DESC LIMIT 1",
+                    (norm,),
+                ).fetchone()
         return _row_to_entity(row) if row else None
 
     def list_entities(self, entity_type: str | None = None) -> list[EntityInstance]:
-        if entity_type:
-            rows = self.db.conn.execute(
-                "SELECT * FROM entities WHERE entity_type = ? ORDER BY name ASC",
-                (entity_type,),
-            ).fetchall()
-        else:
-            rows = self.db.conn.execute("SELECT * FROM entities ORDER BY name ASC").fetchall()
+        with self.db.lock:
+            if entity_type:
+                rows = self.db.conn.execute(
+                    "SELECT * FROM entities WHERE entity_type = ? ORDER BY name ASC",
+                    (entity_type,),
+                ).fetchall()
+            else:
+                rows = self.db.conn.execute(
+                    "SELECT * FROM entities ORDER BY name ASC"
+                ).fetchall()
         return [_row_to_entity(r) for r in rows]
 
     def delete_entity(self, entity_id: str) -> bool:
-        with self.db.conn:
+        with self.db.lock, self.db.conn:
             cur = self.db.conn.execute("DELETE FROM entities WHERE id = ?", (entity_id,))
-        return cur.rowcount > 0
+            deleted = cur.rowcount > 0
+            if deleted:
+                self._invalidate_cache()
+        return deleted
 
     # -- Relation Links --
 
     def add_link(self, link: RelationLink) -> RelationLink:
         """Add or update a directed typed link between two existing entities."""
-        existing = self.db.conn.execute(
-            """
-            SELECT * FROM entity_links
-            WHERE source_entity_id = ? AND relation_type = ? AND target_entity_id = ?
-            """,
-            (link.source_entity_id, link.relation_type, link.target_entity_id),
-        ).fetchone()
+        with self.db.lock, self.db.conn:
+            existing = self.db.conn.execute(
+                """
+                SELECT * FROM entity_links
+                WHERE source_entity_id = ? AND relation_type = ? AND target_entity_id = ?
+                """,
+                (link.source_entity_id, link.relation_type, link.target_entity_id),
+            ).fetchone()
 
-        if existing:
-            prev = _row_to_link(existing)
-            merged_props = {**prev.properties, **link.properties}
-            new_weight = max(prev.weight, link.weight)
-            new_evidence = link.evidence_chunk_id or prev.evidence_chunk_id
-            with self.db.conn:
+            if existing:
+                prev = _row_to_link(existing)
+                merged_props = {**prev.properties, **link.properties}
+                new_weight = max(prev.weight, link.weight)
+                new_evidence = link.evidence_chunk_id or prev.evidence_chunk_id
                 self.db.conn.execute(
                     """
                     UPDATE entity_links
@@ -261,16 +324,16 @@ class OntologyGraphStore:
                         prev.id,
                     ),
                 )
-            return prev.model_copy(
-                update={
-                    "properties": merged_props,
-                    "weight": new_weight,
-                    "evidence_chunk_id": new_evidence,
-                }
-            )
+                self._invalidate_cache()
+                return prev.model_copy(
+                    update={
+                        "properties": merged_props,
+                        "weight": new_weight,
+                        "evidence_chunk_id": new_evidence,
+                    }
+                )
 
-        to_insert = link.model_copy(update={"id": link.id or str(uuid.uuid4())})
-        with self.db.conn:
+            to_insert = link.model_copy(update={"id": link.id or str(uuid.uuid4())})
             self.db.conn.execute(
                 """
                 INSERT INTO entity_links (
@@ -289,40 +352,33 @@ class OntologyGraphStore:
                     to_insert.created_at.isoformat(),
                 ),
             )
-        return to_insert
+            self._invalidate_cache()
+            return to_insert
 
     def list_links(self, entity_id: str | None = None) -> list[RelationLink]:
-        if entity_id:
-            rows = self.db.conn.execute(
-                """
-                SELECT * FROM entity_links
-                WHERE source_entity_id = ? OR target_entity_id = ?
-                ORDER BY created_at ASC
-                """,
-                (entity_id, entity_id),
-            ).fetchall()
-        else:
-            rows = self.db.conn.execute(
-                "SELECT * FROM entity_links ORDER BY created_at ASC"
-            ).fetchall()
+        with self.db.lock:
+            if entity_id:
+                rows = self.db.conn.execute(
+                    """
+                    SELECT * FROM entity_links
+                    WHERE source_entity_id = ? OR target_entity_id = ?
+                    ORDER BY created_at ASC
+                    """,
+                    (entity_id, entity_id),
+                ).fetchall()
+            else:
+                rows = self.db.conn.execute(
+                    "SELECT * FROM entity_links ORDER BY created_at ASC"
+                ).fetchall()
         return [_row_to_link(r) for r in rows]
 
     # -- Graph Queries --
 
     def build_networkx_graph(self) -> nx.DiGraph:
-        """Load the full ontology instance graph into a NetworkX DiGraph."""
-        graph = nx.DiGraph()
-        for entity in self.list_entities():
-            graph.add_node(entity.id, entity=entity)
-        for link in self.list_links():
-            graph.add_edge(
-                link.source_entity_id,
-                link.target_entity_id,
-                link=link,
-                relation_type=link.relation_type,
-                weight=link.weight,
-            )
-        return graph
+        """Return the cached ontology instance graph as a NetworkX DiGraph."""
+        with self.db.lock:
+            graph, _, _ = self._ensure_graph_cache()
+            return graph
 
     def get_neighbors(
         self, entity_id: str, depth: int = 1
@@ -330,23 +386,23 @@ class OntologyGraphStore:
         """Traverse both outgoing and incoming edges up to ``depth`` hops."""
         if depth < 1:
             depth = 1
-        graph = self.build_networkx_graph()
-        if entity_id not in graph:
-            return [], []
+        with self.db.lock:
+            graph, undirected, _ = self._ensure_graph_cache()
+            if entity_id not in graph:
+                return [], []
 
-        undirected = graph.to_undirected()
-        lengths = nx.single_source_shortest_path_length(undirected, entity_id, cutoff=depth)
-        neighbor_ids = set(lengths.keys())
+            lengths = nx.single_source_shortest_path_length(undirected, entity_id, cutoff=depth)
+            neighbor_ids = set(lengths.keys())
 
-        entities = [
-            graph.nodes[nid]["entity"]
-            for nid in neighbor_ids
-            if nid != entity_id and "entity" in graph.nodes[nid]
-        ]
-        links: list[RelationLink] = []
-        for u, v, data in graph.edges(data=True):
-            if u in neighbor_ids and v in neighbor_ids and "link" in data:
-                links.append(data["link"])
+            entities = [
+                graph.nodes[nid]["entity"]
+                for nid in neighbor_ids
+                if nid != entity_id and "entity" in graph.nodes[nid]
+            ]
+            links: list[RelationLink] = []
+            for u, v, data in graph.edges(data=True):
+                if u in neighbor_ids and v in neighbor_ids and "link" in data:
+                    links.append(data["link"])
         return entities, links
 
     def find_matching_entities(self, query: str, limit: int = 10) -> list[EntityInstance]:
@@ -356,8 +412,11 @@ class OntologyGraphStore:
             return []
         q_terms = [t for t in q_lower.split() if len(t) >= 2] or [q_lower]
 
+        with self.db.lock:
+            _, _, cached_entities = self._ensure_graph_cache()
+
         scored: list[tuple[float, EntityInstance]] = []
-        for entity in self.list_entities():
+        for entity in cached_entities:
             name_lower = entity.name.lower()
             aliases_lower = [a.lower() for a in entity.aliases]
             props_str = " ".join(f"{k} {v}" for k, v in entity.properties.items()).lower()
@@ -392,8 +451,9 @@ class OntologyGraphStore:
 
     def remove_document_references(self, doc_id: str) -> None:
         """Detach a deleted document ID from entity provenance lists."""
-        rows = self.db.conn.execute("SELECT * FROM entities").fetchall()
-        with self.db.conn:
+        with self.db.lock, self.db.conn:
+            rows = self.db.conn.execute("SELECT * FROM entities").fetchall()
+            changed = False
             for row in rows:
                 doc_ids: list[str] = json.loads(row["source_doc_ids_json"])
                 if doc_id not in doc_ids:
@@ -414,16 +474,21 @@ class OntologyGraphStore:
                         row["id"],
                     ),
                 )
+                changed = True
+            if changed:
+                self._invalidate_cache()
 
     def raw_count(self, table: str) -> int:
         if table not in {"documents", "chunks", "entities", "entity_links", "ontology_types"}:
             raise ValueError(f"Unsupported table: {table}")
-        row = self.db.conn.execute(f"SELECT COUNT(*) AS cnt FROM {table}").fetchone()
+        with self.db.lock:
+            row = self.db.conn.execute(f"SELECT COUNT(*) AS cnt FROM {table}").fetchone()
         return int(row["cnt"]) if row else 0
 
     def as_dict(self) -> dict[str, Any]:
-        return {
-            "types": len(self.list_types()),
-            "entities": len(self.list_entities()),
-            "links": len(self.list_links()),
-        }
+        with self.db.lock:
+            return {
+                "types": len(self.list_types()),
+                "entities": len(self.list_entities()),
+                "links": len(self.list_links()),
+            }

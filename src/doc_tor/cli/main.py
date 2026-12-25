@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Annotated
 
@@ -10,6 +11,7 @@ import typer
 import uvicorn
 
 from doc_tor.config import Settings
+from doc_tor.ingestion.converter import EXTENSION_TO_FORMAT
 from doc_tor.ingestion.url_loader import UrlFetchError
 from doc_tor.llm import LLM_PRESETS, RERANKER_PRESETS
 from doc_tor.models.retrieval import SearchMode
@@ -422,6 +424,224 @@ def wiki_lint(
         typer.echo(f"Found {errors} error(s) and {warnings} warning(s).")
         if errors > 0 or (strict and warnings > 0):
             raise typer.Exit(code=1)
+    finally:
+        kb.close()
+
+
+@app.command()
+def doctor(
+    check_network: Annotated[
+        bool,
+        typer.Option("--check-network/--no-check-network", help="Run lightweight network probes."),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit diagnostics as JSON."),
+    ] = False,
+    strict: Annotated[
+        bool,
+        typer.Option(
+            "--strict",
+            help="Exit non-zero on embedding dimension mismatch or Wiki lint errors.",
+        ),
+    ] = False,
+    data_dir: DataDirOption = None,
+    wiki_dir: WikiDirOption = None,
+) -> None:
+    """Inspect database, Wiki lint, embedding fingerprint, and optional extras."""
+    kb = _open_kb(data_dir, wiki_dir=wiki_dir)
+    try:
+        report = kb.doctor(check_network=check_network)
+        if json_output:
+            typer.echo(json.dumps(report, indent=2, ensure_ascii=False))
+        else:
+            counts = report["counts"]
+            wiki_lint_info = report["wiki_lint"]
+            embedding = report["embedding"]
+            providers = report["providers"]
+            extras = report["optional_extras"]
+
+            typer.echo(f"Data dir:   {report['data_dir']}")
+            typer.echo(f"Database:   {report['db_path']}")
+            typer.echo(f"Wiki dir:   {report['wiki_dir']}")
+            typer.echo(
+                "Counts:     "
+                f"docs={counts['documents']}, chunks={counts['chunks']}, "
+                f"entities={counts['entities']}, links={counts['links']}, "
+                f"wiki_pages={counts['wiki_pages']}"
+            )
+            typer.echo(
+                f"Wiki lint:  {wiki_lint_info['errors']} error(s), "
+                f"{wiki_lint_info['warnings']} warning(s)"
+            )
+            emb_line = f"Embedding:  {embedding['status']}"
+            if embedding.get("reason"):
+                emb_line += f" ({embedding['reason']})"
+            typer.echo(emb_line)
+            typer.echo(
+                "Providers:  "
+                f"llm={providers['llm_provider']} (preset={providers['llm_preset'] or 'none'}, "
+                f"model={providers['llm_model']}), "
+                f"emb={providers['embedding_provider']} ({providers['embedding_model']}), "
+                f"reranker={providers['reranker_provider']}, "
+                f"jina_api_key={'set' if providers['jina_api_key_set'] else 'unset'}"
+            )
+            installed = ", ".join(k for k, v in extras.items() if v) or "none"
+            missing = ", ".join(k for k, v in extras.items() if not v) or "none"
+            typer.echo(f"Extras:     installed=[{installed}] missing=[{missing}]")
+
+        if strict and (
+            report["embedding"]["status"] == "mismatch" or report["wiki_lint"]["errors"] > 0
+        ):
+            raise typer.Exit(code=1)
+    finally:
+        kb.close()
+
+
+@app.command()
+def reindex(
+    batch_size: Annotated[
+        int, typer.Option("--batch-size", "-b", min=1, max=1024, help="Embedding batch size.")
+    ] = 64,
+    data_dir: DataDirOption = None,
+    wiki_dir: WikiDirOption = None,
+) -> None:
+    """Re-embed all stored chunks into the vector index and refresh metadata fingerprint."""
+    kb = _open_kb(data_dir, wiki_dir=wiki_dir)
+    try:
+        result = kb.reindex_vectors(batch_size=batch_size)
+        typer.echo(
+            f"Reindexed {result['chunks']} chunk(s) across {result['documents']} document(s) "
+            f"(provider={result['embedding_provider']}, model={result['embedding_model']}, "
+            f"dim={result['embedding_dim']})"
+        )
+    finally:
+        kb.close()
+
+
+def sync_directory_once(
+    kb: KnowledgeBase,
+    root: Path,
+    previous_state: dict[str, tuple[int, int]],
+    *,
+    recursive: bool = True,
+    compile_wiki: bool = True,
+    prune: bool = False,
+) -> tuple[dict[str, tuple[int, int]], dict[str, list[str]]]:
+    """Scan root once, ingesting new/modified files and optionally pruning deleted ones."""
+    target = Path(root)
+    if not target.is_dir():
+        raise NotADirectoryError(f"Directory not found: {target}")
+
+    resolved_root = target.resolve()
+    excluded_roots: list[Path] = []
+    for candidate in (kb.settings.wiki_dir.resolve(), kb.settings.data_dir.resolve()):
+        if resolved_root != candidate and not resolved_root.is_relative_to(candidate):
+            excluded_roots.append(candidate)
+
+    iterator = target.rglob("*") if recursive else target.glob("*")
+    supported = set(EXTENSION_TO_FORMAT.keys())
+
+    current_state: dict[str, tuple[int, int]] = {}
+    for file_path in sorted(iterator):
+        if not file_path.is_file() or file_path.suffix.lower() not in supported:
+            continue
+        resolved_file = file_path.resolve()
+        if any(resolved_file.is_relative_to(ex) for ex in excluded_roots):
+            continue
+        stat = resolved_file.stat()
+        current_state[str(resolved_file)] = (stat.st_mtime_ns, stat.st_size)
+
+    added: list[str] = []
+    modified: list[str] = []
+    deleted: list[str] = []
+
+    for path_str, sig in current_state.items():
+        prev_sig = previous_state.get(path_str)
+        if prev_sig == sig:
+            continue
+        kb.ingest_file(Path(path_str), compile_wiki=compile_wiki)
+        if prev_sig is None:
+            added.append(path_str)
+        else:
+            modified.append(path_str)
+
+    if prune:
+        seen_deleted_paths: set[str] = set()
+        for path_str in sorted(set(previous_state) - set(current_state)):
+            doc = kb.db.get_document_by_source_path(path_str)
+            if doc is not None and kb.delete_document(doc.id):
+                deleted.append(path_str)
+                seen_deleted_paths.add(path_str)
+        # Also catch cold-start stale DB rows whose local file under resolved_root disappeared.
+        for doc in kb.db.list_documents():
+            src = doc.source_path
+            if not src or src in seen_deleted_paths or src in current_state:
+                continue
+            if src.startswith(("http://", "https://")):
+                continue
+            src_path = Path(src)
+            if not src_path.is_absolute():
+                continue
+            resolved_src = src_path.resolve()
+            if not resolved_src.is_relative_to(resolved_root):
+                continue
+            if any(resolved_src.is_relative_to(ex) for ex in excluded_roots):
+                continue
+            if str(resolved_src) not in current_state and kb.delete_document(doc.id):
+                deleted.append(str(resolved_src))
+                seen_deleted_paths.add(str(resolved_src))
+
+    return current_state, {"added": added, "modified": modified, "deleted": deleted}
+
+
+@app.command()
+def watch(
+    directory: Annotated[Path, typer.Argument(help="Directory to watch for file changes.")],
+    interval: Annotated[
+        float, typer.Option("--interval", min=0.05, help="Polling interval in seconds.")
+    ] = 2.0,
+    recursive: Annotated[bool, typer.Option("--recursive/--no-recursive")] = True,
+    no_wiki: Annotated[bool, typer.Option("--no-wiki", help="Skip Wiki compilation.")] = False,
+    once: Annotated[bool, typer.Option("--once", help="Scan once and exit.")] = False,
+    prune: Annotated[
+        bool,
+        typer.Option(
+            "--prune/--no-prune",
+            help="Delete documents whose source file disappeared from the watched directory.",
+        ),
+    ] = False,
+    data_dir: DataDirOption = None,
+    wiki_dir: WikiDirOption = None,
+) -> None:
+    """Poll a directory and incrementally ingest added/modified (and optionally pruned) files."""
+    if not directory.is_dir():
+        typer.echo(f"Error: directory not found: {directory}", err=True)
+        raise typer.Exit(code=1)
+
+    kb = _open_kb(data_dir, wiki_dir=wiki_dir)
+    state: dict[str, tuple[int, int]] = {}
+    try:
+        while True:
+            state, changes = sync_directory_once(
+                kb,
+                directory,
+                state,
+                recursive=recursive,
+                compile_wiki=not no_wiki,
+                prune=prune,
+            )
+            if changes["added"] or changes["modified"] or changes["deleted"] or once:
+                typer.echo(
+                    f"Watch scan: added={len(changes['added'])}, "
+                    f"modified={len(changes['modified'])}, "
+                    f"deleted={len(changes['deleted'])}"
+                )
+            if once:
+                return
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        typer.echo("Stopped watching.")
     finally:
         kb.close()
 

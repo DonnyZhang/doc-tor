@@ -2,8 +2,8 @@
 title: Architecture
 type: concept
 created_at: '2026-12-24T16:38:35.132902+00:00'
-updated_at: '2026-12-24T17:19:58.026413+00:00'
-revision: 3
+updated_at: '2026-12-25T02:01:14.308334+00:00'
+revision: 5
 body_hash: 928fd60772d6a869
 updated_by: doc-tor
 origin: manual
@@ -11,7 +11,7 @@ sources:
 - path: pyproject.toml
   content_hash: 8449f4a8eb76d93f95122c55b4990663f8bba3cf6ef2dab4bfe7dc534aafd25e
 - path: src/doc_tor/pipeline.py
-  content_hash: cc78824e3518d682cf62224b337924f4f59554731a02f3bea04fb9184330d3f3
+  content_hash: a22ceeacca71b9b804e68f51c16de0046cf24ef36c5879ba487d4eacc6ed93da
 - path: src/doc_tor/wiki/linter.py
   content_hash: 6a2182b965153054343ebfbfa7a8b07e3dcc4670b6bae0518d90e5aaab3b827d
 changelog:
@@ -29,6 +29,16 @@ changelog:
   at: '2026-12-24T17:19:58.026413+00:00'
   by: doc-tor
   note: Add pluggable reranker, LLM/embedding presets, and Quartz 5 Pages workflow
+  body_hash: 928fd60772d6a869
+- rev: 4
+  at: '2026-12-25T01:58:26.167700+00:00'
+  by: doc-tor
+  note: Add source_path upsert, Wiki delete sync, reindex_vectors, and doctor diagnostics
+  body_hash: 928fd60772d6a869
+- rev: 5
+  at: '2026-12-25T02:01:14.308334+00:00'
+  by: doc-tor
+  note: Fix reindex batching, wikilink exact match, and empty reindex metadata
   body_hash: 928fd60772d6a869
 ---
 

@@ -1,4 +1,4 @@
-"""SQLite FTS5 full-text index with safe query escaping and CJK substring fallback."""
+"""SQLite FTS5 full-text index with CJK unigram/bigram segmentation and safe query escaping."""
 
 from __future__ import annotations
 
@@ -7,16 +7,47 @@ import re
 from doc_tor.models.document import Chunk, Document
 from doc_tor.storage.database import Database
 
-_TOKEN_RE = re.compile(r"[\w\u4e00-\u9fff]+", re.UNICODE)
+_SEGMENT_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]+")
+_LIKE_TOKEN_RE = re.compile(r"[\w\u4e00-\u9fff]+", re.UNICODE)
+
+
+def _is_cjk_run(token: str) -> bool:
+    return bool(token) and "\u4e00" <= token[0] <= "\u9fff"
+
+
+def segment_for_fts(text: str) -> str:
+    """Segment mixed Latin/CJK text into space-separated FTS5 tokens (unigrams + bigrams)."""
+    tokens: list[str] = []
+    for match in _SEGMENT_RE.findall(text):
+        if _is_cjk_run(match):
+            tokens.extend(match)
+            if len(match) >= 2:
+                tokens.extend(match[i : i + 2] for i in range(len(match) - 1))
+        else:
+            tokens.append(match.lower())
+    return " ".join(tokens)
 
 
 def build_fts_query(query: str) -> str:
-    """Safely tokenize and double-quote query terms for SQLite FTS5 MATCH."""
-    tokens = _TOKEN_RE.findall(query)
-    if not tokens:
+    """Safely tokenize and double-quote query terms for SQLite FTS5 MATCH.
+
+    Latin/numeric tokens are lowercased. Multi-character CJK runs emit bigrams
+    so compound Chinese terms hit FTS5 BM25 directly with high precision;
+    single-character CJK runs emit the unigram.
+    """
+    terms: list[str] = []
+    for match in _SEGMENT_RE.findall(query):
+        if _is_cjk_run(match):
+            if len(match) >= 2:
+                terms.extend(match[i : i + 2] for i in range(len(match) - 1))
+            else:
+                terms.append(match)
+        else:
+            terms.append(match.lower())
+    if not terms:
         return ""
     # Deduplicate while preserving order.
-    unique = list(dict.fromkeys(tokens))
+    unique = list(dict.fromkeys(terms))
     quoted = ['"' + tok.replace('"', '""') + '"' for tok in unique]
     return " OR ".join(quoted)
 
@@ -28,7 +59,9 @@ class SQLiteFTSIndex:
         self.db = db
 
     def index_chunks(self, document: Document, chunks: list[Chunk]) -> None:
-        with self.db.conn:
+        segmented_title = segment_for_fts(document.title)
+        rows = [(c.id, document.id, segmented_title, segment_for_fts(c.content)) for c in chunks]
+        with self.db.lock, self.db.conn:
             self.db.conn.execute(
                 "DELETE FROM chunks_fts WHERE document_id = ?", (document.id,)
             )
@@ -37,11 +70,11 @@ class SQLiteFTSIndex:
                 INSERT INTO chunks_fts (chunk_id, document_id, title, content)
                 VALUES (?, ?, ?, ?)
                 """,
-                [(c.id, document.id, document.title, c.content) for c in chunks],
+                rows,
             )
 
     def delete_document(self, document_id: str) -> None:
-        with self.db.conn:
+        with self.db.lock, self.db.conn:
             self.db.conn.execute(
                 "DELETE FROM chunks_fts WHERE document_id = ?", (document_id,)
             )
@@ -68,7 +101,8 @@ class SQLiteFTSIndex:
             sql += " ORDER BY rank ASC LIMIT ?"
             params.append(top_k)
 
-            rows = self.db.conn.execute(sql, tuple(params)).fetchall()
+            with self.db.lock:
+                rows = self.db.conn.execute(sql, tuple(params)).fetchall()
             if rows:
                 # FTS5 bm25() returns negative scores where lower is better.
                 raw_scores = [max(0.0, -float(r["rank"])) for r in rows]
@@ -93,7 +127,7 @@ class SQLiteFTSIndex:
         needle = query.strip()
         if not needle:
             return []
-        tokens = _TOKEN_RE.findall(needle)
+        tokens = _LIKE_TOKEN_RE.findall(needle)
         if not tokens:
             return []
         # Try full phrase first, then individual tokens.
@@ -118,7 +152,8 @@ class SQLiteFTSIndex:
             sql += f" AND c.document_id IN ({placeholders})"
             params.extend(doc_ids)
 
-        rows = self.db.conn.execute(sql, tuple(params)).fetchall()
+        with self.db.lock:
+            rows = self.db.conn.execute(sql, tuple(params)).fetchall()
         scored: list[tuple[str, float]] = []
         lower_cands = [c.lower() for c in candidates]
         for row in rows:

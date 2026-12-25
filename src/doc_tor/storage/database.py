@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime
+import threading
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -94,6 +95,12 @@ CREATE TABLE IF NOT EXISTS entity_links (
 
 CREATE INDEX IF NOT EXISTS idx_links_source ON entity_links(source_entity_id);
 CREATE INDEX IF NOT EXISTS idx_links_target ON entity_links(target_entity_id);
+
+CREATE TABLE IF NOT EXISTS kb_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -130,29 +137,87 @@ def _row_to_chunk(row: sqlite3.Row) -> Chunk:
     )
 
 
+SCHEMA_VERSION = 2
+
+
 class Database:
     """Thread-safe local SQLite storage coordinator (WAL + foreign keys enabled)."""
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
         self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON;")
         self.conn.execute("PRAGMA journal_mode = WAL;")
+        self.conn.execute("PRAGMA busy_timeout = 5000;")
+
+    @property
+    def lock(self) -> threading.RLock:
+        return self._lock
+
+    def schema_version(self) -> int:
+        """Return the current SQLite schema PRAGMA user_version."""
+        with self._lock:
+            row = self.conn.execute("PRAGMA user_version;").fetchone()
+        return int(row[0]) if row else 0
+
+    def _migrate_to_v2(self) -> None:
+        """Migrate v0/v1 databases to schema v2 (ensures kb_meta table exists)."""
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS kb_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
     def initialize(self) -> None:
-        """Create schema tables and indexes idempotently."""
-        with self.conn:
+        """Create schema tables and apply pending migrations idempotently."""
+        with self._lock:
+            current_version = self.schema_version()
             self.conn.executescript(_SCHEMA_SQL)
+            with self.conn:
+                if current_version < 2:
+                    self._migrate_to_v2()
+                elif current_version < SCHEMA_VERSION:
+                    self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
     def close(self) -> None:
-        self.conn.close()
+        with self._lock:
+            self.conn.close()
+
+    # -- Metadata --
+
+    def get_meta(self, key: str) -> str | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT value FROM kb_meta WHERE key = ?", (key,)
+            ).fetchone()
+        return str(row["value"]) if row else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        now = datetime.now(UTC).isoformat()
+        with self._lock, self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO kb_meta (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value=excluded.value,
+                    updated_at=excluded.updated_at
+                """,
+                (key, value, now),
+            )
 
     # -- Documents --
 
     def upsert_document(self, doc: Document) -> Document:
-        with self.conn:
+        with self._lock, self.conn:
             self.conn.execute(
                 """
                 INSERT INTO documents (
@@ -183,23 +248,36 @@ class Database:
         return doc
 
     def get_document(self, doc_id: str) -> Document | None:
-        row = self.conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM documents WHERE id = ?", (doc_id,)
+            ).fetchone()
         return _row_to_document(row) if row else None
 
     def get_document_by_hash(self, content_hash: str) -> Document | None:
-        row = self.conn.execute(
-            "SELECT * FROM documents WHERE content_hash = ?", (content_hash,)
-        ).fetchone()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM documents WHERE content_hash = ?", (content_hash,)
+            ).fetchone()
+        return _row_to_document(row) if row else None
+
+    def get_document_by_source_path(self, source_path: str) -> Document | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM documents WHERE source_path = ? ORDER BY updated_at DESC LIMIT 1",
+                (source_path,),
+            ).fetchone()
         return _row_to_document(row) if row else None
 
     def list_documents(self) -> list[Document]:
-        rows = self.conn.execute(
-            "SELECT * FROM documents ORDER BY updated_at DESC"
-        ).fetchall()
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM documents ORDER BY updated_at DESC"
+            ).fetchall()
         return [_row_to_document(r) for r in rows]
 
     def delete_document(self, doc_id: str) -> bool:
-        with self.conn:
+        with self._lock, self.conn:
             self.conn.execute("DELETE FROM chunks_fts WHERE document_id = ?", (doc_id,))
             cur = self.conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
         return cur.rowcount > 0
@@ -207,7 +285,7 @@ class Database:
     # -- Chunks --
 
     def replace_chunks(self, doc_id: str, chunks: list[Chunk]) -> None:
-        with self.conn:
+        with self._lock, self.conn:
             self.conn.execute("DELETE FROM chunks WHERE document_id = ?", (doc_id,))
             self.conn.executemany(
                 """
@@ -232,10 +310,18 @@ class Database:
             )
 
     def get_chunks_by_document(self, doc_id: str) -> list[Chunk]:
-        rows = self.conn.execute(
-            "SELECT * FROM chunks WHERE document_id = ? ORDER BY chunk_index ASC",
-            (doc_id,),
-        ).fetchall()
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM chunks WHERE document_id = ? ORDER BY chunk_index ASC",
+                (doc_id,),
+            ).fetchall()
+        return [_row_to_chunk(r) for r in rows]
+
+    def list_all_chunks(self) -> list[Chunk]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM chunks ORDER BY document_id ASC, chunk_index ASC"
+            ).fetchall()
         return [_row_to_chunk(r) for r in rows]
 
     def get_chunks_by_ids(self, chunk_ids: list[str]) -> dict[str, tuple[Chunk, str]]:
@@ -243,16 +329,18 @@ class Database:
         if not chunk_ids:
             return {}
         placeholders = ",".join("?" for _ in chunk_ids)
-        rows = self.conn.execute(
-            f"""
-            SELECT c.*, d.title AS document_title
-            FROM chunks c
-            JOIN documents d ON d.id = c.document_id
-            WHERE c.id IN ({placeholders})
-            """,
-            chunk_ids,
-        ).fetchall()
+        with self._lock:
+            rows = self.conn.execute(
+                f"""
+                SELECT c.*, d.title AS document_title
+                FROM chunks c
+                JOIN documents d ON d.id = c.document_id
+                WHERE c.id IN ({placeholders})
+                """,
+                chunk_ids,
+            ).fetchall()
         return {row["id"]: (_row_to_chunk(row), row["document_title"]) for row in rows}
 
     def fetch_all(self, sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
-        return self.conn.execute(sql, params).fetchall()
+        with self._lock:
+            return self.conn.execute(sql, params).fetchall()

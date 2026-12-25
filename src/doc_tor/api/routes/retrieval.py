@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Iterator
 from typing import Any
 
 from fastapi import APIRouter, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from doc_tor.llm import RERANKER_PRESETS, list_presets
@@ -32,6 +35,7 @@ class AskRequest(BaseModel):
     top_k: int = Field(default=5, ge=1, le=50)
     save_to_wiki: bool = False
     note_title: str | None = None
+    rerank: bool = True
 
 
 @router.get("/presets")
@@ -61,4 +65,42 @@ def ask(payload: AskRequest, request: Request) -> RAGResponse:
         top_k=payload.top_k,
         save_to_wiki=payload.save_to_wiki,
         note_title=payload.note_title,
+        rerank=payload.rerank,
+    )
+
+
+def _format_sse(event: str, data: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+@router.post("/rag/ask/stream")
+def ask_stream(payload: AskRequest, request: Request) -> StreamingResponse:
+    kb = _kb(request)
+
+    def event_stream() -> Iterator[str]:
+        try:
+            for item in kb.rag.stream_ask(
+                question=payload.question,
+                top_k=payload.top_k,
+                mode=payload.mode,
+                rerank=payload.rerank,
+            ):
+                event_name = str(item["event"])
+                event_data = item["data"]
+                if payload.save_to_wiki and event_name == "done":
+                    kb.wiki.save_rag_note(
+                        RAGResponse.model_validate(event_data),
+                        title=payload.note_title,
+                    )
+                yield _format_sse(event_name, event_data)
+        except Exception as exc:
+            yield _format_sse("error", {"detail": str(exc)})
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
     )

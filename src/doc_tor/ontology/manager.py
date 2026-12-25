@@ -7,7 +7,14 @@ from typing import Any
 
 from doc_tor.models.document import Chunk, Document
 from doc_tor.models.ontology import EntityInstance, ExtractionResult, OntologyType, RelationLink
-from doc_tor.ontology.extractor import OntologyExtractor
+from doc_tor.ontology.extractor import (
+    OntologyExtractor,
+    find_matching_entity,
+    merge_aliases,
+    merge_properties,
+    merge_summary,
+    merge_unique_strings,
+)
 from doc_tor.ontology.schema import DEFAULT_ONTOLOGY_TYPES
 from doc_tor.storage.graph import OntologyGraphStore
 
@@ -22,6 +29,11 @@ class OntologyManager:
     ) -> None:
         self.graph_store = graph_store
         self.extractor = extractor
+
+    @property
+    def last_extraction_error(self) -> str | None:
+        """Return the last LLM extraction error message if fallback occurred."""
+        return self.extractor.last_error
 
     def seed_default_types(self) -> list[OntologyType]:
         """Ensure starter ontology types exist without overwriting user-customized types."""
@@ -111,13 +123,38 @@ class OntologyManager:
     def extract_and_store(self, document: Document, chunks: list[Chunk]) -> ExtractionResult:
         """Extract entities/properties/links for a document and persist merged graph state."""
         result = self.extractor.extract(document, chunks, self.list_types())
+        existing_entities = self.graph_store.list_entities()
         id_remap: dict[str, str] = {}
-        stored_entities: list[EntityInstance] = []
+        stored_by_id: dict[str, EntityInstance] = {}
 
         for entity in result.entities:
-            persisted = self.graph_store.upsert_entity(entity)
+            match = find_matching_entity(entity, existing_entities)
+            if match is not None:
+                candidate = match.model_copy(
+                    update={
+                        "aliases": merge_aliases(
+                            match.name,
+                            match.aliases,
+                            [entity.name, *entity.aliases],
+                        ),
+                        "properties": merge_properties(match.properties, entity.properties),
+                        "summary": merge_summary(match.summary, entity.summary),
+                        "source_doc_ids": merge_unique_strings(
+                            match.source_doc_ids, entity.source_doc_ids
+                        ),
+                        "source_chunk_ids": merge_unique_strings(
+                            match.source_chunk_ids, entity.source_chunk_ids
+                        ),
+                    }
+                )
+                persisted = self.graph_store.upsert_entity(candidate)
+                existing_entities[existing_entities.index(match)] = persisted
+            else:
+                persisted = self.graph_store.upsert_entity(entity)
+                existing_entities.append(persisted)
+
             id_remap[entity.id] = persisted.id
-            stored_entities.append(persisted)
+            stored_by_id[persisted.id] = persisted
 
         stored_links: list[RelationLink] = []
         for link in result.links:
@@ -133,4 +170,4 @@ class OntologyManager:
             )
             stored_links.append(self.graph_store.add_link(remapped))
 
-        return ExtractionResult(entities=stored_entities, links=stored_links)
+        return ExtractionResult(entities=list(stored_by_id.values()), links=stored_links)

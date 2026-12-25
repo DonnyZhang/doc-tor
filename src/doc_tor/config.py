@@ -27,6 +27,8 @@ class Settings(BaseSettings):
     chunk_size: int = Field(default=800, ge=64)
     chunk_overlap: int = Field(default=120, ge=0)
     vector_backend: Literal["sqlite", "lancedb"] = "sqlite"
+    max_upload_bytes: int = Field(default=25 * 1024 * 1024, ge=1024)
+    api_token: str | None = None
 
     llm_provider: Literal["auto", "openai", "local"] = "auto"
     llm_preset: str | None = None

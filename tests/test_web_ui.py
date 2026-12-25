@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import yaml
 from fastapi.testclient import TestClient
 
 from doc_tor.api.app import create_app
 from doc_tor.config import Settings
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_web_ui_index_served(settings: Settings) -> None:
@@ -19,6 +24,7 @@ def test_web_ui_index_served(settings: Settings) -> None:
         assert "doc-tor" in html
         assert "/static/styles.css" in html
         assert "/static/app.js" in html
+        assert "#/doctor" in html
 
 
 def test_web_ui_static_assets(settings: Settings) -> None:
@@ -28,12 +34,25 @@ def test_web_ui_static_assets(settings: Settings) -> None:
         assert css_resp.status_code == 200
         assert "text/css" in css_resp.headers.get("content-type", "")
         assert "--agy-zenith-blue" in css_resp.text
+        assert ".rag-status-row" in css_resp.text
 
         js_resp = client.get("/static/app.js")
         assert js_resp.status_code == 200
         content_type = js_resp.headers.get("content-type", "")
         assert "javascript" in content_type or "ecmascript" in content_type
-        assert "zh-CN" in js_resp.text
+        js = js_resp.text
+        assert "zh-CN" in js
+        assert "/api/v1/rag/ask/stream" in js
+        assert "/api/v1/rag/ask" in js
+        assert "/api/v1/doctor" in js
+        assert "/api/v1/reindex" in js
+        assert "grounded" in js
+        assert "abstained" in js
+        assert "invalid_citations" in js
+        assert "启用 Reranker" in js
+        assert "✓ 已溯源" in js
+        assert "证据不足拒答" in js
+        assert "越界引用" in js
 
 
 def test_web_ui_preserves_api_and_docs(settings: Settings) -> None:
@@ -50,3 +69,24 @@ def test_web_ui_preserves_api_and_docs(settings: Settings) -> None:
         openapi = client.get("/openapi.json")
         assert openapi.status_code == 200
         assert "/" not in openapi.json().get("paths", {})
+
+
+def test_docker_deployment_files() -> None:
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "FROM python:3.12-slim" in dockerfile
+    assert "uv sync --locked --no-dev" in dockerfile
+    assert "EXPOSE 8000" in dockerfile
+    assert "HEALTHCHECK" in dockerfile
+    assert "/health" in dockerfile
+    assert "doc_tor.api.app:app" in dockerfile
+
+    compose = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    svc = compose["services"]["doc-tor"]
+    assert "8000:8000" in svc["ports"]
+    assert "./data:/app/.doc-tor" in svc["volumes"]
+    assert "./docs:/app/docs" in svc["volumes"]
+    assert svc["restart"] == "unless-stopped"
+
+    dockerignore = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+    for entry in (".venv", ".git", ".doc-tor", "__pycache__", ".pytest_cache", "tests"):
+        assert entry in dockerignore

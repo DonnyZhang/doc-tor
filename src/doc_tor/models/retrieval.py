@@ -56,3 +56,6 @@ class RAGResponse(BaseModel):
     citations: list[Citation] = Field(default_factory=list)
     hits: list[RetrievalHit] = Field(default_factory=list)
     related_entities: list[EntityInstance] = Field(default_factory=list)
+    grounded: bool = True
+    invalid_citations: list[int] = Field(default_factory=list)
+    abstained: bool = False

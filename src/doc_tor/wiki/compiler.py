@@ -226,6 +226,101 @@ class WikiCompiler:
         )
         return compiled
 
+    def remove_document_page(self, doc_id: str, title: str | None = None) -> list[str]:
+        """Delete source page(s) bound to doc_id and recompile/clean affected entity pages."""
+        affected: list[str] = []
+        removed_source_slugs: set[str] = set()
+        expected_slug = self._source_slug(title) if title else None
+
+        # 1. Remove matching sources/*.md pages.
+        for page in list(self.wiki_store.list_pages()):
+            if page.page_type != WikiPageType.SOURCE:
+                continue
+            page_doc_id = str(page.frontmatter.get("doc_id", "")).strip()
+            matches_id = page_doc_id == doc_id
+            matches_title = (
+                expected_slug is not None
+                and page.slug == expected_slug
+                and page_doc_id in {"", doc_id}
+            )
+            if matches_id or matches_title:
+                path = self.wiki_store._page_path(page.slug)
+                if path.is_file():
+                    path.unlink()
+                removed_source_slugs.add(page.slug)
+                affected.append(page.slug)
+
+        # 2. Recompile or clean affected entities/*.md pages referencing the removed doc/slug.
+        for page in list(self.wiki_store.list_pages()):
+            if page.page_type != WikiPageType.ENTITY:
+                continue
+            raw_sources = page.frontmatter.get("sources")
+            sources_list = raw_sources if isinstance(raw_sources, list) else []
+            refs_doc = any(
+                isinstance(entry, dict)
+                and (
+                    str(entry.get("doc_id", "")).strip() == doc_id
+                    or str(entry.get("slug", "")).strip().removesuffix(".md").strip("/")
+                    in removed_source_slugs
+                )
+                for entry in sources_list
+            )
+            refs_link = any(
+                target.removesuffix(".md").strip("/") in removed_source_slugs
+                for target in page.links
+            )
+            if not (refs_doc or refs_link):
+                continue
+
+            entity_id = str(page.frontmatter.get("entity_id", "")).strip()
+            entity = self.graph_store.get_entity(entity_id) if entity_id else None
+            if entity is not None:
+                self.compile_entity(entity.id)
+                affected.append(page.slug)
+            else:
+                cleaned_sources = [
+                    entry
+                    for entry in sources_list
+                    if not (
+                        isinstance(entry, dict)
+                        and (
+                            str(entry.get("doc_id", "")).strip() == doc_id
+                            or str(entry.get("slug", "")).strip().removesuffix(".md").strip("/")
+                            in removed_source_slugs
+                        )
+                    )
+                ]
+                body_lines = [
+                    line
+                    for line in page.body.splitlines()
+                    if not any(
+                        target.removesuffix(".md").strip("/") in removed_source_slugs
+                        for target in extract_wikilinks(line)
+                    )
+                ]
+                fm = dict(page.frontmatter)
+                fm["sources"] = cleaned_sources
+                if not cleaned_sources:
+                    fm["origin"] = "manual"
+                updated_body = "\n".join(body_lines).strip()
+                updated_page = page.model_copy(
+                    update={
+                        "frontmatter": fm,
+                        "body": updated_body,
+                        "links": extract_wikilinks(updated_body),
+                        "updated_at": utc_now(),
+                    }
+                )
+                self.wiki_store.write_page(
+                    updated_page,
+                    change_note=f"Removed deleted document reference '{doc_id}'.",
+                    actor="doc-tor/compiler",
+                )
+                affected.append(page.slug)
+
+        self.wiki_store.rebuild_index()
+        return list(dict.fromkeys(affected))
+
     def save_rag_note(self, response: RAGResponse, title: str | None = None) -> WikiPage:
         note_title = (title or response.question).strip()
         sources_by_doc: dict[str, dict[str, Any]] = {}
