@@ -84,6 +84,28 @@ class OntologyManager:
     def get_entity(self, entity_id: str) -> EntityInstance | None:
         return self.graph_store.get_entity(entity_id)
 
+    def update_entity(
+        self,
+        entity_id: str,
+        *,
+        name: str | None = None,
+        entity_type: str | None = None,
+        aliases: list[str] | None = None,
+        properties: dict[str, Any] | None = None,
+        summary: str | None = None,
+    ) -> EntityInstance | None:
+        return self.graph_store.update_entity(
+            entity_id,
+            name=name,
+            entity_type=entity_type,
+            aliases=aliases,
+            properties=properties,
+            summary=summary,
+        )
+
+    def delete_entity(self, entity_id: str) -> bool:
+        return self.graph_store.delete_entity(entity_id)
+
     def find_entity_by_name(
         self, name: str, entity_type: str | None = None
     ) -> EntityInstance | None:
@@ -111,6 +133,9 @@ class OntologyManager:
             evidence_chunk_id=evidence_chunk_id,
         )
         return self.graph_store.add_link(link)
+
+    def delete_link(self, link_id: str) -> bool:
+        return self.graph_store.delete_link(link_id)
 
     def list_links(self, entity_id: str | None = None) -> list[RelationLink]:
         return self.graph_store.list_links(entity_id=entity_id)

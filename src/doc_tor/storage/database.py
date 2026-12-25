@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -101,6 +102,27 @@ CREATE TABLE IF NOT EXISTS kb_meta (
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS conversations (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS conversation_messages (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    citations_json TEXT NOT NULL DEFAULT '[]',
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_conv_messages_conv_created
+    ON conversation_messages(conversation_id, created_at);
 """
 
 
@@ -137,7 +159,7 @@ def _row_to_chunk(row: sqlite3.Row) -> Chunk:
     )
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 class Database:
@@ -174,6 +196,40 @@ class Database:
             )
             """
         )
+        self.conn.execute("PRAGMA user_version = 2;")
+
+    def _migrate_to_v3(self) -> None:
+        """Migrate v0/v1/v2 databases to schema v3 (adds conversations tables)."""
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS conversations (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS conversation_messages (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                citations_json TEXT NOT NULL DEFAULT '[]',
+                meta_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_conv_messages_conv_created
+                ON conversation_messages(conversation_id, created_at)
+            """
+        )
         self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
     def initialize(self) -> None:
@@ -184,6 +240,8 @@ class Database:
             with self.conn:
                 if current_version < 2:
                     self._migrate_to_v2()
+                if current_version < 3:
+                    self._migrate_to_v3()
                 elif current_version < SCHEMA_VERSION:
                     self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
@@ -344,3 +402,208 @@ class Database:
     def fetch_all(self, sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
         with self._lock:
             return self.conn.execute(sql, params).fetchall()
+
+    # -- Document Metadata Update --
+
+    def update_document_metadata(
+        self,
+        doc_id: str,
+        *,
+        title: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> Document | None:
+        """Update document title and/or metadata JSON in place."""
+        now = datetime.now(UTC).isoformat()
+        with self._lock, self.conn:
+            row = self.conn.execute(
+                "SELECT * FROM documents WHERE id = ?", (doc_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            new_title = title if title is not None else str(row["title"])
+            new_meta_json = (
+                json.dumps(metadata, ensure_ascii=False)
+                if metadata is not None
+                else str(row["metadata_json"])
+            )
+            self.conn.execute(
+                """
+                UPDATE documents
+                SET title = ?, metadata_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_title, new_meta_json, now, doc_id),
+            )
+            updated = self.conn.execute(
+                "SELECT * FROM documents WHERE id = ?", (doc_id,)
+            ).fetchone()
+        return _row_to_document(updated) if updated else None
+
+    # -- Conversations --
+
+    def create_conversation(self, title: str = "New Chat") -> dict[str, Any]:
+        conv_id = str(uuid.uuid4())
+        cleaned_title = title.strip() or "New Chat"
+        now = datetime.now(UTC).isoformat()
+        with self._lock, self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO conversations (id, title, created_at, updated_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (conv_id, cleaned_title, now, now),
+            )
+        return {
+            "id": conv_id,
+            "title": cleaned_title,
+            "created_at": now,
+            "updated_at": now,
+            "message_count": 0,
+        }
+
+    def list_conversations(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT c.id, c.title, c.created_at, c.updated_at,
+                       (SELECT COUNT(*) FROM conversation_messages m
+                        WHERE m.conversation_id = c.id) AS message_count
+                FROM conversations c
+                ORDER BY c.updated_at DESC, c.rowid DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "id": str(r["id"]),
+                "title": str(r["title"]),
+                "created_at": str(r["created_at"]),
+                "updated_at": str(r["updated_at"]),
+                "message_count": int(r["message_count"]),
+            }
+            for r in rows
+        ]
+
+    def get_conversation(self, conversation_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            conv = self.conn.execute(
+                "SELECT * FROM conversations WHERE id = ?", (conversation_id,)
+            ).fetchone()
+            if conv is None:
+                return None
+            msg_rows = self.conn.execute(
+                """
+                SELECT * FROM conversation_messages
+                WHERE conversation_id = ?
+                ORDER BY created_at ASC, rowid ASC
+                """,
+                (conversation_id,),
+            ).fetchall()
+        messages = [
+            {
+                "id": str(m["id"]),
+                "conversation_id": str(m["conversation_id"]),
+                "role": str(m["role"]),
+                "content": str(m["content"]),
+                "citations": json.loads(m["citations_json"]),
+                "meta": json.loads(m["meta_json"]),
+                "created_at": str(m["created_at"]),
+            }
+            for m in msg_rows
+        ]
+        return {
+            "id": str(conv["id"]),
+            "title": str(conv["title"]),
+            "created_at": str(conv["created_at"]),
+            "updated_at": str(conv["updated_at"]),
+            "message_count": len(messages),
+            "messages": messages,
+        }
+
+    def rename_conversation(self, conversation_id: str, title: str) -> dict[str, Any] | None:
+        cleaned_title = title.strip()
+        if not cleaned_title:
+            raise ValueError("Conversation title must not be empty.")
+        now = datetime.now(UTC).isoformat()
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
+                (cleaned_title, now, conversation_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = self.conn.execute(
+                """
+                SELECT c.id, c.title, c.created_at, c.updated_at,
+                       (SELECT COUNT(*) FROM conversation_messages m
+                        WHERE m.conversation_id = c.id) AS message_count
+                FROM conversations c
+                WHERE c.id = ?
+                """,
+                (conversation_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "id": str(row["id"]),
+            "title": str(row["title"]),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+            "message_count": int(row["message_count"]),
+        }
+
+    def delete_conversation(self, conversation_id: str) -> bool:
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                "DELETE FROM conversations WHERE id = ?", (conversation_id,)
+            )
+        return cur.rowcount > 0
+
+    def add_message(
+        self,
+        conversation_id: str,
+        role: str,
+        content: str,
+        citations: list[dict[str, Any]] | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        msg_id = str(uuid.uuid4())
+        now = datetime.now(UTC).isoformat()
+        citations_list = list(citations) if citations is not None else []
+        meta_dict = dict(meta) if meta is not None else {}
+        with self._lock, self.conn:
+            exists = self.conn.execute(
+                "SELECT 1 FROM conversations WHERE id = ?", (conversation_id,)
+            ).fetchone()
+            if exists is None:
+                raise KeyError(f"Conversation not found: {conversation_id}")
+            self.conn.execute(
+                """
+                INSERT INTO conversation_messages (
+                    id, conversation_id, role, content, citations_json, meta_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    msg_id,
+                    conversation_id,
+                    role,
+                    content,
+                    json.dumps(citations_list, ensure_ascii=False),
+                    json.dumps(meta_dict, ensure_ascii=False),
+                    now,
+                ),
+            )
+            self.conn.execute(
+                "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                (now, conversation_id),
+            )
+        return {
+            "id": msg_id,
+            "conversation_id": conversation_id,
+            "role": role,
+            "content": content,
+            "citations": citations_list,
+            "meta": meta_dict,
+            "created_at": now,
+        }

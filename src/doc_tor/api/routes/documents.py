@@ -62,11 +62,33 @@ def ingest_url(payload: UrlIngestRequest, request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
+def _normalize_tags(tags: list[str]) -> list[str]:
+    """Trim, drop empty entries, and deduplicate tags case-insensitively preserving order."""
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for raw in tags:
+        cleaned = str(raw).strip()
+        if not cleaned:
+            continue
+        key = cleaned.lower()
+        if key not in seen:
+            seen.add(key)
+            normalized.append(cleaned)
+    return normalized
+
+
+class UpdateDocumentRequest(BaseModel):
+    title: str | None = None
+    tags: list[str] | None = None
+    metadata: dict[str, Any] | None = None
+
+
 @router.post("/upload")
 async def upload_document(
     request: Request,
     file: UploadFile = File(...),  # noqa: B008
     compile_wiki: bool = Form(True),
+    tags: str = Form(""),
 ) -> dict[str, Any]:
     kb = _kb(request)
     max_bytes = kb.settings.max_upload_bytes
@@ -87,20 +109,59 @@ async def upload_document(
         chunks.append(chunk)
     data = b"".join(chunks)
     filename = file.filename or "uploaded.txt"
+    parsed_tags = _normalize_tags(tags.split(",")) if tags else []
+    extra_metadata = {"tags": parsed_tags} if parsed_tags else None
     try:
         return await run_in_threadpool(
             kb.ingest_bytes,
             data=data,
             filename=filename,
             compile_wiki=compile_wiki,
+            metadata=extra_metadata,
         )
     except ImportError as exc:
         raise HTTPException(status_code=501, detail=str(exc)) from exc
 
 
 @router.get("", response_model=list[Document])
-def list_documents(request: Request) -> list[Document]:
-    return _kb(request).db.list_documents()
+def list_documents(request: Request, tag: str | None = None) -> list[Document]:
+    docs = _kb(request).db.list_documents()
+    if tag is None or not tag.strip():
+        return docs
+    target = tag.strip().lower()
+    filtered: list[Document] = []
+    for doc in docs:
+        doc_tags = doc.metadata.get("tags")
+        if isinstance(doc_tags, list) and any(
+            isinstance(t, str) and t.strip().lower() == target for t in doc_tags
+        ):
+            filtered.append(doc)
+    return filtered
+
+
+@router.get("/tags")
+def list_document_tags(request: Request) -> list[dict[str, Any]]:
+    counts: dict[str, int] = {}
+    canonical: dict[str, str] = {}
+    for doc in _kb(request).db.list_documents():
+        doc_tags = doc.metadata.get("tags")
+        if not isinstance(doc_tags, list):
+            continue
+        seen_in_doc: set[str] = set()
+        for raw in doc_tags:
+            if not isinstance(raw, str):
+                continue
+            cleaned = raw.strip()
+            if not cleaned:
+                continue
+            key = cleaned.lower()
+            if key in seen_in_doc:
+                continue
+            seen_in_doc.add(key)
+            canonical.setdefault(key, cleaned)
+            counts[key] = counts.get(key, 0) + 1
+    ranked = sorted(counts.items(), key=lambda item: (-item[1], canonical[item[0]].lower()))
+    return [{"tag": canonical[key], "count": count} for key, count in ranked]
 
 
 @router.get("/{doc_id}", response_model=Document)
@@ -109,6 +170,41 @@ def get_document(doc_id: str, request: Request) -> Document:
     if doc is None:
         raise HTTPException(status_code=404, detail="Document not found")
     return doc
+
+
+@router.patch("/{doc_id}", response_model=Document)
+def update_document(
+    doc_id: str,
+    payload: UpdateDocumentRequest,
+    request: Request,
+) -> Document:
+    kb = _kb(request)
+    existing = kb.db.get_document(doc_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+
+    merged_meta: dict[str, Any] | None = None
+    if payload.metadata is not None or payload.tags is not None:
+        merged_meta = dict(existing.metadata)
+        if payload.metadata is not None:
+            merged_meta.update(payload.metadata)
+            if "tags" in payload.metadata and isinstance(payload.metadata["tags"], list):
+                merged_meta["tags"] = _normalize_tags(payload.metadata["tags"])
+        if payload.tags is not None:
+            merged_meta["tags"] = _normalize_tags(payload.tags)
+
+    cleaned_title = payload.title.strip() if payload.title is not None else None
+    if cleaned_title == "":
+        raise HTTPException(status_code=400, detail="Document title cannot be empty.")
+
+    updated = kb.db.update_document_metadata(
+        doc_id,
+        title=cleaned_title,
+        metadata=merged_meta,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+    return updated
 
 
 @router.delete("/{doc_id}")

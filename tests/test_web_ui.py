@@ -25,6 +25,7 @@ def test_web_ui_index_served(settings: Settings) -> None:
         assert "/static/styles.css" in html
         assert "/static/app.js" in html
         assert "#/ask" in html
+        assert 'id="form-dialog"' in html
 
 
 def test_web_ui_static_assets(settings: Settings) -> None:
@@ -48,6 +49,12 @@ def test_web_ui_static_assets(settings: Settings) -> None:
         assert "/api/v1/rag/ask" in js
         assert "/api/v1/doctor" in js
         assert "/api/v1/reindex" in js
+        assert "/api/v1/conversations" in js
+        assert "/api/v1/documents/tags" in js
+        assert "/api/v1/wiki/export" in js
+        assert "/api/v1/ontology/links" in js
+        assert "neighbors?depth=2" in js
+        assert "conversation_id" in js
         assert "grounded" in js
         assert "abstained" in js
         assert "invalid_citations" in js
@@ -55,6 +62,7 @@ def test_web_ui_static_assets(settings: Settings) -> None:
         assert "✓ 已溯源" in js
         assert "证据不足拒答" in js
         assert "越界引用" in js
+        assert "导出 ZIP" in js
 
 
 def test_web_ui_preserves_api_and_docs(settings: Settings) -> None:

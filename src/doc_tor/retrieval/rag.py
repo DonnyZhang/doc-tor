@@ -102,6 +102,46 @@ def _retriever_supports_rerank(retriever: Any) -> bool:
     )
 
 
+def _format_history(
+    history: list[dict[str, str]] | None,
+    *,
+    max_turns: int = 6,
+    max_chars: int = 2000,
+) -> str:
+    """Format up to the last `max_turns` valid user/assistant turns within `max_chars`."""
+    if not history:
+        return ""
+    valid_lines: list[str] = []
+    for item in history:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role", "")).strip().lower()
+        if role not in {"user", "assistant"}:
+            continue
+        content = str(item.get("content", "")).strip()
+        if not content:
+            continue
+        label = "User" if role == "user" else "Assistant"
+        valid_lines.append(f"{label}: {content}")
+
+    selected: list[str] = []
+    used = 0
+    for line in reversed(valid_lines[-max_turns:]):
+        cost = len(line) + (1 if selected else 0)
+        if selected and used + cost > max_chars:
+            break
+        if len(line) > max_chars:
+            selected.append(line[-max_chars:])
+            break
+        selected.append(line)
+        used += cost
+
+    if not selected:
+        return ""
+    selected.reverse()
+    return "Conversation History:\n" + "\n".join(selected)
+
+
 class RAGEngine:
     """Grounded Retrieval-Augmented Generation over documents and ontology graph."""
 
@@ -122,14 +162,18 @@ class RAGEngine:
         mode: SearchMode,
         doc_ids: list[str] | None,
         rerank: bool = True,
+        history: list[dict[str, str]] | None = None,
     ) -> tuple[list[RetrievalHit], list[Citation], list[EntityInstance], str, str]:
-        query = RetrievalQuery(query=question, mode=mode, top_k=top_k, doc_ids=doc_ids)
-        if _retriever_supports_rerank(self.retriever):
-            hits = self.retriever.search(query, rerank=rerank)
+        if doc_ids is not None and len(doc_ids) == 0:
+            hits: list[RetrievalHit] = []
         else:
-            hits = self.retriever.search(query)
-        related_entities: list[EntityInstance] = self.graph_store.find_matching_entities(
-            question, limit=6
+            query = RetrievalQuery(query=question, mode=mode, top_k=top_k, doc_ids=doc_ids)
+            if _retriever_supports_rerank(self.retriever):
+                hits = self.retriever.search(query, rerank=rerank)
+            else:
+                hits = self.retriever.search(query)
+        related_entities: list[EntityInstance] = (
+            [] if not hits else self.graph_store.find_matching_entities(question, limit=6)
         )
 
         # Also pull entities explicitly matched inside retrieved chunks.
@@ -171,6 +215,9 @@ class RAGEngine:
             prompt_sections.append("Sources:\n" + "\n\n".join(context_parts))
         if ontology_lines:
             prompt_sections.append("Related Ontology Entities:\n" + "\n".join(ontology_lines))
+        history_block = _format_history(history)
+        if history_block:
+            prompt_sections.append(history_block)
         prompt_sections.append(f"Question: {question}")
         prompt = "\n\n".join(prompt_sections)
         system_prompt = _select_system_prompt(question)
@@ -183,9 +230,15 @@ class RAGEngine:
         mode: SearchMode = SearchMode.HYBRID,
         doc_ids: list[str] | None = None,
         rerank: bool = True,
+        history: list[dict[str, str]] | None = None,
     ) -> RAGResponse:
         hits, citations, related_entities, prompt, system_prompt = self._prepare_context(
-            question=question, top_k=top_k, mode=mode, doc_ids=doc_ids, rerank=rerank
+            question=question,
+            top_k=top_k,
+            mode=mode,
+            doc_ids=doc_ids,
+            rerank=rerank,
+            history=history,
         )
         if not hits:
             return RAGResponse(
@@ -219,10 +272,16 @@ class RAGEngine:
         mode: SearchMode = SearchMode.HYBRID,
         doc_ids: list[str] | None = None,
         rerank: bool = True,
+        history: list[dict[str, str]] | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Yield structured events (`citations`, `delta`, `done`) for SSE streaming."""
         hits, citations, related_entities, prompt, system_prompt = self._prepare_context(
-            question=question, top_k=top_k, mode=mode, doc_ids=doc_ids, rerank=rerank
+            question=question,
+            top_k=top_k,
+            mode=mode,
+            doc_ids=doc_ids,
+            rerank=rerank,
+            history=history,
         )
         yield {
             "event": "citations",

@@ -48,6 +48,13 @@ const state = {
   lastRag: null,
   lastHits: null,
   ragStreaming: false,
+  conversations: [],
+  activeConversationId: null,
+  activeConversation: null,
+  docTags: [],
+  selectedDocTag: "",
+  askTag: "",
+  selectedNeighbors: null,
   health: null,
   documents: [],
   entities: [],
@@ -169,7 +176,7 @@ function applyLang(lang) {
    Data Fetching
    ===================================================================== */
 async function refreshOverviewData() {
-  const [health, docs, entities, links, types, wikiPages, lintIssues, presets] =
+  const [health, docs, entities, links, types, wikiPages, lintIssues, presets, convs, tags] =
     await Promise.all([
       api("/health").catch(() => ({ status: "error", version: "0.1.0" })),
       api("/api/v1/documents").catch(() => []),
@@ -179,6 +186,8 @@ async function refreshOverviewData() {
       api("/api/v1/wiki/pages").catch(() => []),
       api("/api/v1/wiki/lint").catch(() => []),
       api("/api/v1/presets").catch(() => null),
+      api("/api/v1/conversations").catch(() => []),
+      api("/api/v1/documents/tags").catch(() => []),
     ]);
   state.health = health;
   state.documents = Array.isArray(docs) ? docs : [];
@@ -188,6 +197,50 @@ async function refreshOverviewData() {
   state.wikiPages = Array.isArray(wikiPages) ? wikiPages : [];
   state.lintIssues = Array.isArray(lintIssues) ? lintIssues : [];
   state.presets = presets;
+  state.conversations = Array.isArray(convs) ? convs : [];
+  state.docTags = Array.isArray(tags) ? tags : [];
+  if (
+    state.activeConversationId &&
+    !state.conversations.some((c) => c.id === state.activeConversationId)
+  ) {
+    state.activeConversationId = null;
+    state.activeConversation = null;
+  }
+  if (
+    state.selectedDocTag &&
+    !state.docTags.some((t) => t.tag.toLowerCase() === state.selectedDocTag.toLowerCase())
+  ) {
+    state.selectedDocTag = "";
+  }
+  if (
+    state.askTag &&
+    !state.docTags.some((t) => t.tag.toLowerCase() === state.askTag.toLowerCase())
+  ) {
+    state.askTag = "";
+  }
+}
+
+function parseTagsInput(raw) {
+  return String(raw || "")
+    .split(/[,，]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function openFormDialog(title, bodyHtml, { wide = false, onMount = null } = {}) {
+  const dlg = document.getElementById("form-dialog");
+  const titleEl = document.getElementById("form-dialog-title");
+  const bodyEl = document.getElementById("form-dialog-body");
+  if (!dlg || !titleEl || !bodyEl) return;
+  dlg.classList.toggle("dialog-wide", wide);
+  titleEl.textContent = title;
+  bodyEl.innerHTML = bodyHtml;
+  if (onMount) onMount(bodyEl, dlg);
+  dlg.showModal();
+}
+
+function closeFormDialog() {
+  document.getElementById("form-dialog")?.close();
 }
 
 /* =====================================================================
@@ -484,10 +537,79 @@ function renderRagStatusBadges(r, streaming, zh) {
   return "";
 }
 
+function renderConversationHistory(conv, zh) {
+  const msgs = conv?.messages || [];
+  if (!msgs.length) return "";
+  return `
+    <div class="conv-history" id="conv-history">
+      ${msgs
+        .map((m) => {
+          const isUser = m.role === "user";
+          const meta = m.meta || {};
+          const badge = isUser
+            ? ""
+            : renderRagStatusBadges(
+                {
+                  grounded: meta.grounded,
+                  abstained: meta.abstained,
+                  invalid_citations: meta.invalid_citations,
+                },
+                false,
+                zh
+              );
+          const cites = Array.isArray(m.citations) ? m.citations : [];
+          const sourcesHtml = cites.length
+            ? `<details class="conv-sources-toggle">
+                <summary>${zh ? `来源 (${cites.length})` : `Sources (${cites.length})`}</summary>
+                <ol class="conv-sources-list">
+                  ${cites
+                    .map(
+                      (c) =>
+                        `<li><strong>[${esc(c.index)}] ${esc(c.document_title)}</strong> — ${esc(c.excerpt)}</li>`
+                    )
+                    .join("")}
+                </ol>
+              </details>`
+            : "";
+          return `
+            <div class="conv-msg ${isUser ? "conv-msg-user" : "conv-msg-assistant"}">
+              <div class="conv-msg-role">${isUser ? (zh ? "你" : "You") : "doc-tor"}</div>
+              ${badge}
+              <div class="conv-msg-text">${esc(m.content || "")}</div>
+              ${sourcesHtml}
+            </div>`;
+        })
+        .join("")}
+    </div>`;
+}
+
 function renderAsk() {
   const zh = isZh();
   document.title = `${zh ? "问答" : "Ask"} · doc-tor`;
   const inner = setWorkspaceWidth("narrow");
+
+  const convBarHtml = `
+    <div class="conv-bar">
+      <select id="conv-select" class="select select-compact" aria-label="${zh ? "选择对话" : "Select conversation"}">
+        <option value="" ${!state.activeConversationId ? "selected" : ""}>${zh ? "临时对话" : "Temporary chat"}</option>
+        ${state.conversations
+          .map(
+            (c) =>
+              `<option value="${esc(c.id)}" ${state.activeConversationId === c.id ? "selected" : ""}>${esc(c.title)} (${esc(c.message_count ?? 0)})</option>`
+          )
+          .join("")}
+      </select>
+      <button type="button" class="btn btn-sm" id="conv-new-btn">${zh ? "新对话" : "New chat"}</button>
+      ${
+        state.activeConversationId
+          ? `<button type="button" class="btn btn-danger btn-sm" id="conv-del-btn">${zh ? "删除" : "Delete"}</button>`
+          : ""
+      }
+    </div>`;
+
+  const historyHtml = state.activeConversation
+    ? renderConversationHistory(state.activeConversation, zh)
+    : "";
 
   let resultHtml = "";
   if (state.askMode === "rag" && state.lastRag) {
@@ -545,7 +667,7 @@ function renderAsk() {
             : `<div class="empty-box"><p class="empty-title">${zh ? "未找到匹配内容" : "No matches"}</p><p class="empty-desc">${zh ? "试试其他关键词或切换检索模式。" : "Try different terms or search mode."}</p></div>`
         }
       </div>`;
-  } else if (!state.documents.length) {
+  } else if (!state.documents.length && !historyHtml) {
     resultHtml = `
       <div class="empty-box">
         <p class="empty-title">${zh ? "知识库还没有文档" : "No documents yet"}</p>
@@ -555,7 +677,7 @@ function renderAsk() {
           <a href="#/docs" class="btn btn-sm">${zh ? "查看教程" : "Docs"}</a>
         </div>
       </div>`;
-  } else {
+  } else if (!historyHtml) {
     const recent = state.documents.slice(0, 6);
     resultHtml = `
       <div class="answer-section">
@@ -577,11 +699,26 @@ function renderAsk() {
       </div>`;
   }
 
+  const tagSelectHtml = state.docTags.length
+    ? `<select id="ask-tag-select" class="select select-compact" aria-label="${zh ? "限定标签" : "Filter by tag"}">
+        <option value="" ${!state.askTag ? "selected" : ""}>${zh ? "全部标签" : "All tags"}</option>
+        ${state.docTags
+          .map(
+            (t) =>
+              `<option value="${esc(t.tag)}" ${state.askTag.toLowerCase() === t.tag.toLowerCase() ? "selected" : ""}>${esc(t.tag)} (${esc(t.count)})</option>`
+          )
+          .join("")}
+      </select>`
+    : "";
+
   inner.innerHTML = `
     <div class="ask-wrap">
       <div class="ask-header">
         <h1 class="ask-title" id="page-title">${zh ? "问答" : "Ask"}</h1>
       </div>
+
+      ${convBarHtml}
+      ${historyHtml}
 
       <form class="composer" id="ask-form">
         <textarea
@@ -603,6 +740,7 @@ function renderAsk() {
               <option value="vector" ${state.askChannel === "vector" ? "selected" : ""}>${zh ? "向量" : "Vector"}</option>
               <option value="graph" ${state.askChannel === "graph" ? "selected" : ""}>${zh ? "图谱" : "Graph"}</option>
             </select>
+            ${tagSelectHtml}
             <label class="check-inline">
               <input type="checkbox" id="ask-rerank" ${state.askRerank ? "checked" : ""} />
               ${zh ? "启用 Reranker" : "Reranker"}
@@ -626,6 +764,60 @@ function renderAsk() {
     </div>
   `;
 
+  document.getElementById("conv-select")?.addEventListener("change", async (e) => {
+    const nextId = e.target.value || null;
+    state.activeConversationId = nextId;
+    state.lastRag = null;
+    if (!nextId) {
+      state.activeConversation = null;
+      renderAsk();
+      return;
+    }
+    try {
+      state.activeConversation = await api(`/api/v1/conversations/${encodeURIComponent(nextId)}`);
+    } catch (err) {
+      state.activeConversationId = null;
+      state.activeConversation = null;
+      toast(err.message);
+    }
+    renderAsk();
+  });
+
+  document.getElementById("conv-new-btn")?.addEventListener("click", async () => {
+    try {
+      const title = zh ? "新对话" : "New Chat";
+      const created = await api("/api/v1/conversations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title }),
+      });
+      state.activeConversationId = created.id;
+      state.activeConversation = { ...created, messages: [] };
+      state.lastRag = null;
+      await refreshOverviewData();
+      renderAsk();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  document.getElementById("conv-del-btn")?.addEventListener("click", async () => {
+    const cid = state.activeConversationId;
+    if (!cid) return;
+    if (!window.confirm(zh ? "确认删除该对话？" : "Delete this conversation?")) return;
+    try {
+      await api(`/api/v1/conversations/${encodeURIComponent(cid)}`, { method: "DELETE" });
+      state.activeConversationId = null;
+      state.activeConversation = null;
+      state.lastRag = null;
+      toast(zh ? "已删除对话" : "Conversation deleted");
+      await refreshOverviewData();
+      renderAsk();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
   inner.querySelectorAll("[data-ask-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.askMode = btn.dataset.askMode;
@@ -634,6 +826,9 @@ function renderAsk() {
   });
   document.getElementById("ask-channel")?.addEventListener("change", (e) => {
     state.askChannel = e.target.value;
+  });
+  document.getElementById("ask-tag-select")?.addEventListener("change", (e) => {
+    state.askTag = e.target.value;
   });
   document.getElementById("ask-rerank")?.addEventListener("change", (e) => {
     state.askRerank = e.target.checked;
@@ -669,18 +864,21 @@ function renderAsk() {
     const q = (document.getElementById("ask-input")?.value || "").trim();
     if (!q) return;
     state.lastQuery = q;
+    const tagsPayload = state.askTag ? [state.askTag] : undefined;
 
     if (state.askMode === "search") {
       try {
+        const body = {
+          query: q,
+          mode: state.askChannel,
+          top_k: 8,
+          rerank: state.askRerank,
+        };
+        if (tagsPayload) body.tags = tagsPayload;
         state.lastHits = await api("/api/v1/search", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            query: q,
-            mode: state.askChannel,
-            top_k: 8,
-            rerank: state.askRerank,
-          }),
+          body: JSON.stringify(body),
         });
         renderAsk();
       } catch (err) {
@@ -701,53 +899,68 @@ function renderAsk() {
     renderAsk();
 
     try {
-      const finalRes = await streamRagAsk(
-        {
-          question: q,
-          mode: state.askChannel,
-          top_k: 5,
-          rerank: state.askRerank,
-          save_to_wiki: state.askSaveWiki,
+      const payload = {
+        question: q,
+        mode: state.askChannel,
+        top_k: 5,
+        rerank: state.askRerank,
+        save_to_wiki: state.askSaveWiki,
+      };
+      if (tagsPayload) payload.tags = tagsPayload;
+      if (state.activeConversationId) payload.conversation_id = state.activeConversationId;
+
+      const finalRes = await streamRagAsk(payload, {
+        onCitations: (data) => {
+          if (!state.lastRag) return;
+          state.lastRag.citations = data.citations || [];
+          const srcEl = document.getElementById("rag-sources");
+          if (srcEl) {
+            const list = state.lastRag.citations;
+            srcEl.innerHTML = `
+              <div class="section-label">${zh ? `来源 (${list.length})` : `Sources (${list.length})`}</div>
+              ${
+                list.length
+                  ? `<div class="list-card">${list
+                      .map(
+                        (c) => `
+                      <div class="hit-card">
+                        <div class="hit-head">
+                          <span class="hit-title">[${esc(c.index)}] ${esc(c.document_title)}</span>
+                          <span class="hit-score">${esc(c.chunk_id)}</span>
+                        </div>
+                        <p class="hit-excerpt">${esc(c.excerpt)}</p>
+                      </div>`
+                      )
+                      .join("")}</div>`
+                  : ""
+              }`;
+          }
         },
-        {
-          onCitations: (data) => {
-            if (!state.lastRag) return;
-            state.lastRag.citations = data.citations || [];
-            const srcEl = document.getElementById("rag-sources");
-            if (srcEl) {
-              const list = state.lastRag.citations;
-              srcEl.innerHTML = `
-                <div class="section-label">${zh ? `来源 (${list.length})` : `Sources (${list.length})`}</div>
-                ${
-                  list.length
-                    ? `<div class="list-card">${list
-                        .map(
-                          (c) => `
-                        <div class="hit-card">
-                          <div class="hit-head">
-                            <span class="hit-title">[${esc(c.index)}] ${esc(c.document_title)}</span>
-                            <span class="hit-score">${esc(c.chunk_id)}</span>
-                          </div>
-                          <p class="hit-excerpt">${esc(c.excerpt)}</p>
-                        </div>`
-                        )
-                        .join("")}</div>`
-                    : ""
-                }`;
-            }
-          },
-          onDelta: (text) => {
-            if (!state.lastRag) return;
-            state.lastRag.answer += text;
-            const ansEl = document.getElementById("rag-answer-text");
-            if (ansEl) ansEl.textContent = state.lastRag.answer;
-          },
-          onDone: (data) => {
-            state.lastRag = data;
-          },
-        }
-      );
+        onDelta: (text) => {
+          if (!state.lastRag) return;
+          state.lastRag.answer += text;
+          const ansEl = document.getElementById("rag-answer-text");
+          if (ansEl) ansEl.textContent = state.lastRag.answer;
+        },
+        onDone: (data) => {
+          state.lastRag = data;
+        },
+      });
       if (finalRes) state.lastRag = finalRes;
+      if (state.activeConversationId) {
+        const [detail, list] = await Promise.all([
+          api(`/api/v1/conversations/${encodeURIComponent(state.activeConversationId)}`).catch(
+            () => null
+          ),
+          api("/api/v1/conversations").catch(() => state.conversations),
+        ]);
+        if (detail) {
+          state.activeConversation = detail;
+          state.lastRag = null;
+          state.lastQuery = "";
+        }
+        state.conversations = Array.isArray(list) ? list : state.conversations;
+      }
       if (state.askSaveWiki) {
         await refreshOverviewData();
         renderSidebar();
@@ -765,20 +978,83 @@ function renderAsk() {
 /* =====================================================================
    View 2: Documents
    ===================================================================== */
+function openEditDocumentDialog(doc) {
+  const zh = isZh();
+  const currentTags = Array.isArray(doc.metadata?.tags) ? doc.metadata.tags.join(", ") : "";
+  openFormDialog(
+    zh ? "编辑文档" : "Edit Document",
+    `<form class="form-stack" id="edit-doc-form">
+      <div class="field">
+        <label for="edit-doc-title">${zh ? "标题" : "Title"}</label>
+        <input id="edit-doc-title" name="title" type="text" class="input" value="${esc(doc.title)}" required />
+      </div>
+      <div class="field">
+        <label for="edit-doc-tags">${zh ? "标签（逗号分隔）" : "Tags (comma-separated)"}</label>
+        <input id="edit-doc-tags" name="tags" type="text" class="input" value="${esc(currentTags)}" placeholder="${zh ? "例如：架构, RAG, 笔记" : "e.g. arch, rag, notes"}" />
+      </div>
+      <div class="page-actions" style="justify-content:flex-end;">
+        <button type="submit" class="btn btn-primary btn-sm">${zh ? "保存" : "Save"}</button>
+      </div>
+    </form>`,
+    {
+      onMount: (bodyEl) => {
+        bodyEl.querySelector("#edit-doc-form")?.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const fd = new FormData(e.target);
+          const title = String(fd.get("title") || "").trim();
+          const tags = parseTagsInput(fd.get("tags"));
+          try {
+            await api(`/api/v1/documents/${encodeURIComponent(doc.id)}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ title, tags }),
+            });
+            closeFormDialog();
+            toast(zh ? "已更新文档" : "Document updated");
+            await refreshOverviewData();
+            renderSidebar();
+            renderDocuments();
+          } catch (err) {
+            toast(err.message);
+          }
+        });
+      },
+    }
+  );
+}
+
 function renderDocuments() {
   const zh = isZh();
   document.title = `${zh ? "文档" : "Documents"} · doc-tor`;
   const inner = setWorkspaceWidth("default");
 
   const filter = state.docFilter.trim().toLowerCase();
+  const activeTag = state.selectedDocTag.trim().toLowerCase();
   const docs = state.documents.filter((d) => {
+    const docTags = Array.isArray(d.metadata?.tags) ? d.metadata.tags : [];
+    if (activeTag && !docTags.some((t) => String(t).trim().toLowerCase() === activeTag)) {
+      return false;
+    }
     if (!filter) return true;
     return (
       String(d.title || "").toLowerCase().includes(filter) ||
       String(d.format || "").toLowerCase().includes(filter) ||
-      String(d.source_path || "").toLowerCase().includes(filter)
+      String(d.source_path || "").toLowerCase().includes(filter) ||
+      docTags.some((t) => String(t).toLowerCase().includes(filter))
     );
   });
+
+  const tagFilterHtml = state.docTags.length
+    ? `<div class="tag-filter-row" role="group" aria-label="${zh ? "按标签筛选" : "Filter by tag"}">
+        <button type="button" class="tag-chip" data-doc-tag="" aria-pressed="${!activeTag}">${zh ? "全部" : "All"}</button>
+        ${state.docTags
+          .map(
+            (t) =>
+              `<button type="button" class="tag-chip" data-doc-tag="${esc(t.tag)}" aria-pressed="${activeTag === t.tag.toLowerCase()}">${esc(t.tag)} <span>(${esc(t.count)})</span></button>`
+          )
+          .join("")}
+      </div>`
+    : "";
 
   inner.innerHTML = `
     <div class="page-head">
@@ -793,8 +1069,9 @@ function renderDocuments() {
 
     ${
       state.documents.length
-        ? `<div class="table-toolbar">
-            <input type="search" class="input table-filter" id="doc-filter-input" value="${esc(state.docFilter)}" placeholder="${zh ? "筛选标题、格式或来源..." : "Filter title, format, source..."}" />
+        ? `${tagFilterHtml}
+          <div class="table-toolbar">
+            <input type="search" class="input table-filter" id="doc-filter-input" value="${esc(state.docFilter)}" placeholder="${zh ? "筛选标题、格式、标签或来源..." : "Filter title, format, tag, source..."}" />
           </div>
           <div class="table-wrap">
             <table class="data-table">
@@ -802,6 +1079,7 @@ function renderDocuments() {
                 <tr>
                   <th scope="col">${zh ? "标题" : "Title"}</th>
                   <th scope="col">${zh ? "格式" : "Format"}</th>
+                  <th scope="col">${zh ? "标签" : "Tags"}</th>
                   <th scope="col">${zh ? "来源" : "Source"}</th>
                   <th scope="col">${zh ? "更新时间" : "Updated"}</th>
                   <th scope="col">${zh ? "操作" : "Actions"}</th>
@@ -811,22 +1089,28 @@ function renderDocuments() {
                 ${
                   docs.length
                     ? docs
-                        .map(
-                          (d) => `<tr>
+                        .map((d) => {
+                          const docTags = Array.isArray(d.metadata?.tags) ? d.metadata.tags : [];
+                          const tagsCell = docTags.length
+                            ? `<div class="tag-list">${docTags.map((t) => `<span class="badge">${esc(t)}</span>`).join("")}</div>`
+                            : `<span style="color:var(--ink-3);">-</span>`;
+                          return `<tr>
                             <td><strong>${esc(d.title)}</strong></td>
                             <td><span class="badge">${esc(d.format)}</span></td>
+                            <td>${tagsCell}</td>
                             <td><code>${esc(d.source_path || "-")}</code></td>
                             <td>${esc(fmtDate(d.updated_at))}</td>
                             <td>
                               <div class="row-actions">
                                 <button type="button" class="btn btn-ghost btn-sm" data-view-doc="${esc(d.id)}">${zh ? "查看" : "View"}</button>
+                                <button type="button" class="btn btn-ghost btn-sm" data-edit-doc="${esc(d.id)}">${zh ? "编辑" : "Edit"}</button>
                                 <button type="button" class="btn btn-danger btn-sm" data-del-doc="${esc(d.id)}">${zh ? "删除" : "Delete"}</button>
                               </div>
                             </td>
-                          </tr>`
-                        )
+                          </tr>`;
+                        })
                         .join("")
-                    : `<tr><td colspan="5" style="color:var(--ink-3);text-align:center;padding:24px;">${zh ? "无匹配文档" : "No matching documents"}</td></tr>`
+                    : `<tr><td colspan="6" style="color:var(--ink-3);text-align:center;padding:24px;">${zh ? "无匹配文档" : "No matching documents"}</td></tr>`
                 }
               </tbody>
             </table>
@@ -841,6 +1125,12 @@ function renderDocuments() {
 
   document.getElementById("docs-add-btn")?.addEventListener("click", openIngestDialog);
   document.getElementById("docs-empty-add")?.addEventListener("click", openIngestDialog);
+  inner.querySelectorAll("[data-doc-tag]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.selectedDocTag = btn.dataset.docTag || "";
+      renderDocuments();
+    });
+  });
   document.getElementById("doc-filter-input")?.addEventListener("input", (e) => {
     state.docFilter = e.target.value;
     const pos = e.target.selectionStart;
@@ -855,6 +1145,12 @@ function renderDocuments() {
     btn.addEventListener("click", () => {
       const doc = state.documents.find((d) => d.id === btn.dataset.viewDoc);
       if (doc) openRawDialog(doc.markdown || "", doc.title);
+    });
+  });
+  inner.querySelectorAll("[data-edit-doc]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const doc = state.documents.find((d) => d.id === btn.dataset.editDoc);
+      if (doc) openEditDocumentDialog(doc);
     });
   });
   inner.querySelectorAll("[data-del-doc]").forEach((btn) => {
@@ -878,6 +1174,11 @@ function renderDocuments() {
 
 function buildIngestFormHtml(kind) {
   const zh = isZh();
+  const tagsField = `
+    <div class="field">
+      <label for="ingest-tags-${kind}">${zh ? "标签（逗号分隔，可选）" : "Tags (comma-separated, optional)"}</label>
+      <input id="ingest-tags-${kind}" name="tags" type="text" class="input" placeholder="${zh ? "例如：架构, RAG" : "e.g. arch, rag"}" />
+    </div>`;
   if (kind === "file") {
     return `
       <form class="form-stack" data-ingest-form="file">
@@ -885,6 +1186,7 @@ function buildIngestFormHtml(kind) {
           <label for="upload-file-input">${zh ? "选择文件" : "Choose file"}</label>
           <input id="upload-file-input" name="file" type="file" class="input" required />
         </div>
+        ${tagsField}
         <label class="check-inline"><input type="checkbox" name="compile_wiki" /> ${zh ? "同步生成 Wiki 笔记" : "Sync to Wiki notes"}</label>
         <div class="page-actions" style="justify-content:flex-end;">
           <button type="submit" class="btn btn-primary btn-sm">${zh ? "上传并索引" : "Upload"}</button>
@@ -902,6 +1204,7 @@ function buildIngestFormHtml(kind) {
           <label for="url-title">${zh ? "标题（可选）" : "Title (optional)"}</label>
           <input id="url-title" name="title" type="text" class="input" placeholder="${zh ? "留空自动提取" : "Auto-detect"}" />
         </div>
+        ${tagsField}
         <label class="check-inline"><input type="checkbox" name="compile_wiki" /> ${zh ? "同步生成 Wiki 笔记" : "Sync to Wiki notes"}</label>
         <div class="page-actions" style="justify-content:flex-end;">
           <button type="submit" class="btn btn-primary btn-sm">${zh ? "抓取并索引" : "Fetch & Index"}</button>
@@ -930,6 +1233,7 @@ function buildIngestFormHtml(kind) {
         <label for="text-body">${zh ? "内容" : "Content"}</label>
         <textarea id="text-body" name="content" class="textarea" required></textarea>
       </div>
+      ${tagsField}
       <label class="check-inline"><input type="checkbox" name="compile_wiki" /> ${zh ? "同步生成 Wiki 笔记" : "Sync to Wiki notes"}</label>
       <div class="page-actions" style="justify-content:flex-end;">
         <button type="submit" class="btn btn-primary btn-sm">${zh ? "保存并索引" : "Save & Index"}</button>
@@ -962,12 +1266,14 @@ function renderIngestDialogBody() {
     const kind = state.ingestTab;
     const fd = new FormData(form);
     const compileWiki = Boolean(form.querySelector('[name="compile_wiki"]')?.checked);
+    const parsedTags = parseTagsInput(fd.get("tags"));
     const submitBtn = form.querySelector('button[type="submit"]');
     if (submitBtn) submitBtn.disabled = true;
     try {
       let res;
       if (kind === "file") {
         fd.set("compile_wiki", String(compileWiki));
+        fd.set("tags", parsedTags.join(","));
         res = await api("/api/v1/documents/upload", { method: "POST", body: fd });
       } else if (kind === "url") {
         res = await api("/api/v1/documents/ingest-url", {
@@ -976,6 +1282,7 @@ function renderIngestDialogBody() {
           body: JSON.stringify({
             url: String(fd.get("url") || "").trim(),
             title: String(fd.get("title") || "").trim() || null,
+            metadata: parsedTags.length ? { tags: parsedTags } : {},
             compile_wiki: compileWiki,
           }),
         });
@@ -987,6 +1294,7 @@ function renderIngestDialogBody() {
             title: String(fd.get("title") || "").trim(),
             format: String(fd.get("format") || "markdown"),
             content: String(fd.get("content") || ""),
+            metadata: parsedTags.length ? { tags: parsedTags } : {},
             compile_wiki: compileWiki,
           }),
         });
@@ -1028,6 +1336,79 @@ async function fetchWikiPage(slug) {
   return { page, loadErr };
 }
 
+function openWikiEditorDialog(page = null) {
+  const zh = isZh();
+  const isNew = !page;
+  openFormDialog(
+    isNew ? (zh ? "新建笔记" : "New Note") : (zh ? "编辑笔记" : "Edit Note"),
+    `<form class="form-stack" id="wiki-editor-form">
+      ${
+        isNew
+          ? `<div class="field">
+              <label for="wiki-edit-slug">${zh ? "路径 Slug（默认存入 concepts/）" : "Slug (defaults to concepts/)"}</label>
+              <input id="wiki-edit-slug" name="slug" type="text" class="input" placeholder="my-note" required />
+            </div>`
+          : `<div class="field"><label>Slug</label><input type="text" class="input" value="${esc(page.slug)}" disabled /></div>`
+      }
+      <div class="field">
+        <label for="wiki-edit-title">${zh ? "标题" : "Title"}</label>
+        <input id="wiki-edit-title" name="title" type="text" class="input" value="${esc(page?.title || "")}" required />
+      </div>
+      <div class="field">
+        <label for="wiki-edit-body">${zh ? "正文 (Markdown)" : "Body (Markdown)"}</label>
+        <textarea id="wiki-edit-body" name="body" class="textarea textarea-editor" required>${esc(page?.body || "")}</textarea>
+      </div>
+      <div class="field">
+        <label for="wiki-edit-note">${zh ? "变更说明" : "Change Note"}</label>
+        <input id="wiki-edit-note" name="note" type="text" class="input" value="${esc(isNew ? (zh ? "创建笔记" : "Create note") : (zh ? "通过 Web UI 更新" : "Updated via Web UI"))}" />
+      </div>
+      <div class="page-actions" style="justify-content:flex-end;">
+        <button type="submit" class="btn btn-primary btn-sm">${zh ? "保存" : "Save"}</button>
+      </div>
+    </form>`,
+    {
+      wide: true,
+      onMount: (bodyEl) => {
+        bodyEl.querySelector("#wiki-editor-form")?.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const fd = new FormData(e.target);
+          let slug = isNew ? String(fd.get("slug") || "").trim().replace(/^\/+|\/+$/g, "") : page.slug;
+          if (!slug) {
+            toast(zh ? "请输入 Slug" : "Slug is required");
+            return;
+          }
+          if (isNew && !slug.includes("/")) slug = `concepts/${slug}`;
+          const payload = {
+            title: String(fd.get("title") || "").trim(),
+            body: String(fd.get("body") || ""),
+            note: String(fd.get("note") || "").trim() || "Updated via Web UI",
+            actor: "web-ui",
+          };
+          if (isNew) payload.page_type = "concept";
+          try {
+            const saved = await api(`/api/v1/wiki/pages/${encodeURI(slug)}`, {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload),
+            });
+            closeFormDialog();
+            toast(zh ? "已保存笔记" : "Note saved");
+            await refreshOverviewData();
+            renderSidebar();
+            if (isNew) {
+              location.hash = `#/wiki/${encodeURI(saved.slug || slug)}`;
+            } else {
+              renderWiki();
+            }
+          } catch (err) {
+            toast(err.message);
+          }
+        });
+      },
+    }
+  );
+}
+
 async function renderWiki() {
   const zh = isZh();
   if (state.wikiSlug) {
@@ -1046,6 +1427,8 @@ async function renderWiki() {
     }
     document.title = `${page.title} · doc-tor`;
     const fm = page.frontmatter || {};
+    const canEdit = !["index", "log"].includes(page.slug);
+    const canDelete = !["index", "schema", "log"].includes(page.slug);
     inner.innerHTML = `
       <div class="wiki-meta-bar">
         <a href="#/wiki">${zh ? "← 笔记" : "← Notes"}</a>
@@ -1055,7 +1438,9 @@ async function renderWiki() {
         <div class="page-actions" style="margin-left:auto;">
           <button type="button" class="btn btn-ghost btn-sm" id="wiki-copy-btn">${zh ? "复制" : "Copy"}</button>
           <button type="button" class="btn btn-ghost btn-sm" id="wiki-raw-btn">${zh ? "原文" : "Raw"}</button>
+          ${canEdit ? `<button type="button" class="btn btn-sm" id="wiki-edit-btn">${zh ? "编辑" : "Edit"}</button>` : ""}
           <button type="button" class="btn btn-sm" id="wiki-stamp-btn">${zh ? "登记变更" : "Stamp"}</button>
+          ${canDelete ? `<button type="button" class="btn btn-danger btn-sm" id="wiki-del-btn">${zh ? "删除" : "Delete"}</button>` : ""}
         </div>
       </div>
       <article class="prose">${renderMarkdown(page.body || "")}</article>
@@ -1078,6 +1463,21 @@ async function renderWiki() {
     bindCopyButtons(inner);
     document.getElementById("wiki-copy-btn")?.addEventListener("click", () => copyText(page.body || ""));
     document.getElementById("wiki-raw-btn")?.addEventListener("click", () => openRawDialog(page.body || "", page.slug));
+    document.getElementById("wiki-edit-btn")?.addEventListener("click", () => openWikiEditorDialog(page));
+    document.getElementById("wiki-del-btn")?.addEventListener("click", async () => {
+      if (!window.confirm(zh ? `确认删除笔记「${page.title}」？` : `Delete note '${page.title}'?`)) {
+        return;
+      }
+      try {
+        await api(`/api/v1/wiki/pages/${encodeURI(page.slug)}`, { method: "DELETE" });
+        toast(zh ? "已删除笔记" : "Note deleted");
+        await refreshOverviewData();
+        renderSidebar();
+        location.hash = "#/wiki";
+      } catch (err) {
+        toast(err.message);
+      }
+    });
     document.getElementById("wiki-stamp-btn")?.addEventListener("click", async () => {
       const note = window.prompt(zh ? "输入变更说明：" : "Enter change note:");
       if (!note || !note.trim()) return;
@@ -1126,6 +1526,8 @@ async function renderWiki() {
             ${zh ? "检查" : "Lint"}${state.lintIssues.length ? ` (${state.lintIssues.length})` : ""}
           </button>
         </div>
+        <button type="button" class="btn btn-primary btn-sm" id="wiki-new-btn">+ ${zh ? "新建" : "New"}</button>
+        <a href="/api/v1/wiki/export" download="doc-tor-wiki.zip" class="btn btn-sm">${zh ? "导出 ZIP" : "Export ZIP"}</a>
         <button type="button" class="btn btn-sm" id="wiki-compile-btn">${zh ? "重新编译" : "Compile"}</button>
       </div>
     </div>
@@ -1194,7 +1596,7 @@ async function renderWiki() {
                       (i) => `<tr>
                         <td><code>${esc(i.rule_id || i.code)}</code></td>
                         <td><span class="badge ${i.severity === "error" ? "badge-err" : "badge-warn"}">${esc(i.severity)}</span></td>
-                        <td><code>${esc(i.slug || "-")}</code></td>
+                        <td><code>${esc(i.slug || i.page_slug || "-")}</code></td>
                         <td>${esc(i.message)}</td>
                       </tr>`
                     )
@@ -1223,6 +1625,7 @@ async function renderWiki() {
       renderWiki();
     });
   });
+  document.getElementById("wiki-new-btn")?.addEventListener("click", () => openWikiEditorDialog(null));
   document.getElementById("wiki-compile-btn")?.addEventListener("click", async () => {
     try {
       const res = await api("/api/v1/wiki/compile", { method: "POST" });
@@ -1330,6 +1733,7 @@ function openEntityDialog() {
         }),
       });
       state.selectedEntityId = ent.id;
+      state.selectedNeighbors = null;
       document.getElementById("entity-dialog")?.close();
       toast(zh ? `已创建「${ent.name}」` : `Created '${ent.name}'`);
       await refreshOverviewData();
@@ -1342,11 +1746,171 @@ function openEntityDialog() {
   document.getElementById("entity-dialog")?.showModal();
 }
 
+function openEditEntityDialog(entity) {
+  const zh = isZh();
+  const aliasText = Array.isArray(entity.aliases) ? entity.aliases.join(", ") : "";
+  openFormDialog(
+    zh ? "编辑实体" : "Edit Entity",
+    `<form class="form-stack" id="edit-entity-form">
+      <div class="form-row">
+        <div class="field">
+          <label for="edit-ent-name">${zh ? "名称" : "Name"}</label>
+          <input id="edit-ent-name" name="name" class="input" value="${esc(entity.name)}" required />
+        </div>
+        <div class="field">
+          <label for="edit-ent-type">${zh ? "类型" : "Type"}</label>
+          <select id="edit-ent-type" name="entity_type" class="select">
+            ${(state.ontologyTypes.length ? state.ontologyTypes : [{ name: entity.entity_type }])
+              .map(
+                (ty) =>
+                  `<option value="${esc(ty.name)}" ${ty.name === entity.entity_type ? "selected" : ""}>${esc(ty.name)}</option>`
+              )
+              .join("")}
+          </select>
+        </div>
+      </div>
+      <div class="field">
+        <label for="edit-ent-aliases">${zh ? "别名（逗号分隔）" : "Aliases (comma-separated)"}</label>
+        <input id="edit-ent-aliases" name="aliases" class="input" value="${esc(aliasText)}" />
+      </div>
+      <div class="field">
+        <label for="edit-ent-summary">${zh ? "摘要" : "Summary"}</label>
+        <input id="edit-ent-summary" name="summary" class="input" value="${esc(entity.summary || "")}" />
+      </div>
+      <div class="page-actions" style="justify-content:flex-end;">
+        <button type="submit" class="btn btn-primary btn-sm">${zh ? "保存" : "Save"}</button>
+      </div>
+    </form>`,
+    {
+      onMount: (bodyEl) => {
+        bodyEl.querySelector("#edit-entity-form")?.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const fd = new FormData(e.target);
+          try {
+            await api(`/api/v1/ontology/entities/${encodeURIComponent(entity.id)}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                name: String(fd.get("name") || "").trim(),
+                entity_type: String(fd.get("entity_type") || entity.entity_type),
+                aliases: parseTagsInput(fd.get("aliases")),
+                summary: String(fd.get("summary") || "").trim(),
+              }),
+            });
+            closeFormDialog();
+            state.selectedNeighbors = null;
+            toast(zh ? "已更新实体" : "Entity updated");
+            await refreshOverviewData();
+            renderSidebar();
+            renderOntology();
+          } catch (err) {
+            toast(err.message);
+          }
+        });
+      },
+    }
+  );
+}
+
+function openLinkDialog() {
+  const zh = isZh();
+  if (state.entities.length < 2) return;
+  const srcDefault = state.selectedEntityId || state.entities[0].id;
+  const tgtDefault = state.entities.find((e) => e.id !== srcDefault)?.id || state.entities[0].id;
+  const options = (selId) =>
+    state.entities
+      .map(
+        (e) =>
+          `<option value="${esc(e.id)}" ${e.id === selId ? "selected" : ""}>${esc(e.name)} (${esc(e.entity_type)})</option>`
+      )
+      .join("");
+  openFormDialog(
+    zh ? "新建关系" : "New Relation",
+    `<form class="form-stack" id="add-link-form">
+      <div class="field">
+        <label for="link-src">${zh ? "源实体" : "Source Entity"}</label>
+        <select id="link-src" name="source_entity_id" class="select">${options(srcDefault)}</select>
+      </div>
+      <div class="field">
+        <label for="link-rel">${zh ? "关系类型" : "Relation Type"}</label>
+        <input id="link-rel" name="relation_type" class="input" placeholder="USES / RELATES_TO / PART_OF" required />
+      </div>
+      <div class="field">
+        <label for="link-tgt">${zh ? "目标实体" : "Target Entity"}</label>
+        <select id="link-tgt" name="target_entity_id" class="select">${options(tgtDefault)}</select>
+      </div>
+      <div class="page-actions" style="justify-content:flex-end;">
+        <button type="submit" class="btn btn-primary btn-sm">${zh ? "创建关系" : "Create Link"}</button>
+      </div>
+    </form>`,
+    {
+      onMount: (bodyEl) => {
+        bodyEl.querySelector("#add-link-form")?.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const fd = new FormData(e.target);
+          try {
+            await api("/api/v1/ontology/links", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                source_entity_id: String(fd.get("source_entity_id") || ""),
+                relation_type: String(fd.get("relation_type") || "").trim().toUpperCase(),
+                target_entity_id: String(fd.get("target_entity_id") || ""),
+              }),
+            });
+            closeFormDialog();
+            state.selectedNeighbors = null;
+            toast(zh ? "已创建关系" : "Link created");
+            await refreshOverviewData();
+            renderSidebar();
+            renderOntology();
+          } catch (err) {
+            toast(err.message);
+          }
+        });
+      },
+    }
+  );
+}
+
+function renderNeighborsSection(selected, data, zh) {
+  if (!data || data.entity?.id !== selected.id) {
+    return `<div class="neighbor-list"><span style="font-size:12px;color:var(--ink-3);">${zh ? "加载关联关系..." : "Loading relations..."}</span></div>`;
+  }
+  const edges = data.links || [];
+  if (!edges.length) {
+    return `<div class="neighbor-list"><span style="font-size:12px;color:var(--ink-3);">${zh ? "暂无关联关系" : "No connected relations"}</span></div>`;
+  }
+  const entityMap = new Map(state.entities.map((e) => [e.id, e]));
+  (data.neighbors || []).forEach((n) => entityMap.set(n.id, n));
+  entityMap.set(selected.id, selected);
+  return `
+    <div class="neighbor-list">
+      <div style="font-size:12px;color:var(--ink-3);">${zh ? `关联关系 (${edges.length})` : `Relations (${edges.length})`}</div>
+      ${edges
+        .map((lnk) => {
+          const src = entityMap.get(lnk.source_entity_id)?.name || lnk.source_entity_id;
+          const tgt = entityMap.get(lnk.target_entity_id)?.name || lnk.target_entity_id;
+          return `
+            <div class="neighbor-row">
+              <span class="neighbor-edge-text">
+                <strong>${esc(src)}</strong>
+                <span class="badge">${esc(lnk.relation_type)}</span>
+                <strong>${esc(tgt)}</strong>
+              </span>
+              <button type="button" class="icon-btn" data-del-link="${esc(lnk.id)}" aria-label="${zh ? "删除关系" : "Delete link"}" title="${zh ? "删除关系" : "Delete link"}">×</button>
+            </div>`;
+        })
+        .join("")}
+    </div>`;
+}
+
 function renderOntology() {
   const zh = isZh();
   document.title = `${zh ? "关系" : "Graph"} · doc-tor`;
   const inner = setWorkspaceWidth("default");
   const selected = state.entities.find((e) => e.id === state.selectedEntityId) || null;
+  if (!selected) state.selectedNeighbors = null;
 
   let contentHtml = "";
   if (state.ontologyTab === "types") {
@@ -1400,6 +1964,7 @@ function renderOntology() {
           <button type="button" role="tab" class="seg-btn" data-ont-tab="list" aria-selected="${state.ontologyTab === "list"}">${zh ? "列表" : "List"}</button>
           <button type="button" role="tab" class="seg-btn" data-ont-tab="types" aria-selected="${state.ontologyTab === "types"}">${zh ? "类型" : "Types"}</button>
         </div>
+        ${state.entities.length >= 2 ? `<button type="button" class="btn btn-sm" id="ont-add-link-btn">+ ${zh ? "新建关系" : "New link"}</button>` : ""}
         <button type="button" class="btn btn-primary btn-sm" id="ont-add-btn">+ ${zh ? "新建实体" : "New entity"}</button>
       </div>
     </div>
@@ -1408,9 +1973,20 @@ function renderOntology() {
     ${
       selected && state.ontologyTab !== "types"
         ? `<div class="entity-detail">
-            <div class="status-row">
-              <strong>${esc(selected.name)}</strong>
-              <span class="badge">${esc(selected.entity_type)}</span>
+            <div class="entity-detail-head">
+              <div class="status-row" style="margin-bottom:0;">
+                <strong>${esc(selected.name)}</strong>
+                <span class="badge">${esc(selected.entity_type)}</span>
+                ${
+                  Array.isArray(selected.aliases) && selected.aliases.length
+                    ? `<span style="font-size:12px;color:var(--ink-3);">${esc(selected.aliases.join(" / "))}</span>`
+                    : ""
+                }
+              </div>
+              <div class="row-actions">
+                <button type="button" class="btn btn-ghost btn-sm" id="ont-edit-entity-btn">${zh ? "编辑" : "Edit"}</button>
+                <button type="button" class="btn btn-danger btn-sm" id="ont-del-entity-btn">${zh ? "删除" : "Delete"}</button>
+              </div>
             </div>
             <div style="font-size:13px;color:var(--ink-2);">${esc(selected.summary || (zh ? "暂无摘要" : "No summary"))}</div>
             ${
@@ -1418,6 +1994,7 @@ function renderOntology() {
                 ? `<div style="margin-top:8px;font-size:12px;"><code>${esc(JSON.stringify(selected.properties))}</code></div>`
                 : ""
             }
+            <div id="ont-neighbors-slot">${renderNeighborsSection(selected, state.selectedNeighbors, zh)}</div>
           </div>`
         : ""
     }
@@ -1431,9 +2008,51 @@ function renderOntology() {
   });
   document.getElementById("ont-add-btn")?.addEventListener("click", openEntityDialog);
   document.getElementById("ont-empty-add")?.addEventListener("click", openEntityDialog);
+  document.getElementById("ont-add-link-btn")?.addEventListener("click", openLinkDialog);
+  document.getElementById("ont-edit-entity-btn")?.addEventListener("click", () => {
+    if (selected) openEditEntityDialog(selected);
+  });
+  document.getElementById("ont-del-entity-btn")?.addEventListener("click", async () => {
+    if (!selected) return;
+    if (!window.confirm(zh ? `确认删除实体「${selected.name}」及其关联关系？` : `Delete entity '${selected.name}' and its links?`)) {
+      return;
+    }
+    try {
+      await api(`/api/v1/ontology/entities/${encodeURIComponent(selected.id)}`, { method: "DELETE" });
+      state.selectedEntityId = null;
+      state.selectedNeighbors = null;
+      toast(zh ? "已删除实体" : "Entity deleted");
+      await refreshOverviewData();
+      renderSidebar();
+      renderOntology();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  const bindLinkDeletes = (scope) => {
+    scope.querySelectorAll("[data-del-link]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const linkId = btn.dataset.delLink;
+        try {
+          await api(`/api/v1/ontology/links/${encodeURIComponent(linkId)}`, { method: "DELETE" });
+          state.selectedNeighbors = null;
+          toast(zh ? "已删除关系" : "Link deleted");
+          await refreshOverviewData();
+          renderSidebar();
+          renderOntology();
+        } catch (err) {
+          toast(err.message);
+        }
+      });
+    });
+  };
+  bindLinkDeletes(inner);
+
   inner.querySelectorAll("[data-node-id]").forEach((node) => {
     const pick = () => {
       state.selectedEntityId = node.dataset.nodeId;
+      state.selectedNeighbors = null;
       renderOntology();
     };
     node.addEventListener("click", pick);
@@ -1444,6 +2063,25 @@ function renderOntology() {
       }
     });
   });
+
+  if (
+    selected &&
+    state.ontologyTab !== "types" &&
+    (!state.selectedNeighbors || state.selectedNeighbors.entity?.id !== selected.id)
+  ) {
+    const targetId = selected.id;
+    api(`/api/v1/ontology/entities/${encodeURIComponent(targetId)}/neighbors?depth=2`)
+      .then((data) => {
+        if (state.route !== "ontology" || state.selectedEntityId !== targetId) return;
+        state.selectedNeighbors = data;
+        const slot = document.getElementById("ont-neighbors-slot");
+        if (slot) {
+          slot.innerHTML = renderNeighborsSection(selected, data, zh);
+          bindLinkDeletes(slot);
+        }
+      })
+      .catch(() => {});
+  }
 }
 
 /* =====================================================================

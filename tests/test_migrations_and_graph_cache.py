@@ -93,8 +93,8 @@ def _create_legacy_db(db_path: Path, version: int) -> None:
         conn.close()
 
 
-@pytest.mark.parametrize("legacy_version", [0, 1])
-def test_legacy_db_migrates_to_v2_and_preserves_data(tmp_path: Path, legacy_version: int) -> None:
+@pytest.mark.parametrize("legacy_version", [0, 1, 2])
+def test_legacy_db_migrates_to_v3_and_preserves_data(tmp_path: Path, legacy_version: int) -> None:
     db_path = tmp_path / f"legacy_v{legacy_version}.db"
     _create_legacy_db(db_path, version=legacy_version)
 
@@ -102,7 +102,7 @@ def test_legacy_db_migrates_to_v2_and_preserves_data(tmp_path: Path, legacy_vers
     try:
         assert db.schema_version() == legacy_version
         db.initialize()
-        assert SCHEMA_VERSION == 2
+        assert SCHEMA_VERSION == 3
         assert db.schema_version() == SCHEMA_VERSION
 
         # Existing data is preserved intact.
@@ -115,9 +115,11 @@ def test_legacy_db_migrates_to_v2_and_preserves_data(tmp_path: Path, legacy_vers
         assert ent is not None
         assert ent.name == "SQLite"
 
-        # Migrated kb_meta table is usable immediately.
+        # Migrated kb_meta and conversations tables are usable immediately.
         db.set_meta("migrated_from", str(legacy_version))
         assert db.get_meta("migrated_from") == str(legacy_version)
+        conv = db.create_conversation("Post-migration chat")
+        assert db.get_conversation(conv["id"]) is not None
 
         # Repeated initialize() is idempotent.
         db.initialize()
