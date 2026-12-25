@@ -647,6 +647,71 @@ def watch(
 
 
 @app.command()
+def logs(
+    doc_id: Annotated[str | None, typer.Argument(help="Optional document ID to inspect.")] = None,
+    run_id: Annotated[str | None, typer.Option("--run-id", help="Specific run ID.")] = None,
+    stage: Annotated[str | None, typer.Option("--stage", help="Filter by pipeline stage.")] = None,
+    level: Annotated[str | None, typer.Option("--level", help="Filter by level.")] = None,
+    limit: Annotated[int, typer.Option("--limit", "-n", min=1, max=200)] = 20,
+    as_json: Annotated[bool, typer.Option("--json", help="Print JSON output.")] = False,
+    data_dir: DataDirOption = None,
+    wiki_dir: WikiDirOption = None,
+) -> None:
+    """Inspect per-document processing logs, including ontology extraction details."""
+    kb = _open_kb(data_dir, wiki_dir=wiki_dir)
+    try:
+        if run_id:
+            run = kb.db.get_processing_run(run_id, stage=stage, level=level)
+            if run is None:
+                typer.echo(f"Error: processing run not found: {run_id}", err=True)
+                raise typer.Exit(code=1)
+            runs = [run]
+        elif doc_id:
+            runs = kb.db.list_document_processing_runs(
+                doc_id, stage=stage, level=level, limit=limit
+            )
+            if not runs:
+                typer.echo(f"No processing logs found for document: {doc_id}")
+                return
+        else:
+            summaries = kb.db.list_processing_runs(limit=limit)
+            if as_json:
+                typer.echo(json.dumps(summaries, ensure_ascii=False, indent=2))
+                return
+            if not summaries:
+                typer.echo("No processing runs recorded yet.")
+                return
+            for s in summaries:
+                summary = s.get("summary") or {}
+                typer.echo(
+                    f"{s['id']}  [{s['status']}]  {s['trigger']}  "
+                    f"source={s['source_label']}  doc={s['document_id'] or '-'}  "
+                    f"logs={s.get('log_count', 0)}  "
+                    f"entities={summary.get('entities', '-')}  "
+                    f"duration={summary.get('duration_ms', '-')}ms"
+                )
+            return
+
+        if as_json:
+            typer.echo(json.dumps(runs, ensure_ascii=False, indent=2))
+            return
+
+        for run in runs:
+            summary = run.get("summary") or {}
+            typer.echo(
+                f"Run {run['id']} [{run['status']}] trigger={run['trigger']} "
+                f"source={run['source_label']} doc={run['document_id'] or '-'} "
+                f"duration={summary.get('duration_ms', '-')}ms"
+            )
+            for entry in run.get("logs", []):
+                typer.echo(
+                    f"  [{entry['level'].upper()}] {entry['stage']}: {entry['message']}"
+                )
+    finally:
+        kb.close()
+
+
+@app.command()
 def serve(
     host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
     port: Annotated[int, typer.Option("--port", "-p")] = 8000,

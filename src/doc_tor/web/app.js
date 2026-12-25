@@ -40,6 +40,8 @@ const state = {
   askRerank: true,
   askSaveWiki: false,
   docFilter: "",
+  docsTab: "list", // list | runs
+  processingRuns: [],
   ontologyTab: "graph", // graph | list | types
   selectedEntityId: null,
   ingestTab: "file", // file | url | text
@@ -1023,10 +1025,185 @@ function openEditDocumentDialog(doc) {
   );
 }
 
-function renderDocuments() {
+const ONTOLOGY_STAGES = new Set(["ontology_schema", "ontology_extract", "ontology_store"]);
+
+function stageLabel(stage, zh) {
+  const map = {
+    parse: zh ? "解析" : "parse",
+    dedup: zh ? "去重/更新" : "dedup",
+    chunk: zh ? "分块" : "chunk",
+    index_fts: zh ? "FTS5 索引" : "index_fts",
+    embed: zh ? "向量化" : "embed",
+    ontology_schema: zh ? "本体 Schema" : "ontology_schema",
+    ontology_extract: zh ? "本体与实例抽取" : "ontology_extract",
+    ontology_store: zh ? "实例入库/合并" : "ontology_store",
+    wiki_compile: zh ? "Wiki 编译" : "wiki_compile",
+    complete: zh ? "完成" : "complete",
+    error: zh ? "错误" : "error",
+  };
+  return map[stage] || stage;
+}
+
+function renderRunLogsBody(runs, selectedRunId, filterMode, zh) {
+  if (!runs.length) {
+    return `<div class="empty-box"><p class="empty-title">${zh ? "暂无处理日志" : "No processing logs yet"}</p><p class="empty-desc">${zh ? "重新上传或更新文档后会记录完整流水线日志。" : "Re-ingest or update this document to capture full logs."}</p></div>`;
+  }
+  const activeRun = runs.find((r) => r.id === selectedRunId) || runs[0];
+  const logs = (activeRun.logs || []).filter((entry) => {
+    if (filterMode === "ontology") return ONTOLOGY_STAGES.has(entry.stage);
+    if (filterMode === "issues") return entry.level === "warning" || entry.level === "error";
+    return true;
+  });
+  const sum = activeRun.summary || {};
+  const statusCls =
+    activeRun.status === "completed"
+      ? "badge-ok"
+      : activeRun.status === "failed"
+        ? "badge-err"
+        : "badge-info";
+
+  const runPicker =
+    runs.length > 1
+      ? `<select id="log-run-select" class="select select-compact" aria-label="${zh ? "选择运行记录" : "Select run"}">
+          ${runs
+            .map(
+              (r) =>
+                `<option value="${esc(r.id)}" ${r.id === activeRun.id ? "selected" : ""}>${esc(fmtDate(r.started_at))} · ${esc(r.trigger)} · ${esc(r.status)}</option>`
+            )
+            .join("")}
+        </select>`
+      : "";
+
+  return `
+    <div class="table-toolbar" style="justify-content:space-between;">
+      <div class="segmented" role="group" aria-label="${zh ? "筛选日志" : "Filter logs"}">
+        <button type="button" class="seg-btn" data-log-filter="all" aria-pressed="${filterMode === "all"}">${zh ? "全部" : "All"}</button>
+        <button type="button" class="seg-btn" data-log-filter="ontology" aria-pressed="${filterMode === "ontology"}">Ontology</button>
+        <button type="button" class="seg-btn" data-log-filter="issues" aria-pressed="${filterMode === "issues"}">${zh ? "警告/错误" : "Warn/Err"}</button>
+      </div>
+      ${runPicker}
+    </div>
+    <div class="log-run-meta">
+      <span class="badge ${statusCls}">${esc(activeRun.status)}</span>
+      <span class="badge">${esc(activeRun.trigger)}</span>
+      ${sum.duration_ms !== undefined ? `<span>${esc(sum.duration_ms)} ms</span>` : ""}
+      ${sum.chunks !== undefined ? `<span>${zh ? `分块 ${esc(sum.chunks)}` : `${esc(sum.chunks)} chunks`}</span>` : ""}
+      ${sum.entities !== undefined ? `<span>${zh ? `实体 ${esc(sum.entities)}` : `${esc(sum.entities)} entities`}</span>` : ""}
+      ${sum.links !== undefined ? `<span>${zh ? `关系 ${esc(sum.links)}` : `${esc(sum.links)} links`}</span>` : ""}
+      <span>${esc(fmtDate(activeRun.started_at))}</span>
+    </div>
+    <div class="log-timeline">
+      ${
+        logs.length
+          ? logs
+              .map((entry) => {
+                const lvlCls =
+                  entry.level === "error"
+                    ? "is-error"
+                    : entry.level === "warning"
+                      ? "is-warning"
+                      : "";
+                const badgeCls =
+                  entry.level === "error"
+                    ? "badge-err"
+                    : entry.level === "warning"
+                      ? "badge-warn"
+                      : ONTOLOGY_STAGES.has(entry.stage)
+                        ? "badge-info"
+                        : "";
+                const hasDetails =
+                  entry.details && typeof entry.details === "object" && Object.keys(entry.details).length > 0;
+                const openByDefault =
+                  entry.stage === "ontology_extract" &&
+                  Array.isArray(entry.details?.entities) &&
+                  entry.details.entities.length > 0 &&
+                  entry.details.entities.length <= 20;
+                return `
+                  <div class="log-entry ${lvlCls}">
+                    <div class="log-entry-head">
+                      <div class="log-entry-tags">
+                        <span class="badge ${badgeCls}">${esc(stageLabel(entry.stage, zh))}</span>
+                        ${entry.level !== "info" ? `<span class="badge ${badgeCls}">${esc(entry.level)}</span>` : ""}
+                      </div>
+                      <span class="log-entry-time">${esc(String(entry.created_at || "").slice(11, 23))}</span>
+                    </div>
+                    <div class="log-entry-msg">${esc(entry.message)}</div>
+                    ${
+                      hasDetails
+                        ? `<details class="log-details"${openByDefault ? " open" : ""}>
+                            <summary>${zh ? "查看结构化详情（JSON）" : "Details (JSON)"}</summary>
+                            <pre class="code-pre"><code>${esc(JSON.stringify(entry.details, null, 2))}</code></pre>
+                          </details>`
+                        : ""
+                    }
+                  </div>`;
+              })
+              .join("")
+          : `<div class="empty-desc" style="padding:16px 0;text-align:center;">${zh ? "当前筛选下无日志条目" : "No log entries for this filter."}</div>`
+      }
+    </div>
+  `;
+}
+
+async function openProcessingLogsDialog({ docId = null, runId = null, title = "" } = {}) {
+  const zh = isZh();
+  let runs = [];
+  try {
+    if (runId) {
+      const detail = await api(`/api/v1/documents/runs/${encodeURIComponent(runId)}`);
+      runs = [detail];
+    } else if (docId) {
+      const data = await api(`/api/v1/documents/${encodeURIComponent(docId)}/logs`);
+      runs = Array.isArray(data.runs) ? data.runs : [];
+    }
+  } catch (err) {
+    toast(err.message);
+    return;
+  }
+
+  let selectedRunId = runs[0]?.id || null;
+  let filterMode = "all";
+
+  const paint = (body) => {
+    body.innerHTML = renderRunLogsBody(runs, selectedRunId, filterMode, zh);
+    body.querySelectorAll("[data-log-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        filterMode = btn.dataset.logFilter || "all";
+        paint(body);
+      });
+    });
+    body.querySelector("#log-run-select")?.addEventListener("change", (e) => {
+      selectedRunId = e.target.value;
+      paint(body);
+    });
+  };
+
+  openFormDialog(
+    `${zh ? "处理日志" : "Processing Logs"}${title ? ` · ${title}` : ""}`,
+    `<div id="processing-logs-root"></div>`,
+    {
+      wide: true,
+      onMount: (body) => {
+        const root = body.querySelector("#processing-logs-root") || body;
+        paint(root);
+      },
+    }
+  );
+}
+
+async function renderDocuments() {
   const zh = isZh();
   document.title = `${zh ? "文档" : "Documents"} · doc-tor`;
   const inner = setWorkspaceWidth("default");
+
+  if (state.docsTab === "runs") {
+    try {
+      const runs = await api("/api/v1/documents/runs/recent?limit=50");
+      state.processingRuns = Array.isArray(runs) ? runs : [];
+    } catch (err) {
+      toast(err.message);
+    }
+  }
 
   const filter = state.docFilter.trim().toLowerCase();
   const activeTag = state.selectedDocTag.trim().toLowerCase();
@@ -1056,6 +1233,49 @@ function renderDocuments() {
       </div>`
     : "";
 
+  const runsContentHtml = state.processingRuns.length
+    ? `<div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th scope="col">${zh ? "来源" : "Source"}</th>
+              <th scope="col">${zh ? "触发" : "Trigger"}</th>
+              <th scope="col">${zh ? "状态" : "Status"}</th>
+              <th scope="col">${zh ? "实体/关系" : "Entities/Links"}</th>
+              <th scope="col">${zh ? "耗时" : "Duration"}</th>
+              <th scope="col">${zh ? "时间" : "Started"}</th>
+              <th scope="col">${zh ? "操作" : "Actions"}</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${state.processingRuns
+              .map((r) => {
+                const s = r.summary || {};
+                const cls =
+                  r.status === "completed"
+                    ? "badge-ok"
+                    : r.status === "failed"
+                      ? "badge-err"
+                      : "badge-info";
+                return `<tr>
+                  <td><strong>${esc(r.source_label)}</strong></td>
+                  <td><span class="badge">${esc(r.trigger)}</span></td>
+                  <td><span class="badge ${cls}">${esc(r.status)}</span></td>
+                  <td>${esc(s.entities ?? "-")} / ${esc(s.links ?? "-")}</td>
+                  <td>${s.duration_ms !== undefined ? `${esc(s.duration_ms)} ms` : "-"}</td>
+                  <td>${esc(fmtDate(r.started_at))}</td>
+                  <td><button type="button" class="btn btn-ghost btn-sm" data-view-run="${esc(r.id)}">${zh ? "详情" : "Inspect"}</button></td>
+                </tr>`;
+              })
+              .join("")}
+          </tbody>
+        </table>
+      </div>`
+    : `<div class="empty-box">
+        <p class="empty-title">${zh ? "暂无处理记录" : "No processing runs yet"}</p>
+        <p class="empty-desc">${zh ? "上传或导入文档后，这里会展示全流程日志与本体抽取明细。" : "Upload or ingest a document to inspect pipeline and ontology logs."}</p>
+      </div>`;
+
   inner.innerHTML = `
     <div class="page-head">
       <div>
@@ -1063,66 +1283,85 @@ function renderDocuments() {
         <p class="page-subtitle">${zh ? `共 ${state.documents.length} 篇` : `${state.documents.length} total`}</p>
       </div>
       <div class="page-actions">
+        <div class="segmented" role="tablist">
+          <button type="button" role="tab" class="seg-btn" data-docs-tab="list" aria-selected="${state.docsTab === "list"}">${zh ? "文档列表" : "Documents"}</button>
+          <button type="button" role="tab" class="seg-btn" data-docs-tab="runs" aria-selected="${state.docsTab === "runs"}">${zh ? "处理日志" : "Logs"}</button>
+        </div>
         <button type="button" class="btn btn-primary btn-sm" id="docs-add-btn">+ ${zh ? "添加文档" : "Add"}</button>
       </div>
     </div>
 
     ${
-      state.documents.length
-        ? `${tagFilterHtml}
-          <div class="table-toolbar">
-            <input type="search" class="input table-filter" id="doc-filter-input" value="${esc(state.docFilter)}" placeholder="${zh ? "筛选标题、格式、标签或来源..." : "Filter title, format, tag, source..."}" />
-          </div>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th scope="col">${zh ? "标题" : "Title"}</th>
-                  <th scope="col">${zh ? "格式" : "Format"}</th>
-                  <th scope="col">${zh ? "标签" : "Tags"}</th>
-                  <th scope="col">${zh ? "来源" : "Source"}</th>
-                  <th scope="col">${zh ? "更新时间" : "Updated"}</th>
-                  <th scope="col">${zh ? "操作" : "Actions"}</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${
-                  docs.length
-                    ? docs
-                        .map((d) => {
-                          const docTags = Array.isArray(d.metadata?.tags) ? d.metadata.tags : [];
-                          const tagsCell = docTags.length
-                            ? `<div class="tag-list">${docTags.map((t) => `<span class="badge">${esc(t)}</span>`).join("")}</div>`
-                            : `<span style="color:var(--ink-3);">-</span>`;
-                          return `<tr>
-                            <td><strong>${esc(d.title)}</strong></td>
-                            <td><span class="badge">${esc(d.format)}</span></td>
-                            <td>${tagsCell}</td>
-                            <td><code>${esc(d.source_path || "-")}</code></td>
-                            <td>${esc(fmtDate(d.updated_at))}</td>
-                            <td>
-                              <div class="row-actions">
-                                <button type="button" class="btn btn-ghost btn-sm" data-view-doc="${esc(d.id)}">${zh ? "查看" : "View"}</button>
-                                <button type="button" class="btn btn-ghost btn-sm" data-edit-doc="${esc(d.id)}">${zh ? "编辑" : "Edit"}</button>
-                                <button type="button" class="btn btn-danger btn-sm" data-del-doc="${esc(d.id)}">${zh ? "删除" : "Delete"}</button>
-                              </div>
-                            </td>
-                          </tr>`;
-                        })
-                        .join("")
-                    : `<tr><td colspan="6" style="color:var(--ink-3);text-align:center;padding:24px;">${zh ? "无匹配文档" : "No matching documents"}</td></tr>`
-                }
-              </tbody>
-            </table>
-          </div>`
-        : `<div class="empty-box">
-            <p class="empty-title">${zh ? "暂无文档" : "No documents yet"}</p>
-            <p class="empty-desc">${zh ? "支持上传 Markdown / TXT / HTML / JSON / CSV / PDF / Office 文件，或直接抓取网页链接。" : "Upload local files, paste text, or fetch a web URL."}</p>
-            <button type="button" class="btn btn-primary btn-sm" id="docs-empty-add">${zh ? "添加文档" : "Add document"}</button>
-          </div>`
+      state.docsTab === "runs"
+        ? runsContentHtml
+        : state.documents.length
+          ? `${tagFilterHtml}
+            <div class="table-toolbar">
+              <input type="search" class="input table-filter" id="doc-filter-input" value="${esc(state.docFilter)}" placeholder="${zh ? "筛选标题、格式、标签或来源..." : "Filter title, format, tag, source..."}" />
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">${zh ? "标题" : "Title"}</th>
+                    <th scope="col">${zh ? "格式" : "Format"}</th>
+                    <th scope="col">${zh ? "标签" : "Tags"}</th>
+                    <th scope="col">${zh ? "来源" : "Source"}</th>
+                    <th scope="col">${zh ? "更新时间" : "Updated"}</th>
+                    <th scope="col">${zh ? "操作" : "Actions"}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${
+                    docs.length
+                      ? docs
+                          .map((d) => {
+                            const docTags = Array.isArray(d.metadata?.tags) ? d.metadata.tags : [];
+                            const tagsCell = docTags.length
+                              ? `<div class="tag-list">${docTags.map((t) => `<span class="badge">${esc(t)}</span>`).join("")}</div>`
+                              : `<span style="color:var(--ink-3);">-</span>`;
+                            return `<tr>
+                              <td><strong>${esc(d.title)}</strong></td>
+                              <td><span class="badge">${esc(d.format)}</span></td>
+                              <td>${tagsCell}</td>
+                              <td><code>${esc(d.source_path || "-")}</code></td>
+                              <td>${esc(fmtDate(d.updated_at))}</td>
+                              <td>
+                                <div class="row-actions">
+                                  <button type="button" class="btn btn-ghost btn-sm" data-view-doc="${esc(d.id)}">${zh ? "查看" : "View"}</button>
+                                  <button type="button" class="btn btn-ghost btn-sm" data-logs-doc="${esc(d.id)}">${zh ? "日志" : "Logs"}</button>
+                                  <button type="button" class="btn btn-ghost btn-sm" data-edit-doc="${esc(d.id)}">${zh ? "编辑" : "Edit"}</button>
+                                  <button type="button" class="btn btn-danger btn-sm" data-del-doc="${esc(d.id)}">${zh ? "删除" : "Delete"}</button>
+                                </div>
+                              </td>
+                            </tr>`;
+                          })
+                          .join("")
+                      : `<tr><td colspan="6" style="color:var(--ink-3);text-align:center;padding:24px;">${zh ? "无匹配文档" : "No matching documents"}</td></tr>`
+                  }
+                </tbody>
+              </table>
+            </div>`
+          : `<div class="empty-box">
+              <p class="empty-title">${zh ? "暂无文档" : "No documents yet"}</p>
+              <p class="empty-desc">${zh ? "支持上传 Markdown / TXT / HTML / JSON / CSV / PDF / Office 文件，或直接抓取网页链接。" : "Upload local files, paste text, or fetch a web URL."}</p>
+              <button type="button" class="btn btn-primary btn-sm" id="docs-empty-add">${zh ? "添加文档" : "Add document"}</button>
+            </div>`
     }
   `;
 
+  inner.querySelectorAll("[data-docs-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.docsTab = btn.dataset.docsTab || "list";
+      renderDocuments();
+    });
+  });
+  inner.querySelectorAll("[data-view-run]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const r = state.processingRuns.find((item) => item.id === btn.dataset.viewRun);
+      openProcessingLogsDialog({ runId: btn.dataset.viewRun, title: r?.source_label || "" });
+    });
+  });
   document.getElementById("docs-add-btn")?.addEventListener("click", openIngestDialog);
   document.getElementById("docs-empty-add")?.addEventListener("click", openIngestDialog);
   inner.querySelectorAll("[data-doc-tag]").forEach((btn) => {
@@ -1145,6 +1384,12 @@ function renderDocuments() {
     btn.addEventListener("click", () => {
       const doc = state.documents.find((d) => d.id === btn.dataset.viewDoc);
       if (doc) openRawDialog(doc.markdown || "", doc.title);
+    });
+  });
+  inner.querySelectorAll("[data-logs-doc]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const doc = state.documents.find((d) => d.id === btn.dataset.logsDoc);
+      openProcessingLogsDialog({ docId: btn.dataset.logsDoc, title: doc?.title || "" });
     });
   });
   inner.querySelectorAll("[data-edit-doc]").forEach((btn) => {

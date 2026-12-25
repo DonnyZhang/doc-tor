@@ -63,6 +63,9 @@ def test_web_ui_static_assets(settings: Settings) -> None:
         assert "证据不足拒答" in js
         assert "越界引用" in js
         assert "导出 ZIP" in js
+        assert "/api/v1/documents/runs/recent" in js
+        assert "ontology_extract" in js
+        assert "处理日志" in js
 
 
 def test_web_ui_preserves_api_and_docs(settings: Settings) -> None:

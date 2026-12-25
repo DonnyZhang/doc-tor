@@ -164,12 +164,63 @@ def list_document_tags(request: Request) -> list[dict[str, Any]]:
     return [{"tag": canonical[key], "count": count} for key, count in ranked]
 
 
+@router.get("/runs/recent")
+def list_recent_processing_runs(
+    request: Request,
+    status: str | None = None,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    bounded_limit = max(1, min(limit, 200))
+    return _kb(request).db.list_processing_runs(status=status, limit=bounded_limit)
+
+
+@router.get("/runs/{run_id}")
+def get_processing_run_detail(
+    run_id: str,
+    request: Request,
+    stage: str | None = None,
+    level: str | None = None,
+) -> dict[str, Any]:
+    run = _kb(request).db.get_processing_run(run_id, stage=stage, level=level)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Processing run not found")
+    return run
+
+
 @router.get("/{doc_id}", response_model=Document)
 def get_document(doc_id: str, request: Request) -> Document:
     doc = _kb(request).db.get_document(doc_id)
     if doc is None:
         raise HTTPException(status_code=404, detail="Document not found")
     return doc
+
+
+@router.get("/{doc_id}/logs")
+def get_document_processing_logs(
+    doc_id: str,
+    request: Request,
+    run_id: str | None = None,
+    stage: str | None = None,
+    level: str | None = None,
+    limit: int = 20,
+) -> dict[str, Any]:
+    kb = _kb(request)
+    if run_id:
+        run = kb.db.get_processing_run(run_id, stage=stage, level=level)
+        if run is None or run.get("document_id") != doc_id:
+            raise HTTPException(status_code=404, detail="Processing run not found")
+        return {"document_id": doc_id, "runs": [run]}
+
+    bounded_limit = max(1, min(limit, 100))
+    runs = kb.db.list_document_processing_runs(
+        doc_id,
+        stage=stage,
+        level=level,
+        limit=bounded_limit,
+    )
+    if not runs and kb.db.get_document(doc_id) is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+    return {"document_id": doc_id, "runs": runs}
 
 
 @router.patch("/{doc_id}", response_model=Document)

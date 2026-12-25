@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ from doc_tor.models.document import Document, DocumentFormat, ParsedDocument, ut
 from doc_tor.models.retrieval import RAGResponse, RetrievalHit, RetrievalQuery, SearchMode
 from doc_tor.ontology.extractor import OntologyExtractor
 from doc_tor.ontology.manager import OntologyManager
+from doc_tor.processing_log import ProcessingLogCollector, cap_log_items
 from doc_tor.retrieval.hybrid import HybridRetriever
 from doc_tor.retrieval.rag import RAGEngine
 from doc_tor.retrieval.reranker import Reranker, create_reranker
@@ -135,83 +137,288 @@ class KnowledgeBase:
         if dim is not None:
             self.db.set_meta("embedding_dim", str(dim))
 
-    def _index_parsed(self, parsed: ParsedDocument, compile_wiki: bool = True) -> dict[str, Any]:
-        existing = self.db.get_document_by_hash(parsed.content_hash)
-        existing_by_path: Document | None = None
-        if existing is None and parsed.source_path:
-            existing_by_path = self.db.get_document_by_source_path(parsed.source_path)
-
-        updated = existing is None and existing_by_path is not None
-        prior = existing or existing_by_path
-        now = utc_now()
-        doc_id = prior.id if prior else str(uuid.uuid4())
-        doc = Document(
-            id=doc_id,
-            title=parsed.title,
-            source_path=parsed.source_path,
-            format=parsed.format,
-            content_hash=parsed.content_hash,
-            markdown=parsed.markdown,
-            metadata=parsed.metadata,
-            created_at=prior.created_at if prior else now,
-            updated_at=now,
+    def _index_parsed(
+        self,
+        parsed: ParsedDocument,
+        compile_wiki: bool = True,
+        *,
+        log_collector: ProcessingLogCollector | None = None,
+        trigger: str = "ingest",
+    ) -> dict[str, Any]:
+        collector = log_collector or ProcessingLogCollector(
+            self.db,
+            source_label=parsed.source_path or parsed.title,
+            trigger=trigger,
         )
-        if updated:
-            self.graph_store.remove_document_references(doc.id)
-        self.db.upsert_document(doc)
+        try:
+            existing = self.db.get_document_by_hash(parsed.content_hash)
+            existing_by_path: Document | None = None
+            if existing is None and parsed.source_path:
+                existing_by_path = self.db.get_document_by_source_path(parsed.source_path)
 
-        chunks = self.chunker.chunk(doc, sections=parsed.sections)
-        self.db.replace_chunks(doc.id, chunks)
-        self.fts.index_chunks(doc, chunks)
+            updated = existing is None and existing_by_path is not None
+            prior = existing or existing_by_path
+            now = utc_now()
+            doc_id = prior.id if prior else str(uuid.uuid4())
+            doc = Document(
+                id=doc_id,
+                title=parsed.title,
+                source_path=parsed.source_path,
+                format=parsed.format,
+                content_hash=parsed.content_hash,
+                markdown=parsed.markdown,
+                metadata=parsed.metadata,
+                created_at=prior.created_at if prior else now,
+                updated_at=now,
+            )
+            collector.bind_document(doc.id)
 
-        if chunks:
-            vectors = self.embedder.embed([c.content for c in chunks])
-            self.vector_store.upsert(chunks, vectors)
-            actual_dim = len(vectors[0]) if vectors else None
-            self._record_embedding_meta(actual_dim)
-        else:
-            self.vector_store.delete_document(doc.id)
-
-        extraction = self.ontology.extract_and_store(doc, chunks)
-
-        wiki_pages: list[str] = []
-        if compile_wiki:
-            if updated and existing_by_path is not None and existing_by_path.title != doc.title:
-                self.wiki.remove_document_page(doc.id, title=existing_by_path.title)
-            source_page = self.wiki.compile_document(doc.id)
-            wiki_pages.append(source_page.slug)
-            for ent in extraction.entities:
-                ent_page = self.wiki.compile_entity(ent.id)
-                wiki_pages.append(ent_page.slug)
-            self.wiki_store.rebuild_index()
-            action = "update" if updated else "ingest"
-            verb = "Updated" if updated else "Ingested"
-            self.wiki_store.append_log(
-                action,
-                f"{verb} '{doc.title}' ({len(chunks)} chunks, "
-                f"{len(extraction.entities)} entities, {len(extraction.links)} links).",
-                pages=wiki_pages,
-                actor="doc-tor/ingest",
+            if existing is not None:
+                dedup_mode = "deduplicated"
+                dedup_msg = f"Matched existing document by content hash ({doc.id})."
+            elif updated:
+                dedup_mode = "updated"
+                dedup_msg = f"Updating existing document for source_path '{doc.source_path}'."
+            else:
+                dedup_mode = "new"
+                dedup_msg = f"Created new document '{doc.title}' ({doc.id})."
+            collector.log(
+                "dedup",
+                "info",
+                dedup_msg,
+                {
+                    "mode": dedup_mode,
+                    "document_id": doc.id,
+                    "content_hash": doc.content_hash,
+                    "source_path": doc.source_path,
+                },
             )
 
-        return {
-            "document_id": doc.id,
-            "title": doc.title,
-            "format": doc.format.value,
-            "chunks": len(chunks),
-            "entities": len(extraction.entities),
-            "links": len(extraction.links),
-            "wiki_pages": wiki_pages,
-            "deduplicated": existing is not None,
-            "updated": updated,
-        }
+            if updated:
+                self.graph_store.remove_document_references(doc.id)
+            self.db.upsert_document(doc)
+
+            t0 = time.monotonic()
+            chunks = self.chunker.chunk(doc, sections=parsed.sections)
+            self.db.replace_chunks(doc.id, chunks)
+            headings_sample, headings_truncated = cap_log_items(
+                [" > ".join(c.metadata.heading_path) for c in chunks],
+                limit=20,
+            )
+            collector.log(
+                "chunk",
+                "info",
+                f"Split document into {len(chunks)} chunk(s).",
+                {
+                    "chunk_count": len(chunks),
+                    "chunk_size": self.settings.chunk_size,
+                    "chunk_overlap": self.settings.chunk_overlap,
+                    "total_chars": sum(len(c.content) for c in chunks),
+                    "headings_sample": headings_sample,
+                    "headings_truncated": headings_truncated,
+                    "duration_ms": int((time.monotonic() - t0) * 1000),
+                },
+            )
+
+            t0 = time.monotonic()
+            self.fts.index_chunks(doc, chunks)
+            collector.log(
+                "index_fts",
+                "info",
+                f"Indexed {len(chunks)} chunk(s) into SQLite FTS5.",
+                {
+                    "chunk_count": len(chunks),
+                    "duration_ms": int((time.monotonic() - t0) * 1000),
+                },
+            )
+
+            t0 = time.monotonic()
+            emb_provider, emb_model, emb_dim = self._current_embedding_info()
+            if chunks:
+                vectors = self.embedder.embed([c.content for c in chunks])
+                self.vector_store.upsert(chunks, vectors)
+                actual_dim = len(vectors[0]) if vectors else None
+                self._record_embedding_meta(actual_dim)
+                collector.log(
+                    "embed",
+                    "info",
+                    (
+                        f"Embedded {len(vectors)} chunk(s) with {emb_provider} "
+                        f"({emb_model}, dim={actual_dim})."
+                    ),
+                    {
+                        "provider": emb_provider,
+                        "model": emb_model,
+                        "dimension": actual_dim,
+                        "vector_count": len(vectors),
+                        "duration_ms": int((time.monotonic() - t0) * 1000),
+                    },
+                )
+            else:
+                self.vector_store.delete_document(doc.id)
+                collector.log(
+                    "embed",
+                    "info",
+                    "No chunks to embed; cleared any prior vectors.",
+                    {
+                        "provider": emb_provider,
+                        "model": emb_model,
+                        "dimension": emb_dim,
+                        "vector_count": 0,
+                    },
+                )
+
+            extraction = self.ontology.extract_and_store(
+                doc,
+                chunks,
+                event_logger=collector.event_logger,
+            )
+
+            wiki_pages: list[str] = []
+            if compile_wiki:
+                t0 = time.monotonic()
+                if updated and existing_by_path is not None and existing_by_path.title != doc.title:
+                    self.wiki.remove_document_page(doc.id, title=existing_by_path.title)
+                source_page = self.wiki.compile_document(doc.id)
+                wiki_pages.append(source_page.slug)
+                for ent in extraction.entities:
+                    ent_page = self.wiki.compile_entity(ent.id)
+                    wiki_pages.append(ent_page.slug)
+                self.wiki_store.rebuild_index()
+                action = "update" if updated else "ingest"
+                verb = "Updated" if updated else "Ingested"
+                self.wiki_store.append_log(
+                    action,
+                    f"{verb} '{doc.title}' ({len(chunks)} chunks, "
+                    f"{len(extraction.entities)} entities, {len(extraction.links)} links).",
+                    pages=wiki_pages,
+                    actor="doc-tor/ingest",
+                )
+                pages_capped, pages_truncated = cap_log_items(wiki_pages, limit=50)
+                collector.log(
+                    "wiki_compile",
+                    "info",
+                    f"Compiled {len(wiki_pages)} Wiki page(s) and rebuilt index.",
+                    {
+                        "compiled_count": len(wiki_pages),
+                        "wiki_pages": pages_capped,
+                        "wiki_pages_truncated": pages_truncated,
+                        "duration_ms": int((time.monotonic() - t0) * 1000),
+                    },
+                )
+            else:
+                collector.log(
+                    "wiki_compile",
+                    "info",
+                    "Skipped Wiki compilation (compile_wiki=False).",
+                    {"compiled_count": 0, "skipped": True},
+                )
+
+            summary = {
+                "document_id": doc.id,
+                "title": doc.title,
+                "format": doc.format.value,
+                "chunks": len(chunks),
+                "entities": len(extraction.entities),
+                "links": len(extraction.links),
+                "wiki_pages": len(wiki_pages),
+                "deduplicated": existing is not None,
+                "updated": updated,
+                "ontology_error": self.ontology.last_extraction_error,
+            }
+            collector.log(
+                "complete",
+                "info",
+                (
+                    f"Finished '{doc.title}': {len(chunks)} chunk(s), "
+                    f"{len(extraction.entities)} entity(ies), "
+                    f"{len(extraction.links)} link(s) in {collector.elapsed_ms()} ms."
+                ),
+                summary,
+            )
+            collector.finish(status="completed", summary=summary)
+
+            return {
+                "document_id": doc.id,
+                "title": doc.title,
+                "format": doc.format.value,
+                "chunks": len(chunks),
+                "entities": len(extraction.entities),
+                "links": len(extraction.links),
+                "wiki_pages": wiki_pages,
+                "deduplicated": existing is not None,
+                "updated": updated,
+                "run_id": collector.run_id,
+            }
+        except Exception as exc:
+            collector.log(
+                "error",
+                "error",
+                f"Processing failed ({type(exc).__name__}): {exc}",
+                {"error_type": type(exc).__name__, "error": str(exc)},
+            )
+            collector.finish(
+                status="failed",
+                summary={"error_type": type(exc).__name__, "error": str(exc)},
+            )
+            raise
+
+    @staticmethod
+    def _log_parse_event(
+        collector: ProcessingLogCollector,
+        parsed: ParsedDocument,
+        ms: int,
+    ) -> None:
+        collector.log(
+            "parse",
+            "info",
+            (
+                f"Parsed '{parsed.title}' [{parsed.format.value}] "
+                f"({len(parsed.markdown)} chars, {len(parsed.sections)} section(s))."
+            ),
+            {
+                "title": parsed.title,
+                "format": parsed.format.value,
+                "source_path": parsed.source_path,
+                "content_hash": parsed.content_hash,
+                "markdown_chars": len(parsed.markdown),
+                "section_count": len(parsed.sections),
+                "metadata_keys": sorted(parsed.metadata.keys()),
+                "duration_ms": ms,
+            },
+        )
 
     def ingest_file(self, path: Path, compile_wiki: bool = True) -> dict[str, Any]:
         target = Path(path)
         if not target.is_file():
             raise FileNotFoundError(f"File not found: {target}")
-        parsed = self.parser.parse_file(target)
-        return self._index_parsed(parsed, compile_wiki=compile_wiki)
+        collector = ProcessingLogCollector(
+            self.db,
+            source_label=str(target),
+            trigger="file",
+        )
+        t0 = time.monotonic()
+        try:
+            parsed = self.parser.parse_file(target)
+        except Exception as exc:
+            collector.log(
+                "parse",
+                "error",
+                f"Failed to parse file '{target}' ({type(exc).__name__}): {exc}",
+                {"error_type": type(exc).__name__, "error": str(exc)},
+            )
+            collector.finish(
+                status="failed",
+                summary={"error_type": type(exc).__name__, "error": str(exc)},
+            )
+            raise
+        self._log_parse_event(collector, parsed, int((time.monotonic() - t0) * 1000))
+        return self._index_parsed(
+            parsed,
+            compile_wiki=compile_wiki,
+            log_collector=collector,
+            trigger="file",
+        )
 
     def ingest_bytes(
         self,
@@ -221,10 +428,35 @@ class KnowledgeBase:
         compile_wiki: bool = True,
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        parsed = self.parser.parse_bytes(
-            data=data, filename=filename, fmt=fmt, extra_metadata=metadata
+        collector = ProcessingLogCollector(
+            self.db,
+            source_label=filename,
+            trigger="upload",
         )
-        return self._index_parsed(parsed, compile_wiki=compile_wiki)
+        t0 = time.monotonic()
+        try:
+            parsed = self.parser.parse_bytes(
+                data=data, filename=filename, fmt=fmt, extra_metadata=metadata
+            )
+        except Exception as exc:
+            collector.log(
+                "parse",
+                "error",
+                f"Failed to parse upload '{filename}' ({type(exc).__name__}): {exc}",
+                {"error_type": type(exc).__name__, "error": str(exc), "bytes": len(data)},
+            )
+            collector.finish(
+                status="failed",
+                summary={"error_type": type(exc).__name__, "error": str(exc)},
+            )
+            raise
+        self._log_parse_event(collector, parsed, int((time.monotonic() - t0) * 1000))
+        return self._index_parsed(
+            parsed,
+            compile_wiki=compile_wiki,
+            log_collector=collector,
+            trigger="upload",
+        )
 
     def ingest_text(
         self,
@@ -234,8 +466,35 @@ class KnowledgeBase:
         compile_wiki: bool = True,
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        parsed = self.parser.parse_text(content=content, title=title, fmt=fmt, metadata=metadata)
-        return self._index_parsed(parsed, compile_wiki=compile_wiki)
+        collector = ProcessingLogCollector(
+            self.db,
+            source_label=title,
+            trigger="text",
+        )
+        t0 = time.monotonic()
+        try:
+            parsed = self.parser.parse_text(
+                content=content, title=title, fmt=fmt, metadata=metadata
+            )
+        except Exception as exc:
+            collector.log(
+                "parse",
+                "error",
+                f"Failed to parse text '{title}' ({type(exc).__name__}): {exc}",
+                {"error_type": type(exc).__name__, "error": str(exc)},
+            )
+            collector.finish(
+                status="failed",
+                summary={"error_type": type(exc).__name__, "error": str(exc)},
+            )
+            raise
+        self._log_parse_event(collector, parsed, int((time.monotonic() - t0) * 1000))
+        return self._index_parsed(
+            parsed,
+            compile_wiki=compile_wiki,
+            log_collector=collector,
+            trigger="text",
+        )
 
     def ingest_url(
         self,
@@ -244,15 +503,40 @@ class KnowledgeBase:
         compile_wiki: bool = True,
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        fetched_title, markdown, fetch_meta = self.url_loader.fetch(url)
-        parsed = self.parser.parse_text(
-            content=markdown,
-            title=title or fetched_title,
-            fmt=DocumentFormat.MARKDOWN,
-            source_path=url,
-            metadata={**fetch_meta, **(metadata or {})},
+        collector = ProcessingLogCollector(
+            self.db,
+            source_label=url,
+            trigger="url",
         )
-        return self._index_parsed(parsed, compile_wiki=compile_wiki)
+        t0 = time.monotonic()
+        try:
+            fetched_title, markdown, fetch_meta = self.url_loader.fetch(url)
+            parsed = self.parser.parse_text(
+                content=markdown,
+                title=title or fetched_title,
+                fmt=DocumentFormat.MARKDOWN,
+                source_path=url,
+                metadata={**fetch_meta, **(metadata or {})},
+            )
+        except Exception as exc:
+            collector.log(
+                "parse",
+                "error",
+                f"Failed to fetch/parse URL '{url}' ({type(exc).__name__}): {exc}",
+                {"error_type": type(exc).__name__, "error": str(exc), "url": url},
+            )
+            collector.finish(
+                status="failed",
+                summary={"error_type": type(exc).__name__, "error": str(exc)},
+            )
+            raise
+        self._log_parse_event(collector, parsed, int((time.monotonic() - t0) * 1000))
+        return self._index_parsed(
+            parsed,
+            compile_wiki=compile_wiki,
+            log_collector=collector,
+            trigger="url",
+        )
 
     def ingest_directory(
         self,

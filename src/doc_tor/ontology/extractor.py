@@ -6,13 +6,17 @@ import json
 import logging
 import re
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 from doc_tor.llm.base import LLMProvider
 from doc_tor.llm.local import HeuristicLLMProvider
 from doc_tor.models.document import Chunk, Document
 from doc_tor.models.ontology import EntityInstance, ExtractionResult, OntologyType, RelationLink
+from doc_tor.processing_log import cap_log_items
 from doc_tor.storage.graph import normalize_entity_name
+
+EventLogger = Callable[[str, str, str, dict[str, Any]], None]
 
 logger = logging.getLogger(__name__)
 
@@ -190,29 +194,140 @@ class OntologyExtractor:
         document: Document,
         chunks: list[Chunk],
         ontology_types: list[OntologyType],
+        event_logger: EventLogger | None = None,
     ) -> ExtractionResult:
         self.last_error = None
+        if event_logger is not None:
+            event_logger(
+                "ontology_schema",
+                "info",
+                f"Loaded {len(ontology_types)} ontology type(s) for extraction.",
+                {
+                    "type_count": len(ontology_types),
+                    "types": [
+                        {
+                            "name": t.name,
+                            "properties": [p.name for p in t.properties],
+                            "allowed_relations": list(t.allowed_relations),
+                        }
+                        for t in ontology_types
+                    ],
+                },
+            )
+        fallback_reason: str | None = None
         if not isinstance(self.llm, HeuristicLLMProvider):
             try:
-                llm_result = self._extract_with_llm(document, chunks, ontology_types)
+                llm_result = self._extract_with_llm(
+                    document,
+                    chunks,
+                    ontology_types,
+                    event_logger=event_logger,
+                )
             except Exception as exc:
                 self.last_error = f"{type(exc).__name__}: {exc}"
+                fallback_reason = self.last_error
                 logger.warning(
                     "LLM ontology extraction failed for %s (%s): %s; falling back to heuristic.",
                     document.id,
                     type(exc).__name__,
                     exc,
                 )
+                if event_logger is not None:
+                    event_logger(
+                        "ontology_extract",
+                        "warning",
+                        f"LLM extraction failed ({type(exc).__name__}); falling back to heuristic.",
+                        {"mode": "heuristic_fallback", "error": self.last_error},
+                    )
             else:
                 if llm_result.entities:
+                    if event_logger is not None:
+                        self._log_extracted_instances(
+                            event_logger,
+                            mode="llm",
+                            result=llm_result,
+                        )
                     return llm_result
-        return self._extract_heuristic(document, chunks)
+                fallback_reason = "llm_returned_empty"
+        result = self._extract_heuristic(document, chunks, event_logger=event_logger)
+        if event_logger is not None:
+            mode = "heuristic_fallback" if fallback_reason else "heuristic"
+            self._log_extracted_instances(
+                event_logger,
+                mode=mode,
+                result=result,
+                fallback_reason=fallback_reason,
+            )
+        return result
+
+    @staticmethod
+    def _log_extracted_instances(
+        event_logger: EventLogger,
+        *,
+        mode: str,
+        result: ExtractionResult,
+        fallback_reason: str | None = None,
+    ) -> None:
+        name_by_id = {ent.id: ent.name for ent in result.entities}
+        entity_snapshots = [
+            {
+                "name": ent.name,
+                "entity_type": ent.entity_type,
+                "aliases": ent.aliases,
+                "properties": ent.properties,
+                "summary": ent.summary,
+                "source_chunk_ids": ent.source_chunk_ids,
+            }
+            for ent in result.entities
+        ]
+        link_snapshots = [
+            {
+                "source": name_by_id.get(lnk.source_entity_id, lnk.source_entity_id),
+                "relation_type": lnk.relation_type,
+                "target": name_by_id.get(lnk.target_entity_id, lnk.target_entity_id),
+                "weight": lnk.weight,
+                "evidence_chunk_id": lnk.evidence_chunk_id,
+            }
+            for lnk in result.links
+        ]
+        type_counts: dict[str, int] = {}
+        for ent in result.entities:
+            type_counts[ent.entity_type] = type_counts.get(ent.entity_type, 0) + 1
+        rel_counts: dict[str, int] = {}
+        for lnk in result.links:
+            rel_counts[lnk.relation_type] = rel_counts.get(lnk.relation_type, 0) + 1
+
+        ents_capped, ents_truncated = cap_log_items(entity_snapshots)
+        links_capped, links_truncated = cap_log_items(link_snapshots)
+        details: dict[str, Any] = {
+            "mode": mode,
+            "entity_count": len(result.entities),
+            "link_count": len(result.links),
+            "entity_type_counts": type_counts,
+            "relation_type_counts": rel_counts,
+            "entities": ents_capped,
+            "entities_truncated": ents_truncated,
+            "links": links_capped,
+            "links_truncated": links_truncated,
+        }
+        if fallback_reason:
+            details["fallback_reason"] = fallback_reason
+        event_logger(
+            "ontology_extract",
+            "info",
+            (
+                f"Extracted {len(result.entities)} entity instance(s) and "
+                f"{len(result.links)} relation link(s) via {mode}."
+            ),
+            details,
+        )
 
     def _extract_with_llm(
         self,
         document: Document,
         chunks: list[Chunk],
         ontology_types: list[OntologyType],
+        event_logger: EventLogger | None = None,
     ) -> ExtractionResult:
         batches = _build_chunk_batches(chunks, self.batch_max_chars, self.max_batches)
         if not batches:
@@ -266,6 +381,8 @@ class OntologyExtractor:
                 continue
 
             batch_first_chunk_id = batch[0].id
+            batch_raw_entities = 0
+            batch_raw_links = 0
             raw_entities = raw.get("entities")
             if isinstance(raw_entities, list):
                 for item in raw_entities:
@@ -275,6 +392,7 @@ class OntologyExtractor:
                     etype = str(item.get("type", "Concept")).strip() or "Concept"
                     if not name:
                         continue
+                    batch_raw_entities += 1
                     if type_names and etype not in type_names:
                         logger.warning(
                             "Unknown entity type %r for %r in %s; mapping to 'Concept'.",
@@ -282,6 +400,17 @@ class OntologyExtractor:
                             name,
                             document.id,
                         )
+                        if event_logger is not None:
+                            event_logger(
+                                "ontology_schema",
+                                "warning",
+                                f"Unknown entity type '{etype}' for '{name}' mapped to 'Concept'.",
+                                {
+                                    "entity_name": name,
+                                    "original_type": etype,
+                                    "mapped_type": "Concept",
+                                },
+                            )
                         etype = "Concept"
                     aliases = [
                         str(a).strip() for a in item.get("aliases", []) if str(a).strip()
@@ -338,7 +467,27 @@ class OntologyExtractor:
             if isinstance(raw_links, list):
                 for item in raw_links:
                     if isinstance(item, dict):
+                        batch_raw_links += 1
                         raw_links_collected.append((item, batch_first_chunk_id))
+
+            if event_logger is not None:
+                event_logger(
+                    "ontology_extract",
+                    "info",
+                    (
+                        f"LLM batch {batch_idx}/{len(batches)} processed "
+                        f"{len(batch)} chunk(s): {batch_raw_entities} entity(ies), "
+                        f"{batch_raw_links} link(s)."
+                    ),
+                    {
+                        "batch_index": batch_idx,
+                        "total_batches": len(batches),
+                        "chunk_count": len(batch),
+                        "chars": len(excerpt),
+                        "raw_entities": batch_raw_entities,
+                        "raw_links": batch_raw_links,
+                    },
+                )
 
         # Build name/alias resolution index (primary names take precedence over aliases).
         resolver: dict[str, EntityInstance] = {}
@@ -353,6 +502,7 @@ class OntologyExtractor:
                 resolver[norm_name] = entity
 
         links_by_sig: dict[tuple[str, str, str], RelationLink] = {}
+        unresolved_links = 0
         for item, evidence_chunk_id in raw_links_collected:
             src_norm = normalize_entity_name(str(item.get("source", "")))
             tgt_norm = normalize_entity_name(str(item.get("target", "")))
@@ -360,6 +510,7 @@ class OntologyExtractor:
             src = resolver.get(src_norm)
             tgt = resolver.get(tgt_norm)
             if src is None or tgt is None or src.id == tgt.id:
+                unresolved_links += 1
                 continue
             allowed = allowed_rels_by_type.get(src.entity_type, set())
             if allowed and rel not in allowed:
@@ -371,6 +522,22 @@ class OntologyExtractor:
                     src.name,
                     tgt.name,
                 )
+                if event_logger is not None:
+                    event_logger(
+                        "ontology_schema",
+                        "warning",
+                        (
+                            f"Relation '{rel}' not in allowed_relations for "
+                            f"'{src.entity_type}' ({src.name} -> {tgt.name})."
+                        ),
+                        {
+                            "relation_type": rel,
+                            "source_name": src.name,
+                            "source_type": src.entity_type,
+                            "target_name": tgt.name,
+                            "allowed_relations": sorted(allowed),
+                        },
+                    )
             props = item.get("properties") if isinstance(item.get("properties"), dict) else {}
             sig = (src.id, rel, tgt.id)
             if sig in links_by_sig:
@@ -388,12 +555,33 @@ class OntologyExtractor:
                     evidence_chunk_id=evidence_chunk_id,
                 )
 
+        if unresolved_links and event_logger is not None:
+            event_logger(
+                "ontology_extract",
+                "warning",
+                f"Skipped {unresolved_links} unresolved or self-loop link candidate(s).",
+                {"unresolved_or_self_loop_links": unresolved_links},
+            )
+
         return ExtractionResult(entities=merged_entities, links=list(links_by_sig.values()))
 
-    def _extract_heuristic(self, document: Document, chunks: list[Chunk]) -> ExtractionResult:
+    def _extract_heuristic(
+        self,
+        document: Document,
+        chunks: list[Chunk],
+        event_logger: EventLogger | None = None,
+    ) -> ExtractionResult:
         """Deterministic extraction using frontmatter, headings, wikilinks, and backtick terms."""
         entities: dict[tuple[str, str], EntityInstance] = {}
         chunk_mentions: dict[str, list[tuple[str, str]]] = {}
+        source_counts = {
+            "document": 0,
+            "authors": 0,
+            "tags": 0,
+            "headings": 0,
+            "wikilinks": 0,
+            "code_terms": 0,
+        }
 
         def register(
             name: str,
@@ -440,6 +628,8 @@ class OntologyExtractor:
         if document.metadata.get("tags"):
             doc_props["tags"] = document.metadata["tags"]
         doc_ent = register(document.title, "Document", properties=doc_props)
+        if doc_ent:
+            source_counts["document"] += 1
 
         # 2. Frontmatter metadata: author & tags
         author = document.metadata.get("author")
@@ -448,12 +638,14 @@ class OntologyExtractor:
             ent = register(author.strip(), "Person")
             if ent:
                 author_ents.append(ent)
+                source_counts["authors"] += 1
         elif isinstance(author, list):
             for a in author:
                 if isinstance(a, str) and a.strip():
                     ent = register(a.strip(), "Person")
                     if ent:
                         author_ents.append(ent)
+                        source_counts["authors"] += 1
 
         tags = document.metadata.get("tags")
         if isinstance(tags, str):
@@ -461,24 +653,31 @@ class OntologyExtractor:
         if isinstance(tags, list):
             for tag in tags:
                 if isinstance(tag, str) and tag.strip():
-                    register(tag.strip(), "Concept", properties={"source": "frontmatter_tag"})
+                    ent = register(tag.strip(), "Concept", properties={"source": "frontmatter_tag"})
+                    if ent:
+                        source_counts["tags"] += 1
 
         # 3. Extract from chunks: headings, [[wikilinks]], inline `code` terms
         for chunk in chunks:
             for heading in chunk.metadata.heading_path:
-                if heading and normalize_entity_name(heading) != normalize_entity_name(
-                    document.title
+                if (
+                    heading
+                    and normalize_entity_name(heading) != normalize_entity_name(document.title)
+                    and register(heading, "Concept", chunk_id=chunk.id)
                 ):
-                    register(heading, "Concept", chunk_id=chunk.id)
+                    source_counts["headings"] += 1
 
             for match in _WIKILINK_RE.finditer(chunk.content):
-                register(match.group(1), "Concept", chunk_id=chunk.id)
+                if register(match.group(1), "Concept", chunk_id=chunk.id):
+                    source_counts["wikilinks"] += 1
 
             without_fences = _CODE_BLOCK_RE.sub("", chunk.content)
             for match in _BACKTICK_RE.finditer(without_fences):
                 term = match.group(1)
-                if "/" not in term and "." not in term:
-                    register(term, "Technology", chunk_id=chunk.id)
+                if "/" not in term and "." not in term and register(
+                    term, "Technology", chunk_id=chunk.id
+                ):
+                    source_counts["code_terms"] += 1
 
         # 4. Build typed links: AUTHORED_BY, MENTIONS, and co-occurrence RELATES_TO
         links: list[RelationLink] = []
@@ -524,5 +723,19 @@ class OntologyExtractor:
                     src = entities[capped[i]]
                     tgt = entities[capped[j]]
                     add_link(src, "RELATES_TO", tgt, evidence_chunk_id=chunk_id, weight=0.5)
+
+        if event_logger is not None:
+            event_logger(
+                "ontology_extract",
+                "info",
+                (
+                    f"Heuristic scan signals: doc={source_counts['document']}, "
+                    f"authors={source_counts['authors']}, tags={source_counts['tags']}, "
+                    f"headings={source_counts['headings']}, "
+                    f"wikilinks={source_counts['wikilinks']}, "
+                    f"code_terms={source_counts['code_terms']}."
+                ),
+                {"mode": "heuristic", "signal_counts": source_counts},
+            )
 
         return ExtractionResult(entities=list(entities.values()), links=links)

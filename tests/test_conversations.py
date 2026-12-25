@@ -57,7 +57,7 @@ def test_v2_to_v3_migration_preserves_existing_data(tmp_path: Path) -> None:
     try:
         assert db.schema_version() == 2
         db.initialize()
-        assert db.schema_version() == SCHEMA_VERSION == 3
+        assert db.schema_version() == SCHEMA_VERSION == 4
         doc = db.get_document("d1")
         assert doc is not None and doc.metadata == {"tags": ["core"]}
         assert db.get_meta("embedding_model") == "local-hash"
