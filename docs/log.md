@@ -16,3 +16,7 @@ updated_at: '2026-12-24T16:38:35.144406+00:00'
 - **[2026-12-25 01:58:26 UTC] `stamp`** | actor=`doc-tor` | pages=`concepts/architecture` — Add source_path upsert, Wiki delete sync, reindex_vectors, and doctor diagnostics
 
 - **[2026-12-25 02:01:14 UTC] `stamp`** | actor=`doc-tor` | pages=`concepts/architecture` — Fix reindex batching, wikilink exact match, and empty reindex metadata
+
+- **[2026-12-25 05:06:42 UTC] `stamp`** | actor=`doc-tor` | pages=`concepts/architecture` — Add per-document processing logs (schema v4) with ontology element and instance extraction tracing
+
+- **[2026-12-25 05:07:08 UTC] `stamp`** | actor=`doc-tor` | pages=`concepts/architecture` — Refresh pipeline.py hash after line wrap

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 from doc_tor.models.document import Chunk, Document
@@ -16,6 +17,7 @@ from doc_tor.ontology.extractor import (
     merge_unique_strings,
 )
 from doc_tor.ontology.schema import DEFAULT_ONTOLOGY_TYPES
+from doc_tor.processing_log import cap_log_items
 from doc_tor.storage.graph import OntologyGraphStore
 
 
@@ -84,6 +86,28 @@ class OntologyManager:
     def get_entity(self, entity_id: str) -> EntityInstance | None:
         return self.graph_store.get_entity(entity_id)
 
+    def update_entity(
+        self,
+        entity_id: str,
+        *,
+        name: str | None = None,
+        entity_type: str | None = None,
+        aliases: list[str] | None = None,
+        properties: dict[str, Any] | None = None,
+        summary: str | None = None,
+    ) -> EntityInstance | None:
+        return self.graph_store.update_entity(
+            entity_id,
+            name=name,
+            entity_type=entity_type,
+            aliases=aliases,
+            properties=properties,
+            summary=summary,
+        )
+
+    def delete_entity(self, entity_id: str) -> bool:
+        return self.graph_store.delete_entity(entity_id)
+
     def find_entity_by_name(
         self, name: str, entity_type: str | None = None
     ) -> EntityInstance | None:
@@ -112,6 +136,9 @@ class OntologyManager:
         )
         return self.graph_store.add_link(link)
 
+    def delete_link(self, link_id: str) -> bool:
+        return self.graph_store.delete_link(link_id)
+
     def list_links(self, entity_id: str | None = None) -> list[RelationLink]:
         return self.graph_store.list_links(entity_id=entity_id)
 
@@ -120,24 +147,43 @@ class OntologyManager:
     ) -> tuple[list[EntityInstance], list[RelationLink]]:
         return self.graph_store.get_neighbors(entity_id, depth=depth)
 
-    def extract_and_store(self, document: Document, chunks: list[Chunk]) -> ExtractionResult:
+    def extract_and_store(
+        self,
+        document: Document,
+        chunks: list[Chunk],
+        event_logger: Callable[[str, str, str, dict[str, Any]], None] | None = None,
+    ) -> ExtractionResult:
         """Extract entities/properties/links for a document and persist merged graph state."""
-        result = self.extractor.extract(document, chunks, self.list_types())
+        result = self.extractor.extract(
+            document,
+            chunks,
+            self.list_types(),
+            event_logger=event_logger,
+        )
         existing_entities = self.graph_store.list_entities()
         id_remap: dict[str, str] = {}
         stored_by_id: dict[str, EntityInstance] = {}
+        entity_events: list[dict[str, Any]] = []
+        created_count = 0
+        merged_count = 0
 
         for entity in result.entities:
             match = find_matching_entity(entity, existing_entities)
             if match is not None:
+                merged_aliases = merge_aliases(
+                    match.name,
+                    match.aliases,
+                    [entity.name, *entity.aliases],
+                )
+                merged_props = merge_properties(match.properties, entity.properties)
+                added_aliases = [a for a in merged_aliases if a not in match.aliases]
+                added_prop_keys = [
+                    k for k, v in merged_props.items() if match.properties.get(k) != v
+                ]
                 candidate = match.model_copy(
                     update={
-                        "aliases": merge_aliases(
-                            match.name,
-                            match.aliases,
-                            [entity.name, *entity.aliases],
-                        ),
-                        "properties": merge_properties(match.properties, entity.properties),
+                        "aliases": merged_aliases,
+                        "properties": merged_props,
                         "summary": merge_summary(match.summary, entity.summary),
                         "source_doc_ids": merge_unique_strings(
                             match.source_doc_ids, entity.source_doc_ids
@@ -149,18 +195,72 @@ class OntologyManager:
                 )
                 persisted = self.graph_store.upsert_entity(candidate)
                 existing_entities[existing_entities.index(match)] = persisted
+                merged_count += 1
+                entity_events.append(
+                    {
+                        "action": "merged",
+                        "entity_id": persisted.id,
+                        "name": persisted.name,
+                        "entity_type": persisted.entity_type,
+                        "incoming_name": entity.name,
+                        "incoming_type": entity.entity_type,
+                        "added_aliases": added_aliases,
+                        "added_property_keys": added_prop_keys,
+                        "properties": persisted.properties,
+                        "source_doc_ids": persisted.source_doc_ids,
+                        "source_chunk_ids": persisted.source_chunk_ids,
+                    }
+                )
             else:
                 persisted = self.graph_store.upsert_entity(entity)
                 existing_entities.append(persisted)
+                created_count += 1
+                entity_events.append(
+                    {
+                        "action": "created",
+                        "entity_id": persisted.id,
+                        "name": persisted.name,
+                        "entity_type": persisted.entity_type,
+                        "aliases": persisted.aliases,
+                        "properties": persisted.properties,
+                        "summary": persisted.summary,
+                        "source_doc_ids": persisted.source_doc_ids,
+                        "source_chunk_ids": persisted.source_chunk_ids,
+                    }
+                )
 
             id_remap[entity.id] = persisted.id
             stored_by_id[persisted.id] = persisted
 
         stored_links: list[RelationLink] = []
+        link_events: list[dict[str, Any]] = []
+        skipped_links = 0
         for link in result.links:
             src_id = id_remap.get(link.source_entity_id)
             tgt_id = id_remap.get(link.target_entity_id)
-            if not src_id or not tgt_id or src_id == tgt_id:
+            if not src_id or not tgt_id:
+                skipped_links += 1
+                link_events.append(
+                    {
+                        "action": "skipped",
+                        "reason": "missing_endpoint",
+                        "relation_type": link.relation_type,
+                        "source_entity_id": link.source_entity_id,
+                        "target_entity_id": link.target_entity_id,
+                    }
+                )
+                continue
+            if src_id == tgt_id:
+                skipped_links += 1
+                link_events.append(
+                    {
+                        "action": "skipped",
+                        "reason": "self_loop",
+                        "relation_type": link.relation_type,
+                        "source_name": stored_by_id[src_id].name,
+                        "target_name": stored_by_id[tgt_id].name,
+                    }
+                )
                 continue
             remapped = link.model_copy(
                 update={
@@ -168,6 +268,41 @@ class OntologyManager:
                     "target_entity_id": tgt_id,
                 }
             )
-            stored_links.append(self.graph_store.add_link(remapped))
+            saved_link = self.graph_store.add_link(remapped)
+            stored_links.append(saved_link)
+            link_events.append(
+                {
+                    "action": "stored",
+                    "link_id": saved_link.id,
+                    "source_name": stored_by_id[src_id].name,
+                    "relation_type": saved_link.relation_type,
+                    "target_name": stored_by_id[tgt_id].name,
+                    "weight": saved_link.weight,
+                    "evidence_chunk_id": saved_link.evidence_chunk_id,
+                }
+            )
+
+        if event_logger is not None:
+            ent_items, ent_truncated = cap_log_items(entity_events)
+            link_items, link_truncated = cap_log_items(link_events)
+            event_logger(
+                "ontology_store",
+                "info",
+                (
+                    f"Stored ontology instances: {created_count} created, "
+                    f"{merged_count} merged; {len(stored_links)} link(s) stored, "
+                    f"{skipped_links} skipped."
+                ),
+                {
+                    "entities_created": created_count,
+                    "entities_merged": merged_count,
+                    "links_stored": len(stored_links),
+                    "links_skipped": skipped_links,
+                    "entity_events": ent_items,
+                    "entity_events_truncated": ent_truncated,
+                    "link_events": link_items,
+                    "link_events_truncated": link_truncated,
+                },
+            )
 
         return ExtractionResult(entities=list(stored_by_id.values()), links=stored_links)

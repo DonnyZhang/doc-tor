@@ -24,7 +24,8 @@ def test_web_ui_index_served(settings: Settings) -> None:
         assert "doc-tor" in html
         assert "/static/styles.css" in html
         assert "/static/app.js" in html
-        assert "#/doctor" in html
+        assert "#/ask" in html
+        assert 'id="form-dialog"' in html
 
 
 def test_web_ui_static_assets(settings: Settings) -> None:
@@ -33,8 +34,8 @@ def test_web_ui_static_assets(settings: Settings) -> None:
         css_resp = client.get("/static/styles.css")
         assert css_resp.status_code == 200
         assert "text/css" in css_resp.headers.get("content-type", "")
-        assert "--agy-zenith-blue" in css_resp.text
-        assert ".rag-status-row" in css_resp.text
+        assert "--sidebar-w" in css_resp.text
+        assert ".composer" in css_resp.text
 
         js_resp = client.get("/static/app.js")
         assert js_resp.status_code == 200
@@ -42,10 +43,18 @@ def test_web_ui_static_assets(settings: Settings) -> None:
         assert "javascript" in content_type or "ecmascript" in content_type
         js = js_resp.text
         assert "zh-CN" in js
+        assert "#/docs" in js
+        assert "教程" in js
         assert "/api/v1/rag/ask/stream" in js
         assert "/api/v1/rag/ask" in js
         assert "/api/v1/doctor" in js
         assert "/api/v1/reindex" in js
+        assert "/api/v1/conversations" in js
+        assert "/api/v1/documents/tags" in js
+        assert "/api/v1/wiki/export" in js
+        assert "/api/v1/ontology/links" in js
+        assert "neighbors?depth=2" in js
+        assert "conversation_id" in js
         assert "grounded" in js
         assert "abstained" in js
         assert "invalid_citations" in js
@@ -53,6 +62,10 @@ def test_web_ui_static_assets(settings: Settings) -> None:
         assert "✓ 已溯源" in js
         assert "证据不足拒答" in js
         assert "越界引用" in js
+        assert "导出 ZIP" in js
+        assert "/api/v1/documents/runs/recent" in js
+        assert "ontology_extract" in js
+        assert "处理日志" in js
 
 
 def test_web_ui_preserves_api_and_docs(settings: Settings) -> None:

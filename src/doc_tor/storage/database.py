@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -101,6 +102,58 @@ CREATE TABLE IF NOT EXISTS kb_meta (
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS conversations (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS conversation_messages (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    citations_json TEXT NOT NULL DEFAULT '[]',
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_conv_messages_conv_created
+    ON conversation_messages(conversation_id, created_at);
+
+CREATE TABLE IF NOT EXISTS processing_runs (
+    id TEXT PRIMARY KEY,
+    document_id TEXT,
+    source_label TEXT NOT NULL,
+    trigger TEXT NOT NULL DEFAULT 'ingest',
+    status TEXT NOT NULL DEFAULT 'running',
+    summary_json TEXT NOT NULL DEFAULT '{}',
+    started_at TEXT NOT NULL,
+    finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_processing_runs_doc
+    ON processing_runs(document_id, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS processing_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    document_id TEXT,
+    stage TEXT NOT NULL,
+    level TEXT NOT NULL DEFAULT 'info',
+    message TEXT NOT NULL,
+    details_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES processing_runs(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_processing_logs_run
+    ON processing_logs(run_id, id ASC);
+CREATE INDEX IF NOT EXISTS idx_processing_logs_doc
+    ON processing_logs(document_id, id ASC);
 """
 
 
@@ -137,7 +190,7 @@ def _row_to_chunk(row: sqlite3.Row) -> Chunk:
     )
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 4
 
 
 class Database:
@@ -174,6 +227,91 @@ class Database:
             )
             """
         )
+        self.conn.execute("PRAGMA user_version = 2;")
+
+    def _migrate_to_v3(self) -> None:
+        """Migrate v0/v1/v2 databases to schema v3 (adds conversations tables)."""
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS conversations (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS conversation_messages (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                citations_json TEXT NOT NULL DEFAULT '[]',
+                meta_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_conv_messages_conv_created
+                ON conversation_messages(conversation_id, created_at)
+            """
+        )
+        self.conn.execute("PRAGMA user_version = 3;")
+
+    def _migrate_to_v4(self) -> None:
+        """Migrate databases below v4 to add processing_runs and processing_logs tables."""
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS processing_runs (
+                id TEXT PRIMARY KEY,
+                document_id TEXT,
+                source_label TEXT NOT NULL,
+                trigger TEXT NOT NULL DEFAULT 'ingest',
+                status TEXT NOT NULL DEFAULT 'running',
+                summary_json TEXT NOT NULL DEFAULT '{}',
+                started_at TEXT NOT NULL,
+                finished_at TEXT
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_processing_runs_doc
+                ON processing_runs(document_id, started_at DESC)
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS processing_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL,
+                document_id TEXT,
+                stage TEXT NOT NULL,
+                level TEXT NOT NULL DEFAULT 'info',
+                message TEXT NOT NULL,
+                details_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (run_id) REFERENCES processing_runs(id) ON DELETE CASCADE
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_processing_logs_run
+                ON processing_logs(run_id, id ASC)
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_processing_logs_doc
+                ON processing_logs(document_id, id ASC)
+            """
+        )
         self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
     def initialize(self) -> None:
@@ -184,6 +322,10 @@ class Database:
             with self.conn:
                 if current_version < 2:
                     self._migrate_to_v2()
+                if current_version < 3:
+                    self._migrate_to_v3()
+                if current_version < 4:
+                    self._migrate_to_v4()
                 elif current_version < SCHEMA_VERSION:
                     self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
@@ -344,3 +486,425 @@ class Database:
     def fetch_all(self, sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
         with self._lock:
             return self.conn.execute(sql, params).fetchall()
+
+    # -- Document Metadata Update --
+
+    def update_document_metadata(
+        self,
+        doc_id: str,
+        *,
+        title: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> Document | None:
+        """Update document title and/or metadata JSON in place."""
+        now = datetime.now(UTC).isoformat()
+        with self._lock, self.conn:
+            row = self.conn.execute(
+                "SELECT * FROM documents WHERE id = ?", (doc_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            new_title = title if title is not None else str(row["title"])
+            new_meta_json = (
+                json.dumps(metadata, ensure_ascii=False)
+                if metadata is not None
+                else str(row["metadata_json"])
+            )
+            self.conn.execute(
+                """
+                UPDATE documents
+                SET title = ?, metadata_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_title, new_meta_json, now, doc_id),
+            )
+            updated = self.conn.execute(
+                "SELECT * FROM documents WHERE id = ?", (doc_id,)
+            ).fetchone()
+        return _row_to_document(updated) if updated else None
+
+    # -- Conversations --
+
+    def create_conversation(self, title: str = "New Chat") -> dict[str, Any]:
+        conv_id = str(uuid.uuid4())
+        cleaned_title = title.strip() or "New Chat"
+        now = datetime.now(UTC).isoformat()
+        with self._lock, self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO conversations (id, title, created_at, updated_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (conv_id, cleaned_title, now, now),
+            )
+        return {
+            "id": conv_id,
+            "title": cleaned_title,
+            "created_at": now,
+            "updated_at": now,
+            "message_count": 0,
+        }
+
+    def list_conversations(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT c.id, c.title, c.created_at, c.updated_at,
+                       (SELECT COUNT(*) FROM conversation_messages m
+                        WHERE m.conversation_id = c.id) AS message_count
+                FROM conversations c
+                ORDER BY c.updated_at DESC, c.rowid DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "id": str(r["id"]),
+                "title": str(r["title"]),
+                "created_at": str(r["created_at"]),
+                "updated_at": str(r["updated_at"]),
+                "message_count": int(r["message_count"]),
+            }
+            for r in rows
+        ]
+
+    def get_conversation(self, conversation_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            conv = self.conn.execute(
+                "SELECT * FROM conversations WHERE id = ?", (conversation_id,)
+            ).fetchone()
+            if conv is None:
+                return None
+            msg_rows = self.conn.execute(
+                """
+                SELECT * FROM conversation_messages
+                WHERE conversation_id = ?
+                ORDER BY created_at ASC, rowid ASC
+                """,
+                (conversation_id,),
+            ).fetchall()
+        messages = [
+            {
+                "id": str(m["id"]),
+                "conversation_id": str(m["conversation_id"]),
+                "role": str(m["role"]),
+                "content": str(m["content"]),
+                "citations": json.loads(m["citations_json"]),
+                "meta": json.loads(m["meta_json"]),
+                "created_at": str(m["created_at"]),
+            }
+            for m in msg_rows
+        ]
+        return {
+            "id": str(conv["id"]),
+            "title": str(conv["title"]),
+            "created_at": str(conv["created_at"]),
+            "updated_at": str(conv["updated_at"]),
+            "message_count": len(messages),
+            "messages": messages,
+        }
+
+    def rename_conversation(self, conversation_id: str, title: str) -> dict[str, Any] | None:
+        cleaned_title = title.strip()
+        if not cleaned_title:
+            raise ValueError("Conversation title must not be empty.")
+        now = datetime.now(UTC).isoformat()
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
+                (cleaned_title, now, conversation_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = self.conn.execute(
+                """
+                SELECT c.id, c.title, c.created_at, c.updated_at,
+                       (SELECT COUNT(*) FROM conversation_messages m
+                        WHERE m.conversation_id = c.id) AS message_count
+                FROM conversations c
+                WHERE c.id = ?
+                """,
+                (conversation_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "id": str(row["id"]),
+            "title": str(row["title"]),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+            "message_count": int(row["message_count"]),
+        }
+
+    def delete_conversation(self, conversation_id: str) -> bool:
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                "DELETE FROM conversations WHERE id = ?", (conversation_id,)
+            )
+        return cur.rowcount > 0
+
+    def add_message(
+        self,
+        conversation_id: str,
+        role: str,
+        content: str,
+        citations: list[dict[str, Any]] | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        msg_id = str(uuid.uuid4())
+        now = datetime.now(UTC).isoformat()
+        citations_list = list(citations) if citations is not None else []
+        meta_dict = dict(meta) if meta is not None else {}
+        with self._lock, self.conn:
+            exists = self.conn.execute(
+                "SELECT 1 FROM conversations WHERE id = ?", (conversation_id,)
+            ).fetchone()
+            if exists is None:
+                raise KeyError(f"Conversation not found: {conversation_id}")
+            self.conn.execute(
+                """
+                INSERT INTO conversation_messages (
+                    id, conversation_id, role, content, citations_json, meta_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    msg_id,
+                    conversation_id,
+                    role,
+                    content,
+                    json.dumps(citations_list, ensure_ascii=False),
+                    json.dumps(meta_dict, ensure_ascii=False),
+                    now,
+                ),
+            )
+            self.conn.execute(
+                "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                (now, conversation_id),
+            )
+        return {
+            "id": msg_id,
+            "conversation_id": conversation_id,
+            "role": role,
+            "content": content,
+            "citations": citations_list,
+            "meta": meta_dict,
+            "created_at": now,
+        }
+
+    # -- Processing Runs & Logs --
+
+    @staticmethod
+    def _row_to_processing_run(row: sqlite3.Row, log_count: int | None = None) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "id": str(row["id"]),
+            "document_id": row["document_id"],
+            "source_label": str(row["source_label"]),
+            "trigger": str(row["trigger"]),
+            "status": str(row["status"]),
+            "summary": json.loads(row["summary_json"]),
+            "started_at": str(row["started_at"]),
+            "finished_at": row["finished_at"],
+        }
+        if log_count is not None:
+            result["log_count"] = int(log_count)
+        return result
+
+    @staticmethod
+    def _row_to_processing_log(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": int(row["id"]),
+            "run_id": str(row["run_id"]),
+            "document_id": row["document_id"],
+            "stage": str(row["stage"]),
+            "level": str(row["level"]),
+            "message": str(row["message"]),
+            "details": json.loads(row["details_json"]),
+            "created_at": str(row["created_at"]),
+        }
+
+    def create_processing_run(
+        self,
+        *,
+        source_label: str,
+        trigger: str = "ingest",
+        document_id: str | None = None,
+    ) -> dict[str, Any]:
+        run_id = str(uuid.uuid4())
+        now = datetime.now(UTC).isoformat()
+        with self._lock, self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO processing_runs (
+                    id, document_id, source_label, trigger, status,
+                    summary_json, started_at, finished_at
+                ) VALUES (?, ?, ?, ?, 'running', '{}', ?, NULL)
+                """,
+                (run_id, document_id, source_label, trigger, now),
+            )
+        return {
+            "id": run_id,
+            "document_id": document_id,
+            "source_label": source_label,
+            "trigger": trigger,
+            "status": "running",
+            "summary": {},
+            "started_at": now,
+            "finished_at": None,
+        }
+
+    def bind_processing_run_document(self, run_id: str, document_id: str) -> None:
+        with self._lock, self.conn:
+            self.conn.execute(
+                "UPDATE processing_runs SET document_id = ? WHERE id = ?",
+                (document_id, run_id),
+            )
+            self.conn.execute(
+                "UPDATE processing_logs SET document_id = ? WHERE run_id = ?",
+                (document_id, run_id),
+            )
+
+    def append_processing_log(
+        self,
+        *,
+        run_id: str,
+        stage: str,
+        level: str = "info",
+        message: str,
+        details: dict[str, Any] | None = None,
+        document_id: str | None = None,
+    ) -> dict[str, Any]:
+        now = datetime.now(UTC).isoformat()
+        payload = dict(details) if details is not None else {}
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                """
+                INSERT INTO processing_logs (
+                    run_id, document_id, stage, level, message, details_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    document_id,
+                    stage,
+                    level,
+                    message,
+                    json.dumps(payload, ensure_ascii=False, default=str),
+                    now,
+                ),
+            )
+            entry_id = int(cur.lastrowid or 0)
+        return {
+            "id": entry_id,
+            "run_id": run_id,
+            "document_id": document_id,
+            "stage": stage,
+            "level": level,
+            "message": message,
+            "details": payload,
+            "created_at": now,
+        }
+
+    def finish_processing_run(
+        self,
+        run_id: str,
+        *,
+        status: str,
+        summary: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        now = datetime.now(UTC).isoformat()
+        summary_dict = dict(summary) if summary is not None else {}
+        with self._lock, self.conn:
+            self.conn.execute(
+                """
+                UPDATE processing_runs
+                SET status = ?, summary_json = ?, finished_at = ?
+                WHERE id = ?
+                """,
+                (status, json.dumps(summary_dict, ensure_ascii=False, default=str), now, run_id),
+            )
+            row = self.conn.execute(
+                "SELECT * FROM processing_runs WHERE id = ?", (run_id,)
+            ).fetchone()
+        return self._row_to_processing_run(row) if row else None
+
+    def list_processing_runs(
+        self,
+        *,
+        document_id: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if document_id is not None:
+            clauses.append("r.document_id = ?")
+            params.append(document_id)
+        if status is not None and status.strip():
+            clauses.append("r.status = ?")
+            params.append(status.strip())
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        with self._lock:
+            rows = self.conn.execute(
+                f"""
+                SELECT r.*, COUNT(l.id) AS log_count
+                FROM processing_runs r
+                LEFT JOIN processing_logs l ON l.run_id = r.id
+                {where_sql}
+                GROUP BY r.id
+                ORDER BY r.started_at DESC, r.rowid DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+        return [self._row_to_processing_run(row, log_count=row["log_count"]) for row in rows]
+
+    def get_processing_run(
+        self,
+        run_id: str,
+        *,
+        stage: str | None = None,
+        level: str | None = None,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            run_row = self.conn.execute(
+                "SELECT * FROM processing_runs WHERE id = ?", (run_id,)
+            ).fetchone()
+            if run_row is None:
+                return None
+            clauses = ["run_id = ?"]
+            params: list[Any] = [run_id]
+            if stage and stage.strip():
+                clauses.append("stage = ?")
+                params.append(stage.strip())
+            if level and level.strip():
+                clauses.append("level = ?")
+                params.append(level.strip().lower())
+            log_rows = self.conn.execute(
+                f"""
+                SELECT * FROM processing_logs
+                WHERE {' AND '.join(clauses)}
+                ORDER BY id ASC
+                """,
+                tuple(params),
+            ).fetchall()
+        detail = self._row_to_processing_run(run_row, log_count=len(log_rows))
+        detail["logs"] = [self._row_to_processing_log(r) for r in log_rows]
+        return detail
+
+    def list_document_processing_runs(
+        self,
+        document_id: str,
+        *,
+        stage: str | None = None,
+        level: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        summaries = self.list_processing_runs(document_id=document_id, limit=limit)
+        details: list[dict[str, Any]] = []
+        for summary in summaries:
+            detail = self.get_processing_run(summary["id"], stage=stage, level=level)
+            if detail is not None:
+                details.append(detail)
+        return details

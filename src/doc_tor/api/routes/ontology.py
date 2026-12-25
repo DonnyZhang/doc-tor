@@ -27,6 +27,14 @@ class AddEntityRequest(BaseModel):
     source_chunk_ids: list[str] = Field(default_factory=list)
 
 
+class UpdateEntityRequest(BaseModel):
+    name: str | None = None
+    entity_type: str | None = None
+    aliases: list[str] | None = None
+    properties: dict[str, Any] | None = None
+    summary: str | None = None
+
+
 class AddLinkRequest(BaseModel):
     source_entity_id: str
     relation_type: str
@@ -73,6 +81,46 @@ def add_entity(payload: AddEntityRequest, request: Request) -> EntityInstance:
     )
 
 
+@router.get("/entities/{entity_id}", response_model=EntityInstance)
+def get_entity(entity_id: str, request: Request) -> EntityInstance:
+    entity = _kb(request).ontology.get_entity(entity_id)
+    if entity is None:
+        raise HTTPException(status_code=404, detail="Entity not found")
+    return entity
+
+
+@router.patch("/entities/{entity_id}", response_model=EntityInstance)
+def update_entity(
+    entity_id: str,
+    payload: UpdateEntityRequest,
+    request: Request,
+) -> EntityInstance:
+    if payload.name is not None and not payload.name.strip():
+        raise HTTPException(status_code=400, detail="Entity name must not be empty")
+    try:
+        updated = _kb(request).ontology.update_entity(
+            entity_id,
+            name=payload.name,
+            entity_type=payload.entity_type,
+            aliases=payload.aliases,
+            properties=payload.properties,
+            summary=payload.summary,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Entity not found")
+    return updated
+
+
+@router.delete("/entities/{entity_id}")
+def delete_entity(entity_id: str, request: Request) -> dict[str, Any]:
+    deleted = _kb(request).ontology.delete_entity(entity_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Entity not found")
+    return {"deleted": True, "entity_id": entity_id}
+
+
 @router.get("/entities/{entity_id}/neighbors", response_model=NeighborsResponse)
 def get_neighbors(
     entity_id: str,
@@ -110,3 +158,11 @@ def add_link(payload: AddLinkRequest, request: Request) -> RelationLink:
         weight=payload.weight,
         evidence_chunk_id=payload.evidence_chunk_id,
     )
+
+
+@router.delete("/links/{link_id}")
+def delete_link(link_id: str, request: Request) -> dict[str, Any]:
+    deleted = _kb(request).ontology.delete_link(link_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Link not found")
+    return {"deleted": True, "link_id": link_id}

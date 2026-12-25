@@ -285,6 +285,77 @@ class OntologyGraphStore:
                 ).fetchall()
         return [_row_to_entity(r) for r in rows]
 
+    def update_entity(
+        self,
+        entity_id: str,
+        *,
+        name: str | None = None,
+        entity_type: str | None = None,
+        aliases: list[str] | None = None,
+        properties: dict[str, Any] | None = None,
+        summary: str | None = None,
+    ) -> EntityInstance | None:
+        """Update fields on an entity by ID; raises ValueError on duplicate name+type."""
+        with self.db.lock, self.db.conn:
+            row = self.db.conn.execute(
+                "SELECT * FROM entities WHERE id = ?", (entity_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            existing = _row_to_entity(row)
+            new_name = existing.name if name is None else name.strip()
+            if not new_name:
+                raise ValueError("Entity name must not be empty")
+            new_type = (
+                existing.entity_type
+                if entity_type is None
+                else (entity_type.strip() or existing.entity_type)
+            )
+            new_norm = normalize_entity_name(new_name)
+            new_aliases = existing.aliases if aliases is None else list(aliases)
+            new_props = existing.properties if properties is None else dict(properties)
+            new_summary = existing.summary if summary is None else summary
+            updated_at = utc_now()
+            try:
+                self.db.conn.execute(
+                    """
+                    UPDATE entities SET
+                        name = ?,
+                        normalized_name = ?,
+                        entity_type = ?,
+                        aliases_json = ?,
+                        properties_json = ?,
+                        summary = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        new_name,
+                        new_norm,
+                        new_type,
+                        json.dumps(new_aliases, ensure_ascii=False),
+                        json.dumps(new_props, ensure_ascii=False),
+                        new_summary,
+                        updated_at.isoformat(),
+                        entity_id,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(
+                    f"Entity {new_name!r} of type {new_type!r} already exists"
+                ) from exc
+            self._invalidate_cache()
+            return existing.model_copy(
+                update={
+                    "name": new_name,
+                    "entity_type": new_type,
+                    "aliases": new_aliases,
+                    "properties": new_props,
+                    "summary": new_summary,
+                    "updated_at": updated_at,
+                }
+            )
+
     def delete_entity(self, entity_id: str) -> bool:
         with self.db.lock, self.db.conn:
             cur = self.db.conn.execute("DELETE FROM entities WHERE id = ?", (entity_id,))
@@ -354,6 +425,14 @@ class OntologyGraphStore:
             )
             self._invalidate_cache()
             return to_insert
+
+    def delete_link(self, link_id: str) -> bool:
+        with self.db.lock, self.db.conn:
+            cur = self.db.conn.execute("DELETE FROM entity_links WHERE id = ?", (link_id,))
+            deleted = cur.rowcount > 0
+            if deleted:
+                self._invalidate_cache()
+        return deleted
 
     def list_links(self, entity_id: str | None = None) -> list[RelationLink]:
         with self.db.lock:
