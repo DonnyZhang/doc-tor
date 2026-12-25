@@ -526,6 +526,9 @@ function renderRagStatusBadges(r, streaming, zh) {
     return `<div class="status-row"><span class="badge badge-info"><span class="stream-dot" aria-hidden="true"></span>${zh ? "正在生成..." : "Generating..."}</span></div>`;
   }
   if (!r) return "";
+  if (r.error) {
+    return `<div class="status-row"><span class="badge badge-err">${zh ? "请求失败" : "Request failed"}</span></div>`;
+  }
   if (r.abstained) {
     return `<div class="status-row"><span class="badge badge-warn">${zh ? "证据不足拒答" : "Abstained"}</span></div>`;
   }
@@ -533,7 +536,7 @@ function renderRagStatusBadges(r, streaming, zh) {
     const bad = r.invalid_citations.map((n) => `[${esc(n)}]`).join(", ");
     return `<div class="status-row"><span class="badge badge-err">${zh ? `越界引用: ${bad}` : `Invalid citations: ${bad}`}</span></div>`;
   }
-  if (r.grounded !== false) {
+  if (r.grounded === true) {
     return `<div class="status-row"><span class="badge badge-ok">${zh ? "✓ 已溯源" : "✓ Grounded"}</span></div>`;
   }
   return "";
@@ -620,7 +623,11 @@ function renderAsk() {
     resultHtml = `
       <div class="answer-section" id="ask-output">
         <div id="rag-status-badges">${renderRagStatusBadges(r, state.ragStreaming, zh)}</div>
-        <div class="answer-body" id="rag-answer-text">${esc(r.answer || "")}</div>
+        <div class="answer-body" id="rag-answer-text">${
+          r.error && !r.answer
+            ? `<span class="empty-desc">${esc(r.error)}</span>`
+            : esc(r.answer || "")
+        }</div>
         <div class="sources-panel" id="rag-sources">
           <div class="section-label">${zh ? `来源 (${citations.length})` : `Sources (${citations.length})`}</div>
           ${
@@ -894,9 +901,10 @@ function renderAsk() {
       question: q,
       answer: "",
       citations: [],
-      grounded: true,
+      grounded: null,
       invalid_citations: [],
       abstained: false,
+      error: null,
     };
     renderAsk();
 
@@ -969,7 +977,12 @@ function renderAsk() {
         toast(zh ? "已保存为笔记" : "Saved as note");
       }
     } catch (err) {
-      toast(err.message);
+      const msg = err && err.message ? String(err.message) : String(err);
+      if (state.lastRag) {
+        state.lastRag.grounded = false;
+        state.lastRag.error = msg;
+      }
+      toast(msg);
     } finally {
       state.ragStreaming = false;
       renderAsk();

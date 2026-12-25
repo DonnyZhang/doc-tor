@@ -42,8 +42,29 @@ _NOISE_TOKENS = {
 }
 
 
+_PLACEHOLDER_VALUES = frozenset(
+    {"未知", "不详", "无", "暂无", "unknown", "n/a", "na", "none", "null", "tbd"}
+)
+
+
 def _is_empty_value(value: Any) -> bool:
     return value is None or value == "" or value == [] or value == {}
+
+
+def _clean_properties(raw_props: Any) -> dict[str, Any]:
+    """Drop empty or placeholder-only property values emitted by LLMs."""
+    if not isinstance(raw_props, dict):
+        return {}
+    cleaned: dict[str, Any] = {}
+    for key, value in raw_props.items():
+        if _is_empty_value(value):
+            continue
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped or stripped.lower() in _PLACEHOLDER_VALUES:
+                continue
+        cleaned[key] = value
+    return cleaned
 
 
 def merge_unique_strings(existing: list[str], additions: list[str]) -> list[str]:
@@ -249,7 +270,12 @@ class OntologyExtractor:
                         )
                     return llm_result
                 fallback_reason = "llm_returned_empty"
-        result = self._extract_heuristic(document, chunks, event_logger=event_logger)
+        result = self._extract_heuristic(
+            document,
+            chunks,
+            event_logger=event_logger,
+            include_headings=fallback_reason is None,
+        )
         if event_logger is not None:
             mode = "heuristic_fallback" if fallback_reason else "heuristic"
             self._log_extracted_instances(
@@ -365,7 +391,10 @@ class OntologyExtractor:
                 '{"entities": [{"name": "...", "type": "...", "aliases": [], '
                 '"properties": {}, "summary": "..."}], '
                 '"links": [{"source": "...", "relation": "...", '
-                '"target": "...", "properties": {}}]}\n\n'
+                '"target": "...", "properties": {}}]}\n'
+                "Rules: Only include properties supported by the text (omit unknown values). "
+                "For AUTHORED_BY, use direction Document -> Person "
+                "(source=document title, target=author name).\n\n"
                 f"Document title: {document.title}\n"
                 f"{batch_header}"
                 f"Content:\n{excerpt}"
@@ -431,9 +460,7 @@ class OntologyExtractor:
                         name=name,
                         entity_type=etype,
                         aliases=merge_aliases(name, [], aliases),
-                        properties=item.get("properties")
-                        if isinstance(item.get("properties"), dict)
-                        else {},
+                        properties=_clean_properties(item.get("properties")),
                         summary=str(item.get("summary", "")).strip(),
                         source_doc_ids=[document.id],
                         source_chunk_ids=chunk_ids,
@@ -501,17 +528,89 @@ class OntologyExtractor:
             if norm_name:
                 resolver[norm_name] = entity
 
+        # Lazily materialize Document entity only if an LLM link references document.title.
+        doc_title = document.title.strip()
+        doc_norm = normalize_entity_name(doc_title)
+        doc_entity: EntityInstance | None = resolver.get(doc_norm) if doc_norm else None
+
+        def _ensure_doc_entity() -> EntityInstance | None:
+            nonlocal doc_entity
+            if doc_entity is not None:
+                return doc_entity
+            if not doc_title or not doc_norm:
+                return None
+            doc_props: dict[str, Any] = {"format": document.format.value}
+            if document.metadata.get("author"):
+                doc_props["author"] = str(document.metadata["author"])
+            if document.metadata.get("tags"):
+                doc_props["tags"] = document.metadata["tags"]
+            doc_entity = EntityInstance(
+                id=str(uuid.uuid4()),
+                name=doc_title,
+                entity_type="Document",
+                properties=_clean_properties(doc_props),
+                source_doc_ids=[document.id],
+                source_chunk_ids=[],
+            )
+            merged_entities.append(doc_entity)
+            resolver[doc_norm] = doc_entity
+            return doc_entity
+
         links_by_sig: dict[tuple[str, str, str], RelationLink] = {}
         unresolved_links = 0
+        skipped_link_details: list[dict[str, str]] = []
         for item, evidence_chunk_id in raw_links_collected:
-            src_norm = normalize_entity_name(str(item.get("source", "")))
-            tgt_norm = normalize_entity_name(str(item.get("target", "")))
+            src_raw = str(item.get("source", "")).strip()
+            tgt_raw = str(item.get("target", "")).strip()
+            src_norm = normalize_entity_name(src_raw)
+            tgt_norm = normalize_entity_name(tgt_raw)
             rel = str(item.get("relation", "RELATES_TO")).strip().upper() or "RELATES_TO"
             src = resolver.get(src_norm)
+            if src is None and doc_norm and src_norm == doc_norm:
+                src = _ensure_doc_entity()
             tgt = resolver.get(tgt_norm)
+            if tgt is None and doc_norm and tgt_norm == doc_norm:
+                tgt = _ensure_doc_entity()
             if src is None or tgt is None or src.id == tgt.id:
                 unresolved_links += 1
+                if src is None and tgt is None:
+                    reason = "missing_both"
+                elif src is None:
+                    reason = "missing_source"
+                elif tgt is None:
+                    reason = "missing_target"
+                else:
+                    reason = "self_loop"
+                skipped_link_details.append(
+                    {
+                        "source": src_raw,
+                        "relation": rel,
+                        "target": tgt_raw,
+                        "reason": reason,
+                    }
+                )
                 continue
+            if (
+                rel == "AUTHORED_BY"
+                and src.entity_type == "Person"
+                and tgt.entity_type == "Document"
+            ):
+                src, tgt = tgt, src
+                if event_logger is not None:
+                    event_logger(
+                        "ontology_schema",
+                        "info",
+                        (
+                            f"Normalized reversed AUTHORED_BY link to "
+                            f"'{src.name}' -> '{tgt.name}'."
+                        ),
+                        {
+                            "relation_type": rel,
+                            "source_name": src.name,
+                            "target_name": tgt.name,
+                            "normalized_direction": True,
+                        },
+                    )
             allowed = allowed_rels_by_type.get(src.entity_type, set())
             if allowed and rel not in allowed:
                 logger.warning(
@@ -538,7 +637,7 @@ class OntologyExtractor:
                             "allowed_relations": sorted(allowed),
                         },
                     )
-            props = item.get("properties") if isinstance(item.get("properties"), dict) else {}
+            props = _clean_properties(item.get("properties"))
             sig = (src.id, rel, tgt.id)
             if sig in links_by_sig:
                 existing_link = links_by_sig[sig]
@@ -556,11 +655,16 @@ class OntologyExtractor:
                 )
 
         if unresolved_links and event_logger is not None:
+            skipped_capped, skipped_truncated = cap_log_items(skipped_link_details)
             event_logger(
                 "ontology_extract",
                 "warning",
                 f"Skipped {unresolved_links} unresolved or self-loop link candidate(s).",
-                {"unresolved_or_self_loop_links": unresolved_links},
+                {
+                    "unresolved_or_self_loop_links": unresolved_links,
+                    "skipped_links": skipped_capped,
+                    "skipped_links_truncated": skipped_truncated,
+                },
             )
 
         return ExtractionResult(entities=merged_entities, links=list(links_by_sig.values()))
@@ -570,6 +674,8 @@ class OntologyExtractor:
         document: Document,
         chunks: list[Chunk],
         event_logger: EventLogger | None = None,
+        *,
+        include_headings: bool = True,
     ) -> ExtractionResult:
         """Deterministic extraction using frontmatter, headings, wikilinks, and backtick terms."""
         entities: dict[tuple[str, str], EntityInstance] = {}
@@ -657,15 +763,16 @@ class OntologyExtractor:
                     if ent:
                         source_counts["tags"] += 1
 
-        # 3. Extract from chunks: headings, [[wikilinks]], inline `code` terms
+        # 3. Extract from chunks: headings (optional), [[wikilinks]], inline `code` terms
         for chunk in chunks:
-            for heading in chunk.metadata.heading_path:
-                if (
-                    heading
-                    and normalize_entity_name(heading) != normalize_entity_name(document.title)
-                    and register(heading, "Concept", chunk_id=chunk.id)
-                ):
-                    source_counts["headings"] += 1
+            if include_headings:
+                for heading in chunk.metadata.heading_path:
+                    if (
+                        heading
+                        and normalize_entity_name(heading) != normalize_entity_name(document.title)
+                        and register(heading, "Concept", chunk_id=chunk.id)
+                    ):
+                        source_counts["headings"] += 1
 
             for match in _WIKILINK_RE.finditer(chunk.content):
                 if register(match.group(1), "Concept", chunk_id=chunk.id):

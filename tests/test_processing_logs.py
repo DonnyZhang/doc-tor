@@ -134,6 +134,15 @@ def test_llm_ontology_warnings_and_fallback_are_logged(settings: Settings) -> No
         assert any(
             e["stage"] == "ontology_extract"
             and e["details"].get("unresolved_or_self_loop_links") == 1
+            and e["details"].get("skipped_links")
+            == [
+                {
+                    "source": "DocTor",
+                    "relation": "MENTIONS",
+                    "target": "GhostNode",
+                    "reason": "missing_target",
+                }
+            ]
             for e in warnings
         )
         inst = next(
@@ -149,12 +158,12 @@ def test_llm_ontology_warnings_and_fallback_are_logged(settings: Settings) -> No
     finally:
         kb_ok.close()
 
-    # Failing LLM should log heuristic_fallback warning with exact error text.
+    # Failing LLM should log heuristic_fallback warning and omit generic heading entities.
     kb_fail = KnowledgeBase(settings=settings, llm=_StubOntologyLLM(fail=True))
     kb_fail.initialize()
     try:
         res_fb = kb_fail.ingest_text(
-            "# Fallback\n\nUses `FastAPI`.",
+            "# Fallback\n\n## 背景与目标\n\nUses `FastAPI`.",
             title="Fallback",
             compile_wiki=False,
         )
@@ -167,6 +176,9 @@ def test_llm_ontology_warnings_and_fallback_are_logged(settings: Settings) -> No
             and "upstream LLM timeout" in str(e["details"].get("error", ""))
             for e in run_fb["logs"]
         )
+        names_fb = {e.name for e in kb_fail.ontology.list_entities()}
+        assert "背景与目标" not in names_fb
+        assert "FastAPI" in names_fb
     finally:
         kb_fail.close()
 
