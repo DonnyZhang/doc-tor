@@ -226,8 +226,8 @@ def test_freshness_sync_lint_rules(kb: KnowledgeBase, tmp_path: Path) -> None:
     issues = kb.wiki.lint()
     assert any(i.rule_id == "SYNC001" and i.page_slug == "concepts/file-backed" for i in issues)
 
-    # SYNC004 orphaned source page after DB deletion
-    kb.delete_document(res["document_id"])
+    # SYNC004 orphaned source page after DB deletion without Wiki sync
+    kb.delete_document(res["document_id"], sync_wiki=False)
     assert any(
         i.rule_id == "SYNC004" and i.page_slug == "sources/uncompiled" for i in kb.wiki.lint()
     )

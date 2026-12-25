@@ -1,0 +1,252 @@
+{
+  "name": "doc-tor-bilingual-sample-v1",
+  "documents": [
+    {
+      "id": "doc-arch",
+      "title": "System Architecture and KnowledgeBase Facade",
+      "format": "md",
+      "content": "# System Architecture and KnowledgeBase Facade\n\ndoc-tor is a local-first hybrid document knowledge base built around a single `KnowledgeBase` facade in `src/doc_tor/pipeline.py`. Both the Typer CLI and the FastAPI REST API route all operations through `KnowledgeBase`.\n\n## Core Subsystems\n\n- Ingestion pipeline: converter registry, heading-aware parser, and chunker with overlap.\n- Storage layer: SQLite database in WAL mode with `PRAGMA foreign_keys = ON` and `PRAGMA busy_timeout = 5000` plus a re-entrant `threading.RLock`.\n- Hybrid retrieval: Reciprocal Rank Fusion (`k = 60`) merges fulltext, vector, and graph channels before optional reranking.\n- 系统架构采用模块化设计，通过 `KnowledgeBase` 门面统一协调文档入库、混合检索、本体图谱和 LLM Wiki 编译。"
+    },
+    {
+      "id": "doc-fts",
+      "title": "CJK-Aware SQLite FTS5 Full-Text Search",
+      "format": "md",
+      "content": "# CJK-Aware SQLite FTS5 Full-Text Search\n\n`SQLiteFTSIndex` powers BM25 full-text search using SQLite FTS5 with the `unicode61` tokenizer. To support unsegmented Chinese text without external NLP dependencies, `segment_for_fts` preserves lowercased Latin tokens and emits space-separated unigrams and bigrams for every CJK run.\n\n## Query Safety and Fallback\n\n- `build_fts_query` double-quotes every token and escapes embedded quotes to prevent FTS5 syntax injection from punctuation.\n- Multi-character Chinese compound queries (如 中文全文检索、混合检索算法、向量数据库索引) hit FTS5 BM25 directly instead of falling back to slow full-table `LIKE` scans.\n- Raw document titles and chunk contents stay untouched in the `chunks` table for accurate citations.\n- Threads synchronize writes with `self.db.lock` and `self.db.conn`."
+    },
+    {
+      "id": "doc-vector",
+      "title": "Vector Store, Fingerprints, and Reindexing",
+      "format": "md",
+      "content": "# Vector Store, Fingerprints, and Reindexing\n\ndoc-tor supports two vector backends: the default `SQLiteVectorStore` storing `float32` BLOBs with vectorized NumPy cosine similarity, and an optional `LanceDBVectorStore` enabled with `DOC_TOR_VECTOR_BACKEND=lancedb`.\n\n## Dimension Safety and Reindex\n\n- Whenever chunks are indexed, `KnowledgeBase` records `embedding_provider`, `embedding_model`, and `embedding_dim` inside the `kb_meta` table.\n- `SQLiteVectorStore.stored_dims()` reports distinct stored vector dimensions, and `search()` logs a warning on dimension mismatch rather than failing silently.\n- Changing embedding models or dimensions is recovered with `doc-tor reindex` (`POST /api/v1/reindex`), which embeds in batches and upserts per complete document so delete-by-document backends never lose earlier batches.\n- 向量重索引功能确保切换嵌入模型或维度后，所有文档分块都能安全重建向量并更新 `kb_meta` 指纹。"
+    },
+    {
+      "id": "doc-ontology",
+      "title": "Ontology Graph and Batched Entity Extraction",
+      "format": "md",
+      "content": "# Ontology Graph and Batched Entity Extraction\n\n`OntologyGraphStore` persists schema types, merged entity instances, and typed directed links in SQLite and builds a NetworkX `DiGraph` for multi-hop neighbor traversal.\n\n## Batched Extraction and Disambiguation\n\n- `OntologyExtractor` packs all document chunks into consecutive windows up to `batch_max_chars` (default 6000) so entities and relations near the tail of long documents are preserved.\n- `OntologyManager` performs alias-aware entity disambiguation, merging `RAG` with its Chinese alias `检索增强生成` across batches and across separate documents.\n- Unknown entity types are normalized to `Concept`, and LLM extraction failures log a warning and populate `last_error` before falling back to heuristic extraction.\n- 本体图谱支持多跳关系查询与实体别名消歧，并将来源文档 ID 记录在 `source_doc_ids` 中。"
+    },
+    {
+      "id": "doc-wiki",
+      "title": "LLM Wiki Governance and 21 Lint Rules",
+      "format": "md",
+      "content": "# LLM Wiki Governance and 21 Lint Rules\n\nThe governed Obsidian-compatible Markdown Wiki under `docs/` is managed by `WikiStore`, `WikiCompiler`, and `WikiLinter`. Every page except `log.md` maintains deterministic YAML frontmatter including `revision`, `body_hash`, `created_at`, `updated_at`, and `changelog`.\n\n## Rule Categories\n\n- Structure: `STRUCT001` missing frontmatter, `STRUCT002` broken wikilink, `STRUCT003` orphan page.\n- Provenance: `PROV001` missing provenance, `PROV002` unverified source reference, `PROV006` duplicate source binding.\n- Freshness and sync: `SYNC001` stale source hash, `SYNC004` orphaned source page, `SYNC005` index out of sync.\n- Change tracking: `CHG001` missing tracking fields, `CHG002` untracked body modification, `CHG004` missing activity log.\n- 文档删除时会调用 `remove_document_page` 同步清理来源页与关联实体引用，确保 `doc-tor wiki lint --strict` 零错误。"
+    },
+    {
+      "id": "doc-ingest",
+      "title": "MarkItDown Conversion and Jina Reader URL Ingestion",
+      "format": "md",
+      "content": "# MarkItDown Conversion and Jina Reader URL Ingestion\n\n`ConverterRegistry` converts PDF, DOCX, PPTX, XLSX, HTML, Markdown, and plain text into canonical Markdown. Installing the optional `markitdown` extra enables Microsoft MarkItDown conversion when `DOC_TOR_PREFER_MARKITDOWN=true`.\n\n## URL Fetching Safety\n\n- `JinaReaderClient` fetches web pages as clean Markdown via `r.jina.ai` with optional `DOC_TOR_JINA_API_KEY` authentication.\n- SSRF protection blocks `localhost`, `*.localhost`, loopback (`127.0.0.1`, `::1`), link-local (`169.254.169.254`), and private IP ranges unless `allow_private=True` is explicitly passed.\n- Streaming `max_bytes` enforcement (default 5 MiB) rejects oversized payloads with `UrlFetchError`.\n- Upload API endpoints enforce `max_upload_bytes` (default 25 MiB, HTTP 413) and offload ingestion to a threadpool."
+    },
+    {
+      "id": "doc-rerank-llm",
+      "title": "Pluggable Rerankers and Free or Local LLM Presets",
+      "format": "md",
+      "content": "# Pluggable Rerankers and Free or Local LLM Presets\n\n`doc-tor` integrates pluggable reranking in `HybridRetriever` with `NoOpReranker`, `LexicalOverlapReranker` (zero-dependency multilingual overlap), and `HTTPReranker` calling `POST {base_url}/rerank` for Jina AI and SiliconFlow.\n\n## Standing Free-Tier and Local Presets\n\n- `DOC_TOR_LLM_PRESET` supports `gemini`, `openrouter`, `groq`, `cloudflare`, `siliconflow`, `ollama`, and `lmstudio`.\n- GitHub Models is intentionally excluded because the service shut down on 2026-07-30.\n- Chat-only presets such as `groq` and `openrouter` fall back to `HashingEmbeddingProvider` in `auto` mode when no embedding URL is specified.\n- OpenAI-compatible clients reuse a single `httpx.Client` and retry HTTP 429/5xx and transport errors with exponential backoff honoring `Retry-After`.\n- 重排器支持 `--no-rerank` 绕过，模型预设可通过 `doc-tor presets` 命令或 `GET /api/v1/presets` 查看。"
+    },
+    {
+      "id": "doc-quartz",
+      "title": "Quartz v4.5.2 GitHub Pages Wiki Publishing",
+      "format": "md",
+      "content": "# Quartz v4.5.2 GitHub Pages Wiki Publishing\n\nThe governed `docs/` Wiki can be published automatically to GitHub Pages via `.github/workflows/pages.yml` using `jackyzha0/quartz` pinned to tag `v4.5.2` (Node 22).\n\n## Why v4.5.2 and Key Features\n\n- Quartz v5 replaced `quartz.config.ts` and `quartz.layout.ts` with `quartz.config.yaml` and npm plugin packages, so the workflow pins `v4.5.2` to match the committed TypeScript configs natively.\n- Enabled plugins include `ObsidianFlavoredMarkdown`, `GitHubFlavoredMarkdown`, `CrawlLinks` (`markdownLinkResolution: \"shortest\"`), `SyntaxHighlighting`, `ContentIndex` (sitemap and RSS), and `RemoveDrafts`.\n- Layout components provide `Search`, `Explorer`, interactive `Graph` view, `Backlinks`, `TableOfContents`, `Breadcrumbs`, and `Darkmode`.\n- 静态站点发布流程会自动删除 `.gitkeep` 占位文件，并利用 `actions/upload-pages-artifact@v5` 和 `actions/deploy-pages@v5` 部署。"
+    }
+  ],
+  "cases": [
+    {
+      "id": "zh-01",
+      "query": "doc-tor 的核心门面类和线程安全锁是什么",
+      "language": "zh",
+      "mode": "hybrid",
+      "relevant_doc_ids": ["doc-arch"],
+      "expected_substrings": ["KnowledgeBase", "RLock"]
+    },
+    {
+      "id": "zh-02",
+      "query": "中文全文检索如何分词并命中 BM25",
+      "language": "zh",
+      "mode": "fulltext",
+      "relevant_doc_ids": ["doc-fts"],
+      "expected_substrings": ["FTS5", "BM25"]
+    },
+    {
+      "id": "zh-03",
+      "query": "segment_for_fts 对中文复合词怎么处理",
+      "language": "zh",
+      "mode": "hybrid",
+      "relevant_doc_ids": ["doc-fts"],
+      "expected_substrings": ["segment_for_fts", "unigrams"]
+    },
+    {
+      "id": "zh-04",
+      "query": "切换嵌入模型后如何执行向量重索引",
+      "language": "zh",
+      "mode": "vector",
+      "relevant_doc_ids": ["doc-vector"],
+      "expected_substrings": ["reindex", "kb_meta"]
+    },
+    {
+      "id": "zh-05",
+      "query": "kb_meta 指纹与向量维度不匹配告警",
+      "language": "zh",
+      "mode": "fulltext",
+      "relevant_doc_ids": ["doc-vector"],
+      "expected_substrings": ["stored_dims", "kb_meta"]
+    },
+    {
+      "id": "zh-06",
+      "query": "本体图谱如何把 RAG 与检索增强生成别名消歧合并",
+      "language": "zh",
+      "mode": "hybrid",
+      "relevant_doc_ids": ["doc-ontology"],
+      "expected_substrings": ["OntologyManager", "检索增强生成"],
+      "is_multihop": true,
+      "expected_entities": ["OntologyManager"]
+    },
+    {
+      "id": "zh-07",
+      "query": "OntologyGraphStore 多跳关系查询使用什么图库",
+      "language": "zh",
+      "mode": "graph",
+      "relevant_doc_ids": ["doc-ontology"],
+      "expected_substrings": ["NetworkX"]
+    },
+    {
+      "id": "zh-08",
+      "query": "LLM Wiki 的 21 条 Lint 规则和文档删除同步",
+      "language": "zh",
+      "mode": "hybrid",
+      "relevant_doc_ids": ["doc-wiki"],
+      "expected_substrings": ["remove_document_page", "SYNC004"]
+    },
+    {
+      "id": "zh-09",
+      "query": "Jina Reader 网页抓取的 SSRF 防护和大小限制",
+      "language": "zh",
+      "mode": "fulltext",
+      "relevant_doc_ids": ["doc-ingest"],
+      "expected_substrings": ["SSRF", "max_bytes"]
+    },
+    {
+      "id": "zh-10",
+      "query": "免费 LLM 预设列表和为什么排除 GitHub Models",
+      "language": "zh",
+      "mode": "hybrid",
+      "relevant_doc_ids": ["doc-rerank-llm"],
+      "expected_substrings": ["gemini", "GitHub Models"]
+    },
+    {
+      "id": "zh-11",
+      "query": "重排器如何调用 Jina AI 以及如何绕过重排",
+      "language": "zh",
+      "mode": "vector",
+      "relevant_doc_ids": ["doc-rerank-llm"],
+      "expected_substrings": ["HTTPReranker", "--no-rerank"]
+    },
+    {
+      "id": "zh-12",
+      "query": "Quartz GitHub Pages 静态发布为什么固定 v4.5.2",
+      "language": "zh",
+      "mode": "hybrid",
+      "relevant_doc_ids": ["doc-quartz"],
+      "expected_substrings": ["v4.5.2", "quartz.config.ts"],
+      "is_multihop": true
+    },
+    {
+      "id": "en-01",
+      "query": "How does Reciprocal Rank Fusion combine retrieval channels in KnowledgeBase",
+      "language": "en",
+      "mode": "hybrid",
+      "relevant_doc_ids": ["doc-arch"],
+      "expected_substrings": ["Reciprocal Rank Fusion", "KnowledgeBase"]
+    },
+    {
+      "id": "en-02",
+      "query": "SQLite FTS5 unicode61 query escaping prevents punctuation syntax errors",
+      "language": "en",
+      "mode": "fulltext",
+      "relevant_doc_ids": ["doc-fts"],
+      "expected_substrings": ["build_fts_query", "unicode61"]
+    },
+    {
+      "id": "en-03",
+      "query": "How are LanceDB upserts kept safe during batched reindex",
+      "language": "en",
+      "mode": "hybrid",
+      "relevant_doc_ids": ["doc-vector"],
+      "expected_substrings": ["LanceDBVectorStore", "reindex"]
+    },
+    {
+      "id": "en-04",
+      "query": "cosine similarity float32 BLOB vector backend",
+      "language": "en",
+      "mode": "vector",
+      "relevant_doc_ids": ["doc-vector"],
+      "expected_substrings": ["SQLiteVectorStore", "float32"]
+    },
+    {
+      "id": "en-05",
+      "query": "batched ontology extraction batch_max_chars tail chunks",
+      "language": "en",
+      "mode": "fulltext",
+      "relevant_doc_ids": ["doc-ontology"],
+      "expected_substrings": ["OntologyExtractor", "batch_max_chars"],
+      "is_multihop": true
+    },
+    {
+      "id": "en-06",
+      "query": "OntologyGraphStore NetworkX DiGraph neighbor traversal",
+      "language": "en",
+      "mode": "graph",
+      "relevant_doc_ids": ["doc-ontology"],
+      "expected_substrings": ["DiGraph", "NetworkX"]
+    },
+    {
+      "id": "en-07",
+      "query": "Which wiki lint rules check broken wikilinks and untracked body edits",
+      "language": "en",
+      "mode": "hybrid",
+      "relevant_doc_ids": ["doc-wiki"],
+      "expected_substrings": ["STRUCT002", "CHG002"]
+    },
+    {
+      "id": "en-08",
+      "query": "body_hash revision changelog governance frontmatter",
+      "language": "en",
+      "mode": "vector",
+      "relevant_doc_ids": ["doc-wiki"],
+      "expected_substrings": ["body_hash", "changelog"]
+    },
+    {
+      "id": "en-09",
+      "query": "MarkItDown PDF DOCX conversion and max_upload_bytes HTTP 413",
+      "language": "en",
+      "mode": "fulltext",
+      "relevant_doc_ids": ["doc-ingest"],
+      "expected_substrings": ["MarkItDown", "413"]
+    },
+    {
+      "id": "en-10",
+      "query": "Why does SSRF validation reject 169.254.169.254 and loopback addresses",
+      "language": "en",
+      "mode": "hybrid",
+      "relevant_doc_ids": ["doc-ingest"],
+      "expected_substrings": ["SSRF", "169.254.169.254"]
+    },
+    {
+      "id": "en-11",
+      "query": "Exponential backoff Retry-After handling and chat-only presets fallback",
+      "language": "en",
+      "mode": "hybrid",
+      "relevant_doc_ids": ["doc-rerank-llm"],
+      "expected_substrings": ["Retry-After", "HashingEmbeddingProvider"],
+      "is_multihop": true
+    },
+    {
+      "id": "en-12",
+      "query": "ObsidianFlavoredMarkdown Graph Backlinks GitHub Pages deploy workflow",
+      "language": "en",
+      "mode": "hybrid",
+      "relevant_doc_ids": ["doc-quartz"],
+      "expected_substrings": ["ObsidianFlavoredMarkdown", "Backlinks"]
+    }
+  ]
+}

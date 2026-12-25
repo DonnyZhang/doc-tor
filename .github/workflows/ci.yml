@@ -37,5 +37,8 @@ jobs:
       - name: Run test suite
         run: uv run pytest -v
 
+      - name: Run offline evaluation gate
+        run: uv run python -m doc_tor.evals.runner --dataset evals/sample_dataset.json --top-k 5 --run-rag --min-mrr 0.65 --min-hit 0.8
+
       - name: Lint LLM Wiki (docs/)
         run: uv run doc-tor wiki lint --strict

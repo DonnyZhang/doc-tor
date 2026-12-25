@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from typing import Any
 from urllib.parse import urlparse
@@ -9,6 +10,7 @@ from urllib.parse import urlparse
 import httpx
 
 _ALLOWED_SCHEMES = frozenset({"http", "https"})
+_DEFAULT_MAX_BYTES = 5 * 1024 * 1024
 _H1_RE = re.compile(r"^#\s+(.+?)\s*#*\s*$")
 _ENVELOPE_FIELDS = {
     "Title:": "title",
@@ -22,7 +24,24 @@ class UrlFetchError(RuntimeError):
     """Raised when fetching a URL via Jina Reader fails."""
 
 
-def _validate_url(url: str) -> tuple[str, str]:
+def _is_disallowed_ip(hostname: str) -> bool:
+    candidate = hostname.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(candidate)
+    except ValueError:
+        return False
+    target = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped else ip
+    return (
+        target.is_private
+        or target.is_loopback
+        or target.is_link_local
+        or target.is_reserved
+        or target.is_unspecified
+        or target.is_multicast
+    )
+
+
+def _validate_url(url: str, allow_private: bool = False) -> tuple[str, str]:
     """Validate URL scheme and host, returning (cleaned_url, fallback_title)."""
     cleaned = url.strip()
     if not cleaned:
@@ -32,8 +51,15 @@ def _validate_url(url: str) -> tuple[str, str]:
         raise ValueError(
             f"Unsupported URL scheme {parsed.scheme!r}; only 'http' and 'https' are allowed."
         )
-    if not parsed.netloc:
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not parsed.netloc or not hostname:
         raise ValueError(f"Invalid URL {cleaned!r}: missing host.")
+    if not allow_private and (
+        hostname == "localhost"
+        or hostname.endswith(".localhost")
+        or _is_disallowed_ip(hostname)
+    ):
+        raise ValueError(f"Blocked private or non-public URL host {hostname!r}.")
     fallback_title = f"{parsed.netloc}{parsed.path}".rstrip("/")
     return cleaned, fallback_title
 
@@ -97,15 +123,19 @@ class JinaReaderClient:
         api_key: str | None = None,
         timeout: float = 30.0,
         transport: httpx.BaseTransport | None = None,
+        allow_private: bool = False,
+        max_bytes: int = _DEFAULT_MAX_BYTES,
     ) -> None:
         self.base_url = base_url
         self.api_key = api_key
         self.timeout = timeout
         self.transport = transport
+        self.allow_private = allow_private
+        self.max_bytes = max_bytes
 
     def fetch(self, url: str) -> tuple[str, str, dict[str, Any]]:
         """Fetch a URL and return (title, markdown, metadata)."""
-        cleaned_url, fallback_title = _validate_url(url)
+        cleaned_url, fallback_title = _validate_url(url, allow_private=self.allow_private)
         target_url = f"{self.base_url.rstrip('/')}/{cleaned_url}"
 
         headers = {"Accept": "text/markdown"}
@@ -113,13 +143,36 @@ class JinaReaderClient:
             headers["Authorization"] = f"Bearer {self.api_key.strip()}"
 
         try:
-            with httpx.Client(
-                timeout=self.timeout,
-                transport=self.transport,
-                follow_redirects=True,
-            ) as client:
-                response = client.get(target_url, headers=headers)
+            with (
+                httpx.Client(
+                    timeout=self.timeout,
+                    transport=self.transport,
+                    follow_redirects=True,
+                ) as client,
+                client.stream("GET", target_url, headers=headers) as response,
+            ):
                 response.raise_for_status()
+                content_length = response.headers.get("content-length")
+                if content_length is not None:
+                    try:
+                        declared_size = int(content_length)
+                    except ValueError:
+                        declared_size = None
+                    if declared_size is not None and declared_size > self.max_bytes:
+                        raise UrlFetchError(
+                            f"Response from Jina Reader for {cleaned_url} exceeds max_bytes "
+                            f"({declared_size} > {self.max_bytes})."
+                        )
+                raw = bytearray()
+                for chunk in response.iter_bytes():
+                    raw.extend(chunk)
+                    if len(raw) > self.max_bytes:
+                        raise UrlFetchError(
+                            f"Response from Jina Reader for {cleaned_url} exceeds max_bytes "
+                            f"({self.max_bytes})."
+                        )
+                encoding = response.encoding or "utf-8"
+                response_text = raw.decode(encoding, errors="replace")
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
             if status == 429:
@@ -135,7 +188,7 @@ class JinaReaderClient:
                 f"Failed to fetch {cleaned_url} via Jina Reader: {exc}"
             ) from exc
 
-        envelope, markdown = _parse_jina_envelope(response.text)
+        envelope, markdown = _parse_jina_envelope(response_text)
         title = envelope.get("title") or _derive_title(markdown, fallback_title)
 
         metadata: dict[str, Any] = {

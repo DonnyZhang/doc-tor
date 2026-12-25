@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Protocol
 
@@ -9,6 +10,8 @@ import numpy as np
 
 from doc_tor.models.document import Chunk
 from doc_tor.storage.database import Database
+
+logger = logging.getLogger(__name__)
 
 
 class VectorStore(Protocol):
@@ -38,6 +41,14 @@ class SQLiteVectorStore:
     def __init__(self, db: Database) -> None:
         self.db = db
 
+    def stored_dims(self) -> list[int]:
+        """Return sorted distinct embedding dimensions present in chunk_vectors."""
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                "SELECT DISTINCT dim FROM chunk_vectors ORDER BY dim ASC"
+            ).fetchall()
+        return [int(r["dim"]) for r in rows]
+
     def upsert(self, chunks: list[Chunk], vectors: list[list[float]]) -> None:
         if len(chunks) != len(vectors):
             raise ValueError("chunks and vectors must have the same length")
@@ -47,7 +58,7 @@ class SQLiteVectorStore:
         for chunk, vec in zip(chunks, vectors, strict=True):
             arr = np.asarray(vec, dtype=np.float32)
             rows.append((chunk.id, chunk.document_id, int(arr.size), arr.tobytes()))
-        with self.db.conn:
+        with self.db.lock, self.db.conn:
             self.db.conn.executemany(
                 """
                 INSERT INTO chunk_vectors (chunk_id, document_id, dim, vector)
@@ -61,7 +72,7 @@ class SQLiteVectorStore:
             )
 
     def delete_document(self, document_id: str) -> None:
-        with self.db.conn:
+        with self.db.lock, self.db.conn:
             self.db.conn.execute(
                 "DELETE FROM chunk_vectors WHERE document_id = ?", (document_id,)
             )
@@ -84,7 +95,16 @@ class SQLiteVectorStore:
             sql += f" AND document_id IN ({placeholders})"
             params.extend(doc_ids)
 
-        rows = self.db.conn.execute(sql, tuple(params)).fetchall()
+        with self.db.lock:
+            rows = self.db.conn.execute(sql, tuple(params)).fetchall()
+            dims = self.stored_dims()
+
+        if dims and (int(q.size) not in dims or len(dims) > 1):
+            logger.warning(
+                "Vector search dimension mismatch: query_dim=%d, stored_dims=%s",
+                int(q.size),
+                dims,
+            )
         if not rows:
             return []
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import uuid
 from typing import Any
@@ -12,6 +13,8 @@ from doc_tor.llm.local import HeuristicLLMProvider
 from doc_tor.models.document import Chunk, Document
 from doc_tor.models.ontology import EntityInstance, ExtractionResult, OntologyType, RelationLink
 from doc_tor.storage.graph import normalize_entity_name
+
+logger = logging.getLogger(__name__)
 
 _WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]")
 _BACKTICK_RE = re.compile(r"`([A-Za-z][A-Za-z0-9_.\-/]{1,40})`")
@@ -35,11 +38,152 @@ _NOISE_TOKENS = {
 }
 
 
+def _is_empty_value(value: Any) -> bool:
+    return value is None or value == "" or value == [] or value == {}
+
+
+def merge_unique_strings(existing: list[str], additions: list[str]) -> list[str]:
+    """Union two string lists preserving first-seen order."""
+    seen = set(existing)
+    merged = list(existing)
+    for item in additions:
+        if item and item not in seen:
+            seen.add(item)
+            merged.append(item)
+    return merged
+
+
+def merge_aliases(canonical_name: str, existing: list[str], incoming: list[str]) -> list[str]:
+    """Merge alias lists, deduplicating by normalized name and excluding the canonical name."""
+    canonical_norm = normalize_entity_name(canonical_name)
+    seen = {canonical_norm}
+    merged: list[str] = []
+    for raw in (*existing, *incoming):
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        norm = normalize_entity_name(cleaned)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        merged.append(cleaned)
+    return merged
+
+
+def merge_properties(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    """Merge entity/link properties without overwriting richer existing values."""
+    merged = dict(existing)
+    for key, value in incoming.items():
+        if key not in merged:
+            merged[key] = value
+            continue
+        current = merged[key]
+        if _is_empty_value(current) and not _is_empty_value(value):
+            merged[key] = value
+        elif isinstance(current, list) and isinstance(value, list):
+            seen_reprs = {json.dumps(item, sort_keys=True, ensure_ascii=False) for item in current}
+            combined = list(current)
+            for item in value:
+                key_repr = json.dumps(item, sort_keys=True, ensure_ascii=False)
+                if key_repr not in seen_reprs:
+                    seen_reprs.add(key_repr)
+                    combined.append(item)
+            merged[key] = combined
+    return merged
+
+
+def merge_summary(existing: str, incoming: str) -> str:
+    """Prefer the longer non-empty summary text."""
+    left = existing.strip()
+    right = incoming.strip()
+    return right if len(right) > len(left) else left
+
+
+def _entity_match_keys(entity: EntityInstance) -> set[str]:
+    keys = {normalize_entity_name(entity.name)}
+    for alias in entity.aliases:
+        norm = normalize_entity_name(alias)
+        if norm:
+            keys.add(norm)
+    keys.discard("")
+    return keys
+
+
+def find_matching_entity(
+    incoming: EntityInstance,
+    candidates: list[EntityInstance],
+) -> EntityInstance | None:
+    """Find a canonical entity match using normalized name, aliases, and type compatibility."""
+    incoming_norm = normalize_entity_name(incoming.name)
+    incoming_keys = _entity_match_keys(incoming)
+
+    for cand in candidates:
+        if (
+            normalize_entity_name(cand.name) == incoming_norm
+            and cand.entity_type == incoming.entity_type
+        ):
+            return cand
+
+    generic_match: EntityInstance | None = None
+    for cand in candidates:
+        if not (_entity_match_keys(cand) & incoming_keys):
+            continue
+        if cand.entity_type == incoming.entity_type:
+            return cand
+        if generic_match is None and (
+            incoming.entity_type == "Concept" or cand.entity_type == "Concept"
+        ):
+            generic_match = cand
+    return generic_match
+
+
+def _build_chunk_batches(
+    chunks: list[Chunk],
+    batch_max_chars: int,
+    max_batches: int | None,
+) -> list[list[Chunk]]:
+    """Pack consecutive chunks into character-bounded batches."""
+    if not chunks:
+        return []
+    batches: list[list[Chunk]] = []
+    current: list[Chunk] = []
+    current_len = 0
+
+    for chunk in chunks:
+        sep_len = 2 if current else 0
+        chunk_len = len(chunk.content)
+        if current and current_len + sep_len + chunk_len > batch_max_chars:
+            batches.append(current)
+            current = [chunk]
+            current_len = chunk_len
+        else:
+            current.append(chunk)
+            current_len += sep_len + chunk_len
+
+    if current:
+        batches.append(current)
+    if max_batches is not None:
+        batches = batches[:max_batches]
+    return batches
+
+
 class OntologyExtractor:
     """Extracts typed ontology entities, properties, and links from documents."""
 
-    def __init__(self, llm: LLMProvider) -> None:
+    def __init__(
+        self,
+        llm: LLMProvider,
+        batch_max_chars: int = 6000,
+        max_batches: int | None = None,
+    ) -> None:
+        if batch_max_chars < 1:
+            raise ValueError("batch_max_chars must be >= 1")
+        if max_batches is not None and max_batches < 1:
+            raise ValueError("max_batches must be >= 1")
         self.llm = llm
+        self.batch_max_chars = batch_max_chars
+        self.max_batches = max_batches
+        self.last_error: str | None = None
 
     def extract(
         self,
@@ -47,10 +191,21 @@ class OntologyExtractor:
         chunks: list[Chunk],
         ontology_types: list[OntologyType],
     ) -> ExtractionResult:
+        self.last_error = None
         if not isinstance(self.llm, HeuristicLLMProvider):
-            llm_result = self._extract_with_llm(document, chunks, ontology_types)
-            if llm_result.entities:
-                return llm_result
+            try:
+                llm_result = self._extract_with_llm(document, chunks, ontology_types)
+            except Exception as exc:
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                logger.warning(
+                    "LLM ontology extraction failed for %s (%s): %s; falling back to heuristic.",
+                    document.id,
+                    type(exc).__name__,
+                    exc,
+                )
+            else:
+                if llm_result.entities:
+                    return llm_result
         return self._extract_heuristic(document, chunks)
 
     def _extract_with_llm(
@@ -59,6 +214,10 @@ class OntologyExtractor:
         chunks: list[Chunk],
         ontology_types: list[OntologyType],
     ) -> ExtractionResult:
+        batches = _build_chunk_batches(chunks, self.batch_max_chars, self.max_batches)
+        if not batches:
+            return ExtractionResult()
+
         schema_summary = [
             {
                 "name": t.name,
@@ -68,85 +227,168 @@ class OntologyExtractor:
             }
             for t in ontology_types
         ]
+        schema_json = json.dumps(schema_summary, ensure_ascii=False)
         type_names = {t.name for t in ontology_types}
-        excerpt = "\n\n".join(c.content for c in chunks[:8])[:6000]
-        prompt = (
-            "Extract ontology entities, their properties, and directed relations "
-            "from the document below.\n"
-            f"Allowed ontology schema:\n{json.dumps(schema_summary, ensure_ascii=False)}\n\n"
-            "Return JSON with shape:\n"
-            '{"entities": [{"name": "...", "type": "...", "aliases": [], '
-            '"properties": {}, "summary": "..."}], '
-            '"links": [{"source": "...", "relation": "...", '
-            '"target": "...", "properties": {}}]}\n\n'
-            f"Document title: {document.title}\n"
-            f"Content:\n{excerpt}"
-        )
-        raw = self.llm.complete_json(
-            prompt,
-            system="You are an ontology knowledge extraction engine. Only extract factual items.",
-        )
-        raw_entities = raw.get("entities") if isinstance(raw, dict) else None
-        if not isinstance(raw_entities, list):
-            return ExtractionResult()
+        allowed_rels_by_type = {
+            t.name: {r.strip().upper() for r in t.allowed_relations if r.strip()}
+            for t in ontology_types
+        }
 
-        entities_by_norm: dict[str, EntityInstance] = {}
-        first_chunk_id = chunks[0].id if chunks else None
-        for item in raw_entities:
-            if not isinstance(item, dict):
-                continue
-            name = str(item.get("name", "")).strip()
-            etype = str(item.get("type", "Concept")).strip()
-            if not name:
-                continue
-            if type_names and etype not in type_names:
-                etype = "Concept"
-            norm = normalize_entity_name(name)
-            chunk_ids = [c.id for c in chunks if norm in c.content.lower()]
-            if not chunk_ids and first_chunk_id:
-                chunk_ids = [first_chunk_id]
-            entity = EntityInstance(
-                id=str(uuid.uuid4()),
-                name=name,
-                entity_type=etype,
-                aliases=[str(a).strip() for a in item.get("aliases", []) if str(a).strip()],
-                properties=item.get("properties")
-                if isinstance(item.get("properties"), dict)
-                else {},
-                summary=str(item.get("summary", "")).strip(),
-                source_doc_ids=[document.id],
-                source_chunk_ids=chunk_ids,
+        merged_entities: list[EntityInstance] = []
+        raw_links_collected: list[tuple[dict[str, Any], str | None]] = []
+
+        for batch_idx, batch in enumerate(batches, start=1):
+            excerpt = "\n\n".join(c.content for c in batch)
+            batch_header = (
+                f"Batch {batch_idx}/{len(batches)}\n" if len(batches) > 1 else ""
             )
-            entities_by_norm[norm] = entity
+            prompt = (
+                "Extract ontology entities, their properties, and directed relations "
+                "from the document below.\n"
+                f"Allowed ontology schema:\n{schema_json}\n\n"
+                "Return JSON with shape:\n"
+                '{"entities": [{"name": "...", "type": "...", "aliases": [], '
+                '"properties": {}, "summary": "..."}], '
+                '"links": [{"source": "...", "relation": "...", '
+                '"target": "...", "properties": {}}]}\n\n'
+                f"Document title: {document.title}\n"
+                f"{batch_header}"
+                f"Content:\n{excerpt}"
+            )
+            raw = self.llm.complete_json(
+                prompt,
+                system=(
+                    "You are an ontology knowledge extraction engine. "
+                    "Only extract factual items."
+                ),
+            )
+            if not isinstance(raw, dict):
+                continue
 
-        links: list[RelationLink] = []
-        raw_links = raw.get("links") if isinstance(raw, dict) else None
-        if isinstance(raw_links, list):
-            for item in raw_links:
-                if not isinstance(item, dict):
-                    continue
-                src_norm = normalize_entity_name(str(item.get("source", "")))
-                tgt_norm = normalize_entity_name(str(item.get("target", "")))
-                rel = str(item.get("relation", "RELATES_TO")).strip().upper() or "RELATES_TO"
-                if src_norm in entities_by_norm and tgt_norm in entities_by_norm:
-                    src = entities_by_norm[src_norm]
-                    tgt = entities_by_norm[tgt_norm]
-                    if src.id == tgt.id:
+            batch_first_chunk_id = batch[0].id
+            raw_entities = raw.get("entities")
+            if isinstance(raw_entities, list):
+                for item in raw_entities:
+                    if not isinstance(item, dict):
                         continue
-                    links.append(
-                        RelationLink(
-                            id=str(uuid.uuid4()),
-                            source_entity_id=src.id,
-                            relation_type=rel,
-                            target_entity_id=tgt.id,
-                            properties=item.get("properties")
-                            if isinstance(item.get("properties"), dict)
-                            else {},
-                            evidence_chunk_id=first_chunk_id,
+                    name = str(item.get("name", "")).strip()
+                    etype = str(item.get("type", "Concept")).strip() or "Concept"
+                    if not name:
+                        continue
+                    if type_names and etype not in type_names:
+                        logger.warning(
+                            "Unknown entity type %r for %r in %s; mapping to 'Concept'.",
+                            etype,
+                            name,
+                            document.id,
                         )
-                    )
+                        etype = "Concept"
+                    aliases = [
+                        str(a).strip() for a in item.get("aliases", []) if str(a).strip()
+                    ]
+                    norm_keys = {normalize_entity_name(name)} | {
+                        normalize_entity_name(a) for a in aliases
+                    }
+                    chunk_ids = [
+                        c.id
+                        for c in batch
+                        if any(k and k in c.content.lower() for k in norm_keys)
+                    ]
+                    if not chunk_ids:
+                        chunk_ids = [batch_first_chunk_id]
 
-        return ExtractionResult(entities=list(entities_by_norm.values()), links=links)
+                    candidate = EntityInstance(
+                        id=str(uuid.uuid4()),
+                        name=name,
+                        entity_type=etype,
+                        aliases=merge_aliases(name, [], aliases),
+                        properties=item.get("properties")
+                        if isinstance(item.get("properties"), dict)
+                        else {},
+                        summary=str(item.get("summary", "")).strip(),
+                        source_doc_ids=[document.id],
+                        source_chunk_ids=chunk_ids,
+                    )
+                    existing = find_matching_entity(candidate, merged_entities)
+                    if existing is not None:
+                        updated = existing.model_copy(
+                            update={
+                                "aliases": merge_aliases(
+                                    existing.name,
+                                    existing.aliases,
+                                    [candidate.name, *candidate.aliases],
+                                ),
+                                "properties": merge_properties(
+                                    existing.properties, candidate.properties
+                                ),
+                                "summary": merge_summary(existing.summary, candidate.summary),
+                                "source_doc_ids": merge_unique_strings(
+                                    existing.source_doc_ids, candidate.source_doc_ids
+                                ),
+                                "source_chunk_ids": merge_unique_strings(
+                                    existing.source_chunk_ids, candidate.source_chunk_ids
+                                ),
+                            }
+                        )
+                        merged_entities[merged_entities.index(existing)] = updated
+                    else:
+                        merged_entities.append(candidate)
+
+            raw_links = raw.get("links")
+            if isinstance(raw_links, list):
+                for item in raw_links:
+                    if isinstance(item, dict):
+                        raw_links_collected.append((item, batch_first_chunk_id))
+
+        # Build name/alias resolution index (primary names take precedence over aliases).
+        resolver: dict[str, EntityInstance] = {}
+        for entity in merged_entities:
+            for alias in entity.aliases:
+                norm_alias = normalize_entity_name(alias)
+                if norm_alias and norm_alias not in resolver:
+                    resolver[norm_alias] = entity
+        for entity in merged_entities:
+            norm_name = normalize_entity_name(entity.name)
+            if norm_name:
+                resolver[norm_name] = entity
+
+        links_by_sig: dict[tuple[str, str, str], RelationLink] = {}
+        for item, evidence_chunk_id in raw_links_collected:
+            src_norm = normalize_entity_name(str(item.get("source", "")))
+            tgt_norm = normalize_entity_name(str(item.get("target", "")))
+            rel = str(item.get("relation", "RELATES_TO")).strip().upper() or "RELATES_TO"
+            src = resolver.get(src_norm)
+            tgt = resolver.get(tgt_norm)
+            if src is None or tgt is None or src.id == tgt.id:
+                continue
+            allowed = allowed_rels_by_type.get(src.entity_type, set())
+            if allowed and rel not in allowed:
+                logger.warning(
+                    "Relation %r is not in allowed_relations %s for entity type %r (%r -> %r).",
+                    rel,
+                    sorted(allowed),
+                    src.entity_type,
+                    src.name,
+                    tgt.name,
+                )
+            props = item.get("properties") if isinstance(item.get("properties"), dict) else {}
+            sig = (src.id, rel, tgt.id)
+            if sig in links_by_sig:
+                existing_link = links_by_sig[sig]
+                links_by_sig[sig] = existing_link.model_copy(
+                    update={"properties": merge_properties(existing_link.properties, props)}
+                )
+            else:
+                links_by_sig[sig] = RelationLink(
+                    id=str(uuid.uuid4()),
+                    source_entity_id=src.id,
+                    relation_type=rel,
+                    target_entity_id=tgt.id,
+                    properties=props,
+                    evidence_chunk_id=evidence_chunk_id,
+                )
+
+        return ExtractionResult(entities=merged_entities, links=list(links_by_sig.values()))
 
     def _extract_heuristic(self, document: Document, chunks: list[Chunk]) -> ExtractionResult:
         """Deterministic extraction using frontmatter, headings, wikilinks, and backtick terms."""

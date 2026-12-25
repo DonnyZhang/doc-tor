@@ -6,6 +6,7 @@ from typing import Any
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from doc_tor.ingestion.url_loader import UrlFetchError
 from doc_tor.models.document import Document, DocumentFormat
@@ -68,10 +69,31 @@ async def upload_document(
     compile_wiki: bool = Form(True),
 ) -> dict[str, Any]:
     kb = _kb(request)
-    data = await file.read()
+    max_bytes = kb.settings.max_upload_bytes
+    chunk_size = 64 * 1024
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        remaining = max_bytes + 1 - total
+        chunk = await file.read(min(chunk_size, remaining))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Upload exceeds maximum allowed size of {max_bytes} bytes.",
+            )
+        chunks.append(chunk)
+    data = b"".join(chunks)
     filename = file.filename or "uploaded.txt"
     try:
-        return kb.ingest_bytes(data=data, filename=filename, compile_wiki=compile_wiki)
+        return await run_in_threadpool(
+            kb.ingest_bytes,
+            data=data,
+            filename=filename,
+            compile_wiki=compile_wiki,
+        )
     except ImportError as exc:
         raise HTTPException(status_code=501, detail=str(exc)) from exc
 

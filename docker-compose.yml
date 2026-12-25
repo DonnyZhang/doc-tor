@@ -1,0 +1,15 @@
+services:
+  doc-tor:
+    build:
+      context: .
+      args:
+        INSTALL_EXTRAS: ""
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/.doc-tor
+      - ./docs:/app/docs
+    env_file:
+      - path: .env
+        required: false
+    restart: unless-stopped

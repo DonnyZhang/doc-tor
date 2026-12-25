@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+import math
 import re
+import time
 from collections.abc import Sequence
 from typing import Any
 
 import httpx
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE)
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+_MAX_RETRY_AFTER_SECONDS = 10.0
 
 
 def _extract_json_object(text: str) -> dict[str, Any]:
@@ -30,7 +34,113 @@ def _extract_json_object(text: str) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
-class OpenAICompatibleLLM:
+def _parse_retry_after(header_value: str | None) -> float | None:
+    if not header_value:
+        return None
+    try:
+        seconds = float(header_value.strip())
+    except ValueError:
+        return None
+    if not math.isfinite(seconds):
+        return None
+    return min(max(seconds, 0.0), _MAX_RETRY_AFTER_SECONDS)
+
+
+def _retry_delay(
+    attempt: int,
+    retry_backoff: float,
+    response: httpx.Response | None = None,
+) -> float:
+    if response is not None:
+        retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+        if retry_after is not None:
+            return retry_after
+    return max(0.0, retry_backoff * (2**attempt))
+
+
+def _post_json_with_retry(
+    client: httpx.Client,
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    *,
+    max_retries: int,
+    retry_backoff: float,
+) -> dict[str, Any]:
+    attempts = max(0, max_retries)
+    for attempt in range(attempts + 1):
+        try:
+            response = client.post(url, headers=headers, json=payload)
+        except httpx.TransportError:
+            if attempt >= attempts:
+                raise
+            delay = _retry_delay(attempt, retry_backoff)
+            if delay > 0:
+                time.sleep(delay)
+            continue
+
+        if response.status_code in _RETRYABLE_STATUS_CODES and attempt < attempts:
+            delay = _retry_delay(attempt, retry_backoff, response)
+            if delay > 0:
+                time.sleep(delay)
+            continue
+
+        response.raise_for_status()
+        data: dict[str, Any] = response.json()
+        return data
+
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+class _RetryingHTTPClient:
+    """Shared HTTP client lifecycle and retry helper for OpenAI-compatible endpoints."""
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str | None = None,
+        timeout: float = 60.0,
+        max_retries: int = 2,
+        retry_backoff: float = 0.5,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.timeout = timeout
+        self.max_retries = max_retries
+        self.retry_backoff = retry_backoff
+        self._transport = transport
+        self._client: httpx.Client | None = None
+
+    def _headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
+
+    def _get_client(self) -> httpx.Client:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.Client(timeout=self.timeout, transport=self._transport)
+        return self._client
+
+    def close(self) -> None:
+        """Close the underlying HTTP client if open."""
+        if self._client is not None and not self._client.is_closed:
+            self._client.close()
+        self._client = None
+
+    def _post_json(self, url: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return _post_json_with_retry(
+            self._get_client(),
+            url,
+            self._headers(),
+            payload,
+            max_retries=self.max_retries,
+            retry_backoff=self.retry_backoff,
+        )
+
+
+class OpenAICompatibleLLM(_RetryingHTTPClient):
     """HTTP client for any OpenAI-compatible /chat/completions endpoint."""
 
     def __init__(
@@ -39,39 +149,43 @@ class OpenAICompatibleLLM:
         model: str,
         api_key: str | None = None,
         timeout: float = 60.0,
+        max_retries: int = 2,
+        retry_backoff: float = 0.5,
+        transport: httpx.BaseTransport | None = None,
+        max_tokens: int | None = None,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
+        super().__init__(
+            base_url=base_url,
+            api_key=api_key,
+            timeout=timeout,
+            max_retries=max_retries,
+            retry_backoff=retry_backoff,
+            transport=transport,
+        )
         self.model = model
-        self.api_key = api_key
-        self.timeout = timeout
-
-    def _headers(self) -> dict[str, str]:
-        headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-        return headers
+        self.max_tokens = max_tokens
 
     def complete(
         self,
         prompt: str,
         system: str | None = None,
         temperature: float = 0.0,
+        max_tokens: int | None = None,
     ) -> str:
         messages: list[dict[str, str]] = []
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": prompt})
 
-        payload = {
+        payload: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
             "temperature": temperature,
         }
-        url = f"{self.base_url}/chat/completions"
-        with httpx.Client(timeout=self.timeout) as client:
-            response = client.post(url, headers=self._headers(), json=payload)
-            response.raise_for_status()
-            data = response.json()
+        effective_max_tokens = self.max_tokens if max_tokens is None else max_tokens
+        if effective_max_tokens is not None:
+            payload["max_tokens"] = effective_max_tokens
+        data = self._post_json(f"{self.base_url}/chat/completions", payload)
         return str(data["choices"][0]["message"]["content"]).strip()
 
     def complete_json(
@@ -86,7 +200,7 @@ class OpenAICompatibleLLM:
         return _extract_json_object(raw)
 
 
-class OpenAICompatibleEmbedding:
+class OpenAICompatibleEmbedding(_RetryingHTTPClient):
     """HTTP client for any OpenAI-compatible /embeddings endpoint."""
 
     def __init__(
@@ -96,30 +210,39 @@ class OpenAICompatibleEmbedding:
         dimension: int = 1536,
         api_key: str | None = None,
         timeout: float = 60.0,
+        batch_size: int = 64,
+        max_retries: int = 2,
+        retry_backoff: float = 0.5,
+        transport: httpx.BaseTransport | None = None,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
+        if batch_size < 1:
+            raise ValueError("batch_size must be >= 1")
+        super().__init__(
+            base_url=base_url,
+            api_key=api_key,
+            timeout=timeout,
+            max_retries=max_retries,
+            retry_backoff=retry_backoff,
+            transport=transport,
+        )
         self.model = model
         self.dimension = dimension
-        self.api_key = api_key
-        self.timeout = timeout
-
-    def _headers(self) -> dict[str, str]:
-        headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-        return headers
+        self.batch_size = batch_size
 
     def embed(self, texts: Sequence[str]) -> list[list[float]]:
         if not texts:
             return []
         url = f"{self.base_url}/embeddings"
-        payload = {"model": self.model, "input": list(texts)}
-        with httpx.Client(timeout=self.timeout) as client:
-            response = client.post(url, headers=self._headers(), json=payload)
-            response.raise_for_status()
-            data = response.json()
-        items = sorted(data["data"], key=lambda x: x.get("index", 0))
-        vectors = [[float(v) for v in item["embedding"]] for item in items]
+        text_list = list(texts)
+        vectors: list[list[float]] = []
+
+        for start in range(0, len(text_list), self.batch_size):
+            batch = text_list[start : start + self.batch_size]
+            payload = {"model": self.model, "input": batch}
+            data = self._post_json(url, payload)
+            items = sorted(data["data"], key=lambda x: x.get("index", 0))
+            vectors.extend([float(v) for v in item["embedding"]] for item in items)
+
         if vectors:
             self.dimension = len(vectors[0])
         return vectors
