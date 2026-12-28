@@ -35,7 +35,8 @@ function sendFile(res, filePath) {
       res.end('Not Found');
       return;
     }
-    const cache = ext === '.html' || ext === '.json' ? 'no-cache' : 'public, max-age=3600';
+    const noCache = ['.html', '.css', '.js', '.mjs', '.json'].includes(ext);
+    const cache = noCache ? 'no-cache, must-revalidate' : 'public, max-age=3600';
     res.writeHead(200, {
       'Content-Type': contentType,
       'Cache-Control': cache,
