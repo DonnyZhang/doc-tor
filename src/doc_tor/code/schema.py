@@ -410,6 +410,24 @@ CAPABILITY_RULES: tuple[CapabilityRule, ...] = (
         ),
     ),
     CapabilityRule(
+        slug="ontology-diff",
+        category="ontology",
+        zh_label="跨期本体 Diff 与趋势预警引擎",
+        description=(
+            "Compares dissected entity properties, link lifecycle transitions, rules, "
+            "and constraints across document periods with automatic downward trend alerts."
+        ),
+        path_hints=("ontology/diff",),
+        symbol_hints=(
+            "ontologydiffengine",
+            "diff_documents",
+            "ontologydiffreport",
+            "propertydelta",
+            "linkstatechange",
+            "format_diff_markdown",
+        ),
+    ),
+    CapabilityRule(
         slug="data-modeling",
         category="core",
         zh_label="Pydantic 领域数据模型",

@@ -30,8 +30,10 @@ from doc_tor.llm import (
     create_llm_provider,
 )
 from doc_tor.models.document import Document, DocumentFormat, ParsedDocument, utc_now
-from doc_tor.models.ontology import ComplianceReport, DocumentDissection
+from doc_tor.models.ontology import ComplianceReport, DocumentDissection, OntologyDiffReport
 from doc_tor.models.retrieval import RAGResponse, RetrievalHit, RetrievalQuery, SearchMode
+from doc_tor.ontology.diff import OntologyDiffEngine
+from doc_tor.ontology.dissector import DocumentOntologyDissector
 from doc_tor.ontology.evaluator import ConstraintEvaluator
 from doc_tor.ontology.extractor import OntologyExtractor
 from doc_tor.ontology.manager import OntologyManager
@@ -1289,4 +1291,30 @@ class KnowledgeBase:
             entities=all_entities,
             constraints=constraints,
             links=all_links,
+        )
+
+    def diff_documents(
+        self,
+        base_doc_id: str,
+        target_doc_id: str,
+    ) -> OntologyDiffReport | None:
+        """Compare isolated per-document ontology dissections across two periods or versions."""
+        base_doc = self.db.get_document(base_doc_id)
+        target_doc = self.db.get_document(target_doc_id)
+        if base_doc is None or target_doc is None:
+            return None
+
+        dissector = DocumentOntologyDissector()
+        base_chunks = self.db.get_chunks_by_document(base_doc.id)
+        target_chunks = self.db.get_chunks_by_document(target_doc.id)
+        base_res = dissector.dissect(base_doc, base_chunks, [], [])
+        target_res = dissector.dissect(target_doc, target_chunks, [], [])
+
+        return OntologyDiffEngine().diff(
+            base_doc_id=base_doc.id,
+            base_title=base_doc.title,
+            base_result=base_res,
+            target_doc_id=target_doc.id,
+            target_title=target_doc.title,
+            target_result=target_res,
         )

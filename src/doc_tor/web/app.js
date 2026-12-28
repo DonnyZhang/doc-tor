@@ -40,9 +40,13 @@ const state = {
   askRerank: true,
   askSaveWiki: false,
   docFilter: "",
-  docsTab: "list", // list | runs
+  docsTab: "list", // list | runs | diff
   processingRuns: [],
-  ontologyTab: "graph", // graph | list | types
+  diffBaseId: "",
+  diffTargetId: "",
+  diffReport: null,
+  ontologyTab: "graph", // graph | list | types | compliance
+  complianceReport: null,
   selectedEntityId: null,
   ingestTab: "file", // file | url | text
   docsSetupTab: "text",
@@ -1289,6 +1293,38 @@ async function renderDocuments() {
         <p class="empty-desc">${zh ? "上传或导入文档后，这里会展示全流程日志与本体抽取明细。" : "Upload or ingest a document to inspect pipeline and ontology logs."}</p>
       </div>`;
 
+  const diffContentHtml = (() => {
+    if (state.documents.length < 2) {
+      return `<div class="empty-box">
+        <p class="empty-title">${zh ? "至少需要 2 篇文档才能对比" : "Need at least 2 documents to diff"}</p>
+        <p class="empty-desc">${zh ? "上传两期财报或两版规范文档后，可自动对比实体属性趋势、Link 状态跃迁与规则变更。" : "Upload two periods or revisions to compare entity deltas, link transitions, and rule changes."}</p>
+      </div>`;
+    }
+    const baseId = state.diffBaseId || state.documents[state.documents.length - 1]?.id || "";
+    const targetId = state.diffTargetId || state.documents[0]?.id || "";
+    const opts = (selId) =>
+      state.documents
+        .map(
+          (d) =>
+            `<option value="${esc(d.id)}" ${d.id === selId ? "selected" : ""}>${esc(d.title)} (${esc(d.format)})</option>`
+        )
+        .join("");
+    return `
+      <div class="diff-picker-bar">
+        <div class="field">
+          <label for="diff-base-select">${zh ? "基期文档（旧）" : "Baseline (older)"}</label>
+          <select id="diff-base-select" class="select">${opts(baseId)}</select>
+        </div>
+        <div class="field">
+          <label for="diff-target-select">${zh ? "当期文档（新）" : "Target (newer)"}</label>
+          <select id="diff-target-select" class="select">${opts(targetId)}</select>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" id="run-diff-btn">${zh ? "开始跨期对比" : "Run Diff"}</button>
+      </div>
+      <div id="diff-report-slot">${state.diffReport ? buildDiffReportHtml(state.diffReport, zh) : `<div class="empty-box"><p class="empty-desc">${zh ? "选择基期与当期文档，点击「开始跨期对比」生成本体 Diff 与趋势预警。" : "Select baseline and target documents, then click Run Diff."}</p></div>`}</div>
+    `;
+  })();
+
   inner.innerHTML = `
     <div class="page-head">
       <div>
@@ -1298,6 +1334,7 @@ async function renderDocuments() {
       <div class="page-actions">
         <div class="segmented" role="tablist">
           <button type="button" role="tab" class="seg-btn" data-docs-tab="list" aria-selected="${state.docsTab === "list"}">${zh ? "文档列表" : "Documents"}</button>
+          <button type="button" role="tab" class="seg-btn" data-docs-tab="diff" aria-selected="${state.docsTab === "diff"}">${zh ? "跨期对比" : "Diff"}</button>
           <button type="button" role="tab" class="seg-btn" data-docs-tab="runs" aria-selected="${state.docsTab === "runs"}">${zh ? "处理日志" : "Logs"}</button>
         </div>
         <button type="button" class="btn btn-primary btn-sm" id="docs-add-btn">+ ${zh ? "添加文档" : "Add"}</button>
@@ -1307,59 +1344,62 @@ async function renderDocuments() {
     ${
       state.docsTab === "runs"
         ? runsContentHtml
-        : state.documents.length
-          ? `${tagFilterHtml}
-            <div class="table-toolbar">
-              <input type="search" class="input table-filter" id="doc-filter-input" value="${esc(state.docFilter)}" placeholder="${zh ? "筛选标题、格式、标签或来源..." : "Filter title, format, tag, source..."}" />
-            </div>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th scope="col">${zh ? "标题" : "Title"}</th>
-                    <th scope="col">${zh ? "格式" : "Format"}</th>
-                    <th scope="col">${zh ? "标签" : "Tags"}</th>
-                    <th scope="col">${zh ? "来源" : "Source"}</th>
-                    <th scope="col">${zh ? "更新时间" : "Updated"}</th>
-                    <th scope="col">${zh ? "操作" : "Actions"}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  ${
-                    docs.length
-                      ? docs
-                          .map((d) => {
-                            const docTags = Array.isArray(d.metadata?.tags) ? d.metadata.tags : [];
-                            const tagsCell = docTags.length
-                              ? `<div class="tag-list">${docTags.map((t) => `<span class="badge">${esc(t)}</span>`).join("")}</div>`
-                              : `<span style="color:var(--ink-3);">-</span>`;
-                            return `<tr>
-                              <td><strong>${esc(d.title)}</strong></td>
-                              <td><span class="badge">${esc(d.format)}</span></td>
-                              <td>${tagsCell}</td>
-                              <td><code>${esc(d.source_path || "-")}</code></td>
-                              <td>${esc(fmtDate(d.updated_at))}</td>
-                              <td>
-                                <div class="row-actions">
-                                  <button type="button" class="btn btn-ghost btn-sm" data-view-doc="${esc(d.id)}">${zh ? "查看" : "View"}</button>
-                                  <button type="button" class="btn btn-ghost btn-sm" data-logs-doc="${esc(d.id)}">${zh ? "日志" : "Logs"}</button>
-                                  <button type="button" class="btn btn-ghost btn-sm" data-edit-doc="${esc(d.id)}">${zh ? "编辑" : "Edit"}</button>
-                                  <button type="button" class="btn btn-danger btn-sm" data-del-doc="${esc(d.id)}">${zh ? "删除" : "Delete"}</button>
-                                </div>
-                              </td>
-                            </tr>`;
-                          })
-                          .join("")
-                      : `<tr><td colspan="6" style="color:var(--ink-3);text-align:center;padding:24px;">${zh ? "无匹配文档" : "No matching documents"}</td></tr>`
-                  }
-                </tbody>
-              </table>
-            </div>`
-          : `<div class="empty-box">
-              <p class="empty-title">${zh ? "暂无文档" : "No documents yet"}</p>
-              <p class="empty-desc">${zh ? "支持上传 Markdown / TXT / HTML / JSON / CSV / PDF / Office 文件，或直接抓取网页链接。" : "Upload local files, paste text, or fetch a web URL."}</p>
-              <button type="button" class="btn btn-primary btn-sm" id="docs-empty-add">${zh ? "添加文档" : "Add document"}</button>
-            </div>`
+        : state.docsTab === "diff"
+          ? diffContentHtml
+          : state.documents.length
+            ? `${tagFilterHtml}
+              <div class="table-toolbar">
+                <input type="search" class="input table-filter" id="doc-filter-input" value="${esc(state.docFilter)}" placeholder="${zh ? "筛选标题、格式、标签或来源..." : "Filter title, format, tag, source..."}" />
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">${zh ? "标题" : "Title"}</th>
+                      <th scope="col">${zh ? "格式" : "Format"}</th>
+                      <th scope="col">${zh ? "标签" : "Tags"}</th>
+                      <th scope="col">${zh ? "来源" : "Source"}</th>
+                      <th scope="col">${zh ? "更新时间" : "Updated"}</th>
+                      <th scope="col">${zh ? "操作" : "Actions"}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${
+                      docs.length
+                        ? docs
+                            .map((d) => {
+                              const docTags = Array.isArray(d.metadata?.tags) ? d.metadata.tags : [];
+                              const tagsCell = docTags.length
+                                ? `<div class="tag-list">${docTags.map((t) => `<span class="badge">${esc(t)}</span>`).join("")}</div>`
+                                : `<span style="color:var(--ink-3);">-</span>`;
+                              return `<tr>
+                                <td><strong>${esc(d.title)}</strong></td>
+                                <td><span class="badge">${esc(d.format)}</span></td>
+                                <td>${tagsCell}</td>
+                                <td><code>${esc(d.source_path || "-")}</code></td>
+                                <td>${esc(fmtDate(d.updated_at))}</td>
+                                <td>
+                                  <div class="row-actions">
+                                    <button type="button" class="btn btn-ghost btn-sm" data-dissect-doc="${esc(d.id)}">${zh ? "剖析" : "Dissect"}</button>
+                                    <button type="button" class="btn btn-ghost btn-sm" data-view-doc="${esc(d.id)}">${zh ? "查看" : "View"}</button>
+                                    <button type="button" class="btn btn-ghost btn-sm" data-logs-doc="${esc(d.id)}">${zh ? "日志" : "Logs"}</button>
+                                    <button type="button" class="btn btn-ghost btn-sm" data-edit-doc="${esc(d.id)}">${zh ? "编辑" : "Edit"}</button>
+                                    <button type="button" class="btn btn-danger btn-sm" data-del-doc="${esc(d.id)}">${zh ? "删除" : "Delete"}</button>
+                                  </div>
+                                </td>
+                              </tr>`;
+                            })
+                            .join("")
+                        : `<tr><td colspan="6" style="color:var(--ink-3);text-align:center;padding:24px;">${zh ? "无匹配文档" : "No matching documents"}</td></tr>`
+                    }
+                  </tbody>
+                </table>
+              </div>`
+            : `<div class="empty-box">
+                <p class="empty-title">${zh ? "暂无文档" : "No documents yet"}</p>
+                <p class="empty-desc">${zh ? "支持上传 Markdown / TXT / HTML / JSON / CSV / PDF / Office 文件，或直接抓取网页链接。" : "Upload local files, paste text, or fetch a web URL."}</p>
+                <button type="button" class="btn btn-primary btn-sm" id="docs-empty-add">${zh ? "添加文档" : "Add document"}</button>
+              </div>`
     }
   `;
 
@@ -1368,6 +1408,28 @@ async function renderDocuments() {
       state.docsTab = btn.dataset.docsTab || "list";
       renderDocuments();
     });
+  });
+  document.getElementById("run-diff-btn")?.addEventListener("click", async () => {
+    const baseSel = document.getElementById("diff-base-select");
+    const targetSel = document.getElementById("diff-target-select");
+    state.diffBaseId = baseSel?.value || "";
+    state.diffTargetId = targetSel?.value || "";
+    if (!state.diffBaseId || !state.diffTargetId || state.diffBaseId === state.diffTargetId) {
+      toast(zh ? "请选择两篇不同的文档进行对比" : "Please pick two different documents");
+      return;
+    }
+    const slot = document.getElementById("diff-report-slot");
+    if (slot) slot.innerHTML = `<p style="color:var(--ink-3);">${zh ? "正在计算跨期本体 Diff..." : "Computing ontology diff..."}</p>`;
+    try {
+      const rep = await api(
+        `/api/v1/ontology/diff?base_doc_id=${encodeURIComponent(state.diffBaseId)}&target_doc_id=${encodeURIComponent(state.diffTargetId)}`
+      );
+      state.diffReport = rep;
+      if (slot) slot.innerHTML = buildDiffReportHtml(rep, zh);
+    } catch (err) {
+      toast(err.message);
+      if (slot) slot.innerHTML = `<div class="alert-card is-critical">${esc(err.message)}</div>`;
+    }
   });
   inner.querySelectorAll("[data-view-run]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -1392,6 +1454,12 @@ async function renderDocuments() {
       next.focus();
       if (pos !== null) next.setSelectionRange(pos, pos);
     }
+  });
+  inner.querySelectorAll("[data-dissect-doc]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const doc = state.documents.find((d) => d.id === btn.dataset.dissectDoc);
+      openDissectionDialog(btn.dataset.dissectDoc, doc?.title || "");
+    });
   });
   inner.querySelectorAll("[data-view-doc]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -1428,6 +1496,332 @@ async function renderDocuments() {
       }
     });
   });
+}
+
+function buildComplianceScorecardHtml(report, zh) {
+  if (!report) return "";
+  const c = report.counts || {};
+  const gradeCls =
+    report.grade === "N/A"
+      ? "is-na"
+      : report.score >= 85
+        ? ""
+        : report.score >= 65
+          ? "is-warn"
+          : "is-err";
+
+  const alertsHtml = (report.alerts || []).length
+    ? `<div class="alert-stack">${report.alerts
+        .map(
+          (al) => `<div class="alert-card is-${esc(al.level || "watch")}">
+            <strong>[${esc(String(al.level || "watch").toUpperCase())}]</strong>
+            <code>${esc(al.entity || "-")}.${esc(al.property || "-")}</code> — ${esc(al.message || "")}
+          </div>`
+        )
+        .join("")}</div>`
+    : "";
+
+  const rowsHtml = (report.checks || []).length
+    ? report.checks
+        .map((chk) => {
+          const stCls =
+            chk.status === "pass"
+              ? "badge-ok"
+              : chk.status === "breach"
+                ? "badge-err"
+                : chk.status === "warning"
+                  ? "badge-warn"
+                  : "";
+          const mCls =
+            chk.status === "breach"
+              ? "margin-neg"
+              : chk.status === "warning"
+                ? "margin-warn"
+                : chk.margin_display
+                  ? "margin-pos"
+                  : "";
+          return `<tr>
+            <td data-label="${zh ? "状态" : "Status"}"><span class="badge ${stCls}">${esc(chk.status)}</span></td>
+            <td data-label="${zh ? "实体" : "Entity"}"><strong>${esc(chk.matched_entity || chk.target_entity || "-")}</strong></td>
+            <td data-label="${zh ? "指标" : "Metric"}">${esc(chk.matched_property || chk.target_property || "-")}</td>
+            <td data-label="${zh ? "红线" : "Rule"}"><code>${esc(`${chk.operator || ""} ${chk.expected_value || ""}`.trim())}</code></td>
+            <td data-label="${zh ? "实测值" : "Actual"}"><code>${esc(chk.actual_value || "-")}</code></td>
+            <td data-label="${zh ? "安全垫" : "Margin"}"><span class="${mCls}">${esc(chk.margin_display || "-")}</span></td>
+            <td data-label="${zh ? "说明" : "Note"}">${esc(chk.explanation || "")}</td>
+          </tr>`;
+        })
+        .join("")
+    : `<tr><td colspan="7" style="text-align:center;color:var(--ink-3);padding:20px;">${zh ? "暂无可评估的约束条件" : "No constraints found"}</td></tr>`;
+
+  return `
+    <div class="scorecard-hero">
+      <div class="scorecard-grade-box">
+        <div class="score-ring ${gradeCls}" aria-label="${zh ? "合规等级" : "Compliance grade"}">${esc(report.grade)}</div>
+        <div>
+          <div style="font-size:15px;font-weight:600;">${zh ? "综合合规得分" : "Compliance Score"}：${esc(Number(report.score || 0).toFixed(1))} / 100</div>
+          <div style="font-size:12px;color:var(--ink-3);">${esc(report.title || "")}</div>
+        </div>
+      </div>
+      <div class="scorecard-stats">
+        <span class="stat-pill">${zh ? "通过" : "Pass"} <strong>${esc(c.pass ?? 0)}</strong></span>
+        <span class="stat-pill">${zh ? "预警" : "Warn"} <strong>${esc(c.warning ?? 0)}</strong></span>
+        <span class="stat-pill">${zh ? "违约" : "Breach"} <strong>${esc(c.breach ?? 0)}</strong></span>
+        <span class="stat-pill">${zh ? "缺失" : "Missing"} <strong>${esc(c.missing ?? 0)}</strong></span>
+        <span class="stat-pill">${zh ? "监控" : "Watch"} <strong>${esc(c.info ?? 0)}</strong></span>
+      </div>
+    </div>
+    ${alertsHtml}
+    <div class="eval-table-region" tabindex="0" role="region" aria-label="${zh ? "约束校验明细" : "Constraint evaluation table"}">
+      <table class="eval-table">
+        <thead>
+          <tr>
+            <th scope="col">${zh ? "状态" : "Status"}</th>
+            <th scope="col">${zh ? "实体" : "Entity"}</th>
+            <th scope="col">${zh ? "指标" : "Metric"}</th>
+            <th scope="col">${zh ? "红线" : "Rule"}</th>
+            <th scope="col">${zh ? "实测值" : "Actual"}</th>
+            <th scope="col">${zh ? "安全垫" : "Margin"}</th>
+            <th scope="col">${zh ? "说明" : "Note"}</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    </div>
+  `;
+}
+
+function buildDiffReportHtml(report, zh) {
+  if (!report) return "";
+  const s = report.summary || {};
+  const alertsHtml = (report.trend_alerts || []).length
+    ? `<div class="alert-stack">${report.trend_alerts
+        .map(
+          (al) => `<div class="alert-card is-${esc(al.level || "warning")}">
+            <strong>[${esc(String(al.level || "warning").toUpperCase())}]</strong> ${esc(al.message || "")}
+          </div>`
+        )
+        .join("")}</div>`
+    : "";
+
+  const propRows = (report.property_deltas || []).length
+    ? report.property_deltas
+        .slice(0, 60)
+        .map((d) => {
+          const mCls = d.alert ? "margin-neg" : d.trend === "up" ? "margin-pos" : d.trend === "down" ? "margin-warn" : "";
+          const deltaStr = d.delta_display
+            ? `${d.delta_display}${d.pct_change !== null && d.pct_change !== undefined ? ` (${d.pct_change > 0 ? "+" : ""}${d.pct_change.toFixed(1)}%)` : ""}`
+            : "-";
+          return `<tr>
+            <td data-label="${zh ? "变更" : "Change"}"><span class="badge">${esc(d.change_type)}</span></td>
+            <td data-label="${zh ? "实体" : "Entity"}"><strong>${esc(d.entity_name)}</strong></td>
+            <td data-label="${zh ? "属性" : "Property"}">${esc(d.property_key)}</td>
+            <td data-label="${zh ? "基期" : "Base"}"><code>${esc(d.base_value || "-")}</code></td>
+            <td data-label="${zh ? "当期" : "Target"}"><code>${esc(d.target_value || "-")}</code></td>
+            <td data-label="${zh ? "变动" : "Delta"}"><span class="${mCls}">${esc(deltaStr)}</span></td>
+          </tr>`;
+        })
+        .join("")
+    : `<tr><td colspan="6" style="text-align:center;color:var(--ink-3);padding:16px;">${zh ? "无实体属性差异" : "No property changes"}</td></tr>`;
+
+  const linkItems = (report.link_changes || []).length
+    ? `<div class="log-timeline" style="margin-top:12px;">${report.link_changes
+        .slice(0, 30)
+        .map((lc) => {
+          const stTxt =
+            lc.change_type === "status_changed"
+              ? `<span class="link-status-pill st-${esc(lc.base_status)}">${esc(lc.base_status)}</span> → <span class="link-status-pill st-${esc(lc.target_status)}">${esc(lc.target_status)}</span>`
+              : `<span class="link-status-pill st-${esc(lc.target_status || lc.base_status)}">${esc(lc.target_status || lc.base_status)}</span>`;
+          return `<div class="log-entry">
+            <span class="badge">${esc(lc.change_type)}</span>
+            <strong>${esc(lc.source)}</strong> <code>--[${esc(lc.relation_type)}]--></code> <strong>${esc(lc.target)}</strong> ${stTxt}
+          </div>`;
+        })
+        .join("")}</div>`
+    : "";
+
+  return `
+    <div class="scorecard-hero">
+      <div>
+        <div style="font-size:14px;font-weight:600;">${esc(report.base_title)} → ${esc(report.target_title)}</div>
+        <div style="font-size:12px;color:var(--ink-3);">${zh ? "隔离单文档快照对比，不互相覆盖实体属性" : "Isolated per-document snapshot comparison"}</div>
+      </div>
+      <div class="scorecard-stats">
+        <span class="stat-pill">${zh ? "属性变更" : "Props Δ"} <strong>${esc(s.properties_changed ?? 0)}</strong></span>
+        <span class="stat-pill">${zh ? "状态跃迁" : "Link Δ"} <strong>${esc(s.links_status_changed ?? 0)}</strong></span>
+        <span class="stat-pill">${zh ? "规则变化" : "Rules Δ"} <strong>+${esc(s.rules_added ?? 0)}/-${esc(s.rules_removed ?? 0)}</strong></span>
+        <span class="stat-pill">${zh ? "趋势预警" : "Alerts"} <strong>${esc(s.trend_alerts ?? 0)}</strong></span>
+      </div>
+    </div>
+    ${alertsHtml}
+    <div class="eval-table-region" tabindex="0" role="region" aria-label="${zh ? "跨期属性差异表" : "Property delta table"}">
+      <table class="eval-table">
+        <thead>
+          <tr>
+            <th scope="col">${zh ? "变更" : "Change"}</th>
+            <th scope="col">${zh ? "实体" : "Entity"}</th>
+            <th scope="col">${zh ? "属性" : "Property"}</th>
+            <th scope="col">${zh ? "基期值" : "Baseline"}</th>
+            <th scope="col">${zh ? "当期值" : "Target"}</th>
+            <th scope="col">${zh ? "变动 / 趋势" : "Delta"}</th>
+          </tr>
+        </thead>
+        <tbody>${propRows}</tbody>
+      </table>
+    </div>
+    ${linkItems}
+  `;
+}
+
+async function openDissectionDialog(docId, title) {
+  const zh = isZh();
+  const dlg = document.getElementById("dissect-dialog");
+  const titleEl = document.getElementById("dissect-dialog-title");
+  const bodyEl = document.getElementById("dissect-dialog-body");
+  const copyBtn = document.getElementById("dissect-dialog-copy");
+  if (!dlg || !bodyEl) return;
+
+  if (titleEl) titleEl.textContent = `${title || docId} · ${zh ? "本体剖析与合规评估" : "Dissection & Compliance"}`;
+  bodyEl.innerHTML = `<p style="color:var(--ink-3);">${zh ? "正在加载四维本体剖析与合规打分卡..." : "Loading dissection & compliance scorecard..."}</p>`;
+  dlg.showModal();
+
+  try {
+    const [dissection, compliance] = await Promise.all([
+      api(`/api/v1/documents/${encodeURIComponent(docId)}/dissection`),
+      api(`/api/v1/documents/${encodeURIComponent(docId)}/evaluate`),
+    ]);
+
+    if (copyBtn) {
+      copyBtn.onclick = () => copyText(JSON.stringify({ dissection, compliance }, null, 2));
+    }
+
+    const entsWithProps = (dissection.entities || []).filter((e) => e.properties && Object.keys(e.properties).length);
+    const entsAll = dissection.entities || [];
+    const entitiesHtml = entsAll.length
+      ? `<div class="prop-grid">${(entsWithProps.length ? entsWithProps : entsAll)
+          .concat(entsWithProps.length ? entsAll.filter((e) => !e.properties || !Object.keys(e.properties).length).slice(0, 12) : [])
+          .map((e) => {
+            const kvs = Object.entries(e.properties || {});
+            return `<div class="prop-card">
+              <div class="prop-card-head">
+                <strong>${esc(e.name)}</strong>
+                <span class="badge">${esc(e.entity_type)}</span>
+              </div>
+              ${
+                kvs.length
+                  ? `<div class="prop-kv-list">${kvs
+                      .map(
+                        ([k, v]) => `<div class="prop-kv-row"><span class="prop-kv-key">${esc(k)}</span><span class="prop-kv-val">${esc(typeof v === "object" ? JSON.stringify(v) : v)}</span></div>`
+                      )
+                      .join("")}</div>`
+                  : `<div style="font-size:12px;color:var(--ink-3);">${zh ? "无附加属性" : "No properties"}</div>`
+              }
+            </div>`;
+          })
+          .join("")}</div>`
+      : `<div class="empty-box"><p class="empty-desc">${zh ? "未抽取到实体" : "No entities extracted"}</p></div>`;
+
+    const linksHtml = (dissection.links || []).length
+      ? `<div class="log-timeline">${dissection.links
+          .map(
+            (lk) => `<div class="log-entry">
+              <div class="log-entry-head">
+                <div><strong>${esc(lk.source)}</strong> <code>--[${esc(lk.relation_type)}]--></code> <strong>${esc(lk.target)}</strong></div>
+                <span class="link-status-pill st-${esc(lk.status || "active")}">${esc(lk.status || "active")}</span>
+              </div>
+              ${lk.condition ? `<div class="log-entry-msg" style="color:var(--warn);">IF (${esc(lk.condition)})</div>` : ""}
+              ${lk.evidence_excerpt ? `<div class="log-entry-time">${esc(lk.evidence_excerpt)}</div>` : ""}
+            </div>`
+          )
+          .join("")}</div>`
+      : `<div class="empty-box"><p class="empty-desc">${zh ? "未抽取到有状态关系 Link" : "No stateful links"}</p></div>`;
+
+    const rulesHtml = `
+      <h3 style="margin:0 0 8px;font-size:13px;">${zh ? `业务规则 (${(dissection.rules || []).length})` : `Rules (${(dissection.rules || []).length})`}</h3>
+      ${
+        (dissection.rules || []).length
+          ? `<div class="log-timeline" style="margin-bottom:14px;">${dissection.rules
+              .map(
+                (r) => `<div class="log-entry">
+                  <div class="log-entry-head">
+                    <div class="log-entry-tags">
+                      <span class="badge">${esc(r.rule_type)}</span>
+                      <span class="badge">${esc(r.modality)}</span>
+                      <span class="link-status-pill st-${esc(r.status || "active")}">${esc(r.status || "active")}</span>
+                    </div>
+                  </div>
+                  <div class="log-entry-msg">${r.condition ? `<strong>IF (${esc(r.condition)})</strong> ⇒ ` : ""}${esc(r.action)}</div>
+                </div>`
+              )
+              .join("")}</div>`
+          : `<p style="font-size:12.5px;color:var(--ink-3);margin-bottom:14px;">${zh ? "无抽取规则" : "No rules"}</p>`
+      }
+      <h3 style="margin:0 0 8px;font-size:13px;">${zh ? `约束条件 (${(dissection.constraints || []).length})` : `Constraints (${(dissection.constraints || []).length})`}</h3>
+      ${
+        (dissection.constraints || []).length
+          ? `<div class="log-timeline">${dissection.constraints
+              .map(
+                (c) => `<div class="log-entry">
+                  <div class="log-entry-head">
+                    <div class="log-entry-tags">
+                      <span class="badge">${esc(c.constraint_type)}</span>
+                      <span class="badge">${esc(c.severity)}</span>
+                    </div>
+                  </div>
+                  <div class="log-entry-msg"><code>${esc(c.expression || c.name)}</code></div>
+                </div>`
+              )
+              .join("")}</div>`
+          : `<p style="font-size:12.5px;color:var(--ink-3);">${zh ? "无抽取约束" : "No constraints"}</p>`
+      }
+    `;
+
+    const tabs = [
+      { id: "compliance", label: `${zh ? "合规打分卡" : "Compliance"} (${compliance.grade})`, html: buildComplianceScorecardHtml(compliance, zh) },
+      { id: "entities", label: `${zh ? "实体与属性" : "Entities"} (${entsAll.length})`, html: entitiesHtml },
+      { id: "links", label: `${zh ? "Link 状态" : "Links"} (${(dissection.links || []).length})`, html: linksHtml },
+      { id: "rules", label: `${zh ? "规则与约束" : "Rules & Constraints"} (${(dissection.rules || []).length + (dissection.constraints || []).length})`, html: rulesHtml },
+    ];
+
+    bodyEl.innerHTML = `
+      <div class="dissect-tablist" role="tablist" aria-label="${zh ? "文档本体剖析维度" : "Document dissection tabs"}">
+        ${tabs
+          .map(
+            (tb, idx) => `<button type="button" role="tab" id="dtab-${tb.id}" class="dissect-tab" data-dtab="${tb.id}" aria-selected="${idx === 0 ? "true" : "false"}" tabindex="${idx === 0 ? "0" : "-1"}">${esc(tb.label)}</button>`
+          )
+          .join("")}
+      </div>
+      ${tabs
+        .map(
+          (tb, idx) => `<div role="tabpanel" id="dpanel-${tb.id}" aria-labelledby="dtab-${tb.id}" ${idx === 0 ? "" : "hidden"}><div>${tb.html}</div></div>`
+        )
+        .join("")}
+    `;
+
+    const tabBtns = Array.from(bodyEl.querySelectorAll("[data-dtab]"));
+    const activateTab = (tabId) => {
+      tabBtns.forEach((b) => {
+        const active = b.dataset.dtab === tabId;
+        b.setAttribute("aria-selected", active ? "true" : "false");
+        b.tabIndex = active ? 0 : -1;
+        const panel = bodyEl.querySelector(`#dpanel-${b.dataset.dtab}`);
+        if (panel) panel.hidden = !active;
+        if (active) b.scrollIntoView({ block: "nearest", inline: "nearest" });
+      });
+    };
+    tabBtns.forEach((btn, idx) => {
+      btn.addEventListener("click", () => activateTab(btn.dataset.dtab));
+      btn.addEventListener("keydown", (ev) => {
+        if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") {
+          ev.preventDefault();
+          const next = (idx + (ev.key === "ArrowRight" ? 1 : -1) + tabBtns.length) % tabBtns.length;
+          activateTab(tabBtns[next].dataset.dtab);
+          tabBtns[next].focus();
+        }
+      });
+    });
+  } catch (err) {
+    bodyEl.innerHTML = `<div class="alert-card is-critical">${esc(err.message)}</div>`;
+  }
 }
 
 function buildIngestFormHtml(kind) {
@@ -2171,7 +2565,15 @@ function renderOntology() {
   if (!selected) state.selectedNeighbors = null;
 
   let contentHtml = "";
-  if (state.ontologyTab === "types") {
+  if (state.ontologyTab === "compliance") {
+    contentHtml = state.complianceReport
+      ? `<div class="status-row" style="justify-content:space-between;margin-bottom:12px;">
+           <span style="font-size:13px;color:var(--ink-2);">${zh ? "基于当前知识库已剖析实体与监管约束的实时合规评分" : "Live compliance evaluation across dissected entities & constraints"}</span>
+           <button type="button" class="btn btn-sm" id="ont-refresh-compliance-btn">${zh ? "重新评估" : "Re-evaluate"}</button>
+         </div>
+         <div id="ont-compliance-slot">${buildComplianceScorecardHtml(state.complianceReport, zh)}</div>`
+      : `<div id="ont-compliance-slot" class="empty-box"><p class="empty-desc">${zh ? "正在计算全库合规打分卡..." : "Evaluating knowledge-base compliance scorecard..."}</p></div>`;
+  } else if (state.ontologyTab === "types") {
     contentHtml = `
       <div class="table-wrap"><table class="data-table">
         <thead><tr><th>${zh ? "类型" : "Type"}</th><th>${zh ? "说明" : "Description"}</th><th>${zh ? "属性" : "Properties"}</th></tr></thead>
@@ -2221,6 +2623,7 @@ function renderOntology() {
           <button type="button" role="tab" class="seg-btn" data-ont-tab="graph" aria-selected="${state.ontologyTab === "graph"}">${zh ? "图谱" : "Graph"}</button>
           <button type="button" role="tab" class="seg-btn" data-ont-tab="list" aria-selected="${state.ontologyTab === "list"}">${zh ? "列表" : "List"}</button>
           <button type="button" role="tab" class="seg-btn" data-ont-tab="types" aria-selected="${state.ontologyTab === "types"}">${zh ? "类型" : "Types"}</button>
+          <button type="button" role="tab" class="seg-btn" data-ont-tab="compliance" aria-selected="${state.ontologyTab === "compliance"}">${zh ? "合规" : "Compliance"}</button>
         </div>
         ${state.entities.length >= 2 ? `<button type="button" class="btn btn-sm" id="ont-add-link-btn">+ ${zh ? "新建关系" : "New link"}</button>` : ""}
         <button type="button" class="btn btn-primary btn-sm" id="ont-add-btn">+ ${zh ? "新建实体" : "New entity"}</button>
@@ -2229,7 +2632,7 @@ function renderOntology() {
 
     ${contentHtml}
     ${
-      selected && state.ontologyTab !== "types"
+      selected && state.ontologyTab !== "types" && state.ontologyTab !== "compliance"
         ? `<div class="entity-detail">
             <div class="entity-detail-head">
               <div class="status-row" style="margin-bottom:0;">
@@ -2263,6 +2666,10 @@ function renderOntology() {
       state.ontologyTab = btn.dataset.ontTab;
       renderOntology();
     });
+  });
+  document.getElementById("ont-refresh-compliance-btn")?.addEventListener("click", () => {
+    state.complianceReport = null;
+    renderOntology();
   });
   document.getElementById("ont-add-btn")?.addEventListener("click", openEntityDialog);
   document.getElementById("ont-empty-add")?.addEventListener("click", openEntityDialog);
@@ -2322,9 +2729,26 @@ function renderOntology() {
     });
   });
 
+  if (state.ontologyTab === "compliance" && !state.complianceReport) {
+    api("/api/v1/ontology/evaluate")
+      .then((report) => {
+        state.complianceReport = report;
+        if (state.route === "ontology" && state.ontologyTab === "compliance") {
+          renderOntology();
+        }
+      })
+      .catch((err) => {
+        const slot = document.getElementById("ont-compliance-slot");
+        if (slot) {
+          slot.innerHTML = `<div class="empty-box"><p class="empty-title">${zh ? "加载失败" : "Failed to load"}</p><p class="empty-desc">${esc(err.message)}</p></div>`;
+        }
+      });
+  }
+
   if (
     selected &&
     state.ontologyTab !== "types" &&
+    state.ontologyTab !== "compliance" &&
     (!state.selectedNeighbors || state.selectedNeighbors.entity?.id !== selected.id)
   ) {
     const targetId = selected.id;

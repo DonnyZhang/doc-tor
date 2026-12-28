@@ -1,5 +1,6 @@
-"""Ontology schema, extraction, dissection, compliance evaluation, and management exports."""
+"""Ontology schema, extraction, dissection, compliance evaluation, diff, and management exports."""
 
+from doc_tor.ontology.diff import OntologyDiffEngine, format_diff_markdown
 from doc_tor.ontology.dissector import DocumentOntologyDissector, infer_link_status
 from doc_tor.ontology.evaluator import (
     ConstraintEvaluator,
@@ -16,10 +17,12 @@ __all__ = [
     "DEFAULT_RELATIONS",
     "ConstraintEvaluator",
     "DocumentOntologyDissector",
+    "OntologyDiffEngine",
     "OntologyExtractor",
     "OntologyManager",
     "ParsedQuantity",
     "format_compliance_markdown",
+    "format_diff_markdown",
     "infer_link_status",
     "parse_quantity",
 ]

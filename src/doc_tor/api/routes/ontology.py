@@ -182,3 +182,16 @@ def evaluate_ontology_compliance(
     if report is None:
         raise HTTPException(status_code=404, detail="Document not found")
     return report.model_dump(mode="json")
+
+
+@router.get("/diff")
+def diff_ontology_documents(
+    request: Request,
+    base_doc_id: str = Query(..., description="Baseline / earlier period document ID"),
+    target_doc_id: str = Query(..., description="Target / newer period document ID"),
+) -> dict[str, Any]:
+    """Compare dissected entities, link states, rules, and constraints of two documents."""
+    report = _kb(request).diff_documents(base_doc_id, target_doc_id)
+    if report is None:
+        raise HTTPException(status_code=404, detail="One or both documents not found")
+    return report.model_dump(mode="json")

@@ -1281,6 +1281,96 @@ def evaluate_cmd(
         kb.close()
 
 
+@app.command("diff")
+def diff_cmd(
+    base: Annotated[
+        str, typer.Argument(help="Baseline (earlier) document file path or existing doc ID.")
+    ],
+    target: Annotated[
+        str, typer.Argument(help="Target (newer) document file path or existing doc ID.")
+    ],
+    as_json: Annotated[bool, typer.Option("--json", help="Emit structured JSON diff.")] = False,
+    export_path: Annotated[
+        Path | None,
+        typer.Option("--export", help="Export diff report to a .md or .json file."),
+    ] = None,
+    compile_wiki: Annotated[bool, typer.Option("--wiki/--no-wiki")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Compare dissected properties, link states, rules, and constraints across two periods."""
+    from doc_tor.ontology.diff import format_diff_markdown
+
+    kb = _open_kb(data_dir)
+    try:
+        base_p = Path(base)
+        base_id = (
+            kb.ingest_file(base_p, compile_wiki=compile_wiki)["document_id"]
+            if base_p.is_file()
+            else base
+        )
+        target_p = Path(target)
+        target_id = (
+            kb.ingest_file(target_p, compile_wiki=compile_wiki)["document_id"]
+            if target_p.is_file()
+            else target
+        )
+
+        report = kb.diff_documents(base_id, target_id)
+        if report is None:
+            typer.echo(f"One or both documents not found: {base} vs {target}", err=True)
+            raise typer.Exit(code=1)
+
+        if export_path is not None:
+            export_path.parent.mkdir(parents=True, exist_ok=True)
+            if export_path.suffix.lower() == ".json":
+                export_path.write_text(
+                    json.dumps(report.model_dump(mode="json"), ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            else:
+                export_path.write_text(format_diff_markdown(report), encoding="utf-8")
+
+        if as_json:
+            typer.echo(json.dumps(report.model_dump(mode="json"), ensure_ascii=False, indent=2))
+            return
+
+        s = report.summary
+        typer.echo(
+            f"Ontology Diff: {report.base_title} -> {report.target_title} | "
+            f"props(changed={s['properties_changed']}, +{s['properties_added']}, "
+            f"-{s['properties_removed']}) | links(transition={s['links_status_changed']}, "
+            f"+{s['links_added']}, -{s['links_removed']}) | alerts={s['trend_alerts']}"
+        )
+        if report.trend_alerts:
+            typer.echo("\n[趋势预警 / 状态跃迁 (Trend Alerts)]:")
+            for idx, al in enumerate(report.trend_alerts, start=1):
+                typer.echo(f"  {idx}. [{al['level'].upper()}] {al['message']}")
+        if report.property_deltas:
+            typer.echo("\n[实体属性变化 (Property Deltas)]:")
+            for d in report.property_deltas[:25]:
+                delta = f" ({d.delta_display})" if d.delta_display else ""
+                typer.echo(
+                    f"  - [{d.change_type}] {d.entity_name}.{d.property_key}: "
+                    f"{d.base_value or '-'} -> {d.target_value or '-'}{delta}"
+                )
+        if report.link_changes:
+            typer.echo("\n[Link 状态变化 (Link Changes)]:")
+            for lc in report.link_changes[:20]:
+                st = (
+                    f"{lc.base_status} -> {lc.target_status}"
+                    if lc.change_type == "status_changed"
+                    else (lc.target_status or lc.base_status)
+                )
+                typer.echo(
+                    f"  - [{lc.change_type}] {lc.source} --[{lc.relation_type}]--> "
+                    f"{lc.target} ({st})"
+                )
+        if export_path is not None:
+            typer.echo(f"\nExported diff report to: {export_path}")
+    finally:
+        kb.close()
+
+
 @app.command()
 def serve(
     host: Annotated[str, typer.Option("--host")] = "127.0.0.1",

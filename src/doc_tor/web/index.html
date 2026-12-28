@@ -198,6 +198,20 @@
       </div>
     </dialog>
 
+    <!-- Document Ontology Dissection & Compliance Dialog -->
+    <dialog id="dissect-dialog" class="dialog dialog-wide" closedby="any" aria-labelledby="dissect-dialog-title">
+      <div class="dialog-head">
+        <h1 id="dissect-dialog-title">本体剖析与合规评估</h1>
+        <div class="dialog-head-actions">
+          <button type="button" class="btn btn-ghost btn-sm" id="dissect-dialog-copy">复制 JSON</button>
+          <form method="dialog">
+            <button type="submit" class="icon-btn" aria-label="关闭">×</button>
+          </form>
+        </div>
+      </div>
+      <div class="dialog-body" id="dissect-dialog-body"></div>
+    </dialog>
+
     <!-- Toast -->
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 

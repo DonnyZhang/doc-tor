@@ -179,3 +179,70 @@ class ComplianceReport(BaseModel):
     alerts: list[dict[str, Any]] = Field(default_factory=list)
     entity_summaries: list[dict[str, Any]] = Field(default_factory=list)
 
+
+class PropertyDelta(BaseModel):
+    """Cross-period change in an entity property with optional numeric delta and trend alert."""
+
+    entity_name: str
+    property_key: str
+    change_type: str  # added | removed | changed
+    base_value: str = ""
+    target_value: str = ""
+    numeric_delta: float | None = None
+    delta_display: str = ""
+    pct_change: float | None = None
+    trend: str = ""  # up | down | flat | ""
+    alert: str = ""
+
+
+class LinkStateChange(BaseModel):
+    """Cross-period addition, removal, or lifecycle status transition of a RelationLink."""
+
+    source: str
+    relation_type: str
+    target: str
+    change_type: str  # added | removed | status_changed
+    base_status: str = ""
+    target_status: str = ""
+    base_condition: str = ""
+    target_condition: str = ""
+
+
+class RuleChange(BaseModel):
+    """Cross-period addition, removal, or modification of an OntologyRule."""
+
+    change_type: str  # added | removed | modified
+    name: str
+    rule_type: str = "business_rule"
+    modality: str = "must"
+    base_summary: str = ""
+    target_summary: str = ""
+
+
+class ConstraintChange(BaseModel):
+    """Cross-period addition, removal, or threshold shift of an OntologyConstraint."""
+
+    change_type: str  # added | removed | modified
+    entity: str
+    property_name: str
+    operator: str
+    base_value: str = ""
+    target_value: str = ""
+    expression: str = ""
+
+
+class OntologyDiffReport(BaseModel):
+    """Structured diff comparing two periods/versions of a document's dissected ontology."""
+
+    base_document_id: str
+    base_title: str
+    target_document_id: str
+    target_title: str
+    summary: dict[str, int] = Field(default_factory=dict)
+    property_deltas: list[PropertyDelta] = Field(default_factory=list)
+    link_changes: list[LinkStateChange] = Field(default_factory=list)
+    rule_changes: list[RuleChange] = Field(default_factory=list)
+    constraint_changes: list[ConstraintChange] = Field(default_factory=list)
+    trend_alerts: list[dict[str, Any]] = Field(default_factory=list)
+
+

@@ -2,8 +2,8 @@
 title: Architecture
 type: concept
 created_at: '2026-12-24T16:38:35.132902+00:00'
-updated_at: '2026-12-28T17:40:13.239942+00:00'
-revision: 12
+updated_at: '2026-12-28T18:00:36.064760+00:00'
+revision: 13
 body_hash: b9b2fa5ffc40a1f2
 updated_by: manual
 origin: manual
@@ -11,7 +11,7 @@ sources:
 - path: pyproject.toml
   content_hash: 8449f4a8eb76d93f95122c55b4990663f8bba3cf6ef2dab4bfe7dc534aafd25e
 - path: src/doc_tor/pipeline.py
-  content_hash: c629c50ce2413e84a1eca01ba85c140ed5c3ab382420a402926807187df54cc6
+  content_hash: 4592b6f85b5b54c4c02f4003db3db3cc9b8133424dd24e6cd04c6ec629dc3f89
 - path: src/doc_tor/wiki/linter.py
   content_hash: 6a2182b965153054343ebfbfa7a8b07e3dcc4670b6bae0518d90e5aaab3b827d
 changelog:
@@ -80,6 +80,12 @@ changelog:
   by: manual
   note: Add ConstraintEvaluator compliance scoring, unit-aware safety margin calculation,
     red-line alerts, and doc-tor evaluate CLI/API
+  body_hash: b9b2fa5ffc40a1f2
+- rev: 13
+  at: '2026-12-28T18:00:36.064760+00:00'
+  by: manual
+  note: Add OntologyDiffEngine (doc-tor diff, /api/v1/ontology/diff) and Web UI dissection/compliance/diff
+    views
   body_hash: b9b2fa5ffc40a1f2
 ---
 
