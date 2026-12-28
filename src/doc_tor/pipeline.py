@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -10,7 +11,13 @@ from typing import Any
 
 import httpx
 
-from doc_tor.code import CodeReasoner, CodeRecomposer, PythonCodeAnalyzer
+from doc_tor.code import (
+    CodeOntologyVerifier,
+    CodeReasoner,
+    CodeRecomposer,
+    GitHubCodeSearcher,
+    PythonCodeAnalyzer,
+)
 from doc_tor.config import Settings
 from doc_tor.ingestion.chunker import HeadingAwareChunker
 from doc_tor.ingestion.converter import EXTENSION_TO_FORMAT, ConverterRegistry
@@ -120,6 +127,12 @@ class KnowledgeBase:
             graph_store=self.graph_store,
             reasoner=self.code_reasoner,
             llm=self.llm,
+        )
+        self.github_searcher = GitHubCodeSearcher()
+        self.code_verifier = CodeOntologyVerifier(
+            reasoner=self.code_reasoner,
+            recomposer=self.code_recomposer,
+            github_searcher=self.github_searcher,
         )
         self.drive_store = GoogleDriveCodeStore()
 
@@ -1056,3 +1069,77 @@ class KnowledgeBase:
         if auto_ingest:
             res["ingest"] = self.ingest_python_repo(extracted, repo_name=repo_name)
         return res
+
+    def locate_code_with_confidence(
+        self,
+        query: str,
+        *,
+        repo: str | None = None,
+        entity_type: str | None = None,
+        capability: str | None = None,
+        min_maturity: float = 0.0,
+        top_k: int = 10,
+        include_methods: bool = True,
+    ) -> dict[str, Any]:
+        return self.code_reasoner.locate_with_confidence(
+            query,
+            repo=repo,
+            entity_type=entity_type,
+            capability=capability,
+            min_maturity=min_maturity,
+            top_k=top_k,
+            include_methods=include_methods,
+        )
+
+    def search_github_code(
+        self,
+        query: str,
+        *,
+        language: str = "python",
+        limit: int = 5,
+    ) -> dict[str, Any]:
+        """Search public GitHub repositories & Python files as a fallback for local misses."""
+        return self.github_searcher.search(query, language=language, limit=limit)
+
+    def ingest_github_repo(
+        self,
+        owner_repo: str,
+        *,
+        repo_name: str | None = None,
+        include_tests: bool = True,
+        push_to_drive: bool = False,
+    ) -> dict[str, Any]:
+        """Shallow-clone a public GitHub Python repository and index it into the Code Ontology."""
+        target_name = (repo_name or owner_repo.strip().replace("/", "__")).strip()
+        with tempfile.TemporaryDirectory(prefix="doctor-gh-") as tmpdir:
+            cloned = self.github_searcher.shallow_clone(owner_repo, Path(tmpdir) / target_name)
+            stats = self.ingest_python_repo(
+                cloned,
+                repo_name=target_name,
+                include_tests=include_tests,
+                push_to_drive=push_to_drive,
+            )
+            stats["github_repo"] = owner_repo
+            return stats
+
+    def verify_code_ontology(
+        self,
+        goal: str,
+        *,
+        repo: str | None = None,
+        target_package: str = "verified_pkg",
+        github_fallback: bool = True,
+        min_maturity: float = 0.45,
+        run_isolated_import: bool = True,
+        write_to: Path | None = None,
+    ) -> dict[str, Any]:
+        """Run the 4-stage iterative Code Ontology verification loop."""
+        return self.code_verifier.verify(
+            goal,
+            repo=repo,
+            target_package=target_package,
+            github_fallback=github_fallback,
+            min_maturity=min_maturity,
+            run_isolated_import=run_isolated_import,
+            write_to=write_to,
+        )

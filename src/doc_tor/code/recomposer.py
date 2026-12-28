@@ -51,6 +51,174 @@ def _extract_module_preamble(doc_markdown: str) -> tuple[str, str]:
     return "\n".join(imports), "\n".join(constants)
 
 
+def _find_top_level_symbol_spans(doc_markdown: str) -> dict[str, tuple[int, int]]:
+    """Map top-level class/function name -> (start_line, end_line) in a module."""
+    try:
+        tree = ast.parse(doc_markdown)
+    except SyntaxError:
+        return {}
+    spans: dict[str, tuple[int, int]] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            spans[node.name] = (node.lineno, node.end_lineno or node.lineno)
+    return spans
+
+
+def _collect_imported_names_by_module(doc_markdown: str) -> dict[str, list[str]]:
+    """Map imported module name -> list of imported symbol names from ``ImportFrom`` nodes."""
+    try:
+        tree = ast.parse(doc_markdown)
+    except SyntaxError:
+        return {}
+    mapping: dict[str, list[str]] = defaultdict(list)
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            for alias in node.names:
+                if alias.name != "*":
+                    mapping[node.module].append(alias.name)
+    return mapping
+
+
+def _rewrite_module_imports(
+    doc_markdown: str,
+    orig_mod_to_target: dict[str, str],
+    symbol_to_target: dict[str, str],
+    source_roots: set[str],
+    *,
+    slice_code: str = "",
+) -> tuple[str, str, int, list[str]]:
+    """Rewrite internal repo imports to target package components; preserve stdlib/3P imports."""
+    lines = doc_markdown.splitlines()
+    try:
+        tree = ast.parse(doc_markdown)
+    except SyntaxError:
+        return "", "", 0, []
+
+    referenced_ids = (
+        set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", slice_code)) if slice_code else set()
+    )
+    future_imports: list[str] = []
+    other_imports: list[str] = []
+    constants: list[str] = []
+    rewritten_count = 0
+    unresolved_internal: list[str] = []
+
+    def format_alias(alias: ast.alias) -> str:
+        return f"{alias.name} as {alias.asname}" if alias.asname else alias.name
+
+    def is_used(alias: ast.alias) -> bool:
+        if not referenced_ids:
+            return True
+        local_name = alias.asname or alias.name.split(".")[0]
+        return local_name in referenced_ids
+
+    for node in tree.body:
+        end_ln = node.end_lineno or node.lineno
+        raw_src = "\n".join(lines[node.lineno - 1 : end_ln])
+
+        if isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod == "__future__":
+                future_imports.append(raw_src)
+                continue
+            top_root = mod.split(".")[0] if mod else ""
+            if mod in orig_mod_to_target:
+                target_mod = orig_mod_to_target[mod]
+                kept = [a for a in node.names if is_used(a)] or list(node.names)
+                names_str = ", ".join(format_alias(a) for a in kept)
+                other_imports.append(f"from {target_mod} import {names_str}")
+                rewritten_count += 1
+            elif top_root in source_roots:
+                grouped: dict[str, list[str]] = defaultdict(list)
+                leftover: list[str] = []
+                for alias in node.names:
+                    tgt = symbol_to_target.get(alias.name)
+                    if tgt:
+                        grouped[tgt].append(format_alias(alias))
+                    elif is_used(alias):
+                        leftover.append(format_alias(alias))
+                for tgt_mod, names in grouped.items():
+                    other_imports.append(f"from {tgt_mod} import {', '.join(names)}")
+                    rewritten_count += 1
+                if leftover:
+                    unresolved_stmt = f"from {mod} import {', '.join(leftover)}"
+                    unresolved_internal.append(unresolved_stmt)
+                    other_imports.append(f"# TODO(boundary-import): {unresolved_stmt}")
+            else:
+                other_imports.append(raw_src)
+        elif isinstance(node, ast.Import):
+            rewritten_any = False
+            kept_aliases: list[str] = []
+            for alias in node.names:
+                top_root = alias.name.split(".")[0]
+                if alias.name in orig_mod_to_target:
+                    local_as = alias.asname or alias.name.split(".")[-1]
+                    other_imports.append(f"import {orig_mod_to_target[alias.name]} as {local_as}")
+                    rewritten_count += 1
+                    rewritten_any = True
+                elif top_root in source_roots:
+                    if is_used(alias):
+                        unresolved_stmt = f"import {format_alias(alias)}"
+                        unresolved_internal.append(unresolved_stmt)
+                        other_imports.append(f"# TODO(boundary-import): {unresolved_stmt}")
+                    rewritten_any = True
+                else:
+                    kept_aliases.append(format_alias(alias))
+            if kept_aliases:
+                other_imports.append(
+                    f"import {', '.join(kept_aliases)}" if rewritten_any else raw_src
+                )
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)) and (end_ln - node.lineno) <= 180:
+            constants.append(raw_src)
+
+    import_block = "\n".join([*future_imports, *other_imports])
+    return import_block, "\n".join(constants), rewritten_count, unresolved_internal
+
+
+def _verify_assembled_package(
+    assembled_files: dict[str, str],
+    source_roots: set[str],
+    rewritten_imports: int,
+    unresolved_imports: list[str],
+) -> dict[str, Any]:
+    """Run static AST syntax and stale-import checks on all generated Python files."""
+    syntax_errors: list[dict[str, Any]] = []
+    stale_internal_imports: list[str] = []
+    checked_py_files = 0
+
+    for rel, content in sorted(assembled_files.items()):
+        if not rel.endswith(".py"):
+            continue
+        checked_py_files += 1
+        try:
+            tree = ast.parse(content, filename=rel)
+        except SyntaxError as exc:
+            syntax_errors.append({"file": rel, "line": exc.lineno, "msg": exc.msg})
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                if node.module.split(".")[0] in source_roots:
+                    stale_internal_imports.append(f"{rel}: from {node.module} import ...")
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.split(".")[0] in source_roots:
+                        stale_internal_imports.append(f"{rel}: import {alias.name}")
+
+    return {
+        "checked_python_files": checked_py_files,
+        "syntax_ok": len(syntax_errors) == 0,
+        "syntax_errors": syntax_errors,
+        "rewritten_internal_imports": rewritten_imports,
+        "unresolved_boundary_imports": unresolved_imports,
+        "stale_source_imports": stale_internal_imports,
+        "standalone_ready": (
+            len(syntax_errors) == 0
+            and len(stale_internal_imports) == 0
+            and len(unresolved_imports) == 0
+        ),
+    }
+
+
 class CodeRecomposer:
     """Assemble new Python module scaffolds from proven, mature historical code slices."""
 
@@ -228,20 +396,111 @@ class CodeRecomposer:
             '"""Verbatim proven source slices extracted via dependency closure."""\n'
         )
 
-        # 2. Extracted component slice files with provenance headers
-        imported_components: list[tuple[str, str]] = []
+        # 2. Plan target module paths and pull in any sibling symbols imported between slices
+        target_plan: dict[str, tuple[str, str]] = {}  # rel_path -> (target_mod_name, target_file)
+        used_target_files: set[str] = set()
+        orig_mod_to_target: dict[str, str] = {}
+        orig_mod_to_rel: dict[str, str] = {}
+        symbol_to_target: dict[str, str] = {}
+        source_roots: set[str] = set()
+
         for rel_path, entries in sorted(slices_by_file.items()):
             stem = Path(rel_path).stem
             target_mod_name = re.sub(r"[^a-zA-Z0-9_]+", "_", stem).strip("_") or "slice"
             target_file = f"src/{pkg}/components/{target_mod_name}.py"
-            # Avoid filename collision across subpackages
-            if target_file in assembled_files:
+            if target_file in used_target_files:
                 parent_slug = re.sub(r"[^a-zA-Z0-9_]+", "_", Path(rel_path).parent.name).strip("_")
                 target_mod_name = f"{parent_slug}_{target_mod_name}"
                 target_file = f"src/{pkg}/components/{target_mod_name}.py"
+            used_target_files.add(target_file)
+            target_plan[rel_path] = (target_mod_name, target_file)
 
+            orig_mod = str(
+                entries[0]["sym"].get("module_name")
+                or entries[0]["doc"].metadata.get("module_name", "")
+            )
+            full_target = f"{pkg}.components.{target_mod_name}"
+            if orig_mod:
+                orig_mod_to_target[orig_mod] = full_target
+                orig_mod_to_rel[orig_mod] = rel_path
+                source_roots.add(orig_mod.split(".")[0])
+            for item in entries:
+                symbol_to_target[item["sym"]["name"]] = full_target
+
+        # Pull in any sibling top-level symbols imported across already-extracted modules
+        # (e.g., SearchMode enum imported by hybrid.py from models/retrieval.py)
+        for _rel_path, entries in list(slices_by_file.items()):
+            imp_map = _collect_imported_names_by_module(entries[0]["doc"].markdown)
+            for imp_mod, sym_names in imp_map.items():
+                target_rel = orig_mod_to_rel.get(imp_mod)
+                if not target_rel:
+                    continue
+                tgt_entries = slices_by_file[target_rel]
+                present = {item["sym"]["name"] for item in tgt_entries}
+                tgt_doc = tgt_entries[0]["doc"]
+                spans = _find_top_level_symbol_spans(tgt_doc.markdown)
+                for name in sym_names:
+                    if name in present or name not in spans:
+                        continue
+                    s_ln, e_ln = spans[name]
+                    code_slice = _extract_source_slice(tgt_doc.markdown, s_ln, e_ln)
+                    if not code_slice.strip():
+                        continue
+                    repo_name = str(tgt_entries[0]["sym"].get("repo", ""))
+                    auto_fqn = f"{repo_name}::{target_rel}::{name}"
+                    auto_sym = {
+                        "id": f"auto:{auto_fqn}",
+                        "name": name,
+                        "entity_type": "DataSchema",
+                        "fqn": auto_fqn,
+                        "repo": repo_name,
+                        "rel_path": target_rel,
+                        "module_name": imp_mod,
+                        "start_line": s_ln,
+                        "end_line": e_ln,
+                        "maturity_score": float(tgt_doc.metadata.get("maturity_score", 0.7)),
+                        "is_entry": False,
+                    }
+                    tgt_entries.append({"sym": auto_sym, "doc": tgt_doc, "code": code_slice})
+                    symbol_to_target[name] = orig_mod_to_target[imp_mod]
+                    provenance_ledger.append(
+                        {
+                            "fqn": auto_fqn,
+                            "repo": repo_name,
+                            "rel_path": target_rel,
+                            "lines": f"L{s_ln}-L{e_ln}",
+                            "maturity_score": auto_sym["maturity_score"],
+                            "is_entry": False,
+                        }
+                    )
+                    present.add(name)
+
+        # Emit component files with rewritten internal imports & source-line ordering
+        imported_components: list[tuple[str, str]] = []
+        total_rewritten = 0
+        all_unresolved: list[str] = []
+        for rel_path, entries in sorted(slices_by_file.items()):
+            target_mod_name, target_file = target_plan[rel_path]
             first_doc = entries[0]["doc"]
-            import_block, const_block = _extract_module_preamble(first_doc.markdown)
+            # Deduplicate & sort slices in original file line order so definitions stay valid
+            unique_entries: dict[str, dict[str, Any]] = {}
+            for item in entries:
+                unique_entries[item["sym"]["name"]] = item
+            ordered_entries = sorted(
+                unique_entries.values(),
+                key=lambda it: int(it["sym"].get("start_line") or 0),
+            )
+            combined_slice_code = "\n".join(it["code"] for it in ordered_entries)
+            import_block, const_block, rw_cnt, unresolved = _rewrite_module_imports(
+                first_doc.markdown,
+                orig_mod_to_target,
+                symbol_to_target,
+                source_roots,
+                slice_code=combined_slice_code,
+            )
+            total_rewritten += rw_cnt
+            all_unresolved.extend(f"{rel_path}: {stmt}" for stmt in unresolved)
+
             parts = [
                 f'"""Proven code slice extracted from `{rel_path}`.\n\n'
                 f"Requirement: {requirement}\n"
@@ -252,7 +511,7 @@ class CodeRecomposer:
             if const_block:
                 parts.append("# --- Module-level constants ---")
                 parts.append(const_block)
-            for item in entries:
+            for item in ordered_entries:
                 s = item["sym"]
                 span = f"L{s.get('start_line')}-L{s.get('end_line')}"
                 mat_str = f"{s['maturity_score']:.2f}"
@@ -262,19 +521,21 @@ class CodeRecomposer:
                     imported_components.append((target_mod_name, s["name"]))
             assembled_files[target_file] = "\n\n".join(parts).rstrip() + "\n"
 
-        # 3. Assembly facade wiring the selected components
+        # 3. Assembly facade wiring the selected components with real exports
         facade_lines = [
             f'"""Assembly facade for `{pkg}`.\n\nRequirement: {requirement}\n"""',
             "",
             "from __future__ import annotations",
             "",
-            "# Selected mature components (provenance-verified):",
         ]
         for mod_name, sym_name in imported_components:
-            facade_lines.append(f"# from {pkg}.components.{mod_name} import {sym_name}")
+            facade_lines.append(f"from {pkg}.components.{mod_name} import {sym_name}")
+        facade_lines.append("")
+        export_names = [sym_name for _, sym_name in imported_components]
+        facade_lines.append(f"__all__ = {[('describe_assembly'), *export_names]!r}")
         facade_lines.append("")
         if closure["boundary_couplings"]:
-            facade_lines.append("# Boundary adapters to inject before production use:")
+            facade_lines.append("# Boundary adapters to review before production deployment:")
             for bc in closure["boundary_couplings"]:
                 facade_lines.append(f"#   - {bc['fqn']} ({bc['rel_path']}): {bc['reason']}")
             facade_lines.append("")
@@ -294,7 +555,30 @@ class CodeRecomposer:
         )
         assembled_files[f"src/{pkg}/facade.py"] = "\n".join(facade_lines)
 
-        # 4. Markdown Recomposition Blueprint
+        # 4. Auto-generated standalone smoke test
+        smoke_lines = [
+            f'"""Auto-generated smoke test for recomposed package `{pkg}`."""',
+            "",
+            f"from {pkg}.facade import describe_assembly",
+            "",
+            "",
+            "def test_recomposed_facade_imports() -> None:",
+            "    manifest = describe_assembly()",
+            f'    assert manifest["package"] == "{pkg}"',
+            '    assert isinstance(manifest["components"], list)',
+            "",
+        ]
+        assembled_files["tests/test_smoke.py"] = "\n".join(smoke_lines)
+
+        # 5. Static AST & stale-import verification
+        verification = _verify_assembled_package(
+            assembled_files,
+            source_roots,
+            total_rewritten,
+            all_unresolved,
+        )
+
+        # 6. Markdown Recomposition Blueprint
         blueprint = self._render_blueprint(
             requirement=requirement,
             pkg=pkg,
@@ -320,6 +604,7 @@ class CodeRecomposer:
             "selected_components": selected,
             "dependency_closure": closure,
             "provenance": provenance_ledger,
+            "verification": verification,
             "assembled_files": assembled_files,
             "written_paths": written_paths,
             "blueprint_markdown": blueprint,

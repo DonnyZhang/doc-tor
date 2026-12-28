@@ -64,6 +64,10 @@ class AnalyzedSymbol:
     endpoints: list[dict[str, Any]] = field(default_factory=list)
     raw_calls: list[tuple[str, int]] = field(default_factory=list)
     attr_types: dict[str, str] = field(default_factory=dict)
+    return_type: str = ""
+    local_var_types: dict[str, str] = field(default_factory=dict)
+    local_var_factories: dict[str, str] = field(default_factory=dict)
+    referenced_types: list[str] = field(default_factory=list)
     source_code: str = ""
     test_refs: set[str] = field(default_factory=set)
     in_degree: int = 0
@@ -308,13 +312,111 @@ def _extract_class_attr_types(cls_node: ast.ClassDef) -> dict[str, str]:
     return attr_types
 
 
+_BUILTIN_TYPE_NAMES: frozenset[str] = frozenset(
+    {
+        "None",
+        "Optional",
+        "Any",
+        "Union",
+        "Callable",
+        "Iterator",
+        "AsyncIterator",
+        "Awaitable",
+        "Sequence",
+        "Mapping",
+        "Iterable",
+        "Annotated",
+        "ClassVar",
+        "Final",
+        "Literal",
+        "Self",
+        "list",
+        "dict",
+        "set",
+        "frozenset",
+        "tuple",
+        "str",
+        "int",
+        "float",
+        "bool",
+        "bytes",
+        "object",
+        "type",
+        "Path",
+    }
+)
+
+
 def _normalize_type_name(type_expr: str) -> str:
     """Extract primary class identifier from annotations like ``OntologyGraphStore | None``."""
-    for part in re.split(r"[|,\[\]\s]+", type_expr):
+    for part in re.split(r"[|,\[\]\s()]+", type_expr):
         clean = part.strip().split(".")[-1]
-        if clean and clean not in {"None", "Optional", "Any", "list", "dict", "set", "tuple"}:
+        if clean and clean not in _BUILTIN_TYPE_NAMES and clean[0].isupper():
             return clean
     return ""
+
+
+def _extract_annotation_type_names(type_expr: str) -> list[str]:
+    """Extract all non-builtin PascalCase type identifiers from an annotation expression."""
+    found: list[str] = []
+    for part in re.split(r"[|,\[\]\s()]+", type_expr):
+        clean = part.strip().split(".")[-1]
+        if clean and clean not in _BUILTIN_TYPE_NAMES and clean[0].isupper():
+            found.append(clean)
+    return list(dict.fromkeys(found))
+
+
+def _extract_function_typing_context(
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> tuple[str, dict[str, str], dict[str, str], list[str]]:
+    """Extract return type, local variable types, factory calls, and referenced types."""
+    local_types: dict[str, str] = {}
+    local_factories: dict[str, str] = {}
+    ref_types: list[str] = []
+
+    all_args = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
+    if node.args.vararg:
+        all_args.append(node.args.vararg)
+    if node.args.kwarg:
+        all_args.append(node.args.kwarg)
+    for arg in all_args:
+        if arg.arg in {"self", "cls"} or arg.annotation is None:
+            continue
+        t_expr = _unparse_safe(arg.annotation)
+        if t_expr:
+            primary = _normalize_type_name(t_expr)
+            if primary:
+                local_types[arg.arg] = primary
+            ref_types.extend(_extract_annotation_type_names(t_expr))
+
+    return_type = _unparse_safe(node.returns) if node.returns is not None else ""
+    if return_type:
+        ref_types.extend(_extract_annotation_type_names(return_type))
+
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name):
+            t_expr = _unparse_safe(sub.annotation)
+            if t_expr:
+                primary = _normalize_type_name(t_expr)
+                if primary:
+                    local_types[sub.target.id] = primary
+                ref_types.extend(_extract_annotation_type_names(t_expr))
+        elif isinstance(sub, ast.Assign):
+            val = sub.value
+            for target in sub.targets:
+                if not isinstance(target, ast.Name):
+                    continue
+                if isinstance(val, ast.Call):
+                    callee = _unparse_safe(val.func)
+                    short = callee.split(".")[-1]
+                    if short and short[0].isupper():
+                        local_types[target.id] = short
+                    elif callee and len(callee) <= 80:
+                        local_factories[target.id] = callee
+                elif isinstance(val, ast.Name) and val.id in local_types:
+                    local_types[target.id] = local_types[val.id]
+
+    return return_type, local_types, local_factories, list(dict.fromkeys(ref_types))
 
 
 def _resolve_relative_import(
@@ -341,9 +443,7 @@ def _match_capabilities(rel_path: str, name: str, docstring: str) -> list[Capabi
 
     matched: list[CapabilityRule] = []
     for rule in CAPABILITY_RULES:
-        path_hit = any(
-            (h in path_l) if "/" in h else (h in path_segments) for h in rule.path_hints
-        )
+        path_hit = any((h in path_l) if "/" in h else (h in path_segments) for h in rule.path_hints)
         sym_hit = any(h in sym_tokens for h in rule.symbol_hints)
         if path_hit or sym_hit:
             matched.append(rule)
@@ -682,6 +782,39 @@ class PythonCodeAnalyzer:
         resolved_imports: list[tuple[AnalyzedModule, AnalyzedModule, int]] = []
         resolved_inherits: list[tuple[AnalyzedSymbol, AnalyzedSymbol]] = []
         resolved_calls: list[tuple[AnalyzedSymbol, AnalyzedSymbol, int]] = []
+        resolved_uses_types: list[tuple[AnalyzedSymbol, AnalyzedSymbol]] = []
+
+        def resolve_type_sym(mod: AnalyzedModule, type_name: str) -> AnalyzedSymbol | None:
+            if not type_name:
+                return None
+            sym = resolve_ref(mod, type_name)
+            if sym is None and len(symbols_by_short_name.get(type_name, [])) == 1:
+                sym = symbols_by_short_name[type_name][0]
+            return sym
+
+        def resolve_chain_call(
+            mod: AnalyzedModule,
+            root_cls: AnalyzedSymbol | None,
+            attr_chain: list[str],
+        ) -> AnalyzedSymbol | None:
+            curr = root_cls
+            if curr is None or not attr_chain:
+                return None
+            for idx, attr in enumerate(attr_chain):
+                is_last = idx == len(attr_chain) - 1
+                if is_last:
+                    meth = class_methods.get(curr.fqn, {}).get(attr)
+                    if meth is not None:
+                        return meth
+                    next_type = _normalize_type_name(curr.attr_types.get(attr, ""))
+                    return resolve_type_sym(mod, next_type) if next_type else None
+                next_type = _normalize_type_name(curr.attr_types.get(attr, ""))
+                if not next_type:
+                    return None
+                curr = resolve_type_sym(mod, next_type)
+                if curr is None:
+                    return None
+            return None
 
         for mod in prod_modules:
             for imp_mod, lineno in mod.imported_modules:
@@ -703,6 +836,28 @@ class PythonCodeAnalyzer:
                             resolved_inherits.append((sym, base_sym))
                             base_sym.in_degree += 1
 
+                # Type-annotation references (USES_TYPE)
+                for ref_t in sym.referenced_types:
+                    type_sym = resolve_type_sym(mod, ref_t)
+                    if (
+                        type_sym is not None
+                        and type_sym.fqn != sym.fqn
+                        and type_sym.fqn != sym.parent_class_fqn
+                        and type_sym.entity_type in {"CodeClass", "DataSchema"}
+                    ):
+                        resolved_uses_types.append((sym, type_sym))
+
+                # Resolve factory-assigned local variable types (e.g. kb = _open_kb(...))
+                effective_locals = dict(sym.local_var_types)
+                for var_name, factory_expr in sym.local_var_factories.items():
+                    if var_name in effective_locals:
+                        continue
+                    factory_sym = resolve_ref(mod, factory_expr)
+                    if factory_sym is not None and factory_sym.return_type:
+                        ret_t = _normalize_type_name(factory_sym.return_type)
+                        if ret_t:
+                            effective_locals[var_name] = ret_t
+
                 # Calls
                 parent_sym = (
                     symbol_by_fqn.get(sym.parent_class_fqn) if sym.parent_class_fqn else None
@@ -710,32 +865,22 @@ class PythonCodeAnalyzer:
                 for call_expr, lineno in sym.raw_calls:
                     target_sym: AnalyzedSymbol | None = None
                     if call_expr.startswith("self.") and parent_sym is not None:
-                        call_parts = call_expr.split(".")
-                        if len(call_parts) == 2:
-                            target_sym = class_methods.get(parent_sym.fqn, {}).get(call_parts[1])
-                        elif len(call_parts) == 3:
-                            attr_name, meth_name = call_parts[1], call_parts[2]
-                            attr_type_raw = parent_sym.attr_types.get(attr_name, "")
-                            type_name = _normalize_type_name(attr_type_raw)
-                            if type_name:
-                                cls_sym = resolve_ref(mod, type_name)
-                                if (
-                                    cls_sym is None
-                                    and len(symbols_by_short_name.get(type_name, [])) == 1
-                                ):
-                                    cls_sym = symbols_by_short_name[type_name][0]
-                                if cls_sym is not None:
-                                    target_sym = (
-                                        class_methods.get(cls_sym.fqn, {}).get(meth_name) or cls_sym
-                                    )
+                        call_parts = call_expr.split(".")[1:]
+                        target_sym = resolve_chain_call(mod, parent_sym, call_parts)
                     else:
                         target_sym = resolve_ref(mod, call_expr)
                         if target_sym is None and "." in call_expr:
-                            # Check ClassName.method() calls
-                            cls_part, meth_part = call_expr.rsplit(".", 1)
-                            cls_sym = resolve_ref(mod, cls_part)
-                            if cls_sym is not None:
-                                target_sym = class_methods.get(cls_sym.fqn, {}).get(meth_part)
+                            parts = call_expr.split(".")
+                            head = parts[0]
+                            if head in effective_locals:
+                                root_cls = resolve_type_sym(mod, effective_locals[head])
+                                target_sym = resolve_chain_call(mod, root_cls, parts[1:])
+                            if target_sym is None:
+                                # Check ClassName.method() calls
+                                cls_part, meth_part = call_expr.rsplit(".", 1)
+                                cls_sym = resolve_ref(mod, cls_part)
+                                if cls_sym is not None:
+                                    target_sym = class_methods.get(cls_sym.fqn, {}).get(meth_part)
 
                     if target_sym is not None and target_sym.fqn != sym.fqn:
                         resolved_calls.append((sym, target_sym, lineno))
@@ -1024,6 +1169,15 @@ class PythonCodeAnalyzer:
                 evidence_chunk_id=src_sym.chunk_id,
             )
 
+        for src_sym, type_sym in resolved_uses_types:
+            add_link(
+                sym_ents[src_sym.fqn].id,
+                "USES_TYPE",
+                sym_ents[type_sym.fqn].id,
+                props={"evidence_file": src_sym.rel_path, "evidence_line": src_sym.start_line},
+                evidence_chunk_id=src_sym.chunk_id,
+            )
+
         entities = list(entities_by_key.values())
         type_counts: dict[str, int] = defaultdict(int)
         for ent in entities:
@@ -1099,6 +1253,13 @@ class PythonCodeAnalyzer:
         else:
             typing_ratio = 0.5
 
+        cls_ref_types: list[str] = []
+        for f_str in fields:
+            _, _, ann = f_str.partition(":")
+            cls_ref_types.extend(_extract_annotation_type_names(ann))
+        for attr_t in attr_types.values():
+            cls_ref_types.extend(_extract_annotation_type_names(attr_t))
+
         cls_sym = AnalyzedSymbol(
             fqn=fqn,
             name=node.name,
@@ -1119,6 +1280,7 @@ class PythonCodeAnalyzer:
             type_hint_ratio=typing_ratio,
             decorators=decorators,
             attr_types=attr_types,
+            referenced_types=list(dict.fromkeys(cls_ref_types)),
             source_code=src_slice,
         )
         mod.symbols.append(cls_sym)
@@ -1145,6 +1307,7 @@ class PythonCodeAnalyzer:
             entity_type = "CodeFunction"
 
         sig, typing_ratio = _func_signature_and_typing(node)
+        ret_type, local_types, local_factories, ref_types = _extract_function_typing_context(node)
         start_line = node.lineno
         end_line = getattr(node, "end_lineno", start_line)
         src_slice = "\n".join(mod.lines[start_line - 1 : end_line])
@@ -1166,6 +1329,10 @@ class PythonCodeAnalyzer:
             decorators=[_unparse_safe(d) for d in node.decorator_list],
             endpoints=_extract_endpoints(node, mod.rel_path),
             raw_calls=_extract_calls(node),
+            return_type=ret_type,
+            local_var_types=local_types,
+            local_var_factories=local_factories,
+            referenced_types=ref_types,
             source_code=src_slice,
         )
         mod.symbols.append(sym)

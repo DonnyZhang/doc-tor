@@ -327,3 +327,81 @@ def test_code_api_and_cli_smoke(tmp_path: Path) -> None:
         )
         assert res_rec.status_code == 200
         assert "blueprint_markdown" in res_rec.json()
+        assert res_rec.json()["verification"]["syntax_ok"] is True
+
+
+def test_four_step_verification_loop_and_github_fallback(tmp_path: Path) -> None:
+    from doc_tor.code.github_search import GitHubCodeSearcher, normalize_github_query
+
+    assert "token bucket" in normalize_github_query("分布式令牌桶限流与熔断器")
+    assert "circuit breaker" in normalize_github_query("分布式令牌桶限流与熔断器")
+
+    repo = _create_sample_python_repo(tmp_path / "verify_repo")
+    kb = KnowledgeBase(Settings(data_dir=tmp_path / "verify_kb"))
+    kb.initialize()
+    try:
+        kb.ingest_python_repo(repo, repo_name="verify-repo")
+
+        # Mocked gh CLI for deterministic GitHub fallback testing
+        def fake_gh(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            if cmd[1:3] == ["search", "repos"]:
+                payload = [
+                    {
+                        "fullName": "acme/py-token-bucket",
+                        "description": "Thread-safe token bucket rate limiter in Python",
+                        "stargazersCount": 420,
+                        "license": {"key": "mit", "name": "MIT License"},
+                        "url": "https://github.com/acme/py-token-bucket",
+                        "updatedAt": "2026-12-01T00:00:00Z",
+                    }
+                ]
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+            if cmd[1:3] == ["search", "code"]:
+                payload = [
+                    {
+                        "path": "src/limiter.py",
+                        "repository": {
+                            "nameWithOwner": "acme/py-token-bucket",
+                            "url": "https://github.com/acme/py-token-bucket",
+                        },
+                        "url": "https://github.com/acme/py-token-bucket/blob/main/src/limiter.py",
+                    }
+                ]
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="Logged in\n", stderr="")
+
+        kb.github_searcher = GitHubCodeSearcher(runner=fake_gh)
+        kb.code_verifier.github_searcher = kb.github_searcher
+
+        # Case A: In-KB goal passes all 4 steps, including isolated standalone import
+        ok_report = kb.verify_code_ontology(
+            "中文分词 全文检索 HybridRetriever",
+            repo="verify-repo",
+            target_package="standalone_kit",
+            min_maturity=0.3,
+            run_isolated_import=True,
+        )
+        assert ok_report["step_1_query"]["status"] == "hit"
+        assert ok_report["step_1_query"]["github_fallback_triggered"] is False
+        assert ok_report["step_2_reason"]["status"] == "passed"
+        assert ok_report["step_3_recompose"]["status"] == "passed"
+        assert ok_report["step_3_recompose"]["static_verification"]["standalone_ready"] is True
+        assert ok_report["step_3_recompose"]["isolated_runtime_import"]["ok"] is True
+        assert ok_report["overall_ready"] is True
+
+        # Case B: Out-of-KB goal must NOT false-positive; it triggers GitHub public code fallback
+        miss_report = kb.verify_code_ontology(
+            "分布式令牌桶限流与熔断器 token bucket circuit breaker",
+            repo="verify-repo",
+            github_fallback=True,
+        )
+        assert miss_report["step_1_query"]["confidence"] in {"miss", "low"}
+        assert miss_report["step_1_query"]["github_fallback_triggered"] is True
+        gh_repos = miss_report["step_1_query"]["github_fallback"]["repositories"]
+        assert gh_repos and gh_repos[0]["full_name"] == "acme/py-token-bucket"
+        assert any(
+            imp["stage"] == "1_query" and imp["category"] == "coverage_gap"
+            for imp in miss_report["step_4_improvements"]
+        )
+    finally:
+        kb.close()

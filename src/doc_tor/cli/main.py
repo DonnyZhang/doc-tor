@@ -998,6 +998,127 @@ def code_drive_pull(
         kb.close()
 
 
+@code_app.command("github-search")
+def code_github_search(
+    query: Annotated[str, typer.Argument(help="Natural-language or symbol query for GitHub.")],
+    language: Annotated[str, typer.Option("--language", "-l")] = "python",
+    limit: Annotated[int, typer.Option("--limit", "-k")] = 5,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Search public GitHub repositories & source files when local Code Ontology misses."""
+    kb = _open_kb(data_dir)
+    try:
+        res = kb.search_github_code(query, language=language, limit=limit)
+        if as_json:
+            typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+        typer.echo(f"GitHub query: {res['search_query']} (lang={res['language']})")
+        typer.echo("Repositories:")
+        for r in res["repositories"]:
+            typer.echo(
+                f"  - {r['full_name']} (stars={r['stars']}, license={r['license'] or 'n/a'}) "
+                f"{r['url']}"
+            )
+            if r["description"]:
+                typer.echo(f"    {r['description']}")
+        if res["code_matches"]:
+            typer.echo("Code matches:")
+            for c in res["code_matches"]:
+                typer.echo(f"  - {c['repo']} :: {c['path']}  ({c['url']})")
+    finally:
+        kb.close()
+
+
+@code_app.command("ingest-github")
+def code_ingest_github(
+    owner_repo: Annotated[str, typer.Argument(help="Public GitHub repo in 'owner/repo' format.")],
+    name: Annotated[str | None, typer.Option("--name", "-n")] = None,
+    include_tests: Annotated[bool, typer.Option("--tests/--no-tests")] = True,
+    push_drive: Annotated[bool, typer.Option("--push-drive")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Shallow-clone a public GitHub Python repository and index it into the Code Ontology."""
+    kb = _open_kb(data_dir)
+    try:
+        stats = kb.ingest_github_repo(
+            owner_repo,
+            repo_name=name,
+            include_tests=include_tests,
+            push_to_drive=push_drive,
+        )
+        typer.echo(json.dumps(stats, ensure_ascii=False, indent=2))
+    finally:
+        kb.close()
+
+
+@code_app.command("verify")
+def code_verify(
+    goal: Annotated[str, typer.Argument(help="Target capability or business goal to verify.")],
+    repo: Annotated[str | None, typer.Option("--repo", "-r")] = None,
+    target_package: Annotated[str, typer.Option("--package", "-p")] = "verified_pkg",
+    github_fallback: Annotated[bool, typer.Option("--github-fallback/--no-github-fallback")] = True,
+    min_maturity: Annotated[float, typer.Option("--min-maturity")] = 0.45,
+    isolated_import: Annotated[bool, typer.Option("--isolated-import/--no-isolated-import")] = True,
+    out_dir: Annotated[Path | None, typer.Option("--out-dir", "-o")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Run the 4-stage Code Ontology verification loop (query/reason/recompose/improve)."""
+    kb = _open_kb(data_dir)
+    try:
+        report = kb.verify_code_ontology(
+            goal,
+            repo=repo,
+            target_package=target_package,
+            github_fallback=github_fallback,
+            min_maturity=min_maturity,
+            run_isolated_import=isolated_import,
+            write_to=out_dir,
+        )
+        if as_json:
+            typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
+            return
+        s = report["summary"]
+        typer.echo(
+            f"Goal: {report['goal']} | ready={report['overall_ready']} | "
+            f"1_query={s['query_status']} 2_reason={s['reason_status']} "
+            f"3_recompose={s['recompose_status']} | P0={s['p0_defects']} P1={s['p1_defects']}"
+        )
+        q1 = report["step_1_query"]
+        typer.echo(
+            f"[1] Query: confidence={q1['confidence']} "
+            f"(top_rel={q1['top_relevance']:.2f}, hits={q1['local_hit_count']}, "
+            f"github_fallback={q1['github_fallback_triggered']})"
+        )
+        for h in q1["top_local_hits"][:3]:
+            typer.echo(
+                f"    - {h['name']} [{h['entity_type']}] {h['location']} "
+                f"rel={h['relevance_score']:.2f} mat={h['maturity_score']:.2f}"
+            )
+        if q1.get("github_fallback"):
+            for r in q1["github_fallback"].get("repositories", [])[:3]:
+                typer.echo(f"    [GitHub] {r['full_name']} (stars={r['stars']}) {r['url']}")
+        r2 = report["step_2_reason"]
+        typer.echo(
+            f"[2] Reason: status={r2['status']} cycles={r2['circular_import_count']} "
+            f"closure={r2.get('closure', {}).get('internal_symbol_count', 0)} syms "
+            f"impact_endpoints={r2.get('impact', {}).get('affected_endpoints', 0)}"
+        )
+        r3 = report["step_3_recompose"]
+        iso_ok = (r3.get("isolated_runtime_import") or {}).get("ok")
+        typer.echo(
+            f"[3] Recompose: status={r3['status']} "
+            f"files={r3.get('assembled_file_count', 0)} isolated_import_ok={iso_ok}"
+        )
+        typer.echo("[4] Improvements:")
+        for imp in report["step_4_improvements"]:
+            typer.echo(f"    [{imp['priority']}][{imp['stage']}] {imp['issue']}")
+            typer.echo(f"       -> {imp['recommendation']}")
+    finally:
+        kb.close()
+
+
 @app.command()
 def serve(
     host: Annotated[str, typer.Option("--host")] = "127.0.0.1",

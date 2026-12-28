@@ -2,8 +2,8 @@
 title: Architecture
 type: concept
 created_at: '2026-12-24T16:38:35.132902+00:00'
-updated_at: '2026-12-28T15:57:05.206552+00:00'
-revision: 8
+updated_at: '2026-12-28T16:30:26.424586+00:00'
+revision: 9
 body_hash: 7289b0fe68d10251
 updated_by: manual
 origin: manual
@@ -11,7 +11,7 @@ sources:
 - path: pyproject.toml
   content_hash: 8449f4a8eb76d93f95122c55b4990663f8bba3cf6ef2dab4bfe7dc534aafd25e
 - path: src/doc_tor/pipeline.py
-  content_hash: d7ec38feb7c9330505351d0fce03b148083f64ffd82db2c78e665834c17377d4
+  content_hash: 3240aed3454d36f56da735c1b0b279f388a391cfa748706aa05971d45e4bdf99
 - path: src/doc_tor/wiki/linter.py
   content_hash: 6a2182b965153054343ebfbfa7a8b07e3dcc4670b6bae0518d90e5aaab3b827d
 changelog:
@@ -56,6 +56,12 @@ changelog:
   by: manual
   note: Add Python Code Ontology Engine (schema v5, MultiDiGraph, AST analyzer/reasoner/recomposer)
     and Google Drive sync
+  body_hash: 7289b0fe68d10251
+- rev: 9
+  at: '2026-12-28T16:30:26.424586+00:00'
+  by: manual
+  note: Add GitHub public code fallback, AST local/factory call resolution, USES_TYPE
+    closure, standalone import rewriting, and 4-step CodeOntologyVerifier
   body_hash: 7289b0fe68d10251
 ---
 

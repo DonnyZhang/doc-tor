@@ -11,6 +11,7 @@ CODE_RELATIONS: tuple[str, ...] = (
     "IMPORTS",
     "INHERITS",
     "CALLS",
+    "USES_TYPE",
     "EXPOSES",
     "USES_DEP",
     "TESTED_BY",
@@ -81,6 +82,7 @@ CODE_ONTOLOGY_TYPES: list[OntologyType] = [
             "CONTAINS",
             "INHERITS",
             "CALLS",
+            "USES_TYPE",
             "IMPORTS",
             "TESTED_BY",
             "PROVIDES_CAPABILITY",
@@ -102,6 +104,7 @@ CODE_ONTOLOGY_TYPES: list[OntologyType] = [
         ],
         allowed_relations=[
             "CALLS",
+            "USES_TYPE",
             "EXPOSES",
             "TESTED_BY",
             "PROVIDES_CAPABILITY",
@@ -122,7 +125,7 @@ CODE_ONTOLOGY_TYPES: list[OntologyType] = [
             PropertySpec(name="complexity", value_type="int"),
             PropertySpec(name="maturity_score", value_type="float"),
         ],
-        allowed_relations=["CALLS", "EXPOSES", "TESTED_BY", "PROVIDES_CAPABILITY"],
+        allowed_relations=["CALLS", "USES_TYPE", "EXPOSES", "TESTED_BY", "PROVIDES_CAPABILITY"],
     ),
     OntologyType(
         name="DataSchema",
@@ -136,7 +139,7 @@ CODE_ONTOLOGY_TYPES: list[OntologyType] = [
             PropertySpec(name="start_line", value_type="int"),
             PropertySpec(name="end_line", value_type="int"),
         ],
-        allowed_relations=["INHERITS", "TESTED_BY", "PROVIDES_CAPABILITY"],
+        allowed_relations=["INHERITS", "USES_TYPE", "TESTED_BY", "PROVIDES_CAPABILITY"],
     ),
     OntologyType(
         name="ApiEndpoint",

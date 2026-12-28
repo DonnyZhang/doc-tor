@@ -56,6 +56,21 @@ class RecomposeRequest(BaseModel):
     max_components: int = Field(default=5, ge=1, le=20)
 
 
+class GitHubSearchRequest(BaseModel):
+    query: str
+    language: str = "python"
+    limit: int = Field(default=5, ge=1, le=20)
+
+
+class VerifyCodeOntologyRequest(BaseModel):
+    goal: str
+    repo: str | None = None
+    target_package: str = "verified_pkg"
+    github_fallback: bool = True
+    min_maturity: float = Field(default=0.45, ge=0.0, le=1.0)
+    run_isolated_import: bool = True
+
+
 @router.post("/ingest-repo")
 def ingest_repo(req: IngestRepoRequest, request: Request) -> dict[str, Any]:
     path = Path(req.repo_path)
@@ -73,7 +88,7 @@ def ingest_repo(req: IngestRepoRequest, request: Request) -> dict[str, Any]:
 
 @router.post("/locate")
 def locate_code(req: LocateCodeRequest, request: Request) -> dict[str, Any]:
-    results = request.app.state.kb.locate_code(
+    report = request.app.state.kb.locate_code_with_confidence(
         req.query,
         repo=req.repo,
         entity_type=req.entity_type,
@@ -81,7 +96,32 @@ def locate_code(req: LocateCodeRequest, request: Request) -> dict[str, Any]:
         min_maturity=req.min_maturity,
         top_k=req.top_k,
     )
-    return {"query": req.query, "count": len(results), "results": results}
+    return {
+        "query": req.query,
+        "count": len(report["results"]),
+        "confidence": report["confidence"],
+        "should_fallback_github": report["should_fallback_github"],
+        "results": report["results"],
+    }
+
+
+@router.post("/github-search")
+def github_search(req: GitHubSearchRequest, request: Request) -> dict[str, Any]:
+    return request.app.state.kb.search_github_code(
+        req.query, language=req.language, limit=req.limit
+    )
+
+
+@router.post("/verify")
+def verify_code_ontology(req: VerifyCodeOntologyRequest, request: Request) -> dict[str, Any]:
+    return request.app.state.kb.verify_code_ontology(
+        req.goal,
+        repo=req.repo,
+        target_package=req.target_package,
+        github_fallback=req.github_fallback,
+        min_maturity=req.min_maturity,
+        run_isolated_import=req.run_isolated_import,
+    )
 
 
 @router.post("/reason/trace")

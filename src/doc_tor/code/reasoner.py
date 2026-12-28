@@ -21,7 +21,7 @@ _SYMBOL_TYPES: frozenset[str] = frozenset(
 )
 _FLOW_RELATIONS: frozenset[str] = frozenset({"CALLS", "IMPORTS", "INHERITS", "EXPOSES"})
 _IMPACT_RELATIONS: frozenset[str] = frozenset(
-    {"CALLS", "IMPORTS", "INHERITS", "EXPOSES", "TESTED_BY"}
+    {"CALLS", "IMPORTS", "INHERITS", "USES_TYPE", "EXPOSES", "TESTED_BY"}
 )
 _BOUNDARY_PATH_HINTS: tuple[str, ...] = (
     "config.py",
@@ -222,6 +222,7 @@ class CodeReasoner:
             rerank=False,
         )
         chunk_score_by_fqn: dict[str, float] = {}
+        chunk_evidence_by_fqn: dict[str, float] = {}
         snippet_by_fqn: dict[str, str] = {}
         max_hit_score = max((h.score for h in hits), default=1.0) or 1.0
         for hit in hits:
@@ -229,9 +230,29 @@ class CodeReasoner:
             fqn = loc.get("symbol_fqn")
             if not fqn:
                 continue
+            content_l = hit.content.lower()
+            channels = hit.scores_by_channel or {}
+            has_fts = float(channels.get("fulltext", 0.0)) > 0.0
+            vec_raw = float(channels.get("vector", 0.0))
+            chunk_lex = (
+                sum(1 for t in q_tokens if t in content_l) / max(1, len(q_tokens))
+                if q_tokens
+                else 0.0
+            )
+            # Suppress pure hashing-vector noise when neither FTS nor query tokens match
+            if not has_fts and chunk_lex == 0.0 and vec_raw < 0.55:
+                continue
             norm_s = hit.score / max_hit_score
-            if norm_s > chunk_score_by_fqn.get(fqn, 0.0):
-                chunk_score_by_fqn[fqn] = norm_s
+            # Dampen weak single-token incidental matches (e.g. "bucket" -> MetricBucket)
+            grounded_factor = (
+                min(1.0, 0.25 + 0.90 * chunk_lex)
+                if chunk_lex > 0.0
+                else (0.45 if has_fts else min(0.75, vec_raw))
+            )
+            calibrated = norm_s * grounded_factor
+            if calibrated > chunk_score_by_fqn.get(fqn, 0.0):
+                chunk_score_by_fqn[fqn] = calibrated
+                chunk_evidence_by_fqn[fqn] = chunk_lex
                 snippet_by_fqn[fqn] = hit.content[:320]
 
         # Channel 2: Code Ontology entity & bilingual capability matching
@@ -264,6 +285,7 @@ class CodeReasoner:
 
             fqn = str(props.get("fqn") or ent.canonical_key)
             retrieval_s = chunk_score_by_fqn.get(fqn, 0.0)
+            chunk_lex_s = chunk_evidence_by_fqn.get(fqn, 0.0)
 
             # Enrich haystack with bilingual Capability labels (bridges CN -> EN code)
             cap_labels = " ".join(
@@ -280,7 +302,7 @@ class CodeReasoner:
             elif q_tokens:
                 hits_cnt = sum(1 for t in q_tokens if t in hay)
                 lex_s = min(1.0, hits_cnt / max(1, len(q_tokens)))
-                if any(t in name_l for t in q_tokens):
+                if any(t in name_l for t in q_tokens) and hits_cnt >= min(2, len(q_tokens)):
                     lex_s = min(1.0, lex_s + 0.25)
 
             cap_overlap = len(inferred_caps & set(ent_caps))
@@ -294,7 +316,8 @@ class CodeReasoner:
             elif cap_s >= 0.5 and lex_s >= 0.2:
                 relevance = min(1.0, structural_s + 0.15)
 
-            if relevance < 0.15:
+            # Require meaningful grounded relevance to prevent out-of-domain false positives
+            if relevance < 0.28:
                 continue
 
             combined = round(0.68 * relevance + 0.32 * maturity, 4)
@@ -302,6 +325,7 @@ class CodeReasoner:
             row.update(
                 {
                     "relevance_score": round(relevance, 4),
+                    "term_coverage": round(max(lex_s, chunk_lex_s), 3),
                     "combined_score": combined,
                     "maturity_breakdown": props.get("maturity_breakdown", {}),
                     "snippet": snippet_by_fqn.get(fqn, ent.summary),
@@ -318,6 +342,49 @@ class CodeReasoner:
             )
         )
         return scored_rows[:top_k]
+
+    def locate_with_confidence(
+        self,
+        query: str,
+        *,
+        repo: str | None = None,
+        entity_type: str | None = None,
+        capability: str | None = None,
+        min_maturity: float = 0.0,
+        top_k: int = 10,
+        include_methods: bool = True,
+    ) -> dict[str, Any]:
+        """Locate code symbols and report calibrated hit confidence for GitHub fallback gating."""
+        q_clean = query.strip()
+        inferred_caps = self._match_capabilities_from_query(q_clean)
+        rows = self.locate(
+            q_clean,
+            repo=repo,
+            entity_type=entity_type,
+            capability=capability,
+            min_maturity=min_maturity,
+            top_k=top_k,
+            include_methods=include_methods,
+        )
+        top_rel = max((float(r["relevance_score"]) for r in rows), default=0.0)
+        top_cov = max((float(r.get("term_coverage", 0.0)) for r in rows), default=0.0)
+        if not rows or top_rel < 0.38:
+            confidence = "miss"
+        elif top_rel < 0.55 and top_cov < 0.45 and not inferred_caps:
+            confidence = "low"
+        elif top_rel < 0.72:
+            confidence = "medium"
+        else:
+            confidence = "high"
+        return {
+            "query": q_clean,
+            "confidence": confidence,
+            "top_relevance": round(top_rel, 4),
+            "top_term_coverage": round(top_cov, 3),
+            "should_fallback_github": confidence in {"miss", "low"},
+            "inferred_capabilities": inferred_caps,
+            "results": rows,
+        }
 
     def trace_call_chain(
         self,
@@ -577,7 +644,10 @@ class CodeReasoner:
                 for _, tgt, data in graph.out_edges(walker, data=True):
                     rel = data.get("relation_type")
                     tgt_ent = graph.nodes[tgt]["entity"]
-                    if rel in {"CALLS", "INHERITS"} and tgt_ent.entity_type in _SYMBOL_TYPES:
+                    if (
+                        rel in {"CALLS", "INHERITS", "USES_TYPE"}
+                        and tgt_ent.entity_type in _SYMBOL_TYPES
+                    ):
                         dep_node = parent_class.get(tgt, tgt)
                         if dep_node != curr:
                             dep_edges.append((curr, dep_node))
