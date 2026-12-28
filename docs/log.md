@@ -30,3 +30,5 @@ updated_at: '2026-12-24T16:38:35.144406+00:00'
 - **[2026-12-28 16:57:17 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — Document schema v6 (DocumentOntologyDissector, ontology_rules, ontology_constraints, stateful links)
 
 - **[2026-12-28 17:40:13 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — Add ConstraintEvaluator compliance scoring, unit-aware safety margin calculation, red-line alerts, and doc-tor evaluate CLI/API
+
+- **[2026-12-28 18:00:36 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — Add OntologyDiffEngine (doc-tor diff, /api/v1/ontology/diff) and Web UI dissection/compliance/diff views
