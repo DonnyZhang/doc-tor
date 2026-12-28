@@ -280,20 +280,21 @@ def test_cli_and_api_diff_plus_web_ui_dissection_assets(tmp_path: Path) -> None:
         )
         assert missing.status_code == 404
 
-        # Web UI assets contain dissection dialog, compliance scorecard, and diff renderer
+        # Web UI assets contain Vue 3 Fluent 2 dissection drawer, scorecard, DataList, and diff
         home = client.get("/")
         assert home.status_code == 200
-        assert 'id="dissect-dialog"' in home.text
+        assert 'id="app"' in home.text
 
         js = client.get("/static/app.js")
         assert js.status_code == 200
-        assert "openDissectionDialog" in js.text
-        assert "buildComplianceScorecardHtml" in js.text
-        assert "buildDiffReportHtml" in js.text
+        assert "dissect-dialog" in js.text
         assert "/api/v1/ontology/diff" in js.text
-        assert 'data-ont-tab="compliance"' in js.text
+        assert "/api/v1/ontology/evaluate" in js.text
+        assert "合规打分卡" in js.text
+        assert "跨期对比" in js.text
 
         css = client.get("/static/styles.css")
         assert css.status_code == 200
-        assert ".scorecard-hero" in css.text
-        assert ".eval-table-region" in css.text
+        assert ".f-drawer" in css.text
+        assert ".f-datalist" in css.text
+        assert ".f-toast-host" in css.text

@@ -1,0 +1,318 @@
+/* =====================================================================
+   Fluent 2 Base Styles, Form Controls, Typography & Shared Layout Rules
+   ===================================================================== */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--color-neutral-background-3);
+  color: var(--color-neutral-foreground-1);
+  font-family: var(--font-family-base);
+  font-size: var(--font-size-300);
+  line-height: var(--line-height-300);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+#app {
+  min-height: 100%;
+}
+
+a {
+  color: var(--color-brand-foreground-link);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+code,
+pre,
+kbd {
+  font-family: var(--font-family-mono);
+}
+
+code {
+  font-size: 12.5px;
+  background: var(--color-neutral-background-4);
+  color: var(--color-neutral-foreground-1);
+  padding: 1px 5px;
+  border-radius: var(--radius-medium);
+}
+
+pre {
+  margin: 0;
+  padding: var(--space-m) var(--space-l);
+  border-radius: var(--radius-large);
+  border: 1px solid var(--color-neutral-stroke-2);
+  background: var(--color-neutral-background-2);
+  font-size: 12.5px;
+  line-height: 1.55;
+  overflow-x: auto;
+}
+
+pre code {
+  background: transparent;
+  padding: 0;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-stroke-focus-2);
+  outline-offset: 2px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* --- Fluent 2 Scrollbars --- */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-neutral-stroke-1) transparent;
+}
+
+/* --- Fluent 2 Input / Select / Textarea --- */
+.f-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-snug);
+}
+
+.f-label {
+  font-size: var(--font-size-200);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-neutral-foreground-2);
+}
+
+.f-input,
+.f-select,
+.f-textarea {
+  width: 100%;
+  font-family: inherit;
+  font-size: var(--font-size-300);
+  color: var(--color-neutral-foreground-1);
+  background: var(--color-neutral-background-1);
+  border: 1px solid var(--color-neutral-stroke-1);
+  border-bottom-color: var(--color-neutral-stroke-accessible);
+  border-radius: var(--radius-medium);
+  padding: 6px 10px;
+  min-height: 32px;
+  transition: border-color var(--duration-fast) var(--curve-easy-ease),
+    background-color var(--duration-fast) var(--curve-easy-ease);
+}
+
+.f-input:hover,
+.f-select:hover,
+.f-textarea:hover {
+  border-color: var(--color-neutral-stroke-1-hover);
+  border-bottom-color: var(--color-neutral-foreground-2);
+}
+
+.f-input:focus,
+.f-select:focus,
+.f-textarea:focus {
+  outline: none;
+  border-color: var(--color-neutral-stroke-1);
+  border-bottom: 2px solid var(--color-brand-stroke-1);
+  padding-bottom: 5px;
+}
+
+.f-textarea {
+  min-height: 96px;
+  resize: vertical;
+  line-height: 1.5;
+}
+
+.f-form-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-l);
+}
+
+/* --- Fluent 2 Page Header --- */
+.f-page-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-l);
+  flex-wrap: wrap;
+  margin-bottom: var(--space-xl);
+}
+
+.f-page-title {
+  margin: 0;
+  font-size: var(--font-size-600);
+  line-height: var(--line-height-600);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-neutral-foreground-1);
+  letter-spacing: -0.015em;
+}
+
+.f-page-subtitle {
+  margin: var(--space-xxs) 0 0;
+  font-size: var(--font-size-200);
+  color: var(--color-neutral-foreground-3);
+}
+
+.f-page-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-s);
+  flex-wrap: wrap;
+}
+
+/* --- Fluent 2 Markdown Prose --- */
+.f-prose {
+  font-size: var(--font-size-300);
+  line-height: 1.65;
+  color: var(--color-neutral-foreground-1);
+}
+
+.f-prose h1,
+.f-prose h2,
+.f-prose h3 {
+  margin: 18px 0 8px;
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.35;
+}
+
+.f-prose h1 {
+  font-size: var(--font-size-500);
+}
+
+.f-prose h2 {
+  font-size: var(--font-size-400);
+}
+
+.f-prose h3 {
+  font-size: var(--font-size-300);
+}
+
+.f-prose p {
+  margin: 0 0 10px;
+}
+
+.f-prose ul,
+.f-prose ol {
+  margin: 0 0 12px;
+  padding-left: 20px;
+}
+
+.f-prose li {
+  margin-bottom: 4px;
+}
+
+.f-prose blockquote {
+  margin: 10px 0;
+  padding: 8px 12px;
+  border-left: 3px solid var(--color-brand-stroke-1);
+  background: var(--color-neutral-background-2);
+  border-radius: 0 var(--radius-medium) var(--radius-medium) 0;
+  color: var(--color-neutral-foreground-2);
+}
+
+/* --- Numeric Tabular Helper --- */
+.f-num {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.f-truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* --- Shared Composer & Filter Chips --- */
+.f-chip-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-snug);
+  flex-wrap: wrap;
+}
+
+.f-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: var(--radius-circular);
+  border: 1px solid var(--color-neutral-stroke-1);
+  background: var(--color-neutral-background-1);
+  color: var(--color-neutral-foreground-2);
+  font-size: var(--font-size-200);
+  font-weight: var(--font-weight-medium);
+  cursor: pointer;
+  transition: background-color var(--duration-fast) var(--curve-easy-ease),
+    border-color var(--duration-fast) var(--curve-easy-ease),
+    color var(--duration-fast) var(--curve-easy-ease);
+}
+
+.f-chip:hover {
+  background: var(--color-neutral-background-1-hover);
+}
+
+.f-chip[aria-pressed="true"],
+.f-chip.is-active {
+  background: var(--color-brand-background-2);
+  border-color: var(--color-brand-stroke-2);
+  color: var(--color-brand-foreground-2);
+}
+
+/* --- Keep .composer class available for Ask view & smoke contract --- */
+.composer {
+  background: var(--color-neutral-background-1);
+  border: 1px solid var(--color-neutral-stroke-2);
+  border-radius: var(--radius-xlarge);
+  box-shadow: var(--shadow-4);
+  padding: var(--space-m);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-s);
+}
+
+/* --- Streaming Pulse --- */
+@keyframes f-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.f-stream-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  display: inline-block;
+  animation: f-pulse 1.1s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

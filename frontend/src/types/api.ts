@@ -1,0 +1,378 @@
+/* =====================================================================
+   TypeScript API Contracts (DTOs & ViewModels)
+   ===================================================================== */
+
+export type LangCode = "zh-CN" | "en";
+export type ThemeMode = "light" | "dark";
+export type ToastSeverity = "info" | "success" | "warning" | "error";
+
+export interface HealthResponse {
+  status: string;
+  version: string;
+}
+
+export interface DocumentItem {
+  id: string;
+  title: string;
+  source_path: string;
+  format: string;
+  tags: string[];
+  chunk_count?: number;
+  created_at: string;
+  updated_at?: string;
+  markdown?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface DocumentTagCount {
+  tag: string;
+  count: number;
+}
+
+export interface ProcessingLogEntry {
+  id?: string;
+  stage: string;
+  level: "info" | "warning" | "error" | string;
+  message: string;
+  duration_ms?: number | null;
+  details?: Record<string, unknown>;
+  created_at?: string;
+}
+
+export interface ProcessingRunSummary {
+  run_id: string;
+  document_id?: string | null;
+  document_title?: string;
+  source?: string;
+  status: string;
+  started_at?: string;
+  finished_at?: string;
+  duration_ms?: number | null;
+  event_count?: number;
+  error_count?: number;
+  warning_count?: number;
+  logs?: ProcessingLogEntry[];
+}
+
+export interface DocumentLogsResponse {
+  document_id: string;
+  runs: ProcessingRunSummary[];
+}
+
+export interface EntityInstance {
+  id: string;
+  name: string;
+  entity_type: string;
+  aliases?: string[];
+  summary?: string;
+  properties: Record<string, unknown>;
+  source_document_ids?: string[];
+}
+
+export type LinkStatus =
+  | "active"
+  | "conditional"
+  | "deprecated"
+  | "required"
+  | "prohibited"
+  | "pending"
+  | string;
+
+export interface RelationLink {
+  id: string;
+  source_entity_id: string;
+  target_entity_id: string;
+  relation_type: string;
+  status?: LinkStatus;
+  condition?: string;
+  evidence_excerpt?: string;
+  weight?: number;
+  source_document_id?: string;
+}
+
+export interface OntologyPropertySpec {
+  name: string;
+  type?: string;
+  description?: string;
+}
+
+export interface OntologyType {
+  name: string;
+  description: string;
+  properties?: OntologyPropertySpec[];
+}
+
+export interface EntityNeighborsResponse {
+  entity: EntityInstance;
+  neighbors: EntityInstance[];
+  links: RelationLink[];
+}
+
+export interface OntologyRule {
+  id: string;
+  document_id: string;
+  name: string;
+  rule_type: string;
+  modality: string;
+  condition?: string;
+  action: string;
+  subject_entity?: string;
+  evidence_excerpt?: string;
+}
+
+export interface OntologyConstraint {
+  id: string;
+  document_id: string;
+  name: string;
+  constraint_type: string;
+  target_entity: string;
+  target_property: string;
+  operator: string;
+  value: string;
+  severity: string;
+  expression?: string;
+  evidence_excerpt?: string;
+}
+
+export interface DocumentDissection {
+  document_id: string;
+  title: string;
+  entities: EntityInstance[];
+  links: RelationLink[];
+  rules: OntologyRule[];
+  constraints: OntologyConstraint[];
+  summary?: Record<string, number>;
+}
+
+export interface ComplianceAlert {
+  level: "critical" | "warning" | "watch" | string;
+  entity?: string;
+  property?: string;
+  message: string;
+}
+
+export interface ConstraintCheckResult {
+  constraint_id?: string;
+  constraint_name?: string;
+  constraint_type?: string;
+  severity?: string;
+  target_entity?: string;
+  matched_entity?: string;
+  target_property?: string;
+  matched_property?: string;
+  operator: string;
+  expected_value?: string;
+  actual_value?: string;
+  status: "pass" | "warning" | "breach" | "missing" | "info" | string;
+  margin?: number | null;
+  margin_display?: string;
+  headroom_pct?: number | null;
+  explanation?: string;
+  evidence_excerpt?: string;
+}
+
+export interface ComplianceReport {
+  scope?: string;
+  title?: string;
+  score: number;
+  grade: string;
+  counts: {
+    pass?: number;
+    warning?: number;
+    breach?: number;
+    missing?: number;
+    info?: number;
+  };
+  alerts: ComplianceAlert[];
+  checks: ConstraintCheckResult[];
+}
+
+export interface PropertyDelta {
+  entity_name: string;
+  property_key: string;
+  change_type: "changed" | "added" | "removed" | string;
+  base_value?: string;
+  target_value?: string;
+  numeric_delta?: number | null;
+  delta_display?: string;
+  pct_change?: number | null;
+  trend?: "up" | "down" | "flat" | string;
+  alert?: string;
+}
+
+export interface LinkStateChange {
+  source: string;
+  relation_type: string;
+  target: string;
+  change_type: "status_changed" | "added" | "removed" | string;
+  base_status?: string;
+  target_status?: string;
+  base_condition?: string;
+  target_condition?: string;
+}
+
+export interface RuleChange {
+  change_type: "added" | "removed" | string;
+  name: string;
+  rule_type?: string;
+  modality?: string;
+  base_summary?: string;
+  target_summary?: string;
+}
+
+export interface ConstraintChange {
+  change_type: "modified" | "added" | "removed" | string;
+  entity: string;
+  property_name: string;
+  operator: string;
+  base_value?: string;
+  target_value?: string;
+  expression?: string;
+}
+
+export interface TrendAlert {
+  level: string;
+  category?: string;
+  entity?: string;
+  property?: string;
+  delta?: string;
+  message: string;
+}
+
+export interface OntologyDiffReport {
+  base_document_id: string;
+  base_title: string;
+  target_document_id: string;
+  target_title: string;
+  summary: {
+    properties_changed?: number;
+    properties_added?: number;
+    properties_removed?: number;
+    links_status_changed?: number;
+    links_added?: number;
+    links_removed?: number;
+    rules_added?: number;
+    rules_removed?: number;
+    constraints_modified?: number;
+    constraints_added?: number;
+    constraints_removed?: number;
+    trend_alerts?: number;
+  };
+  property_deltas: PropertyDelta[];
+  link_changes: LinkStateChange[];
+  rule_changes: RuleChange[];
+  constraint_changes: ConstraintChange[];
+  trend_alerts: TrendAlert[];
+}
+
+export interface SearchHit {
+  chunk_id: string;
+  document_id: string;
+  document_title?: string;
+  heading?: string;
+  content: string;
+  score: number;
+  channel?: string;
+  channels?: string[];
+}
+
+export interface RagCitation {
+  index?: number;
+  document_id?: string;
+  document_title?: string;
+  chunk_id?: string;
+  heading?: string;
+  excerpt?: string;
+  score?: number;
+}
+
+export interface RagAnswer {
+  query: string;
+  answer: string;
+  citations: RagCitation[];
+  grounded?: boolean;
+  abstained?: boolean;
+  invalid_citations?: number[];
+  conversation_id?: string;
+  saved_wiki_slug?: string;
+  error?: string | null;
+  streaming?: boolean;
+}
+
+export interface ConversationMessage {
+  id?: string;
+  role: "user" | "assistant" | string;
+  content: string;
+  citations?: RagCitation[];
+  created_at?: string;
+}
+
+export interface ConversationSummary {
+  id: string;
+  title: string;
+  message_count?: number;
+  updated_at?: string;
+  created_at?: string;
+}
+
+export interface ConversationDetail extends ConversationSummary {
+  messages: ConversationMessage[];
+}
+
+export interface WikiPageSummary {
+  slug: string;
+  title: string;
+  page_type: string;
+  revision?: number;
+  updated_at?: string;
+  sources?: string[];
+  tags?: string[];
+}
+
+export interface WikiPageDetail extends WikiPageSummary {
+  content: string;
+  frontmatter?: Record<string, unknown>;
+}
+
+export interface WikiLintIssue {
+  slug: string;
+  severity: "error" | "warning" | string;
+  category: string;
+  message: string;
+}
+
+export interface DoctorCheck {
+  name: string;
+  status: string;
+  detail: string;
+}
+
+export interface DoctorReport {
+  status?: string;
+  checks?: DoctorCheck[];
+  embedding?: {
+    status?: string;
+    model?: string;
+    dim?: number;
+    stored_dim?: number;
+    chunk_count?: number;
+    vector_count?: number;
+    detail?: string;
+  };
+  config?: Record<string, unknown>;
+}
+
+export interface PresetInfo {
+  name: string;
+  label?: string;
+  description?: string;
+  llm_base_url?: string;
+  llm_model?: string;
+  embedding_model?: string;
+  embedding_dim?: number;
+}
+
+export interface PresetsResponse {
+  active?: Record<string, unknown>;
+  presets?: PresetInfo[];
+}
