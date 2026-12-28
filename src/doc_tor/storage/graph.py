@@ -41,10 +41,19 @@ def _row_to_type(row: sqlite3.Row) -> OntologyType:
 
 
 def _row_to_entity(row: sqlite3.Row) -> EntityInstance:
+    keys = row.keys()
+    canonical = (
+        str(row["canonical_key"])
+        if "canonical_key" in keys and row["canonical_key"]
+        else str(row["normalized_name"])
+    )
+    scope = str(row["scope"]) if "scope" in keys and row["scope"] else "global"
     return EntityInstance(
         id=row["id"],
         name=row["name"],
         entity_type=row["entity_type"],
+        canonical_key=canonical,
+        scope=scope,
         aliases=json.loads(row["aliases_json"]),
         properties=json.loads(row["properties_json"]),
         summary=row["summary"],
@@ -73,7 +82,7 @@ class OntologyGraphStore:
 
     def __init__(self, db: Database) -> None:
         self.db = db
-        self._cached_graph: nx.DiGraph | None = None
+        self._cached_graph: nx.MultiDiGraph | None = None
         self._cached_undirected: nx.Graph | None = None
         self._cached_entities: list[EntityInstance] | None = None
         self._cache_version: int = 0
@@ -97,7 +106,7 @@ class OntologyGraphStore:
 
     def _ensure_graph_cache(
         self,
-    ) -> tuple[nx.DiGraph, nx.Graph, list[EntityInstance]]:
+    ) -> tuple[nx.MultiDiGraph, nx.Graph, list[EntityInstance]]:
         if (
             self._cached_graph is None
             or self._cached_undirected is None
@@ -105,20 +114,24 @@ class OntologyGraphStore:
         ):
             entities = self.list_entities()
             links = self.list_links()
-            graph = nx.DiGraph()
+            graph = nx.MultiDiGraph()
+            undirected = nx.Graph()
             for entity in entities:
                 graph.add_node(entity.id, entity=entity)
+                undirected.add_node(entity.id)
             for link in links:
                 graph.add_edge(
                     link.source_entity_id,
                     link.target_entity_id,
+                    key=link.relation_type,
                     link=link,
                     relation_type=link.relation_type,
                     weight=link.weight,
                 )
+                undirected.add_edge(link.source_entity_id, link.target_entity_id)
             self._cached_entities = entities
             self._cached_graph = graph
-            self._cached_undirected = graph.to_undirected()
+            self._cached_undirected = undirected
             self._graph_rebuilds += 1
         return self._cached_graph, self._cached_undirected, self._cached_entities
 
@@ -158,21 +171,21 @@ class OntologyGraphStore:
 
     def list_types(self) -> list[OntologyType]:
         with self.db.lock:
-            rows = self.db.conn.execute(
-                "SELECT * FROM ontology_types ORDER BY name ASC"
-            ).fetchall()
+            rows = self.db.conn.execute("SELECT * FROM ontology_types ORDER BY name ASC").fetchall()
         return [_row_to_type(r) for r in rows]
 
     # -- Entity Instances --
 
     def upsert_entity(self, entity: EntityInstance) -> EntityInstance:
-        """Insert entity or merge aliases/properties/sources with existing (norm_name, type)."""
+        """Insert entity or merge aliases/properties/sources by (canonical_key, type)."""
         norm = normalize_entity_name(entity.name)
+        canonical = normalize_entity_name(entity.canonical_key) if entity.canonical_key else norm
+        scope = (entity.scope or "global").strip() or "global"
         now = utc_now()
         with self.db.lock, self.db.conn:
             existing_row = self.db.conn.execute(
-                "SELECT * FROM entities WHERE normalized_name = ? AND entity_type = ?",
-                (norm, entity.entity_type),
+                "SELECT * FROM entities WHERE canonical_key = ? AND entity_type = ?",
+                (canonical, entity.entity_type),
             ).fetchone()
 
             if existing_row:
@@ -180,6 +193,9 @@ class OntologyGraphStore:
                 merged_props = {**existing.properties, **entity.properties}
                 merged = existing.model_copy(
                     update={
+                        "name": existing.name or entity.name,
+                        "canonical_key": canonical,
+                        "scope": scope if scope != "global" else existing.scope,
                         "aliases": _merge_unique(existing.aliases, entity.aliases),
                         "properties": merged_props,
                         "summary": entity.summary or existing.summary,
@@ -195,6 +211,9 @@ class OntologyGraphStore:
                 self.db.conn.execute(
                     """
                     UPDATE entities SET
+                        name = ?,
+                        normalized_name = ?,
+                        scope = ?,
                         aliases_json = ?,
                         properties_json = ?,
                         summary = ?,
@@ -204,6 +223,9 @@ class OntologyGraphStore:
                     WHERE id = ?
                     """,
                     (
+                        merged.name,
+                        normalize_entity_name(merged.name),
+                        merged.scope,
                         json.dumps(merged.aliases, ensure_ascii=False),
                         json.dumps(merged.properties, ensure_ascii=False),
                         merged.summary,
@@ -219,21 +241,25 @@ class OntologyGraphStore:
             to_insert = entity.model_copy(
                 update={
                     "id": entity.id or str(uuid.uuid4()),
+                    "canonical_key": canonical,
+                    "scope": scope,
                     "updated_at": now,
                 }
             )
             self.db.conn.execute(
                 """
                 INSERT INTO entities (
-                    id, name, normalized_name, entity_type, aliases_json,
+                    id, name, normalized_name, canonical_key, scope, entity_type, aliases_json,
                     properties_json, summary, source_doc_ids_json, source_chunk_ids_json,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     to_insert.id,
                     to_insert.name,
                     norm,
+                    canonical,
+                    scope,
                     to_insert.entity_type,
                     json.dumps(to_insert.aliases, ensure_ascii=False),
                     json.dumps(to_insert.properties, ensure_ascii=False),
@@ -254,6 +280,24 @@ class OntologyGraphStore:
             ).fetchone()
         return _row_to_entity(row) if row else None
 
+    def get_entity_by_canonical_key(
+        self, canonical_key: str, entity_type: str | None = None
+    ) -> EntityInstance | None:
+        key = normalize_entity_name(canonical_key)
+        with self.db.lock:
+            if entity_type:
+                row = self.db.conn.execute(
+                    "SELECT * FROM entities WHERE canonical_key = ? AND entity_type = ?",
+                    (key, entity_type),
+                ).fetchone()
+            else:
+                row = self.db.conn.execute(
+                    "SELECT * FROM entities WHERE canonical_key = ? "
+                    "ORDER BY updated_at DESC LIMIT 1",
+                    (key,),
+                ).fetchone()
+        return _row_to_entity(row) if row else None
+
     def get_entity_by_name(
         self, name: str, entity_type: str | None = None
     ) -> EntityInstance | None:
@@ -261,28 +305,35 @@ class OntologyGraphStore:
         with self.db.lock:
             if entity_type:
                 row = self.db.conn.execute(
-                    "SELECT * FROM entities WHERE normalized_name = ? AND entity_type = ?",
-                    (norm, entity_type),
+                    "SELECT * FROM entities WHERE (canonical_key = ? OR normalized_name = ?) "
+                    "AND entity_type = ? ORDER BY updated_at DESC LIMIT 1",
+                    (norm, norm, entity_type),
                 ).fetchone()
             else:
                 row = self.db.conn.execute(
-                    "SELECT * FROM entities WHERE normalized_name = ? "
+                    "SELECT * FROM entities WHERE canonical_key = ? OR normalized_name = ? "
                     "ORDER BY updated_at DESC LIMIT 1",
-                    (norm,),
+                    (norm, norm),
                 ).fetchone()
         return _row_to_entity(row) if row else None
 
-    def list_entities(self, entity_type: str | None = None) -> list[EntityInstance]:
+    def list_entities(
+        self, entity_type: str | None = None, *, scope: str | None = None
+    ) -> list[EntityInstance]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if entity_type:
+            clauses.append("entity_type = ?")
+            params.append(entity_type)
+        if scope:
+            clauses.append("scope = ?")
+            params.append(scope)
+        sql = "SELECT * FROM entities"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY name ASC"
         with self.db.lock:
-            if entity_type:
-                rows = self.db.conn.execute(
-                    "SELECT * FROM entities WHERE entity_type = ? ORDER BY name ASC",
-                    (entity_type,),
-                ).fetchall()
-            else:
-                rows = self.db.conn.execute(
-                    "SELECT * FROM entities ORDER BY name ASC"
-                ).fetchall()
+            rows = self.db.conn.execute(sql, tuple(params)).fetchall()
         return [_row_to_entity(r) for r in rows]
 
     def update_entity(
@@ -295,7 +346,7 @@ class OntologyGraphStore:
         properties: dict[str, Any] | None = None,
         summary: str | None = None,
     ) -> EntityInstance | None:
-        """Update fields on an entity by ID; raises ValueError on duplicate name+type."""
+        """Update fields on an entity by ID; raises ValueError on duplicate canonical+type."""
         with self.db.lock, self.db.conn:
             row = self.db.conn.execute(
                 "SELECT * FROM entities WHERE id = ?", (entity_id,)
@@ -312,6 +363,10 @@ class OntologyGraphStore:
                 else (entity_type.strip() or existing.entity_type)
             )
             new_norm = normalize_entity_name(new_name)
+            old_norm = normalize_entity_name(existing.name)
+            new_canonical = (
+                new_norm if existing.canonical_key == old_norm else existing.canonical_key
+            )
             new_aliases = existing.aliases if aliases is None else list(aliases)
             new_props = existing.properties if properties is None else dict(properties)
             new_summary = existing.summary if summary is None else summary
@@ -322,6 +377,7 @@ class OntologyGraphStore:
                     UPDATE entities SET
                         name = ?,
                         normalized_name = ?,
+                        canonical_key = ?,
                         entity_type = ?,
                         aliases_json = ?,
                         properties_json = ?,
@@ -332,6 +388,7 @@ class OntologyGraphStore:
                     (
                         new_name,
                         new_norm,
+                        new_canonical,
                         new_type,
                         json.dumps(new_aliases, ensure_ascii=False),
                         json.dumps(new_props, ensure_ascii=False),
@@ -348,6 +405,7 @@ class OntologyGraphStore:
             return existing.model_copy(
                 update={
                     "name": new_name,
+                    "canonical_key": new_canonical,
                     "entity_type": new_type,
                     "aliases": new_aliases,
                     "properties": new_props,
@@ -360,6 +418,15 @@ class OntologyGraphStore:
         with self.db.lock, self.db.conn:
             cur = self.db.conn.execute("DELETE FROM entities WHERE id = ?", (entity_id,))
             deleted = cur.rowcount > 0
+            if deleted:
+                self._invalidate_cache()
+        return deleted
+
+    def delete_entities_by_scope(self, scope: str) -> int:
+        """Delete all entities belonging to a repository scope (cascades links)."""
+        with self.db.lock, self.db.conn:
+            cur = self.db.conn.execute("DELETE FROM entities WHERE scope = ?", (scope,))
+            deleted = cur.rowcount
             if deleted:
                 self._invalidate_cache()
         return deleted
@@ -453,8 +520,8 @@ class OntologyGraphStore:
 
     # -- Graph Queries --
 
-    def build_networkx_graph(self) -> nx.DiGraph:
-        """Return the cached ontology instance graph as a NetworkX DiGraph."""
+    def build_networkx_graph(self) -> nx.MultiDiGraph:
+        """Return the cached ontology instance graph as a NetworkX MultiDiGraph."""
         with self.db.lock:
             graph, _, _ = self._ensure_graph_cache()
             return graph
@@ -485,7 +552,7 @@ class OntologyGraphStore:
         return entities, links
 
     def find_matching_entities(self, query: str, limit: int = 10) -> list[EntityInstance]:
-        """Match entities against query by name, alias, summary, or property values."""
+        """Match entities against query by name, canonical_key, alias, summary, or properties."""
         q_lower = query.strip().lower()
         if not q_lower:
             return []
@@ -497,16 +564,17 @@ class OntologyGraphStore:
         scored: list[tuple[float, EntityInstance]] = []
         for entity in cached_entities:
             name_lower = entity.name.lower()
+            canonical_lower = entity.canonical_key.lower()
             aliases_lower = [a.lower() for a in entity.aliases]
             props_str = " ".join(f"{k} {v}" for k, v in entity.properties.items()).lower()
             summary_lower = entity.summary.lower()
 
             score = 0.0
-            if name_lower == q_lower:
+            if name_lower == q_lower or canonical_lower == q_lower:
                 score += 5.0
             elif len(name_lower) >= 2 and name_lower in q_lower:
                 score += 3.5
-            elif len(q_lower) >= 2 and q_lower in name_lower:
+            elif len(q_lower) >= 2 and (q_lower in name_lower or q_lower in canonical_lower):
                 score += 3.0
 
             for alias in aliases_lower:
@@ -515,7 +583,7 @@ class OntologyGraphStore:
                     break
 
             for term in q_terms:
-                if term in name_lower:
+                if term in name_lower or term in canonical_lower:
                     score += 1.5
                 elif term in props_str:
                     score += 0.8
@@ -556,6 +624,34 @@ class OntologyGraphStore:
                 changed = True
             if changed:
                 self._invalidate_cache()
+
+    def export_graph_dict(self, scope: str | None = None) -> dict[str, Any]:
+        """Export ontology schema, entities, and links as a JSON-serializable snapshot dict."""
+        types = self.list_types()
+        entities = self.list_entities(scope=scope)
+        ent_ids = {e.id for e in entities}
+        all_links = self.list_links()
+        links = (
+            [
+                lk
+                for lk in all_links
+                if lk.source_entity_id in ent_ids or lk.target_entity_id in ent_ids
+            ]
+            if scope
+            else all_links
+        )
+        return {
+            "exported_at": utc_now().isoformat(),
+            "scope": scope or "all",
+            "counts": {
+                "types": len(types),
+                "entities": len(entities),
+                "links": len(links),
+            },
+            "types": [t.model_dump(mode="json") for t in types],
+            "entities": [e.model_dump(mode="json") for e in entities],
+            "links": [lk.model_dump(mode="json") for lk in links],
+        }
 
     def raw_count(self, table: str) -> int:
         if table not in {"documents", "chunks", "entities", "entity_links", "ontology_types"}:

@@ -49,6 +49,20 @@ class OntologyManager:
                 seeded.append(existing)
         return seeded
 
+    def seed_code_types(self) -> list[OntologyType]:
+        """Ensure Python Code Ontology types exist without overwriting customizations."""
+        from doc_tor.code.schema import CODE_ONTOLOGY_TYPES
+
+        seeded: list[OntologyType] = []
+        for otype in CODE_ONTOLOGY_TYPES:
+            existing = self.graph_store.get_type(otype.name)
+            if existing is None:
+                self.graph_store.upsert_type(otype)
+                seeded.append(otype)
+            else:
+                seeded.append(existing)
+        return seeded
+
     def register_type(self, ontology_type: OntologyType) -> OntologyType:
         return self.graph_store.upsert_type(ontology_type)
 

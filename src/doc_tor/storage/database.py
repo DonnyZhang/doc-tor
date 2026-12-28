@@ -68,6 +68,8 @@ CREATE TABLE IF NOT EXISTS entities (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     normalized_name TEXT NOT NULL,
+    canonical_key TEXT NOT NULL DEFAULT '',
+    scope TEXT NOT NULL DEFAULT 'global',
     entity_type TEXT NOT NULL,
     aliases_json TEXT NOT NULL DEFAULT '[]',
     properties_json TEXT NOT NULL DEFAULT '{}',
@@ -77,9 +79,6 @@ CREATE TABLE IF NOT EXISTS entities (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
-
-CREATE UNIQUE INDEX IF NOT EXISTS idx_entities_norm_type
-    ON entities(normalized_name, entity_type);
 
 CREATE TABLE IF NOT EXISTS entity_links (
     id TEXT PRIMARY KEY,
@@ -190,7 +189,7 @@ def _row_to_chunk(row: sqlite3.Row) -> Chunk:
     )
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 class Database:
@@ -312,6 +311,33 @@ class Database:
                 ON processing_logs(document_id, id ASC)
             """
         )
+        self.conn.execute("PRAGMA user_version = 4;")
+
+    def _migrate_to_v5(self) -> None:
+        """Migrate databases below v5 to add canonical_key and scope on entities."""
+        cols = {str(r["name"]) for r in self.conn.execute("PRAGMA table_info(entities)").fetchall()}
+        if "canonical_key" not in cols:
+            self.conn.execute(
+                "ALTER TABLE entities ADD COLUMN canonical_key TEXT NOT NULL DEFAULT ''"
+            )
+        if "scope" not in cols:
+            self.conn.execute(
+                "ALTER TABLE entities ADD COLUMN scope TEXT NOT NULL DEFAULT 'global'"
+            )
+        self.conn.execute(
+            "UPDATE entities SET canonical_key = normalized_name WHERE canonical_key = ''"
+        )
+        self.conn.execute("DROP INDEX IF EXISTS idx_entities_norm_type")
+        self.conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_entities_canonical_type
+                ON entities(canonical_key, entity_type)
+            """
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_entities_norm_name ON entities(normalized_name)"
+        )
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_entities_scope ON entities(scope)")
         self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
     def initialize(self) -> None:
@@ -326,8 +352,22 @@ class Database:
                     self._migrate_to_v3()
                 if current_version < 4:
                     self._migrate_to_v4()
+                if current_version < 5:
+                    self._migrate_to_v5()
                 elif current_version < SCHEMA_VERSION:
                     self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
+
+    def backup_to(self, dest_path: Path) -> Path:
+        """Create a consistent WAL-safe single-file backup of this SQLite database."""
+        dest = Path(dest_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            dst = sqlite3.connect(str(dest))
+            try:
+                self.conn.backup(dst)
+            finally:
+                dst.close()
+        return dest
 
     def close(self) -> None:
         with self._lock:
@@ -337,9 +377,7 @@ class Database:
 
     def get_meta(self, key: str) -> str | None:
         with self._lock:
-            row = self.conn.execute(
-                "SELECT value FROM kb_meta WHERE key = ?", (key,)
-            ).fetchone()
+            row = self.conn.execute("SELECT value FROM kb_meta WHERE key = ?", (key,)).fetchone()
         return str(row["value"]) if row else None
 
     def set_meta(self, key: str, value: str) -> None:
@@ -391,9 +429,7 @@ class Database:
 
     def get_document(self, doc_id: str) -> Document | None:
         with self._lock:
-            row = self.conn.execute(
-                "SELECT * FROM documents WHERE id = ?", (doc_id,)
-            ).fetchone()
+            row = self.conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
         return _row_to_document(row) if row else None
 
     def get_document_by_hash(self, content_hash: str) -> Document | None:
@@ -413,9 +449,7 @@ class Database:
 
     def list_documents(self) -> list[Document]:
         with self._lock:
-            rows = self.conn.execute(
-                "SELECT * FROM documents ORDER BY updated_at DESC"
-            ).fetchall()
+            rows = self.conn.execute("SELECT * FROM documents ORDER BY updated_at DESC").fetchall()
         return [_row_to_document(r) for r in rows]
 
     def delete_document(self, doc_id: str) -> bool:
@@ -499,9 +533,7 @@ class Database:
         """Update document title and/or metadata JSON in place."""
         now = datetime.now(UTC).isoformat()
         with self._lock, self.conn:
-            row = self.conn.execute(
-                "SELECT * FROM documents WHERE id = ?", (doc_id,)
-            ).fetchone()
+            row = self.conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
             if row is None:
                 return None
             new_title = title if title is not None else str(row["title"])
@@ -639,9 +671,7 @@ class Database:
 
     def delete_conversation(self, conversation_id: str) -> bool:
         with self._lock, self.conn:
-            cur = self.conn.execute(
-                "DELETE FROM conversations WHERE id = ?", (conversation_id,)
-            )
+            cur = self.conn.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
         return cur.rowcount > 0
 
     def add_message(
@@ -884,7 +914,7 @@ class Database:
             log_rows = self.conn.execute(
                 f"""
                 SELECT * FROM processing_logs
-                WHERE {' AND '.join(clauses)}
+                WHERE {" AND ".join(clauses)}
                 ORDER BY id ASC
                 """,
                 tuple(params),

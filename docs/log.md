@@ -20,3 +20,5 @@ updated_at: '2026-12-24T16:38:35.144406+00:00'
 - **[2026-12-25 05:06:42 UTC] `stamp`** | actor=`doc-tor` | pages=`concepts/architecture` — Add per-document processing logs (schema v4) with ontology element and instance extraction tracing
 
 - **[2026-12-25 05:07:08 UTC] `stamp`** | actor=`doc-tor` | pages=`concepts/architecture` — Refresh pipeline.py hash after line wrap
+
+- **[2026-12-28 15:57:05 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — Add Python Code Ontology Engine (schema v5, MultiDiGraph, AST analyzer/reasoner/recomposer) and Google Drive sync

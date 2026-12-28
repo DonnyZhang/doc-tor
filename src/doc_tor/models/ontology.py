@@ -32,6 +32,8 @@ class EntityInstance(BaseModel):
     id: str
     name: str
     entity_type: str
+    canonical_key: str = ""
+    scope: str = "global"
     aliases: list[str] = Field(default_factory=list)
     properties: dict[str, Any] = Field(default_factory=dict)
     summary: str = ""

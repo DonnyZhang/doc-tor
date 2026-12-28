@@ -93,8 +93,8 @@ def _create_legacy_db(db_path: Path, version: int) -> None:
         conn.close()
 
 
-@pytest.mark.parametrize("legacy_version", [0, 1, 2, 3])
-def test_legacy_db_migrates_to_v4_and_preserves_data(tmp_path: Path, legacy_version: int) -> None:
+@pytest.mark.parametrize("legacy_version", [0, 1, 2, 3, 4])
+def test_legacy_db_migrates_to_v5_and_preserves_data(tmp_path: Path, legacy_version: int) -> None:
     db_path = tmp_path / f"legacy_v{legacy_version}.db"
     _create_legacy_db(db_path, version=legacy_version)
 
@@ -102,7 +102,7 @@ def test_legacy_db_migrates_to_v4_and_preserves_data(tmp_path: Path, legacy_vers
     try:
         assert db.schema_version() == legacy_version
         db.initialize()
-        assert SCHEMA_VERSION == 4
+        assert SCHEMA_VERSION == 5
         assert db.schema_version() == SCHEMA_VERSION
 
         # Existing data is preserved intact.
@@ -114,6 +114,8 @@ def test_legacy_db_migrates_to_v4_and_preserves_data(tmp_path: Path, legacy_vers
         ent = graph_store.get_entity("ent-legacy")
         assert ent is not None
         assert ent.name == "SQLite"
+        assert ent.canonical_key == "sqlite"
+        assert ent.scope == "global"
 
         # Migrated kb_meta and conversations tables are usable immediately.
         db.set_meta("migrated_from", str(legacy_version))
@@ -196,9 +198,7 @@ def test_graph_cache_reuses_and_invalidates_on_mutations(tmp_path: Path) -> None
 
         # upsert_entity invalidates cache and new entity appears immediately.
         v_before_entity = store.cache_version
-        e3 = store.upsert_entity(
-            EntityInstance(id="e3", name="NetworkX", entity_type="Technology")
-        )
+        e3 = store.upsert_entity(EntityInstance(id="e3", name="NetworkX", entity_type="Technology"))
         assert store.cache_version == v_before_entity + 1
         assert store.find_matching_entities("NetworkX")[0].id == e3.id
         assert store.graph_rebuilds == 2

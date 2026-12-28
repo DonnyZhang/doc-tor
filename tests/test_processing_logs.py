@@ -203,7 +203,7 @@ def test_failed_parse_leaves_durable_error_run(kb: KnowledgeBase) -> None:
 
 
 def test_processing_logs_api_and_cli(settings: Settings, tmp_path: Path) -> None:
-    assert SCHEMA_VERSION == 4
+    assert SCHEMA_VERSION == 5
     app = create_app(settings)
     with TestClient(app) as client:
         upload = client.post(

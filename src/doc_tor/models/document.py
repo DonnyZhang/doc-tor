@@ -24,6 +24,8 @@ class DocumentFormat(StrEnum):
     DOCX = "docx"
     PPTX = "pptx"
     XLSX = "xlsx"
+    PYTHON = "python"
+    CODE = "code"
     UNKNOWN = "unknown"
 
 
