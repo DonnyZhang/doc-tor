@@ -3,7 +3,6 @@ import { computed, ref, watch } from "vue";
 import { ontologyApi } from "@/api/modules/ontology";
 import FluentBadge, { type BadgeTone } from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
-import FluentCard from "@/components/ui/FluentCard.vue";
 import FluentDataList, { type DataListColumn } from "@/components/ui/FluentDataList.vue";
 import FluentEmptyState from "@/components/ui/FluentEmptyState.vue";
 import { useAsyncAction } from "@/composables/useAsyncAction";
@@ -65,7 +64,7 @@ const runDiffAction = useAsyncAction(async () => {
 });
 
 const propColumns = computed<DataListColumn[]>(() => [
-  { key: "change", label: pick("变更", "Change"), width: "86px", nowrap: true },
+  { key: "change", label: pick("变更", "Change"), width: "82px", nowrap: true },
   { key: "entity", label: pick("实体 / 属性", "Entity / Property"), width: "minmax(160px, 1.4fr)" },
   { key: "base", label: pick("基期值", "Baseline"), width: "minmax(120px, 1fr)" },
   { key: "target", label: pick("当期值", "Target"), width: "minmax(120px, 1fr)" },
@@ -108,71 +107,69 @@ function deltaToneClass(d: PropertyDelta): string {
     />
 
     <template v-else>
-      <FluentCard padding="md">
-        <div class="f-diff-picker">
-          <label class="f-field f-diff-field">
-            <span class="f-label">{{ pick("基期文档（旧）", "Baseline (Older)") }}</span>
-            <select v-model="baseDocId" class="f-select">
-              <option v-for="doc in documents" :key="doc.id" :value="doc.id">
-                {{ doc.title }} ({{ doc.format }})
-              </option>
-            </select>
-          </label>
+      <!-- Flat command bar directly on canvas — zero outer box -->
+      <div class="f-diff-picker">
+        <label class="f-field f-diff-field">
+          <span class="f-label">{{ pick("基期文档（旧）", "Baseline (Older)") }}</span>
+          <select v-model="baseDocId" class="f-select">
+            <option v-for="doc in documents" :key="doc.id" :value="doc.id">
+              {{ doc.title }} ({{ doc.format }})
+            </option>
+          </select>
+        </label>
 
-          <label class="f-field f-diff-field">
-            <span class="f-label">{{ pick("当期文档（新）", "Target (Newer)") }}</span>
-            <select v-model="targetDocId" class="f-select">
-              <option v-for="doc in documents" :key="doc.id" :value="doc.id">
-                {{ doc.title }} ({{ doc.format }})
-              </option>
-            </select>
-          </label>
+        <label class="f-field f-diff-field">
+          <span class="f-label">{{ pick("当期文档（新）", "Target (Newer)") }}</span>
+          <select v-model="targetDocId" class="f-select">
+            <option v-for="doc in documents" :key="doc.id" :value="doc.id">
+              {{ doc.title }} ({{ doc.format }})
+            </option>
+          </select>
+        </label>
 
-          <FluentButton
-            appearance="primary"
-            :loading="runDiffAction.loading.value"
-            @click="runDiffAction.run()"
-          >
-            {{ pick("开始跨期对比", "Run Diff") }}
-          </FluentButton>
-        </div>
-      </FluentCard>
+        <FluentButton
+          appearance="primary"
+          :loading="runDiffAction.loading.value"
+          @click="runDiffAction.run()"
+        >
+          {{ pick("开始跨期对比", "Run Diff") }}
+        </FluentButton>
+      </div>
 
       <template v-if="report">
-        <FluentCard padding="md">
-          <div class="f-diff-summary">
-            <div class="f-diff-summary-head">
-              <div class="f-diff-title">
-                {{ report.base_title }} → {{ report.target_title }}
-              </div>
-              <div class="f-diff-sub">
-                {{ pick("内存隔离单文档快照对比，不污染数据库实体属性", "Isolated per-document snapshot comparison") }}
-              </div>
+        <!-- Subtle borderless tonal summary strip -->
+        <div class="f-diff-summary">
+          <div class="f-diff-summary-head">
+            <div class="f-diff-title">
+              {{ report.base_title }} → {{ report.target_title }}
             </div>
-            <div class="f-diff-pills">
-              <FluentBadge tone="brand">
-                {{ pick("属性变更", "Props") }} {{ report.summary?.properties_changed ?? 0 }}
-              </FluentBadge>
-              <FluentBadge tone="info">
-                {{ pick("状态跃迁", "Links") }} {{ report.summary?.links_status_changed ?? 0 }}
-              </FluentBadge>
-              <FluentBadge tone="neutral">
-                {{ pick("规则", "Rules") }} +{{ report.summary?.rules_added ?? 0 }}/-{{ report.summary?.rules_removed ?? 0 }}
-              </FluentBadge>
-              <FluentBadge :tone="(report.summary?.constraints_modified ?? 0) > 0 ? 'warning' : 'neutral'">
-                {{ pick("约束调整", "Constraints") }} {{ report.summary?.constraints_modified ?? 0 }}
-              </FluentBadge>
-              <FluentButton
-                v-if="report.trend_alerts?.length"
-                size="sm"
-                appearance="danger"
-                @click="replayTrendAlerts(report)"
-              >
-                {{ pick(`弹出 ${report.trend_alerts.length} 条预警`, `Show ${report.trend_alerts.length} Alerts`) }}
-              </FluentButton>
+            <div class="f-diff-sub">
+              {{ pick("内存隔离单文档快照对比，不污染数据库实体属性", "Isolated per-document snapshot comparison") }}
             </div>
           </div>
-        </FluentCard>
+          <div class="f-diff-pills">
+            <FluentBadge tone="brand">
+              {{ pick("属性变更", "Props") }} {{ report.summary?.properties_changed ?? 0 }}
+            </FluentBadge>
+            <FluentBadge tone="info">
+              {{ pick("状态跃迁", "Links") }} {{ report.summary?.links_status_changed ?? 0 }}
+            </FluentBadge>
+            <FluentBadge tone="neutral">
+              {{ pick("规则", "Rules") }} +{{ report.summary?.rules_added ?? 0 }}/-{{ report.summary?.rules_removed ?? 0 }}
+            </FluentBadge>
+            <FluentBadge :tone="(report.summary?.constraints_modified ?? 0) > 0 ? 'warning' : 'neutral'">
+              {{ pick("约束调整", "Constraints") }} {{ report.summary?.constraints_modified ?? 0 }}
+            </FluentBadge>
+            <FluentButton
+              v-if="report.trend_alerts?.length"
+              size="sm"
+              appearance="danger"
+              @click="replayTrendAlerts(report)"
+            >
+              {{ pick(`弹出 ${report.trend_alerts.length} 条预警`, `Show ${report.trend_alerts.length} Alerts`) }}
+            </FluentButton>
+          </div>
+        </div>
 
         <section class="f-diff-section">
           <h3 class="f-section-title">
@@ -275,7 +272,7 @@ function deltaToneClass(d: PropertyDelta): string {
 .f-diff-panel {
   display: flex;
   flex-direction: column;
-  gap: var(--space-l);
+  gap: var(--space-xl);
 }
 
 .f-diff-picker {
@@ -283,6 +280,8 @@ function deltaToneClass(d: PropertyDelta): string {
   align-items: flex-end;
   gap: var(--space-m);
   flex-wrap: wrap;
+  padding-bottom: var(--space-l);
+  border-bottom: 1px solid var(--color-neutral-stroke-3);
 }
 
 .f-diff-field {
@@ -295,6 +294,9 @@ function deltaToneClass(d: PropertyDelta): string {
   justify-content: space-between;
   gap: var(--space-l);
   flex-wrap: wrap;
+  padding: var(--space-m) var(--space-l);
+  border-radius: var(--radius-xlarge);
+  background: var(--color-neutral-background-2);
 }
 
 .f-diff-title {

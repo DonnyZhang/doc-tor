@@ -1,6 +1,7 @@
 /* =====================================================================
-   doc-tor Cloud — Microsoft Fluent 2 Theme Overlay
-   Right Slide-out Drawers + Fluent Data List + Floating Toast Stack
+   doc-tor Cloud — Complete Microsoft Fluent 2 Single-Surface Theme
+   Flat Single-Canvas (Zero Box-in-Box) + Right Slide-out Drawers +
+   Borderless Fluent Data Lists + Floating Toast Stack
    ===================================================================== */
 
 :root {
@@ -12,6 +13,7 @@
   --ink-2: #424242;
   --ink-3: #616161;
   --border: #e0e0e0;
+  --border-subtle: #edece9;
   --border-strong: #d1d1d1;
   --accent: #0f6cbd;
   --accent-hover: #115ea3;
@@ -24,14 +26,15 @@
 }
 
 :root[data-theme="dark"] {
-  --bg: #1f1f1f;
-  --surface: #292929;
+  --bg: #141414;
+  --surface: #1f1f1f;
   --surface-2: #242424;
-  --surface-hover: #333333;
+  --surface-hover: #2d2d2d;
   --ink: #ffffff;
   --ink-2: #d6d6d6;
   --ink-3: #adadad;
   --border: #3d3d3d;
+  --border-subtle: #2e2e2e;
   --border-strong: #525252;
   --accent: #479ef5;
   --accent-hover: #62abf5;
@@ -42,6 +45,103 @@ body {
   font-family: var(--font-sans);
   background: var(--bg);
   color: var(--ink);
+}
+
+/* Single elevated Fluent 2 workspace canvas (Mica rail + White sheet) */
+.topbar {
+  background: var(--bg) !important;
+  border-bottom: none !important;
+  backdrop-filter: none !important;
+}
+
+.sidebar {
+  background: var(--bg) !important;
+  border-inline-end: none !important;
+}
+
+.main-content {
+  background: var(--surface) !important;
+  border-top: 1px solid var(--border);
+  border-inline-start: 1px solid var(--border);
+  border-start-start-radius: 12px;
+  min-height: calc(100dvh - 56px);
+}
+
+@media (max-width: 880px) {
+  .main-content {
+    border-inline-start: none;
+    border-start-start-radius: 0;
+  }
+}
+
+/* Signature Microsoft Fluent 2 3px Brand Pill active nav indicator */
+.sidebar a[aria-current="page"],
+.nav-link[aria-current="page"] {
+  position: relative;
+  background: var(--surface) !important;
+  color: var(--ink) !important;
+  font-weight: 600 !important;
+  box-shadow: 0 0 2px rgba(0, 0, 0, 0.12), 0 1px 2px rgba(0, 0, 0, 0.14);
+}
+
+.sidebar a[aria-current="page"]::before,
+.nav-link[aria-current="page"]::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: 4px;
+  inset-block: 8px;
+  width: 3px;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+/* Eliminate box-in-box nesting across ALL views */
+.list-card,
+.guide-link-card,
+.guide-card,
+.entity-detail {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  border-radius: 0 !important;
+}
+
+.list-card.card-padded {
+  padding: 16px 0 !important;
+  border-top: 1px solid var(--border-subtle) !important;
+}
+
+.list-row {
+  border-bottom: 1px solid var(--border-subtle) !important;
+  border-radius: 6px;
+}
+
+.list-row:hover {
+  background: var(--surface-hover) !important;
+}
+
+.stat-card {
+  background: var(--surface-2) !important;
+  border: none !important;
+  box-shadow: none !important;
+  border-radius: 8px !important;
+}
+
+.badge {
+  border: none !important;
+}
+
+.btn-primary,
+.m3-btn-filled {
+  background: var(--accent) !important;
+  border-color: var(--accent) !important;
+  color: #ffffff !important;
+  border-radius: var(--radius-sm) !important;
+}
+
+.btn-primary:hover,
+.m3-btn-filled:hover {
+  background: var(--accent-hover) !important;
 }
 
 /* Fluent 2 Right Slide-out Overlay Drawers (replaces all center modals & bottom sheets) */
@@ -100,7 +200,7 @@ dialog.m3-alert-dialog[open] {
 dialog.dialog::backdrop,
 dialog.m3-sheet::backdrop,
 dialog.m3-alert-dialog::backdrop {
-  background: rgba(0, 0, 0, 0.34);
+  background: rgba(0, 0, 0, 0.32);
   backdrop-filter: blur(2px);
 }
 
@@ -113,14 +213,12 @@ dialog.m3-alert-dialog::backdrop {
 .m3-alert-inner {
   flex: 1;
   overflow-y: auto;
+  background: var(--surface);
 }
 
-/* Fluent 2 Data List (replaces meta-table) */
+/* Flat Borderless Fluent 2 Data List */
 .f-datalist {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  overflow: hidden;
-  background: var(--surface);
+  background: transparent;
 }
 
 .f-datalist-row {
@@ -128,9 +226,14 @@ dialog.m3-alert-dialog::backdrop {
   grid-template-columns: 140px minmax(0, 1fr);
   gap: 12px;
   align-items: center;
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--border);
+  padding: 10px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  border-radius: 6px;
   font-size: 13px;
+}
+
+.f-datalist-row:hover {
+  background: var(--surface-hover);
 }
 
 .f-datalist-row:last-child {

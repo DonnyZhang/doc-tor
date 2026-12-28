@@ -305,7 +305,7 @@ onBeforeUnmount(() => {
   min-height: 0;
   overflow-y: auto;
   padding: var(--space-xl) var(--space-xxl);
-  background: var(--color-neutral-background-2);
+  background: var(--color-neutral-background-1);
 }
 
 .f-drawer-footer {

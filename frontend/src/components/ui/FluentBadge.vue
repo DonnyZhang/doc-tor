@@ -22,6 +22,7 @@ withDefaults(
 </template>
 
 <style scoped>
+/* Borderless Fluent 2 subtle tint badges — zero extra box borders */
 .f-badge {
   display: inline-flex;
   align-items: center;
@@ -30,7 +31,6 @@ withDefaults(
   font-size: var(--font-size-200);
   line-height: 16px;
   font-weight: var(--font-weight-semibold);
-  border: 1px solid transparent;
   white-space: nowrap;
   vertical-align: middle;
 }
@@ -47,31 +47,26 @@ withDefaults(
 .f-badge.is-info {
   background: var(--color-status-info-bg);
   color: var(--color-status-info-fg);
-  border-color: var(--color-status-info-border);
 }
 
 .f-badge.is-success {
   background: var(--color-status-success-bg);
   color: var(--color-status-success-fg);
-  border-color: var(--color-status-success-border);
 }
 
 .f-badge.is-warning {
   background: var(--color-status-warning-bg);
   color: var(--color-status-warning-fg);
-  border-color: var(--color-status-warning-border);
 }
 
 .f-badge.is-danger {
   background: var(--color-status-danger-bg);
   color: var(--color-status-danger-fg);
-  border-color: var(--color-status-danger-border);
 }
 
 .f-badge.is-neutral {
   background: var(--color-status-neutral-bg);
   color: var(--color-status-neutral-fg);
-  border-color: var(--color-status-neutral-border);
 }
 
 .f-badge.is-strike {

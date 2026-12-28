@@ -5,6 +5,7 @@ import DocumentDissectDrawer from "@/components/documents/DocumentDissectDrawer.
 import DocumentEditDrawer from "@/components/documents/DocumentEditDrawer.vue";
 import DocumentIngestDrawer from "@/components/documents/DocumentIngestDrawer.vue";
 import DocumentLogsDrawer from "@/components/documents/DocumentLogsDrawer.vue";
+import DocumentRunsList from "@/components/documents/DocumentRunsList.vue";
 import OntologyDiffPanel from "@/components/documents/OntologyDiffPanel.vue";
 import FluentBadge from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
@@ -18,7 +19,7 @@ import { useDocumentsStore } from "@/stores/documents";
 import { useOntologyStore } from "@/stores/ontology";
 import { useWikiStore } from "@/stores/wiki";
 import type { DocumentItem, ProcessingRunSummary } from "@/types/api";
-import { formatDateTime, formatDurationMs } from "@/utils/format";
+import { formatDateTime } from "@/utils/format";
 
 const { pick } = useI18n();
 const toast = useToast();
@@ -26,13 +27,11 @@ const docsStore = useDocumentsStore();
 const ontologyStore = useOntologyStore();
 const wikiStore = useWikiStore();
 
-// Local UI state stays strictly inside the View (never pollutes Pinia store)
 const activeTab = ref("list");
 const filterQuery = ref("");
 const selectedTag = ref("");
 const recentRuns = ref<ProcessingRunSummary[]>([]);
 
-// Right slide-out drawers
 const ingestOpen = ref(false);
 const dissectOpen = ref(false);
 const dissectTarget = ref<{ id: string; title: string } | null>(null);
@@ -62,18 +61,10 @@ const filteredDocs = computed(() => {
 
 const docColumns = computed<DataListColumn[]>(() => [
   { key: "title", label: pick("文档标题与来源", "Title & Source"), width: "minmax(220px, 2fr)" },
-  { key: "format", label: pick("格式", "Format"), width: "84px", nowrap: true },
-  { key: "tags", label: pick("标签", "Tags"), width: "minmax(120px, 1fr)" },
-  { key: "created_at", label: pick("摄取时间", "Ingested"), width: "145px", nowrap: true },
-  { key: "actions", label: pick("操作", "Actions"), width: "260px", align: "right", nowrap: true },
-]);
-
-const runColumns = computed<DataListColumn[]>(() => [
-  { key: "doc", label: pick("文档 / 来源", "Document / Source"), width: "minmax(200px, 1.8fr)" },
-  { key: "status", label: pick("状态", "Status"), width: "92px", nowrap: true },
-  { key: "duration", label: pick("耗时", "Duration"), width: "90px", align: "right", nowrap: true },
-  { key: "started", label: pick("时间", "Time"), width: "145px", nowrap: true },
-  { key: "actions", label: pick("明细", "Detail"), width: "90px", align: "right", nowrap: true },
+  { key: "format", label: pick("格式", "Format"), width: "78px", nowrap: true },
+  { key: "tags", label: pick("标签", "Tags"), width: "minmax(110px, 0.9fr)" },
+  { key: "created_at", label: pick("摄取时间", "Ingested"), width: "140px", nowrap: true },
+  { key: "actions", label: pick("操作", "Actions"), width: "248px", align: "right", nowrap: true },
 ]);
 
 const loadRunsAction = useAsyncAction(async () => {
@@ -150,12 +141,7 @@ onMounted(() => {
           :placeholder="pick('按标题、格式或标签筛选...', 'Filter by title, format, or tag...')"
         />
         <div v-if="docsStore.tags.length" class="f-chip-row">
-          <button
-            type="button"
-            class="f-chip"
-            :aria-pressed="selectedTag === ''"
-            @click="selectedTag = ''"
-          >
+          <button type="button" class="f-chip" :aria-pressed="selectedTag === ''" @click="selectedTag = ''">
             {{ pick("全部", "All") }}
           </button>
           <button
@@ -203,7 +189,7 @@ onMounted(() => {
             <FluentButton size="sm" appearance="subtle" @click="openEdit(item)">
               {{ pick("编辑", "Edit") }}
             </FluentButton>
-            <FluentButton size="sm" appearance="danger" @click="deleteDocAction.run(item)">
+            <FluentButton size="sm" appearance="subtle" @click="deleteDocAction.run(item)">
               {{ pick("删除", "Delete") }}
             </FluentButton>
           </div>
@@ -228,36 +214,7 @@ onMounted(() => {
     </section>
 
     <section v-else class="f-docs-section">
-      <FluentDataList
-        :items="recentRuns"
-        :columns="runColumns"
-        row-key="run_id"
-        :aria-label="pick('处理运行日志列表', 'Recent processing runs')"
-      >
-        <template #cell-doc="{ item }">
-          <div class="f-doc-title">{{ item.document_title || item.run_id }}</div>
-          <div class="f-doc-path f-truncate">{{ item.source || item.document_id || "-" }}</div>
-        </template>
-        <template #cell-status="{ item }">
-          <FluentBadge :tone="item.status === 'completed' ? 'success' : item.status === 'failed' ? 'danger' : 'warning'">
-            {{ item.status }}
-          </FluentBadge>
-        </template>
-        <template #cell-duration="{ item }">
-          <span class="f-num">{{ formatDurationMs(item.duration_ms) }}</span>
-        </template>
-        <template #cell-started="{ item }">
-          <span class="f-num f-muted">{{ formatDateTime(item.started_at) }}</span>
-        </template>
-        <template #cell-actions="{ item }">
-          <FluentButton size="sm" appearance="subtle" @click="openRunLogs(item)">
-            {{ pick("详情", "Inspect") }}
-          </FluentButton>
-        </template>
-        <template #empty>
-          <FluentEmptyState :title="pick('暂无处理流水线记录', 'No processing runs yet')" />
-        </template>
-      </FluentDataList>
+      <DocumentRunsList :runs="recentRuns" @inspect="openRunLogs" />
     </section>
 
     <DocumentIngestDrawer v-model:open="ingestOpen" @ingested="refreshAll" />
@@ -277,16 +234,11 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.f-docs-view {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-l);
-}
-
+.f-docs-view,
 .f-docs-section {
   display: flex;
   flex-direction: column;
-  gap: var(--space-m);
+  gap: var(--space-l);
 }
 
 .f-docs-toolbar {
@@ -303,10 +255,10 @@ onMounted(() => {
 
 .f-doc-title {
   font-weight: var(--font-weight-semibold);
-  color: var(--color-neutral-foreground-1);
 }
 
-.f-doc-path {
+.f-doc-path,
+.f-muted {
   font-size: var(--font-size-200);
   color: var(--color-neutral-foreground-3);
 }
@@ -320,11 +272,6 @@ onMounted(() => {
 .f-row-actions {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-}
-
-.f-muted {
-  color: var(--color-neutral-foreground-3);
-  font-size: var(--font-size-200);
+  gap: 2px;
 }
 </style>

@@ -2,12 +2,12 @@
 import { computed, onMounted, ref, watch } from "vue";
 import { ontologyApi } from "@/api/modules/ontology";
 import ComplianceScorecard from "@/components/documents/ComplianceScorecard.vue";
+import OntologyDetailDrawer from "@/components/ontology/OntologyDetailDrawer.vue";
 import OntologyEntityDrawer from "@/components/ontology/OntologyEntityDrawer.vue";
+import OntologyGraphCanvas from "@/components/ontology/OntologyGraphCanvas.vue";
 import FluentBadge from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
-import FluentCard from "@/components/ui/FluentCard.vue";
 import FluentDataList, { type DataListColumn } from "@/components/ui/FluentDataList.vue";
-import FluentDrawer from "@/components/ui/FluentDrawer.vue";
 import FluentEmptyState from "@/components/ui/FluentEmptyState.vue";
 import FluentPivot, { type PivotTab } from "@/components/ui/FluentPivot.vue";
 import { useAsyncAction } from "@/composables/useAsyncAction";
@@ -15,7 +15,6 @@ import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
 import { useOntologyStore } from "@/stores/ontology";
 import type { ComplianceReport, EntityInstance, EntityNeighborsResponse } from "@/types/api";
-import { computeGraphLayout } from "@/utils/graphLayout";
 
 const { pick } = useI18n();
 const toast = useToast();
@@ -37,10 +36,6 @@ const tabs = computed<PivotTab[]>(() => [
   { id: "compliance", label: pick("全库合规", "Compliance") },
 ]);
 
-const graphLayout = computed(() =>
-  computeGraphLayout(ontologyStore.entities, ontologyStore.links),
-);
-
 const entityMap = computed(() => {
   const map = new Map<string, EntityInstance>();
   for (const e of ontologyStore.entities) map.set(e.id, e);
@@ -58,11 +53,6 @@ const typeColumns = computed<DataListColumn[]>(() => [
   { key: "name", label: pick("类型", "Type"), width: "150px", nowrap: true },
   { key: "description", label: pick("说明", "Description"), width: "minmax(200px, 1.5fr)" },
   { key: "properties", label: pick("定义属性", "Properties"), width: "minmax(180px, 1.2fr)" },
-]);
-
-const neighborColumns = computed<DataListColumn[]>(() => [
-  { key: "edge", label: pick("关联关系", "Relation"), width: "minmax(220px, 1.8fr)" },
-  { key: "actions", label: pick("操作", "Action"), width: "80px", align: "right", nowrap: true },
 ]);
 
 const loadComplianceAction = useAsyncAction(async () => {
@@ -102,9 +92,7 @@ function openForm(mode: "create-entity" | "edit-entity" | "create-link") {
 }
 
 watch(activeTab, (tab) => {
-  if (tab === "compliance" && !complianceReport.value) {
-    loadComplianceAction.run();
-  }
+  if (tab === "compliance" && !complianceReport.value) loadComplianceAction.run();
 });
 
 onMounted(() => {
@@ -123,10 +111,7 @@ onMounted(() => {
         </p>
       </div>
       <div class="f-page-actions">
-        <FluentButton
-          v-if="ontologyStore.entities.length >= 2"
-          @click="openForm('create-link')"
-        >
+        <FluentButton v-if="ontologyStore.entities.length >= 2" @click="openForm('create-link')">
           + {{ pick("新建关系", "New Link") }}
         </FluentButton>
         <FluentButton appearance="primary" @click="openForm('create-entity')">
@@ -138,65 +123,15 @@ onMounted(() => {
     <FluentPivot v-model="activeTab" :tabs="tabs" :aria-label="pick('本体视图', 'Ontology views')" />
 
     <section v-if="activeTab === 'graph'" class="f-ont-section">
-      <FluentCard v-if="ontologyStore.entities.length" padding="sm">
-        <svg
-          class="f-graph-svg"
-          :viewBox="`0 0 ${graphLayout.width} ${graphLayout.height}`"
-          role="img"
-          :aria-label="pick('实体关系知识图谱', 'Ontology relationship graph')"
-        >
-          <g class="f-graph-edges">
-            <line
-              v-for="edge in graphLayout.edges"
-              :key="edge.link.id"
-              :x1="edge.x1"
-              :y1="edge.y1"
-              :x2="edge.x2"
-              :y2="edge.y2"
-              stroke="var(--color-neutral-stroke-1)"
-              stroke-width="1.3"
-            />
-          </g>
-          <g class="f-graph-nodes">
-            <g
-              v-for="node in graphLayout.nodes"
-              :key="node.entity.id"
-              class="f-graph-node"
-              tabindex="0"
-              role="button"
-              :aria-label="node.entity.name"
-              @click="inspectEntity(node.entity)"
-              @keydown.enter.prevent="inspectEntity(node.entity)"
-            >
-              <circle
-                :cx="node.x"
-                :cy="node.y"
-                r="14"
-                :fill="node.color"
-                stroke="var(--color-neutral-background-1)"
-                stroke-width="2.5"
-              />
-              <text :x="node.x" :y="node.y + 27" text-anchor="middle" class="f-graph-label">
-                {{ node.entity.name.slice(0, 14) }}
-              </text>
-            </g>
-          </g>
-        </svg>
-      </FluentCard>
-      <FluentEmptyState
-        v-else
-        :title="pick('暂无实体节点', 'No entities yet')"
-        :description="pick('摄取文档会自动抽取实体与关系，也可以手动创建。', 'Ingest documents or create entities manually.')"
+      <OntologyGraphCanvas
+        :entities="ontologyStore.entities"
+        :links="ontologyStore.links"
+        @select="inspectEntity"
       />
     </section>
 
     <section v-else-if="activeTab === 'list'" class="f-ont-section">
-      <FluentDataList
-        :items="ontologyStore.entities"
-        :columns="entityColumns"
-        clickable
-        @select="inspectEntity"
-      >
+      <FluentDataList :items="ontologyStore.entities" :columns="entityColumns" clickable @select="inspectEntity">
         <template #cell-name="{ item }">
           <div class="f-ent-title">{{ item.name }}</div>
           <div class="f-ent-sub">{{ item.summary || "-" }}</div>
@@ -234,77 +169,19 @@ onMounted(() => {
         </FluentButton>
       </div>
       <ComplianceScorecard v-if="complianceReport" :report="complianceReport" />
-      <FluentEmptyState
-        v-else
-        :title="pick('正在计算全库合规打分卡...', 'Evaluating compliance scorecard...')"
-      />
+      <FluentEmptyState v-else :title="pick('正在计算全库合规打分卡...', 'Evaluating compliance scorecard...')" />
     </section>
 
-    <!-- Entity Detail Right Slide-out Drawer -->
-    <FluentDrawer
+    <OntologyDetailDrawer
       v-model:open="detailOpen"
-      size="md"
-      :title="selectedEntity?.name || ''"
-      :subtitle="selectedEntity?.entity_type"
-    >
-      <template #header-actions>
-        <FluentButton v-if="selectedEntity" size="sm" @click="openForm('edit-entity')">
-          {{ pick("编辑", "Edit") }}
-        </FluentButton>
-        <FluentButton
-          v-if="selectedEntity"
-          size="sm"
-          appearance="danger"
-          @click="deleteEntityAction.run(selectedEntity)"
-        >
-          {{ pick("删除", "Delete") }}
-        </FluentButton>
-      </template>
-
-      <div v-if="selectedEntity" class="f-form-stack">
-        <FluentCard padding="sm">
-          <div class="f-ent-sub">{{ selectedEntity.summary || pick("暂无摘要", "No summary") }}</div>
-          <div
-            v-if="Object.keys(selectedEntity.properties || {}).length"
-            class="f-props-wrap"
-            role="list"
-          >
-            <div
-              v-for="(val, key) in selectedEntity.properties"
-              :key="String(key)"
-              class="f-prop-line"
-              role="listitem"
-            >
-              <span class="f-ent-sub">{{ key }}</span>
-              <strong>{{ val }}</strong>
-            </div>
-          </div>
-        </FluentCard>
-
-        <FluentDataList
-          :items="neighbors?.links || []"
-          :columns="neighborColumns"
-          dense
-          :aria-label="pick('邻接关系列表', 'Neighbor links')"
-        >
-          <template #cell-edge="{ item }">
-            <strong>{{ entityMap.get(item.source_entity_id)?.name || item.source_entity_id }}</strong>
-            <code class="f-rel-code">{{ item.relation_type }}</code>
-            <strong>{{ entityMap.get(item.target_entity_id)?.name || item.target_entity_id }}</strong>
-          </template>
-          <template #cell-actions="{ item }">
-            <FluentButton size="sm" appearance="danger" @click="deleteLinkAction.run(item.id)">
-              {{ pick("删除", "Remove") }}
-            </FluentButton>
-          </template>
-          <template #empty>
-            <FluentEmptyState
-              :title="loadNeighborsAction.loading.value ? pick('加载关联关系...', 'Loading relations...') : pick('暂无关联关系', 'No linked relations')"
-            />
-          </template>
-        </FluentDataList>
-      </div>
-    </FluentDrawer>
+      :entity="selectedEntity"
+      :neighbors="neighbors"
+      :loading-neighbors="loadNeighborsAction.loading.value"
+      :entity-map="entityMap"
+      @edit="openForm('edit-entity')"
+      @delete="deleteEntityAction.run"
+      @delete-link="deleteLinkAction.run"
+    />
 
     <OntologyEntityDrawer
       v-model:open="formDrawerOpen"
@@ -325,22 +202,6 @@ onMounted(() => {
   gap: var(--space-l);
 }
 
-.f-graph-svg {
-  width: 100%;
-  height: auto;
-  display: block;
-}
-
-.f-graph-node {
-  cursor: pointer;
-}
-
-.f-graph-label {
-  font-size: 11px;
-  fill: var(--color-neutral-foreground-2);
-  font-weight: var(--font-weight-medium);
-}
-
 .f-ent-title {
   font-weight: var(--font-weight-semibold);
 }
@@ -356,25 +217,5 @@ onMounted(() => {
   justify-content: space-between;
   gap: var(--space-m);
   flex-wrap: wrap;
-}
-
-.f-props-wrap {
-  margin-top: var(--space-m);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.f-prop-line {
-  display: flex;
-  justify-content: space-between;
-  gap: var(--space-s);
-  font-size: var(--font-size-200);
-  border-top: 1px solid var(--color-neutral-stroke-3);
-  padding-top: 6px;
-}
-
-.f-rel-code {
-  margin-inline: 6px;
 }
 </style>

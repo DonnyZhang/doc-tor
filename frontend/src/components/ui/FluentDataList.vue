@@ -106,25 +106,21 @@ function onRowClick(item: T) {
 </template>
 
 <style scoped>
+/* Flat, borderless Microsoft Fluent 2 Data List — sits directly on canvas with clean hairlines */
 .f-datalist-container {
   container-type: inline-size;
   width: 100%;
 }
 
 .f-datalist {
-  background: var(--color-neutral-background-1);
-  border: 1px solid var(--color-neutral-stroke-2);
-  border-radius: var(--radius-xlarge);
-  box-shadow: var(--shadow-2);
-  overflow: hidden;
+  background: transparent;
 }
 
 .f-datalist-head {
   display: grid;
   align-items: center;
   gap: var(--space-m);
-  padding: 9px var(--space-l);
-  background: var(--color-neutral-background-2);
+  padding: 8px var(--space-m);
   border-bottom: 1px solid var(--color-neutral-stroke-2);
   font-size: var(--font-size-200);
   font-weight: var(--font-weight-semibold);
@@ -135,17 +131,18 @@ function onRowClick(item: T) {
   display: grid;
   align-items: center;
   gap: var(--space-m);
-  padding: 12px var(--space-l);
+  padding: 13px var(--space-m);
   border-bottom: 1px solid var(--color-neutral-stroke-3);
+  border-radius: var(--radius-large);
   transition: background-color var(--duration-fast) var(--curve-easy-ease);
 }
 
 .f-datalist.is-dense .f-datalist-row {
-  padding: 9px var(--space-l);
+  padding: 9px var(--space-m);
 }
 
 .f-datalist-row:last-child {
-  border-bottom: none;
+  border-bottom-color: transparent;
 }
 
 .f-datalist-row:hover {
@@ -180,7 +177,7 @@ function onRowClick(item: T) {
 }
 
 .f-datalist-empty {
-  padding: var(--space-l);
+  padding: var(--space-l) 0;
 }
 
 @container (width < 640px) {
@@ -193,7 +190,7 @@ function onRowClick(item: T) {
     flex-direction: column;
     align-items: stretch;
     gap: 6px;
-    padding: 12px 14px;
+    padding: 12px 8px;
   }
 
   .f-datalist-cell {

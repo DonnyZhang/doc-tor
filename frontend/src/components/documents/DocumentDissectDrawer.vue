@@ -4,7 +4,6 @@ import { documentsApi } from "@/api/modules/documents";
 import ComplianceScorecard from "@/components/documents/ComplianceScorecard.vue";
 import FluentBadge, { type BadgeTone } from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
-import FluentCard from "@/components/ui/FluentCard.vue";
 import FluentDataList, { type DataListColumn } from "@/components/ui/FluentDataList.vue";
 import FluentDrawer from "@/components/ui/FluentDrawer.vue";
 import FluentEmptyState from "@/components/ui/FluentEmptyState.vue";
@@ -62,26 +61,20 @@ const entityMap = computed(() => {
 });
 
 const tabs = computed<PivotTab[]>(() => [
-  {
-    id: "compliance",
-    label: pick("合规打分卡", "Compliance"),
-    count: compliance.value?.grade ?? "-",
-  },
-  {
-    id: "entities",
-    label: pick("实体与属性", "Entities"),
-    count: dissection.value?.entities.length ?? 0,
-  },
-  {
-    id: "links",
-    label: pick("Link 状态", "Links"),
-    count: dissection.value?.links.length ?? 0,
-  },
+  { id: "compliance", label: pick("合规打分卡", "Compliance"), count: compliance.value?.grade ?? "-" },
+  { id: "entities", label: pick("实体与属性", "Entities"), count: dissection.value?.entities.length ?? 0 },
+  { id: "links", label: pick("Link 状态", "Links"), count: dissection.value?.links.length ?? 0 },
   {
     id: "rules",
     label: pick("规则与约束", "Rules"),
     count: (dissection.value?.rules.length ?? 0) + (dissection.value?.constraints.length ?? 0),
   },
+]);
+
+const entityColumns = computed<DataListColumn[]>(() => [
+  { key: "entity", label: pick("实体", "Entity"), width: "minmax(160px, 1fr)" },
+  { key: "type", label: pick("类型", "Type"), width: "110px", nowrap: true },
+  { key: "props", label: pick("核心属性 / 摘要", "Properties / Summary"), width: "minmax(220px, 2fr)" },
 ]);
 
 const linkColumns = computed<DataListColumn[]>(() => [
@@ -133,16 +126,15 @@ async function copyJson() {
     @update:open="emit('update:open', $event)"
   >
     <template #header-actions>
-      <FluentButton v-if="dissection" size="sm" appearance="secondary" @click="copyJson">
+      <FluentButton v-if="dissection" size="sm" appearance="subtle" @click="copyJson">
         {{ pick("复制 JSON", "Copy JSON") }}
       </FluentButton>
     </template>
 
-    <div v-if="loadAction.loading.value" class="f-drawer-loading">
-      <FluentEmptyState
-        :title="pick('正在剖析文档本体与合规指标...', 'Dissecting ontology & evaluating compliance...')"
-      />
-    </div>
+    <FluentEmptyState
+      v-if="loadAction.loading.value"
+      :title="pick('正在剖析文档本体与合规指标...', 'Dissecting ontology & evaluating compliance...')"
+    />
 
     <div v-else-if="dissection && compliance" class="f-dissect-body">
       <FluentPivot v-model="activeTab" :tabs="tabs" :aria-label="pick('剖析维度', 'Dissection dimensions')" />
@@ -152,27 +144,30 @@ async function copyJson() {
       </div>
 
       <div v-else-if="activeTab === 'entities'" class="f-dissect-pane">
-        <div v-if="dissection.entities.length" class="f-prop-grid">
-          <FluentCard v-for="ent in dissection.entities" :key="ent.id" padding="sm">
-            <div class="f-ent-head">
-              <strong>{{ ent.name }}</strong>
-              <FluentBadge tone="brand">{{ ent.entity_type }}</FluentBadge>
+        <FluentDataList
+          :items="dissection.entities"
+          :columns="entityColumns"
+          :aria-label="pick('剖析实体属性列表', 'Dissected entities list')"
+        >
+          <template #cell-entity="{ item }">
+            <strong>{{ item.name }}</strong>
+          </template>
+          <template #cell-type="{ item }">
+            <FluentBadge tone="brand">{{ item.entity_type }}</FluentBadge>
+          </template>
+          <template #cell-props="{ item }">
+            <div v-if="Object.keys(item.properties || {}).length" class="f-kv-inline">
+              <span v-for="(val, key) in item.properties" :key="String(key)" class="f-kv-pair">
+                <span class="f-kv-k">{{ key }}:</span>
+                <strong>{{ val }}</strong>
+              </span>
             </div>
-            <div v-if="Object.keys(ent.properties || {}).length" class="f-kv-list" role="list">
-              <div
-                v-for="(val, key) in ent.properties"
-                :key="String(key)"
-                class="f-kv-row"
-                role="listitem"
-              >
-                <span class="f-kv-k">{{ key }}</span>
-                <span class="f-kv-v">{{ val }}</span>
-              </div>
-            </div>
-            <div v-else class="f-ent-summary">{{ ent.summary || "-" }}</div>
-          </FluentCard>
-        </div>
-        <FluentEmptyState v-else :title="pick('未抽取到实体', 'No entities extracted')" />
+            <span v-else class="f-ent-summary">{{ item.summary || "-" }}</span>
+          </template>
+          <template #empty>
+            <FluentEmptyState :title="pick('未抽取到实体', 'No entities extracted')" />
+          </template>
+        </FluentDataList>
       </div>
 
       <div v-else-if="activeTab === 'links'" class="f-dissect-pane">
@@ -248,56 +243,27 @@ async function copyJson() {
 </template>
 
 <style scoped>
-.f-dissect-body {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-l);
-}
-
+.f-dissect-body,
 .f-dissect-pane {
   display: flex;
   flex-direction: column;
   gap: var(--space-l);
 }
 
-.f-prop-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-  gap: var(--space-m);
-}
-
-.f-ent-head {
+.f-kv-inline {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-s);
-  margin-bottom: var(--space-s);
-}
-
-.f-kv-list {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.f-kv-row {
-  display: flex;
-  justify-content: space-between;
-  gap: var(--space-s);
+  flex-wrap: wrap;
+  gap: 6px 14px;
   font-size: var(--font-size-200);
-  border-top: 1px solid var(--color-neutral-stroke-3);
-  padding-top: 5px;
+}
+
+.f-kv-pair {
+  display: inline-flex;
+  gap: 4px;
 }
 
 .f-kv-k {
   color: var(--color-neutral-foreground-3);
-}
-
-.f-kv-v {
-  color: var(--color-neutral-foreground-1);
-  font-weight: var(--font-weight-semibold);
-  text-align: right;
-  word-break: break-word;
 }
 
 .f-ent-summary {

@@ -110,7 +110,6 @@ onBeforeUnmount(() => {
         <a href="#/ask" class="f-brand" @click.prevent="go('/ask')">
           <span class="f-brand-mark" aria-hidden="true">D</span>
           <span class="f-brand-name">doc-tor</span>
-          <span class="f-brand-tag">Fluent</span>
         </a>
       </div>
 
@@ -172,7 +171,25 @@ onBeforeUnmount(() => {
             :aria-current="isActive(item.id) ? 'page' : undefined"
             @click.prevent="go(item.to)"
           >
-            <span class="f-nav-label">{{ item.label }}</span>
+            <span class="f-nav-lead">
+              <svg v-if="item.id === 'ask'" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+                <path d="M17 10a6.5 6.5 0 0 1-9.6 5.7L3.5 16.5l.9-3.6A6.5 6.5 0 1 1 17 10Z" stroke-linejoin="round" />
+              </svg>
+              <svg v-else-if="item.id === 'documents'" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+                <path d="M5 3.5h6.5L15.5 7.5V16.5H5v-13Z" stroke-linejoin="round" />
+                <path d="M11.5 3.5v4h4M7.5 11h5M7.5 13.8h3.5" stroke-linecap="round" />
+              </svg>
+              <svg v-else-if="item.id === 'wiki'" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+                <path d="M4.5 4h11v12.5h-11V4Zm2.8 0v12.5" stroke-linejoin="round" />
+              </svg>
+              <svg v-else width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+                <circle cx="5.5" cy="6" r="2" />
+                <circle cx="14.5" cy="6.5" r="2" />
+                <circle cx="10" cy="14.8" r="2" />
+                <path d="M7.4 6.2l5.1.2M6.4 7.8l2.7 5.2M13.6 8.3l-2.7 4.7" />
+              </svg>
+              <span class="f-nav-label">{{ item.label }}</span>
+            </span>
             <span v-if="item.count !== undefined" class="f-nav-count">{{ item.count }}</span>
           </a>
         </nav>
@@ -189,7 +206,16 @@ onBeforeUnmount(() => {
             :aria-current="isActive(item.id) ? 'page' : undefined"
             @click.prevent="go(item.to)"
           >
-            <span class="f-nav-label">{{ item.label }}</span>
+            <span class="f-nav-lead">
+              <svg v-if="item.id === 'doctor'" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+                <path d="M2.5 10h3.2l2.1-5 3.4 10 2.1-5h4.2" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <svg v-else width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+                <circle cx="10" cy="10" r="7" />
+                <path d="M8.3 7.8a1.9 1.9 0 1 1 2.8 1.7c-.6.3-1.1.8-1.1 1.5m0 2.4h.01" stroke-linecap="round" />
+              </svg>
+              <span class="f-nav-label">{{ item.label }}</span>
+            </span>
           </a>
         </nav>
 
@@ -201,6 +227,7 @@ onBeforeUnmount(() => {
         </div>
       </aside>
 
+      <!-- Single clean elevated Fluent 2 canvas — no nested boxes inside -->
       <main id="main-content" class="f-main" tabindex="-1">
         <div class="f-workspace">
           <slot />
@@ -233,9 +260,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-l);
-  background: var(--color-neutral-acrylic);
-  backdrop-filter: blur(16px) saturate(160%);
-  border-bottom: 1px solid var(--color-neutral-stroke-2);
+  background: var(--color-neutral-background-3);
 }
 
 .f-topbar-left,
@@ -260,7 +285,7 @@ onBeforeUnmount(() => {
 .f-brand {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 9px;
   color: var(--color-neutral-foreground-1);
   text-decoration: none;
 }
@@ -280,25 +305,15 @@ onBeforeUnmount(() => {
 .f-brand-name {
   font-size: var(--font-size-400);
   font-weight: var(--font-weight-semibold);
-  letter-spacing: -0.01em;
-}
-
-.f-brand-tag {
-  font-size: 10px;
-  font-weight: var(--font-weight-semibold);
-  padding: 1px 6px;
-  border-radius: var(--radius-circular);
-  background: var(--color-brand-background-2);
-  color: var(--color-brand-foreground-2);
+  letter-spacing: -0.015em;
 }
 
 .f-search-trigger {
   width: 100%;
   height: 32px;
-  padding: 0 10px;
-  border-radius: var(--radius-medium);
-  border: 1px solid var(--color-neutral-stroke-1);
-  border-bottom-color: var(--color-neutral-stroke-accessible);
+  padding: 0 11px;
+  border-radius: var(--radius-large);
+  border: 1px solid var(--color-neutral-stroke-2);
   background: var(--color-neutral-background-1);
   color: var(--color-neutral-foreground-3);
   display: flex;
@@ -307,11 +322,13 @@ onBeforeUnmount(() => {
   font-family: inherit;
   font-size: var(--font-size-200);
   cursor: pointer;
-  transition: border-color var(--duration-fast) var(--curve-easy-ease);
+  transition:
+    border-color var(--duration-fast) var(--curve-easy-ease),
+    box-shadow var(--duration-fast) var(--curve-easy-ease);
 }
 
 .f-search-trigger:hover {
-  border-color: var(--color-neutral-stroke-1-hover);
+  border-color: var(--color-neutral-stroke-1);
   color: var(--color-neutral-foreground-2);
 }
 
@@ -327,8 +344,7 @@ onBeforeUnmount(() => {
   font-size: 11px;
   padding: 1px 5px;
   border-radius: var(--radius-small);
-  border: 1px solid var(--color-neutral-stroke-2);
-  background: var(--color-neutral-background-2);
+  background: var(--color-neutral-background-3);
   color: var(--color-neutral-foreground-3);
 }
 
@@ -343,12 +359,11 @@ onBeforeUnmount(() => {
   position: sticky;
   top: var(--topbar-h);
   height: calc(100dvh - var(--topbar-h));
-  padding: var(--space-m) var(--space-s);
+  padding: var(--space-s) var(--space-s) var(--space-m);
   display: flex;
   flex-direction: column;
   gap: var(--space-s);
   background: var(--color-neutral-background-3);
-  border-inline-end: 1px solid var(--color-neutral-stroke-2);
   overflow-y: auto;
 }
 
@@ -363,15 +378,20 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 8px 12px 8px 16px;
-  border-radius: var(--radius-medium);
+  padding: 8px 12px 8px 14px;
+  border-radius: var(--radius-large);
   color: var(--color-neutral-foreground-2);
   font-size: var(--font-size-300);
-  font-weight: var(--font-weight-regular);
   text-decoration: none;
   transition:
     background-color var(--duration-fast) var(--curve-easy-ease),
     color var(--duration-fast) var(--curve-easy-ease);
+}
+
+.f-nav-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
 }
 
 .f-nav-item:hover {
@@ -380,7 +400,6 @@ onBeforeUnmount(() => {
   text-decoration: none;
 }
 
-/* Signature Microsoft Fluent 2 3px Brand Pill active indicator */
 .f-nav-item.is-active {
   background: var(--color-neutral-background-1);
   color: var(--color-neutral-foreground-1);
@@ -392,10 +411,14 @@ onBeforeUnmount(() => {
   content: "";
   position: absolute;
   inset-inline-start: 4px;
-  inset-block: 8px;
+  inset-block: 9px;
   width: 3px;
   border-radius: var(--radius-circular);
   background: var(--color-brand-background);
+}
+
+.f-nav-item.is-active svg {
+  color: var(--color-brand-foreground-1);
 }
 
 .f-nav-count {
@@ -413,8 +436,7 @@ onBeforeUnmount(() => {
 
 .f-sidebar-footer {
   margin-top: auto;
-  padding-top: var(--space-m);
-  border-top: 1px solid var(--color-neutral-stroke-2);
+  padding-top: var(--space-s);
 }
 
 .f-lint-pill {
@@ -422,9 +444,9 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 7px 10px;
+  padding: 7px 12px;
   border: none;
-  border-radius: var(--radius-medium);
+  border-radius: var(--radius-large);
   background: transparent;
   color: var(--color-neutral-foreground-3);
   font-family: inherit;
@@ -452,13 +474,19 @@ onBeforeUnmount(() => {
   background: var(--color-status-danger-fg);
 }
 
+/* Single elevated Fluent 2 workspace canvas (Windows 11 / M365 style) */
 .f-main {
   min-width: 0;
-  padding: var(--space-xxl) var(--space-xxxl);
+  background: var(--color-neutral-background-1);
+  border-top: 1px solid var(--color-neutral-stroke-2);
+  border-inline-start: 1px solid var(--color-neutral-stroke-2);
+  border-start-start-radius: 12px;
+  padding: var(--space-xxxl) 40px;
+  min-height: calc(100dvh - var(--topbar-h));
 }
 
 .f-workspace {
-  max-width: 1180px;
+  max-width: 1140px;
   margin: 0 auto;
 }
 
@@ -477,7 +505,6 @@ onBeforeUnmount(() => {
     display: grid;
   }
 
-  .f-brand-tag,
   .f-kbd {
     display: none;
   }
@@ -510,6 +537,8 @@ onBeforeUnmount(() => {
   }
 
   .f-main {
+    border-inline-start: none;
+    border-start-start-radius: 0;
     padding: var(--space-l);
   }
 }

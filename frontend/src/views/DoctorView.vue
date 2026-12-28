@@ -3,7 +3,6 @@ import { computed, onMounted, ref } from "vue";
 import { systemApi } from "@/api/modules/system";
 import FluentBadge, { type BadgeTone } from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
-import FluentCard from "@/components/ui/FluentCard.vue";
 import FluentDataList, { type DataListColumn } from "@/components/ui/FluentDataList.vue";
 import FluentEmptyState from "@/components/ui/FluentEmptyState.vue";
 import { useAsyncAction } from "@/composables/useAsyncAction";
@@ -80,20 +79,19 @@ onMounted(() => {
       </div>
     </div>
 
-    <FluentCard v-if="report?.embedding" padding="md">
-      <div class="f-emb-row">
-        <div>
-          <div class="f-emb-title">{{ pick("向量索引状态", "Embedding Index") }}</div>
-          <div class="f-emb-sub">
-            {{ report.embedding.model || "-" }} · dim {{ report.embedding.dim ?? "-" }} ·
-            {{ report.embedding.vector_count ?? 0 }} / {{ report.embedding.chunk_count ?? 0 }} chunks
-          </div>
+    <!-- Borderless subtle tonal strip directly on canvas -->
+    <div v-if="report?.embedding" class="f-emb-strip">
+      <div>
+        <div class="f-emb-title">{{ pick("向量索引状态", "Embedding Index") }}</div>
+        <div class="f-emb-sub">
+          {{ report.embedding.model || "-" }} · dim {{ report.embedding.dim ?? "-" }} ·
+          {{ report.embedding.vector_count ?? 0 }} / {{ report.embedding.chunk_count ?? 0 }} chunks
         </div>
-        <FluentBadge :tone="statusTone(report.embedding.status)">
-          {{ report.embedding.status || "ok" }}
-        </FluentBadge>
       </div>
-    </FluentCard>
+      <FluentBadge :tone="statusTone(report.embedding.status)">
+        {{ report.embedding.status || "ok" }}
+      </FluentBadge>
+    </div>
 
     <section class="f-doc-sec">
       <h2 class="f-sec-heading">{{ pick("诊断检查清单", "Diagnostics") }}</h2>
@@ -113,12 +111,8 @@ onMounted(() => {
     <section v-if="configRows.length" class="f-doc-sec">
       <h2 class="f-sec-heading">{{ pick("生效配置", "Runtime Config") }}</h2>
       <FluentDataList :items="configRows" :columns="configColumns" dense>
-        <template #cell-key="{ item }">
-          <code>{{ item.key }}</code>
-        </template>
-        <template #cell-value="{ item }">
-          <code>{{ item.value }}</code>
-        </template>
+        <template #cell-key="{ item }"><code>{{ item.key }}</code></template>
+        <template #cell-value="{ item }"><code>{{ item.value }}</code></template>
       </FluentDataList>
     </section>
   </div>
@@ -129,14 +123,17 @@ onMounted(() => {
 .f-doc-sec {
   display: flex;
   flex-direction: column;
-  gap: var(--space-l);
+  gap: var(--space-xl);
 }
 
-.f-emb-row {
+.f-emb-strip {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-m);
+  padding: var(--space-m) var(--space-l);
+  border-radius: var(--radius-xlarge);
+  background: var(--color-neutral-background-2);
 }
 
 .f-emb-title {

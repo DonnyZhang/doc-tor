@@ -9,7 +9,7 @@ defineProps<{
   <div class="f-empty">
     <div class="f-empty-icon" aria-hidden="true">
       <slot name="icon">
-        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
           <rect x="4" y="4" width="16" height="16" rx="3" />
           <path d="M8 10h8M8 14h5" stroke-linecap="round" />
         </svg>
@@ -24,21 +24,19 @@ defineProps<{
 </template>
 
 <style scoped>
+/* Flat, calm borderless empty state directly on canvas */
 .f-empty {
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   text-align: center;
-  padding: 40px 24px;
-  background: var(--color-neutral-background-1);
-  border: 1px dashed var(--color-neutral-stroke-1);
-  border-radius: var(--radius-xlarge);
+  padding: 44px 20px;
 }
 
 .f-empty-icon {
-  width: 48px;
-  height: 48px;
+  width: 44px;
+  height: 44px;
   border-radius: var(--radius-xlarge);
   background: var(--color-brand-background-2);
   color: var(--color-brand-foreground-1);

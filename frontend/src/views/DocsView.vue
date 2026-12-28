@@ -3,7 +3,6 @@ import { computed, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { wikiApi } from "@/api/modules/wiki";
 import FluentBadge from "@/components/ui/FluentBadge.vue";
-import FluentCard from "@/components/ui/FluentCard.vue";
 import FluentDataList, { type DataListColumn } from "@/components/ui/FluentDataList.vue";
 import FluentPivot, { type PivotTab } from "@/components/ui/FluentPivot.vue";
 import { useAsyncAction } from "@/composables/useAsyncAction";
@@ -81,42 +80,30 @@ const presetColumns = computed<DataListColumn[]>(() => [
     <FluentPivot v-model="pageTab" :tabs="tabs" :aria-label="pick('文档章节', 'Doc sections')" />
 
     <div v-if="pageTab === 'getting-started'" class="f-ref-stack">
-      <FluentCard padding="lg">
-        <div class="f-prose">
-          <h2>{{ pick("1. 核心工作流", "1. Core Workflow") }}</h2>
-          <p>
-            {{ pick("在「文档」页上传 PDF / Markdown / 网页，点击「剖析」打开右侧滑出窗即可查看合规打分卡、实体属性、Link 状态与规则约束；切换到「跨期对比」即可一键识别多期财报指标变动与下行风险。", "Upload PDF/Markdown/URLs in Documents, click Dissect for the right slide-out drawer, or use Cross-Period Diff.") }}
-          </p>
-        </div>
-      </FluentCard>
+      <div class="f-prose f-intro-prose">
+        <h2>{{ pick("1. 核心工作流", "1. Core Workflow") }}</h2>
+        <p>
+          {{ pick("在「文档」页上传 PDF / Markdown / 网页，点击「剖析」打开右侧滑出窗即可查看合规打分卡、实体属性、Link 状态与规则约束；切换到「跨期对比」即可一键识别多期财报指标变动与下行风险。", "Upload PDF/Markdown/URLs in Documents, click Dissect for the right slide-out drawer, or use Cross-Period Diff.") }}
+        </p>
+      </div>
       <FluentDataList :items="cliRows" :columns="cliColumns" dense>
-        <template #cell-cmd="{ item }">
-          <code>{{ item.cmd }}</code>
-        </template>
+        <template #cell-cmd="{ item }"><code>{{ item.cmd }}</code></template>
       </FluentDataList>
     </div>
 
     <div v-else-if="pageTab === 'presets'" class="f-ref-stack">
-      <FluentDataList
-        :items="appStore.presets?.presets || []"
-        :columns="presetColumns"
-        row-key="name"
-      >
+      <FluentDataList :items="appStore.presets?.presets || []" :columns="presetColumns" row-key="name">
         <template #cell-name="{ item }">
           <FluentBadge tone="brand">{{ item.name }}</FluentBadge>
         </template>
-        <template #cell-llm="{ item }">
-          <code>{{ item.llm_model || "-" }}</code>
-        </template>
+        <template #cell-llm="{ item }"><code>{{ item.llm_model || "-" }}</code></template>
         <template #cell-emb="{ item }">
           <code>{{ item.embedding_model || "-" }} ({{ item.embedding_dim ?? "-" }}d)</code>
         </template>
       </FluentDataList>
     </div>
 
-    <FluentCard v-else padding="lg">
-      <div class="f-prose" v-html="renderMarkdown(rawWikiContent || pick('加载中...', 'Loading...'))" />
-    </FluentCard>
+    <article v-else class="f-prose f-intro-prose" v-html="renderMarkdown(rawWikiContent || pick('加载中...', 'Loading...'))" />
   </div>
 </template>
 
@@ -126,5 +113,9 @@ const presetColumns = computed<DataListColumn[]>(() => [
   display: flex;
   flex-direction: column;
   gap: var(--space-l);
+}
+
+.f-intro-prose {
+  max-width: 78ch;
 }
 </style>

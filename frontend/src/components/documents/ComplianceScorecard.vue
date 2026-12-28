@@ -2,7 +2,6 @@
 import { computed, watch } from "vue";
 import FluentBadge, { type BadgeTone } from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
-import FluentCard from "@/components/ui/FluentCard.vue";
 import FluentDataList, { type DataListColumn } from "@/components/ui/FluentDataList.vue";
 import FluentEmptyState from "@/components/ui/FluentEmptyState.vue";
 import { useI18n } from "@/composables/useI18n";
@@ -30,11 +29,11 @@ const gradeTone = computed<BadgeTone>(() => {
 });
 
 const columns = computed<DataListColumn[]>(() => [
-  { key: "status", label: pick("状态", "Status"), width: "78px", nowrap: true },
+  { key: "status", label: pick("状态", "Status"), width: "74px", nowrap: true },
   { key: "metric", label: pick("指标 / 实体", "Metric / Entity"), width: "minmax(150px, 1.35fr)" },
-  { key: "threshold", label: pick("红线", "Rule"), width: "108px", nowrap: true },
-  { key: "actual", label: pick("实测值", "Actual"), width: "86px", align: "right", nowrap: true },
-  { key: "margin", label: pick("安全垫", "Margin"), width: "92px", align: "right", nowrap: true },
+  { key: "threshold", label: pick("红线", "Rule"), width: "112px", nowrap: true },
+  { key: "actual", label: pick("实测值", "Actual"), width: "84px", align: "right", nowrap: true },
+  { key: "margin", label: pick("安全垫", "Margin"), width: "90px", align: "right", nowrap: true },
   { key: "message", label: pick("说明", "Details"), width: "minmax(180px, 1.6fr)" },
 ]);
 
@@ -77,40 +76,38 @@ watch(
 
 <template>
   <div class="f-scorecard">
-    <FluentCard padding="md">
-      <div class="f-score-hero">
-        <div class="f-score-ring" :class="`is-${gradeTone}`">
-          <span class="f-score-grade">{{ report.grade }}</span>
+    <div class="f-score-hero">
+      <div class="f-score-ring" :class="`is-${gradeTone}`">
+        <span class="f-score-grade">{{ report.grade }}</span>
+      </div>
+      <div class="f-score-meta">
+        <div class="f-score-headline">
+          {{ pick("综合合规得分", "Compliance Score") }}：
+          <span class="f-num">{{ Number(report.score ?? 0).toFixed(1) }}</span> / 100
         </div>
-        <div class="f-score-meta">
-          <div class="f-score-headline">
-            {{ pick("综合合规得分", "Compliance Score") }}：
-            <span class="f-num">{{ Number(report.score ?? 0).toFixed(1) }}</span> / 100
-          </div>
-          <div class="f-score-sub">
-            {{ report.title || pick("约束合规与安全垫评估", "Constraint compliance & safety margins") }}
-          </div>
-        </div>
-        <div class="f-score-stats">
-          <FluentBadge tone="success">{{ pick("通过", "Pass") }} {{ report.counts?.pass ?? 0 }}</FluentBadge>
-          <FluentBadge :tone="(report.counts?.warning ?? 0) > 0 ? 'warning' : 'neutral'">
-            {{ pick("预警", "Warn") }} {{ report.counts?.warning ?? 0 }}
-          </FluentBadge>
-          <FluentBadge :tone="(report.counts?.breach ?? 0) > 0 ? 'danger' : 'neutral'">
-            {{ pick("违约", "Breach") }} {{ report.counts?.breach ?? 0 }}
-          </FluentBadge>
-          <FluentBadge tone="neutral">{{ pick("缺失", "Missing") }} {{ report.counts?.missing ?? 0 }}</FluentBadge>
-          <FluentButton
-            v-if="report.alerts?.length"
-            size="sm"
-            appearance="subtle"
-            @click="surfaceAlertsAsToasts"
-          >
-            {{ pick(`通知预警 (${report.alerts.length})`, `Alerts (${report.alerts.length})`) }}
-          </FluentButton>
+        <div class="f-score-sub">
+          {{ report.title || pick("约束合规与安全垫评估", "Constraint compliance & safety margins") }}
         </div>
       </div>
-    </FluentCard>
+      <div class="f-score-stats">
+        <FluentBadge tone="success">{{ pick("通过", "Pass") }} {{ report.counts?.pass ?? 0 }}</FluentBadge>
+        <FluentBadge :tone="(report.counts?.warning ?? 0) > 0 ? 'warning' : 'neutral'">
+          {{ pick("预警", "Warn") }} {{ report.counts?.warning ?? 0 }}
+        </FluentBadge>
+        <FluentBadge :tone="(report.counts?.breach ?? 0) > 0 ? 'danger' : 'neutral'">
+          {{ pick("违约", "Breach") }} {{ report.counts?.breach ?? 0 }}
+        </FluentBadge>
+        <FluentBadge tone="neutral">{{ pick("缺失", "Missing") }} {{ report.counts?.missing ?? 0 }}</FluentBadge>
+        <FluentButton
+          v-if="report.alerts?.length"
+          size="sm"
+          appearance="subtle"
+          @click="surfaceAlertsAsToasts"
+        >
+          {{ pick(`通知预警 (${report.alerts.length})`, `Alerts (${report.alerts.length})`) }}
+        </FluentButton>
+      </div>
+    </div>
 
     <FluentDataList
       :items="report.checks || []"
@@ -162,21 +159,25 @@ watch(
   gap: var(--space-l);
 }
 
+/* Flat tonal summary strip — zero outer card border or shadow */
 .f-score-hero {
   display: flex;
   align-items: center;
   gap: var(--space-l);
   flex-wrap: wrap;
+  padding: var(--space-m) var(--space-l);
+  border-radius: var(--radius-xlarge);
+  background: var(--color-neutral-background-2);
 }
 
 .f-score-ring {
-  width: 56px;
-  height: 56px;
+  width: 52px;
+  height: 52px;
   border-radius: 50%;
   display: grid;
   place-items: center;
-  border: 3px solid var(--color-neutral-stroke-1);
-  background: var(--color-neutral-background-2);
+  border: 2.5px solid var(--color-neutral-stroke-1);
+  background: var(--color-neutral-background-1);
   flex-shrink: 0;
 }
 
