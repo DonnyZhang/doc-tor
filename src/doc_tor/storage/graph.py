@@ -11,7 +11,14 @@ from typing import Any
 import networkx as nx
 
 from doc_tor.models.document import utc_now
-from doc_tor.models.ontology import EntityInstance, OntologyType, PropertySpec, RelationLink
+from doc_tor.models.ontology import (
+    EntityInstance,
+    OntologyConstraint,
+    OntologyRule,
+    OntologyType,
+    PropertySpec,
+    RelationLink,
+)
 from doc_tor.storage.database import Database
 
 
@@ -65,14 +72,63 @@ def _row_to_entity(row: sqlite3.Row) -> EntityInstance:
 
 
 def _row_to_link(row: sqlite3.Row) -> RelationLink:
+    keys = row.keys()
+    status = str(row["status"]) if "status" in keys and row["status"] else "active"
+    condition = str(row["condition"]) if "condition" in keys and row["condition"] else ""
+    excerpt = (
+        str(row["evidence_excerpt"])
+        if "evidence_excerpt" in keys and row["evidence_excerpt"]
+        else ""
+    )
     return RelationLink(
         id=row["id"],
         source_entity_id=row["source_entity_id"],
         relation_type=row["relation_type"],
         target_entity_id=row["target_entity_id"],
+        status=status,
+        condition=condition,
+        evidence_excerpt=excerpt,
         properties=json.loads(row["properties_json"]),
         weight=float(row["weight"]),
         evidence_chunk_id=row["evidence_chunk_id"],
+        created_at=datetime.fromisoformat(row["created_at"]),
+    )
+
+
+def _row_to_rule(row: sqlite3.Row) -> OntologyRule:
+    return OntologyRule(
+        id=row["id"],
+        document_id=row["document_id"],
+        name=row["name"],
+        rule_type=row["rule_type"],
+        modality=row["modality"],
+        status=row["status"],
+        condition=row["condition"],
+        action=row["action"],
+        subject_entities=json.loads(row["subject_entities_json"]),
+        evidence_chunk_id=row["evidence_chunk_id"],
+        evidence_excerpt=row["evidence_excerpt"],
+        confidence=float(row["confidence"]),
+        created_at=datetime.fromisoformat(row["created_at"]),
+    )
+
+
+def _row_to_constraint(row: sqlite3.Row) -> OntologyConstraint:
+    return OntologyConstraint(
+        id=row["id"],
+        document_id=row["document_id"],
+        name=row["name"],
+        constraint_type=row["constraint_type"],
+        target_entity=row["target_entity"],
+        target_property=row["target_property"],
+        operator=row["operator"],
+        value=row["value"],
+        expression=row["expression"],
+        severity=row["severity"],
+        status=row["status"],
+        evidence_chunk_id=row["evidence_chunk_id"],
+        evidence_excerpt=row["evidence_excerpt"],
+        confidence=float(row["confidence"]),
         created_at=datetime.fromisoformat(row["created_at"]),
     )
 
@@ -449,13 +505,24 @@ class OntologyGraphStore:
                 merged_props = {**prev.properties, **link.properties}
                 new_weight = max(prev.weight, link.weight)
                 new_evidence = link.evidence_chunk_id or prev.evidence_chunk_id
+                new_status = (
+                    link.status
+                    if (link.status and link.status != "active")
+                    else (prev.status or link.status or "active")
+                )
+                new_condition = link.condition or prev.condition
+                new_excerpt = link.evidence_excerpt or prev.evidence_excerpt
                 self.db.conn.execute(
                     """
                     UPDATE entity_links
-                    SET properties_json = ?, weight = ?, evidence_chunk_id = ?
+                    SET status = ?, condition = ?, evidence_excerpt = ?,
+                        properties_json = ?, weight = ?, evidence_chunk_id = ?
                     WHERE id = ?
                     """,
                     (
+                        new_status,
+                        new_condition,
+                        new_excerpt,
                         json.dumps(merged_props, ensure_ascii=False),
                         new_weight,
                         new_evidence,
@@ -465,6 +532,9 @@ class OntologyGraphStore:
                 self._invalidate_cache()
                 return prev.model_copy(
                     update={
+                        "status": new_status,
+                        "condition": new_condition,
+                        "evidence_excerpt": new_excerpt,
                         "properties": merged_props,
                         "weight": new_weight,
                         "evidence_chunk_id": new_evidence,
@@ -476,14 +546,18 @@ class OntologyGraphStore:
                 """
                 INSERT INTO entity_links (
                     id, source_entity_id, relation_type, target_entity_id,
+                    status, condition, evidence_excerpt,
                     properties_json, weight, evidence_chunk_id, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     to_insert.id,
                     to_insert.source_entity_id,
                     to_insert.relation_type,
                     to_insert.target_entity_id,
+                    to_insert.status or "active",
+                    to_insert.condition or "",
+                    to_insert.evidence_excerpt or "",
                     json.dumps(to_insert.properties, ensure_ascii=False),
                     to_insert.weight,
                     to_insert.evidence_chunk_id,
@@ -492,6 +566,127 @@ class OntologyGraphStore:
             )
             self._invalidate_cache()
             return to_insert
+
+    # -- Ontology Rules & Constraints --
+
+    def replace_document_rules(
+        self, document_id: str, rules: list[OntologyRule]
+    ) -> list[OntologyRule]:
+        """Atomically replace all extracted rules for a document."""
+        stored: list[OntologyRule] = []
+        with self.db.lock, self.db.conn:
+            self.db.conn.execute("DELETE FROM ontology_rules WHERE document_id = ?", (document_id,))
+            for rule in rules:
+                item = rule.model_copy(
+                    update={"id": rule.id or str(uuid.uuid4()), "document_id": document_id}
+                )
+                self.db.conn.execute(
+                    """
+                    INSERT INTO ontology_rules (
+                        id, document_id, name, rule_type, modality, status,
+                        condition, action, subject_entities_json,
+                        evidence_chunk_id, evidence_excerpt, confidence, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        item.id,
+                        item.document_id,
+                        item.name,
+                        item.rule_type,
+                        item.modality,
+                        item.status,
+                        item.condition,
+                        item.action,
+                        json.dumps(item.subject_entities, ensure_ascii=False),
+                        item.evidence_chunk_id,
+                        item.evidence_excerpt,
+                        item.confidence,
+                        item.created_at.isoformat(),
+                    ),
+                )
+                stored.append(item)
+        return stored
+
+    def list_rules(
+        self, document_id: str | None = None, *, status: str | None = None
+    ) -> list[OntologyRule]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if document_id:
+            clauses.append("document_id = ?")
+            params.append(document_id)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                f"SELECT * FROM ontology_rules {where} ORDER BY created_at ASC",
+                tuple(params),
+            ).fetchall()
+        return [_row_to_rule(r) for r in rows]
+
+    def replace_document_constraints(
+        self, document_id: str, constraints: list[OntologyConstraint]
+    ) -> list[OntologyConstraint]:
+        """Atomically replace all extracted constraints for a document."""
+        stored: list[OntologyConstraint] = []
+        with self.db.lock, self.db.conn:
+            self.db.conn.execute(
+                "DELETE FROM ontology_constraints WHERE document_id = ?", (document_id,)
+            )
+            for cons in constraints:
+                item = cons.model_copy(
+                    update={"id": cons.id or str(uuid.uuid4()), "document_id": document_id}
+                )
+                self.db.conn.execute(
+                    """
+                    INSERT INTO ontology_constraints (
+                        id, document_id, name, constraint_type, target_entity,
+                        target_property, operator, value, expression,
+                        severity, status, evidence_chunk_id, evidence_excerpt,
+                        confidence, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        item.id,
+                        item.document_id,
+                        item.name,
+                        item.constraint_type,
+                        item.target_entity,
+                        item.target_property,
+                        item.operator,
+                        item.value,
+                        item.expression,
+                        item.severity,
+                        item.status,
+                        item.evidence_chunk_id,
+                        item.evidence_excerpt,
+                        item.confidence,
+                        item.created_at.isoformat(),
+                    ),
+                )
+                stored.append(item)
+        return stored
+
+    def list_constraints(
+        self, document_id: str | None = None, *, severity: str | None = None
+    ) -> list[OntologyConstraint]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if document_id:
+            clauses.append("document_id = ?")
+            params.append(document_id)
+        if severity:
+            clauses.append("severity = ?")
+            params.append(severity)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                f"SELECT * FROM ontology_constraints {where} ORDER BY created_at ASC",
+                tuple(params),
+            ).fetchall()
+        return [_row_to_constraint(r) for r in rows]
 
     def delete_link(self, link_id: str) -> bool:
         with self.db.lock, self.db.conn:

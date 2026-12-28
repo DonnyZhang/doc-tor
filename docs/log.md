@@ -24,3 +24,9 @@ updated_at: '2026-12-24T16:38:35.144406+00:00'
 - **[2026-12-28 15:57:05 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — Add Python Code Ontology Engine (schema v5, MultiDiGraph, AST analyzer/reasoner/recomposer) and Google Drive sync
 
 - **[2026-12-28 16:30:26 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — Add GitHub public code fallback, AST local/factory call resolution, USES_TYPE closure, standalone import rewriting, and 4-step CodeOntologyVerifier
+
+- **[2026-12-28 16:51:04 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — Add DocumentOntologyDissector (schema v6: entity properties, link states, rules, constraints) and doc-tor dissect CLI/API
+
+- **[2026-12-28 16:57:17 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — Document schema v6 (DocumentOntologyDissector, ontology_rules, ontology_constraints, stateful links)
+
+- **[2026-12-28 17:40:13 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — Add ConstraintEvaluator compliance scoring, unit-aware safety margin calculation, red-line alerts, and doc-tor evaluate CLI/API

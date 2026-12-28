@@ -259,6 +259,9 @@ def _extract_calls(node: ast.AST) -> list[tuple[str, int]]:
             expr = _unparse_safe(func)
             if expr and len(expr) <= 120:
                 calls.append((expr, lineno))
+        for kw in child.keywords:
+            if kw.arg in {"default_factory", "factory", "key"} and isinstance(kw.value, ast.Name):
+                calls.append((kw.value.id, lineno))
     return calls
 
 

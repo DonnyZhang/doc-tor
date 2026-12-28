@@ -373,6 +373,43 @@ CAPABILITY_RULES: tuple[CapabilityRule, ...] = (
         symbol_hints=("coderecomposer", "recompose", "blueprint"),
     ),
     CapabilityRule(
+        slug="document-dissection",
+        category="ontology",
+        zh_label="文档剖析（实体属性/Link状态/规则与约束）",
+        description=(
+            "Dissects uploaded text into entity properties, link lifecycle states, "
+            "business rules, and formal constraints."
+        ),
+        path_hints=("dissector",),
+        symbol_hints=(
+            "dissector",
+            "dissect",
+            "ontologyrule",
+            "ontologyconstraint",
+            "linkstatus",
+            "constraints",
+            "rules",
+        ),
+    ),
+    CapabilityRule(
+        slug="compliance-evaluation",
+        category="ontology",
+        zh_label="本体合规校验与安全垫预警引擎",
+        description=(
+            "Evaluates dissected constraints against observed entity properties with unit "
+            "normalization, safety margins, compliance scoring, and red-line alerts."
+        ),
+        path_hints=("evaluator",),
+        symbol_hints=(
+            "constraintevaluator",
+            "evaluate_compliance",
+            "compliancereport",
+            "constraintcheckresult",
+            "parse_quantity",
+            "format_compliance_markdown",
+        ),
+    ),
+    CapabilityRule(
         slug="data-modeling",
         category="core",
         zh_label="Pydantic 领域数据模型",

@@ -1119,6 +1119,168 @@ def code_verify(
         kb.close()
 
 
+@app.command("dissect")
+def dissect(
+    target: Annotated[
+        str,
+        typer.Argument(help="Local document file path to upload & dissect, or existing doc ID."),
+    ],
+    as_json: Annotated[bool, typer.Option("--json", help="Emit structured JSON output.")] = False,
+    compile_wiki: Annotated[bool, typer.Option("--wiki/--no-wiki")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Dissect any document into entity properties, link states, business rules, and constraints."""
+    kb = _open_kb(data_dir)
+    try:
+        candidate_path = Path(target)
+        if candidate_path.is_file():
+            ingested = kb.ingest_file(candidate_path, compile_wiki=compile_wiki)
+            doc_id = ingested["document_id"]
+        else:
+            doc_id = target
+
+        report = kb.get_document_dissection(doc_id)
+        if report is None:
+            typer.echo(f"Document or file not found: {target}", err=True)
+            raise typer.Exit(code=1)
+
+        if as_json:
+            typer.echo(json.dumps(report.model_dump(mode="json"), ensure_ascii=False, indent=2))
+            return
+
+        s = report.summary
+        typer.echo(
+            f"Document: {report.title} ({report.document_id}) | "
+            f"entities={s['entity_count']} (with_props={s['entities_with_properties']}) | "
+            f"links={s['link_count']} | rules={s['rule_count']} | "
+            f"constraints={s['constraint_count']}"
+        )
+        typer.echo("\n[1] 实体与属性 (Entities & Properties):")
+        for e in report.entities:
+            props_str = json.dumps(e["properties"], ensure_ascii=False) if e["properties"] else "{}"
+            typer.echo(f"  - {e['name']} [{e['entity_type']}] props={props_str}")
+
+        typer.echo(f"\n[2] Link 状态 (Link States: {s.get('link_status_counts', {})}):")
+        for lk in report.links:
+            cond = f" IF ({lk['condition']})" if lk.get("condition") else ""
+            typer.echo(
+                f"  - {lk['source']} --[{lk['relation_type']} | status={lk['status']}]--> "
+                f"{lk['target']}{cond}"
+            )
+
+        typer.echo("\n[3] 业务规则 (Rules):")
+        for idx, r in enumerate(report.rules, start=1):
+            cond = f"IF ({r.condition}) => " if r.condition else ""
+            typer.echo(f"  {idx}. [{r.rule_type} | {r.modality} | {r.status}] {cond}{r.action}")
+
+        typer.echo("\n[4] 约束条件 (Constraints):")
+        for idx, c in enumerate(report.constraints, start=1):
+            typer.echo(f"  {idx}. [{c.constraint_type} | {c.severity} | {c.status}] {c.expression}")
+    finally:
+        kb.close()
+
+
+@app.command("evaluate")
+def evaluate_cmd(
+    targets: Annotated[
+        list[str] | None,
+        typer.Argument(
+            help="Optional file path(s) to ingest & evaluate, or a single existing doc ID.",
+        ),
+    ] = None,
+    kb_wide: Annotated[
+        bool,
+        typer.Option("--kb-wide", help="Evaluate constraints across all documents in the KB."),
+    ] = False,
+    warning_pct: Annotated[
+        float,
+        typer.Option("--warning-pct", help="Headroom % threshold below which a warning triggers."),
+    ] = 10.0,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON report.")] = False,
+    export_path: Annotated[
+        Path | None,
+        typer.Option("--export", help="Export scorecard to a .md or .json file."),
+    ] = None,
+    compile_wiki: Annotated[bool, typer.Option("--wiki/--no-wiki")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Evaluate dissected ontology constraints against entity properties with safety margins."""
+    from doc_tor.ontology.evaluator import format_compliance_markdown
+
+    kb = _open_kb(data_dir)
+    try:
+        doc_id: str | None = None
+        target_list = list(targets or [])
+        if target_list:
+            ingested_ids: list[str] = []
+            for item in target_list:
+                p = Path(item)
+                if p.is_file():
+                    res = kb.ingest_file(p, compile_wiki=compile_wiki)
+                    ingested_ids.append(res["document_id"])
+                elif len(target_list) == 1:
+                    doc_id = item
+                else:
+                    typer.echo(f"File not found: {item}", err=True)
+                    raise typer.Exit(code=1)
+            if ingested_ids and not kb_wide:
+                doc_id = ingested_ids[0] if len(ingested_ids) == 1 else None
+
+        if kb_wide:
+            doc_id = None
+
+        report = kb.evaluate_compliance(
+            document_id=doc_id,
+            warning_headroom_pct=warning_pct,
+        )
+        if report is None:
+            typer.echo(f"Document not found: {doc_id}", err=True)
+            raise typer.Exit(code=1)
+
+        if export_path is not None:
+            export_path.parent.mkdir(parents=True, exist_ok=True)
+            if export_path.suffix.lower() == ".json":
+                export_path.write_text(
+                    json.dumps(report.model_dump(mode="json"), ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            else:
+                export_path.write_text(format_compliance_markdown(report), encoding="utf-8")
+
+        if as_json:
+            typer.echo(json.dumps(report.model_dump(mode="json"), ensure_ascii=False, indent=2))
+            return
+
+        c = report.counts
+        typer.echo(
+            f"Compliance Scorecard: {report.title} [{report.scope}] | "
+            f"Score={report.score:.1f}/100 (Grade {report.grade}) | "
+            f"pass={c.get('pass', 0)} warning={c.get('warning', 0)} "
+            f"breach={c.get('breach', 0)} missing={c.get('missing', 0)} info={c.get('info', 0)}"
+        )
+        if report.alerts:
+            typer.echo("\n[红线预警 / 关注清单 (Alerts)]:")
+            for idx, al in enumerate(report.alerts, start=1):
+                typer.echo(
+                    f"  {idx}. [{al['level'].upper()}] {al['entity']}.{al['property']} | "
+                    f"{al['message']}"
+                )
+        typer.echo("\n[约束校验明细 (Constraint Checks)]:")
+        for idx, chk in enumerate(report.checks, start=1):
+            ent = chk.matched_entity or chk.target_entity or "-"
+            prop = chk.matched_property or chk.target_property or "-"
+            margin = f" | margin={chk.margin_display}" if chk.margin_display else ""
+            actual = f" | actual={chk.actual_value}" if chk.actual_value else ""
+            typer.echo(
+                f"  {idx}. [{chk.status.upper()}] {ent}.{prop} "
+                f"({chk.operator} {chk.expected_value}){actual}{margin}"
+            )
+        if export_path is not None:
+            typer.echo(f"\nExported report to: {export_path}")
+    finally:
+        kb.close()
+
+
 @app.command()
 def serve(
     host: Annotated[str, typer.Option("--host")] = "127.0.0.1",

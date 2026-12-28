@@ -2,16 +2,16 @@
 title: Architecture
 type: concept
 created_at: '2026-12-24T16:38:35.132902+00:00'
-updated_at: '2026-12-28T16:30:26.424586+00:00'
-revision: 9
-body_hash: 7289b0fe68d10251
+updated_at: '2026-12-28T17:40:13.239942+00:00'
+revision: 12
+body_hash: b9b2fa5ffc40a1f2
 updated_by: manual
 origin: manual
 sources:
 - path: pyproject.toml
   content_hash: 8449f4a8eb76d93f95122c55b4990663f8bba3cf6ef2dab4bfe7dc534aafd25e
 - path: src/doc_tor/pipeline.py
-  content_hash: 3240aed3454d36f56da735c1b0b279f388a391cfa748706aa05971d45e4bdf99
+  content_hash: c629c50ce2413e84a1eca01ba85c140ed5c3ab382420a402926807187df54cc6
 - path: src/doc_tor/wiki/linter.py
   content_hash: 6a2182b965153054343ebfbfa7a8b07e3dcc4670b6bae0518d90e5aaab3b827d
 changelog:
@@ -63,6 +63,24 @@ changelog:
   note: Add GitHub public code fallback, AST local/factory call resolution, USES_TYPE
     closure, standalone import rewriting, and 4-step CodeOntologyVerifier
   body_hash: 7289b0fe68d10251
+- rev: 10
+  at: '2026-12-28T16:51:04.606492+00:00'
+  by: manual
+  note: 'Add DocumentOntologyDissector (schema v6: entity properties, link states,
+    rules, constraints) and doc-tor dissect CLI/API'
+  body_hash: 7289b0fe68d10251
+- rev: 11
+  at: '2026-12-28T16:57:17.962732+00:00'
+  by: manual
+  note: Document schema v6 (DocumentOntologyDissector, ontology_rules, ontology_constraints,
+    stateful links)
+  body_hash: b9b2fa5ffc40a1f2
+- rev: 12
+  at: '2026-12-28T17:40:13.239942+00:00'
+  by: manual
+  note: Add ConstraintEvaluator compliance scoring, unit-aware safety margin calculation,
+    red-line alerts, and doc-tor evaluate CLI/API
+  body_hash: b9b2fa5ffc40a1f2
 ---
 
 # Architecture
@@ -84,7 +102,7 @@ flowchart TD
     KB --> RET["Hybrid Retriever & RAG<br/>RRF + citations"]
     KB --> WIKI["LLM Wiki (docs/)<br/>WikiStore, WikiCompiler, WikiLinter"]
 
-    ING --> DB["SQLite Database (v5)<br/>documents, chunks & backup_to"]
+    ING --> DB["SQLite Database (v6)<br/>documents, chunks, rules, constraints"]
     ING --> FTS["SQLite FTS5<br/>CJK + identifier BM25"]
     ING --> VEC["VectorStore<br/>SQLite/NumPy or LanceDB"]
     ONT --> GRAPH["OntologyGraphStore<br/>SQLite + NetworkX MultiDiGraph"]
@@ -105,27 +123,27 @@ flowchart TD
 ## Key Subsystems
 
 - **`doc_tor.config`**: `Settings` via `pydantic-settings` (`DOC_TOR_*` env vars), defaulting `wiki_dir` to `docs/`.
-- **`doc_tor.models`**: Pydantic v2 domain models (`Document`, `Chunk`, `OntologyType`, `EntityInstance` with `canonical_key`/`scope`, `RelationLink`, `RetrievalHit`/`Citation` with code `location`, `RAGResponse`, `WikiPage`, `WikiLintCategory`, `WikiLintIssue`).
+- **`doc_tor.models`**: Pydantic v2 domain models (`Document`, `Chunk`, `OntologyType`, `EntityInstance` with `canonical_key`/`scope`, stateful `RelationLink` + `LinkStatus`, `OntologyRule`, `OntologyConstraint`, `DocumentDissection`, `RetrievalHit`/`Citation` with code `location`, `RAGResponse`, `WikiPage`, `WikiLintCategory`, `WikiLintIssue`).
 - **`doc_tor.ingestion`**:
   - `ConverterRegistry` maps extensions to `FormatConverter` implementations returning `(canonical_markdown, metadata)`.
   - `DocumentParser` extracts heading hierarchy (`Section`) and SHA-256 `content_hash`.
   - `HeadingAwareChunker` splits long sections with overlap while preserving `heading_path`.
 - **`doc_tor.storage`**:
-  - `Database` manages SQLite (schema v5) with WAL mode, `PRAGMA foreign_keys = ON`, and WAL-safe `backup_to()`.
+  - `Database` manages SQLite (schema v6) with WAL mode, `PRAGMA foreign_keys = ON`, `ontology_rules`/`ontology_constraints` tables, stateful `entity_links`, and WAL-safe `backup_to()`.
   - `SQLiteFTSIndex` provides BM25 search with CJK unigram/bigram segmentation, camelCase/snake_case code identifier splitting, safe FTS5 quoting, and a parameterized `LIKE` fallback.
   - `SQLiteVectorStore` stores `float32` BLOBs and runs vectorized NumPy cosine similarity; `LanceDBVectorStore` provides an optional drop-in backend.
-  - `OntologyGraphStore` persists schema types, FQN-isolated entity instances (`canonical_key`, `scope`), and typed directed links, building a NetworkX `MultiDiGraph` for multi-relation traversal.
+  - `OntologyGraphStore` persists schema types, FQN-isolated entity instances (`canonical_key`, `scope`), stateful typed directed links, business rules, and constraints, building a NetworkX `MultiDiGraph` for multi-relation traversal.
   - `GoogleDriveCodeStore` archives clean repository tarballs and syncs atomic SQLite + ontology JSON snapshots to Google Drive.
 - **`doc_tor.code`**:
   - `schema.py`: Code Ontology types (`Repository`, `CodeModule`, `CodeClass`, `CodeFunction`, `CodeMethod`, `DataSchema`, `ApiEndpoint`, `ExternalDep`, `Capability`) and bilingual capability classification rules.
-  - `PythonCodeAnalyzer`: Pure-Python `ast` + `tomllib` two-pass analyzer extracting symbols, cross-file `IMPORTS`/`INHERITS`/`CALLS`/`EXPOSES`/`USES_DEP`/`TESTED_BY`/`PROVIDES_CAPABILITY` edges, transparent maturity scores, and AST-aligned code chunks.
+  - `PythonCodeAnalyzer`: Pure-Python `ast` + `tomllib` two-pass analyzer extracting symbols, cross-file `IMPORTS`/`INHERITS`/`CALLS`/`USES_TYPE`/`EXPOSES`/`USES_DEP`/`TESTED_BY`/`PROVIDES_CAPABILITY` edges, transparent maturity scores, and AST-aligned code chunks.
   - `CodeReasoner`: Semantic + capability `locate`, directed `trace_call_chain`, reverse `impact_analysis`, topological `dependency_closure`, and `architecture_insights`.
-  - `CodeRecomposer`: Selects mature building blocks, extracts exact verbatim source slices along the dependency closure, and generates a provenance-tracked Python scaffold + `RECOMPOSITION_BLUEPRINT.md`.
+  - `CodeRecomposer` & `CodeOntologyVerifier`: Selects mature building blocks (with GitHub public code fallback), rewrites internal imports into a standalone runnable Python package, and runs the 4-step iterative verification loop (`query -> reason -> recompose -> improve`).
 - **`doc_tor.llm`**:
   - `OpenAICompatibleLLM` / `OpenAICompatibleEmbedding` work with OpenAI, DeepSeek, Ollama, and vLLM.
   - `HashingEmbeddingProvider` and `HeuristicLLMProvider` run completely offline with zero external dependencies.
 - **`doc_tor.ontology`**:
-  - Starter schema in `schema.py`, dual-mode extractor in `extractor.py`, facade in `manager.py` (with `seed_code_types()`).
+  - Starter schema in `schema.py`, dual-mode extractor in `extractor.py`, bilingual `DocumentOntologyDissector` in `dissector.py` (entity properties, 6-state links, business rules, and constraints), and facade in `manager.py` (with `seed_code_types()`).
 - **`doc_tor.retrieval`**:
   - `HybridRetriever` fuses `fulltext`, `vector`, and `graph` channels via Reciprocal Rank Fusion (`k = 60`) while preserving code provenance (`location`).
   - `RAGEngine` synthesizes cited responses with ontology entity context.

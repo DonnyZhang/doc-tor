@@ -261,15 +261,18 @@ class PdfConverter:
                 "Install it with: uv sync --extra pdf"
             ) from exc
 
+        import unicodedata
+
         reader = PdfReader(io.BytesIO(data))
         pages: list[str] = []
         for idx, page in enumerate(reader.pages, start=1):
-            text = (page.extract_text() or "").strip()
+            raw_text = (page.extract_text() or "").strip()
+            text = unicodedata.normalize("NFKC", raw_text) if raw_text else ""
             if text:
                 pages.append(f"## Page {idx}\n\n{text}")
         metadata: dict[str, Any] = {"page_count": len(reader.pages)}
         if reader.metadata and reader.metadata.title:
-            metadata["title"] = str(reader.metadata.title)
+            metadata["title"] = unicodedata.normalize("NFKC", str(reader.metadata.title))
         return "\n\n".join(pages), metadata
 
 

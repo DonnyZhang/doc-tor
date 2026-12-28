@@ -189,7 +189,7 @@ def _row_to_chunk(row: sqlite3.Row) -> Chunk:
     )
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 class Database:
@@ -338,6 +338,80 @@ class Database:
             "CREATE INDEX IF NOT EXISTS idx_entities_norm_name ON entities(normalized_name)"
         )
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_entities_scope ON entities(scope)")
+        self.conn.execute("PRAGMA user_version = 5;")
+
+    def _migrate_to_v6(self) -> None:
+        """Migrate databases below v6 to store link states, rules, and constraints."""
+        link_cols = {
+            str(r["name"]) for r in self.conn.execute("PRAGMA table_info(entity_links)").fetchall()
+        }
+        if "status" not in link_cols:
+            self.conn.execute(
+                "ALTER TABLE entity_links ADD COLUMN status TEXT NOT NULL DEFAULT 'active'"
+            )
+        if "condition" not in link_cols:
+            self.conn.execute(
+                "ALTER TABLE entity_links ADD COLUMN condition TEXT NOT NULL DEFAULT ''"
+            )
+        if "evidence_excerpt" not in link_cols:
+            self.conn.execute(
+                "ALTER TABLE entity_links ADD COLUMN evidence_excerpt TEXT NOT NULL DEFAULT ''"
+            )
+
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ontology_rules (
+                id TEXT PRIMARY KEY,
+                document_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                rule_type TEXT NOT NULL DEFAULT 'business_rule',
+                modality TEXT NOT NULL DEFAULT 'must',
+                status TEXT NOT NULL DEFAULT 'active',
+                condition TEXT NOT NULL DEFAULT '',
+                action TEXT NOT NULL DEFAULT '',
+                subject_entities_json TEXT NOT NULL DEFAULT '[]',
+                evidence_chunk_id TEXT,
+                evidence_excerpt TEXT NOT NULL DEFAULT '',
+                confidence REAL NOT NULL DEFAULT 0.8,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_ontology_rules_doc
+                ON ontology_rules(document_id, created_at ASC)
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ontology_constraints (
+                id TEXT PRIMARY KEY,
+                document_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                constraint_type TEXT NOT NULL DEFAULT 'threshold',
+                target_entity TEXT NOT NULL DEFAULT '',
+                target_property TEXT NOT NULL DEFAULT '',
+                operator TEXT NOT NULL DEFAULT '',
+                value TEXT NOT NULL DEFAULT '',
+                expression TEXT NOT NULL DEFAULT '',
+                severity TEXT NOT NULL DEFAULT 'hard',
+                status TEXT NOT NULL DEFAULT 'active',
+                evidence_chunk_id TEXT,
+                evidence_excerpt TEXT NOT NULL DEFAULT '',
+                confidence REAL NOT NULL DEFAULT 0.8,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_ontology_constraints_doc
+                ON ontology_constraints(document_id, created_at ASC)
+            """
+        )
         self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
     def initialize(self) -> None:
@@ -354,6 +428,8 @@ class Database:
                     self._migrate_to_v4()
                 if current_version < 5:
                     self._migrate_to_v5()
+                if current_version < 6:
+                    self._migrate_to_v6()
                 elif current_version < SCHEMA_VERSION:
                     self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 

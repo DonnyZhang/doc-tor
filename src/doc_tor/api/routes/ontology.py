@@ -166,3 +166,19 @@ def delete_link(link_id: str, request: Request) -> dict[str, Any]:
     if not deleted:
         raise HTTPException(status_code=404, detail="Link not found")
     return {"deleted": True, "link_id": link_id}
+
+
+@router.get("/evaluate")
+def evaluate_ontology_compliance(
+    request: Request,
+    document_id: str | None = Query(default=None),
+    warning_headroom_pct: float = Query(default=10.0, ge=0.0, le=100.0),
+) -> dict[str, Any]:
+    """Evaluate ontology constraints across the entire knowledge base or one document."""
+    report = _kb(request).evaluate_compliance(
+        document_id=document_id,
+        warning_headroom_pct=warning_headroom_pct,
+    )
+    if report is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+    return report.model_dump(mode="json")
