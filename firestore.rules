@@ -1,0 +1,183 @@
+rules_version = '2';
+
+// Assumed Data Model:
+//   users/{userId}          -> uid (string, immutable, == userId), displayName (string <= 100), photoURL (optional string <= 2048), createdAt (timestamp, immutable), updatedAt (timestamp)
+//   documents/{docId}       -> ownerId (string, immutable), title (string 1..240), format (enum), content (string <= 120000), contentHash (string <= 128), tags (list <= 20), chunkCount (int 0..500), createdAt (timestamp, immutable), updatedAt (timestamp)
+//   entities/{entityId}     -> ownerId (string, immutable), name (string 1..160), entityType (enum), aliases (list <= 20), summary (string <= 2000), properties (map <= 20), sourceDocIds (list <= 100), createdAt (timestamp, immutable), updatedAt (timestamp)
+//   links/{linkId}          -> ownerId (string, immutable), sourceEntityId (string 1..128), relationType (string 1..64), targetEntityId (string 1..128), weight (number 0..10), createdAt (timestamp, immutable), updatedAt (timestamp)
+//   wikiPages/{pageId}      -> ownerId (string, immutable), slug (string 1..200), title (string 1..240), pageType (enum), body (string <= 120000), revision (int 1..10000), sourceHash (string <= 128), createdAt (timestamp, immutable), updatedAt (timestamp)
+//   conversations/{convId}  -> ownerId (string, immutable), title (string 1..200), messages (list <= 100), createdAt (timestamp, immutable), updatedAt (timestamp)
+//   processingRuns/{runId}  -> ownerId (string, immutable), documentId (string <= 128), sourceLabel (string 1..240), status (completed|failed), durationMs (int 0..600000), summary (string <= 1000), logs (list <= 50), createdAt (timestamp, immutable)
+//
+// Access Matrix:
+//   All collections are strictly private and owner-scoped:
+//   - users/{userId}: get/list/create/update/delete by owner (userId == request.auth.uid)
+//   - documents, entities, links, wikiPages, conversations: get/list/update/delete by resource.data.ownerId == request.auth.uid; create with request.resource.data.ownerId == request.auth.uid
+//   - processingRuns: get/list/delete by owner; create by owner; update denied (immutable audit log)
+//   - All other paths: denied by default.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isDocOwner() {
+      return isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidUrlOrEmpty(url) {
+      return url is string && url.size() <= 2048 && (url == '' || url.matches("^https://.*") || url.matches("^http://.*"));
+    }
+
+    function isValidUser(data) {
+      return hasRequiredFields(['uid', 'displayName', 'createdAt', 'updatedAt'])
+        && hasOnlyAllowedFields(['uid', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && (!('photoURL' in data) || isValidUrlOrEmpty(data.photoURL))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDocument(data) {
+      return hasRequiredFields(['ownerId', 'title', 'format', 'content', 'contentHash', 'tags', 'chunkCount', 'createdAt', 'updatedAt'])
+        && hasOnlyAllowedFields(['ownerId', 'title', 'format', 'content', 'contentHash', 'tags', 'chunkCount', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 240
+        && data.format in ['markdown', 'text', 'csv', 'json', 'html']
+        && data.content is string && data.content.size() <= 120000
+        && data.contentHash is string && data.contentHash.size() <= 128
+        && data.tags is list && data.tags.size() <= 20
+        && data.chunkCount is int && data.chunkCount >= 0 && data.chunkCount <= 500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEntity(data) {
+      return hasRequiredFields(['ownerId', 'name', 'entityType', 'aliases', 'summary', 'properties', 'sourceDocIds', 'createdAt', 'updatedAt'])
+        && hasOnlyAllowedFields(['ownerId', 'name', 'entityType', 'aliases', 'summary', 'properties', 'sourceDocIds', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+        && data.entityType in ['Person', 'Organization', 'Technology', 'Concept', 'Document', 'Event']
+        && data.aliases is list && data.aliases.size() <= 20
+        && data.summary is string && data.summary.size() <= 2000
+        && data.properties is map && data.properties.keys().size() <= 20
+        && data.sourceDocIds is list && data.sourceDocIds.size() <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLink(data) {
+      return hasRequiredFields(['ownerId', 'sourceEntityId', 'relationType', 'targetEntityId', 'weight', 'createdAt', 'updatedAt'])
+        && hasOnlyAllowedFields(['ownerId', 'sourceEntityId', 'relationType', 'targetEntityId', 'weight', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.sourceEntityId is string && data.sourceEntityId.size() >= 1 && data.sourceEntityId.size() <= 128
+        && data.relationType is string && data.relationType.size() >= 1 && data.relationType.size() <= 64
+        && data.targetEntityId is string && data.targetEntityId.size() >= 1 && data.targetEntityId.size() <= 128
+        && data.sourceEntityId != data.targetEntityId
+        && data.weight is number && data.weight >= 0 && data.weight <= 10
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWikiPage(data) {
+      return hasRequiredFields(['ownerId', 'slug', 'title', 'pageType', 'body', 'revision', 'sourceHash', 'createdAt', 'updatedAt'])
+        && hasOnlyAllowedFields(['ownerId', 'slug', 'title', 'pageType', 'body', 'revision', 'sourceHash', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 200
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 240
+        && data.pageType in ['source', 'entity', 'concept', 'note']
+        && data.body is string && data.body.size() <= 120000
+        && data.revision is int && data.revision >= 1 && data.revision <= 10000
+        && data.sourceHash is string && data.sourceHash.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidConversation(data) {
+      return hasRequiredFields(['ownerId', 'title', 'messages', 'createdAt', 'updatedAt'])
+        && hasOnlyAllowedFields(['ownerId', 'title', 'messages', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.messages is list && data.messages.size() <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProcessingRun(data) {
+      return hasRequiredFields(['ownerId', 'documentId', 'sourceLabel', 'status', 'durationMs', 'summary', 'logs', 'createdAt'])
+        && hasOnlyAllowedFields(['ownerId', 'documentId', 'sourceLabel', 'status', 'durationMs', 'summary', 'logs', 'createdAt'])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.documentId is string && data.documentId.size() <= 128
+        && data.sourceLabel is string && data.sourceLabel.size() >= 1 && data.sourceLabel.size() <= 240
+        && data.status in ['completed', 'failed']
+        && data.durationMs is int && data.durationMs >= 0 && data.durationMs <= 600000
+        && data.summary is string && data.summary.size() <= 1000
+        && data.logs is list && data.logs.size() <= 50
+        && data.createdAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get, list, delete: if isOwner(userId);
+      allow create: if isOwner(userId) && request.resource.data.uid == userId && isValidUser(request.resource.data);
+      allow update: if isOwner(userId) && isValidUser(request.resource.data) && areImmutableFieldsUnchanged(['uid', 'createdAt']);
+    }
+
+    match /documents/{docId} {
+      allow get, list, delete: if isDocOwner();
+      allow create: if isAuthenticated() && request.resource.data.ownerId == request.auth.uid && isValidDocument(request.resource.data);
+      allow update: if isDocOwner() && isValidDocument(request.resource.data) && areImmutableFieldsUnchanged(['ownerId', 'createdAt']);
+    }
+
+    match /entities/{entityId} {
+      allow get, list, delete: if isDocOwner();
+      allow create: if isAuthenticated() && request.resource.data.ownerId == request.auth.uid && isValidEntity(request.resource.data);
+      allow update: if isDocOwner() && isValidEntity(request.resource.data) && areImmutableFieldsUnchanged(['ownerId', 'createdAt']);
+    }
+
+    match /links/{linkId} {
+      allow get, list, delete: if isDocOwner();
+      allow create: if isAuthenticated() && request.resource.data.ownerId == request.auth.uid && isValidLink(request.resource.data);
+      allow update: if isDocOwner() && isValidLink(request.resource.data) && areImmutableFieldsUnchanged(['ownerId', 'createdAt']);
+    }
+
+    match /wikiPages/{pageId} {
+      allow get, list, delete: if isDocOwner();
+      allow create: if isAuthenticated() && request.resource.data.ownerId == request.auth.uid && isValidWikiPage(request.resource.data);
+      allow update: if isDocOwner() && isValidWikiPage(request.resource.data) && areImmutableFieldsUnchanged(['ownerId', 'createdAt']);
+    }
+
+    match /conversations/{convId} {
+      allow get, list, delete: if isDocOwner();
+      allow create: if isAuthenticated() && request.resource.data.ownerId == request.auth.uid && isValidConversation(request.resource.data);
+      allow update: if isDocOwner() && isValidConversation(request.resource.data) && areImmutableFieldsUnchanged(['ownerId', 'createdAt']);
+    }
+
+    match /processingRuns/{runId} {
+      allow get, list, delete: if isDocOwner();
+      allow create: if isAuthenticated() && request.resource.data.ownerId == request.auth.uid && isValidProcessingRun(request.resource.data);
+      allow update: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

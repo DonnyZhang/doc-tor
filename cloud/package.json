@@ -1,0 +1,13 @@
+{
+  "name": "doc-tor-cloud",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloud-native Starter Tier Web UI for doc-tor backed by Firebase Auth and Firestore.",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
