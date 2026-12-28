@@ -30,12 +30,18 @@ from doc_tor.llm import (
     create_llm_provider,
 )
 from doc_tor.models.document import Document, DocumentFormat, ParsedDocument, utc_now
-from doc_tor.models.ontology import ComplianceReport, DocumentDissection, OntologyDiffReport
+from doc_tor.models.ontology import (
+    ComplianceReport,
+    DocumentDissection,
+    ExtractionResult,
+    OntologyDiffReport,
+)
 from doc_tor.models.retrieval import RAGResponse, RetrievalHit, RetrievalQuery, SearchMode
 from doc_tor.ontology.diff import OntologyDiffEngine
 from doc_tor.ontology.dissector import DocumentOntologyDissector
 from doc_tor.ontology.evaluator import ConstraintEvaluator
 from doc_tor.ontology.extractor import OntologyExtractor
+from doc_tor.ontology.linkml import LinkMLBuildResult, LinkMLSchemaBuilder
 from doc_tor.ontology.manager import OntologyManager
 from doc_tor.processing_log import ProcessingLogCollector, cap_log_items
 from doc_tor.retrieval.hybrid import HybridRetriever
@@ -1317,4 +1323,75 @@ class KnowledgeBase:
             target_doc_id=target_doc.id,
             target_title=target_doc.title,
             target_result=target_res,
+        )
+
+    def export_document_linkml(
+        self,
+        document_id: str,
+        *,
+        use_llm: bool | None = None,
+    ) -> LinkMLBuildResult | None:
+        """Model a single stored document into a LinkML YAML schema + data instances list."""
+        doc = self.db.get_document(document_id)
+        if doc is None:
+            return None
+
+        if use_llm:
+            chunks = self.db.get_chunks_by_document(doc.id)
+            dissector = DocumentOntologyDissector(
+                llm=self.llm,
+                enable_llm_enrichment=True,
+            )
+            extraction = dissector.dissect(doc, chunks, [], [], use_llm=True)
+            return LinkMLSchemaBuilder().build(
+                title=doc.title,
+                source_id=doc.id,
+                extraction=extraction,
+            )
+
+        dissection = self.get_document_dissection(document_id)
+        if dissection is None:
+            return None
+        return LinkMLSchemaBuilder().build_from_dissection(dissection)
+
+    def export_text_linkml(
+        self,
+        content: str,
+        *,
+        title: str = "Untitled",
+        fmt: DocumentFormat = DocumentFormat.TEXT,
+        metadata: dict[str, Any] | None = None,
+        compile_wiki: bool = False,
+        use_llm: bool | None = None,
+    ) -> LinkMLBuildResult:
+        """Ingest arbitrary document text and emit its LinkML schema + data instances list."""
+        res = self.ingest_text(
+            content=content,
+            title=title,
+            fmt=fmt,
+            metadata=metadata,
+            compile_wiki=compile_wiki,
+        )
+        built = self.export_document_linkml(res["document_id"], use_llm=use_llm)
+        assert built is not None
+        return built
+
+    def export_kb_linkml(self) -> LinkMLBuildResult:
+        """Compile the entire knowledge base into a unified LinkML schema + data instances."""
+        docs = self.db.list_documents()
+        title = (
+            docs[0].title
+            if len(docs) == 1
+            else f"doc-tor Knowledge Base ({len(docs)} documents)"
+        )
+        extraction = ExtractionResult(
+            entities=self.graph_store.list_entities(),
+            links=self.graph_store.list_links(),
+            rules=self.graph_store.list_rules(),
+            constraints=self.graph_store.list_constraints(),
+        )
+        return LinkMLSchemaBuilder().build(
+            title=title,
+            source_id="knowledge_base",
+            extraction=extraction,
         )

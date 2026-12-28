@@ -376,3 +376,26 @@ export interface PresetsResponse {
   active?: Record<string, unknown>;
   presets?: PresetInfo[];
 }
+
+export interface LinkMLValidationIssue {
+  severity: "error" | "warning" | string;
+  path: string;
+  message: string;
+}
+
+export interface LinkMLBuildResult {
+  schema_id: string;
+  schema_name: string;
+  title: string;
+  yaml_text: string;
+  schema_dict: Record<string, unknown>;
+  data_instances: Array<Record<string, unknown>>;
+  data_model: {
+    entities?: Array<Record<string, unknown>>;
+    stateful_links?: Array<Record<string, unknown>>;
+  };
+  data_yaml_text: string;
+  stats: Record<string, number>;
+  valid: boolean;
+  validation_issues: LinkMLValidationIssue[];
+}

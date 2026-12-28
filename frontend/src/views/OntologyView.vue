@@ -2,19 +2,26 @@
 import { computed, onMounted, ref, watch } from "vue";
 import { ontologyApi } from "@/api/modules/ontology";
 import ComplianceScorecard from "@/components/documents/ComplianceScorecard.vue";
+import LinkMLModelPanel from "@/components/ontology/LinkMLModelPanel.vue";
 import OntologyDetailDrawer from "@/components/ontology/OntologyDetailDrawer.vue";
 import OntologyEntityDrawer from "@/components/ontology/OntologyEntityDrawer.vue";
 import OntologyGraphCanvas from "@/components/ontology/OntologyGraphCanvas.vue";
 import FluentBadge from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
 import FluentDataList, { type DataListColumn } from "@/components/ui/FluentDataList.vue";
+import FluentDrawer from "@/components/ui/FluentDrawer.vue";
 import FluentEmptyState from "@/components/ui/FluentEmptyState.vue";
 import FluentPivot, { type PivotTab } from "@/components/ui/FluentPivot.vue";
 import { useAsyncAction } from "@/composables/useAsyncAction";
 import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
 import { useOntologyStore } from "@/stores/ontology";
-import type { ComplianceReport, EntityInstance, EntityNeighborsResponse } from "@/types/api";
+import type {
+  ComplianceReport,
+  EntityInstance,
+  EntityNeighborsResponse,
+  LinkMLBuildResult,
+} from "@/types/api";
 
 const { pick } = useI18n();
 const toast = useToast();
@@ -28,6 +35,8 @@ const neighbors = ref<EntityNeighborsResponse | null>(null);
 
 const formDrawerOpen = ref(false);
 const formDrawerMode = ref<"create-entity" | "edit-entity" | "create-link">("create-entity");
+const linkmlDrawerOpen = ref(false);
+const globalLinkml = ref<LinkMLBuildResult | null>(null);
 
 const tabs = computed<PivotTab[]>(() => [
   { id: "graph", label: pick("图谱", "Graph") },
@@ -57,6 +66,10 @@ const typeColumns = computed<DataListColumn[]>(() => [
 
 const loadComplianceAction = useAsyncAction(async () => {
   complianceReport.value = await ontologyApi.evaluateGlobal();
+});
+
+const loadGlobalLinkmlAction = useAsyncAction(async () => {
+  globalLinkml.value = await ontologyApi.exportLinkML();
 });
 
 const loadNeighborsAction = useAsyncAction(async (entityId: string) => {
@@ -91,6 +104,12 @@ function openForm(mode: "create-entity" | "edit-entity" | "create-link") {
   formDrawerOpen.value = true;
 }
 
+function openGlobalLinkml() {
+  linkmlDrawerOpen.value = true;
+  globalLinkml.value = null;
+  loadGlobalLinkmlAction.run();
+}
+
 watch(activeTab, (tab) => {
   if (tab === "compliance" && !complianceReport.value) loadComplianceAction.run();
 });
@@ -111,6 +130,9 @@ onMounted(() => {
         </p>
       </div>
       <div class="f-page-actions">
+        <FluentButton @click="openGlobalLinkml">
+          {{ pick("导出 LinkML", "Export LinkML") }}
+        </FluentButton>
         <FluentButton v-if="ontologyStore.entities.length >= 2" @click="openForm('create-link')">
           + {{ pick("新建关系", "New Link") }}
         </FluentButton>
@@ -191,31 +213,30 @@ onMounted(() => {
       :types="ontologyStore.types"
       @saved="ontologyStore.fetchAll()"
     />
+
+    <FluentDrawer
+      v-model:open="linkmlDrawerOpen"
+      size="lg"
+      :title="pick('全库 LinkML 本体建模', 'Knowledge Base LinkML Schema')"
+      :subtitle="pick('自动将全库实体、有状态 Link、规则与约束编译为标准 LinkML YAML 与数据实例', 'Unified LinkML YAML schema + conforming data instances')"
+    >
+      <LinkMLModelPanel
+        v-if="globalLinkml"
+        :model="globalLinkml"
+        :schema-download-url="ontologyApi.downloadLinkMLUrl('schema')"
+        :data-download-url="ontologyApi.downloadLinkMLUrl('data')"
+      />
+      <FluentEmptyState
+        v-else
+        :title="pick('正在编译全库 LinkML 本体定义...', 'Compiling knowledge base LinkML schema...')"
+      />
+    </FluentDrawer>
   </div>
 </template>
 
 <style scoped>
-.f-ont-view,
-.f-ont-section {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-l);
-}
-
-.f-ent-title {
-  font-weight: var(--font-weight-semibold);
-}
-
-.f-ent-sub {
-  font-size: var(--font-size-200);
-  color: var(--color-neutral-foreground-3);
-}
-
-.f-compliance-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-m);
-  flex-wrap: wrap;
-}
+.f-ont-view, .f-ont-section { display: flex; flex-direction: column; gap: var(--space-l); }
+.f-ent-title { font-weight: var(--font-weight-semibold); }
+.f-ent-sub { font-size: var(--font-size-200); color: var(--color-neutral-foreground-3); }
+.f-compliance-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-m); flex-wrap: wrap; }
 </style>

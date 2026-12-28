@@ -5,6 +5,7 @@ import type {
   DocumentItem,
   DocumentLogsResponse,
   DocumentTagCount,
+  LinkMLBuildResult,
   ProcessingRunSummary,
 } from "@/types/api";
 
@@ -84,5 +85,14 @@ export const documentsApi = {
     return apiRequest<ComplianceReport>(
       `/api/v1/documents/${encodeURIComponent(docId)}/evaluate`,
     );
+  },
+  getLinkML(docId: string, useLlm = false): Promise<LinkMLBuildResult> {
+    return apiRequest<LinkMLBuildResult>(
+      `/api/v1/documents/${encodeURIComponent(docId)}/linkml`,
+      { params: useLlm ? { use_llm: true } : undefined },
+    );
+  },
+  downloadLinkMLUrl(docId: string, kind: "schema" | "data" = "schema"): string {
+    return `/api/v1/documents/${encodeURIComponent(docId)}/linkml?download=${kind}`;
   },
 };

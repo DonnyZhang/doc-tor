@@ -3,6 +3,7 @@ import type {
   ComplianceReport,
   EntityInstance,
   EntityNeighborsResponse,
+  LinkMLBuildResult,
   OntologyDiffReport,
   OntologyType,
   RelationLink,
@@ -74,5 +75,11 @@ export const ontologyApi = {
     return apiRequest<OntologyDiffReport>("/api/v1/ontology/diff", {
       params: { base_doc_id: baseDocId, target_doc_id: targetDocId },
     });
+  },
+  exportLinkML(): Promise<LinkMLBuildResult> {
+    return apiRequest<LinkMLBuildResult>("/api/v1/ontology/linkml");
+  },
+  downloadLinkMLUrl(kind: "schema" | "data" = "schema"): string {
+    return `/api/v1/ontology/linkml?download=${kind}`;
   },
 };

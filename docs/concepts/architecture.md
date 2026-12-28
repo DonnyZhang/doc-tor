@@ -2,8 +2,8 @@
 title: Architecture
 type: concept
 created_at: '2026-12-24T16:38:35.132902+00:00'
-updated_at: '2026-12-28T18:00:36.064760+00:00'
-revision: 13
+updated_at: '2026-12-28T23:51:21.497126+00:00'
+revision: 14
 body_hash: b9b2fa5ffc40a1f2
 updated_by: manual
 origin: manual
@@ -11,7 +11,7 @@ sources:
 - path: pyproject.toml
   content_hash: 8449f4a8eb76d93f95122c55b4990663f8bba3cf6ef2dab4bfe7dc534aafd25e
 - path: src/doc_tor/pipeline.py
-  content_hash: 4592b6f85b5b54c4c02f4003db3db3cc9b8133424dd24e6cd04c6ec629dc3f89
+  content_hash: 91bf9e74cb1218f0742c19dc6d28201e32f32ffc6121fc9410daf565599bbe94
 - path: src/doc_tor/wiki/linter.py
   content_hash: 6a2182b965153054343ebfbfa7a8b07e3dcc4670b6bae0518d90e5aaab3b827d
 changelog:
@@ -86,6 +86,11 @@ changelog:
   by: manual
   note: Add OntologyDiffEngine (doc-tor diff, /api/v1/ontology/diff) and Web UI dissection/compliance/diff
     views
+  body_hash: b9b2fa5ffc40a1f2
+- rev: 14
+  at: '2026-12-28T23:51:21.497126+00:00'
+  by: manual
+  note: Add universal LinkML ontology modeling and typed data instance export
   body_hash: b9b2fa5ffc40a1f2
 ---
 

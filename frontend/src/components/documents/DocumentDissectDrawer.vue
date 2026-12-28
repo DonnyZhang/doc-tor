@@ -2,6 +2,7 @@
 import { computed, ref, watch } from "vue";
 import { documentsApi } from "@/api/modules/documents";
 import ComplianceScorecard from "@/components/documents/ComplianceScorecard.vue";
+import LinkMLModelPanel from "@/components/ontology/LinkMLModelPanel.vue";
 import FluentBadge, { type BadgeTone } from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
 import FluentDataList, { type DataListColumn } from "@/components/ui/FluentDataList.vue";
@@ -11,7 +12,12 @@ import FluentPivot, { type PivotTab } from "@/components/ui/FluentPivot.vue";
 import { useAsyncAction } from "@/composables/useAsyncAction";
 import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
-import type { ComplianceReport, DocumentDissection, EntityInstance } from "@/types/api";
+import type {
+  ComplianceReport,
+  DocumentDissection,
+  EntityInstance,
+  LinkMLBuildResult,
+} from "@/types/api";
 import { copyToClipboard } from "@/utils/format";
 
 const props = defineProps<{
@@ -30,6 +36,7 @@ const toast = useToast();
 const activeTab = ref("compliance");
 const dissection = ref<DocumentDissection | null>(null);
 const compliance = ref<ComplianceReport | null>(null);
+const linkmlModel = ref<LinkMLBuildResult | null>(null);
 
 const loadAction = useAsyncAction(async (docId: string) => {
   const [dis, comp] = await Promise.all([
@@ -40,6 +47,10 @@ const loadAction = useAsyncAction(async (docId: string) => {
   compliance.value = comp;
 });
 
+const loadLinkmlAction = useAsyncAction(async (docId: string) => {
+  linkmlModel.value = await documentsApi.getLinkML(docId);
+});
+
 watch(
   () => [props.open, props.documentId] as const,
   ([isOpen, docId]) => {
@@ -47,10 +58,17 @@ watch(
       activeTab.value = "compliance";
       dissection.value = null;
       compliance.value = null;
+      linkmlModel.value = null;
       loadAction.run(docId);
     }
   },
 );
+
+watch(activeTab, (tab) => {
+  if (tab === "linkml" && props.documentId && !linkmlModel.value) {
+    loadLinkmlAction.run(props.documentId);
+  }
+});
 
 const entityMap = computed(() => {
   const map = new Map<string, EntityInstance>();
@@ -69,6 +87,7 @@ const tabs = computed<PivotTab[]>(() => [
     label: pick("规则与约束", "Rules"),
     count: (dissection.value?.rules.length ?? 0) + (dissection.value?.constraints.length ?? 0),
   },
+  { id: "linkml", label: "LinkML" },
 ]);
 
 const entityColumns = computed<DataListColumn[]>(() => [
@@ -194,6 +213,19 @@ async function copyJson() {
             <FluentEmptyState :title="pick('未抽取到有状态关系 Link', 'No stateful links extracted')" />
           </template>
         </FluentDataList>
+      </div>
+
+      <div v-else-if="activeTab === 'linkml'" class="f-dissect-pane">
+        <LinkMLModelPanel
+          v-if="linkmlModel && documentId"
+          :model="linkmlModel"
+          :schema-download-url="documentsApi.downloadLinkMLUrl(documentId, 'schema')"
+          :data-download-url="documentsApi.downloadLinkMLUrl(documentId, 'data')"
+        />
+        <FluentEmptyState
+          v-else
+          :title="pick('正在生成 LinkML 本体定义与数据示例...', 'Generating LinkML schema & data instances...')"
+        />
       </div>
 
       <div v-else class="f-dissect-pane f-rules-pane">

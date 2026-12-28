@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -260,6 +260,59 @@ def evaluate_document_compliance(
     if report is None:
         raise HTTPException(status_code=404, detail="Document not found")
     return report.model_dump(mode="json")
+
+
+@router.post("/linkml")
+def model_text_to_linkml(
+    payload: TextIngestRequest,
+    request: Request,
+    use_llm: bool = Query(default=False, description="Enable optional LLM enrichment"),
+) -> dict[str, Any]:
+    """Ingest arbitrary text and output a LinkML YAML schema + conforming data instances."""
+    built = _kb(request).export_text_linkml(
+        content=payload.content,
+        title=payload.title,
+        fmt=payload.format,
+        metadata=payload.metadata,
+        compile_wiki=payload.compile_wiki,
+        use_llm=use_llm or None,
+    )
+    return built.model_dump(mode="json")
+
+
+@router.get("/{doc_id}/linkml")
+def get_document_linkml(
+    doc_id: str,
+    request: Request,
+    download: str | None = Query(
+        default=None,
+        description="Set 'schema' or 'data' to download raw YAML directly.",
+    ),
+    use_llm: bool = Query(default=False, description="Re-run with optional LLM enrichment"),
+) -> Any:
+    """Export a document's modeled ontology as a LinkML schema + conforming data instances."""
+    from fastapi.responses import Response
+
+    built = _kb(request).export_document_linkml(doc_id, use_llm=use_llm or None)
+    if built is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+    if download == "schema":
+        return Response(
+            content=built.yaml_text,
+            media_type="application/yaml; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{built.schema_name}.linkml.yaml"'
+            },
+        )
+    if download == "data":
+        return Response(
+            content=built.data_yaml_text,
+            media_type="application/yaml; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{built.schema_name}.data.yaml"'
+            },
+        )
+    return built.model_dump(mode="json")
 
 
 @router.patch("/{doc_id}", response_model=Document)

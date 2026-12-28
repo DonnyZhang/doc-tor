@@ -1371,6 +1371,89 @@ def diff_cmd(
         kb.close()
 
 
+@app.command(name="linkml")
+def linkml_cmd(
+    source: Annotated[
+        str | None,
+        typer.Argument(help="Document file path or existing doc ID (omit with --all)."),
+    ] = None,
+    export_all: Annotated[
+        bool, typer.Option("--all", help="Compile the entire knowledge base into one LinkML model.")
+    ] = False,
+    out: Annotated[
+        Path | None,
+        typer.Option("--out", "-o", help="Write LinkML YAML schema to this file path."),
+    ] = None,
+    data_out: Annotated[
+        Path | None,
+        typer.Option("--data-out", help="Write conforming LinkML data instances YAML/JSON."),
+    ] = None,
+    use_llm: Annotated[
+        bool, typer.Option("--llm/--no-llm", help="Enable optional LLM semantic enrichment.")
+    ] = False,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Emit full JSON bundle (schema + data instances).")
+    ] = False,
+    compile_wiki: Annotated[bool, typer.Option("--wiki/--no-wiki")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Model any document (or the whole KB) into a LinkML schema + conforming data instances."""
+    kb = _open_kb(data_dir)
+    try:
+        if export_all or not source:
+            built = kb.export_kb_linkml()
+        else:
+            src_path = Path(source)
+            doc_id = (
+                kb.ingest_file(src_path, compile_wiki=compile_wiki)["document_id"]
+                if src_path.is_file()
+                else source
+            )
+            built = kb.export_document_linkml(doc_id, use_llm=use_llm or None)
+            if built is None:
+                typer.echo(f"Document not found: {source}", err=True)
+                raise typer.Exit(code=1)
+
+        if out is not None:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(built.yaml_text, encoding="utf-8")
+
+        if data_out is not None:
+            data_out.parent.mkdir(parents=True, exist_ok=True)
+            if data_out.suffix.lower() == ".json":
+                data_out.write_text(
+                    json.dumps(built.data_model, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            else:
+                data_out.write_text(built.data_yaml_text, encoding="utf-8")
+
+        if as_json:
+            typer.echo(json.dumps(built.model_dump(mode="json"), ensure_ascii=False, indent=2))
+            return
+
+        if out is None and data_out is None:
+            typer.echo(built.yaml_text)
+            return
+
+        s = built.stats
+        status_label = (
+            "VALID" if built.valid else f"INVALID ({len(built.validation_issues)} issues)"
+        )
+        typer.echo(
+            f"LinkML Model [{status_label}]: {built.schema_name} | "
+            f"classes={s.get('classes', 0)} (domain={s.get('domain_classes', 0)}) | "
+            f"slots={s.get('slots', 0)} | enums={s.get('enums', 0)} | "
+            f"rules={s.get('rules', 0)} | data_instances={s.get('data_instances', 0)}"
+        )
+        if out is not None:
+            typer.echo(f"  Schema YAML -> {out}")
+        if data_out is not None:
+            typer.echo(f"  Data YAML   -> {data_out}")
+    finally:
+        kb.close()
+
+
 @app.command()
 def serve(
     host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
