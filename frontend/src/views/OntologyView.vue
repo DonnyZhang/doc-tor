@@ -151,8 +151,7 @@ onMounted(() => {
         <p class="f-page-subtitle">
           {{ ontologyStore.domains.length }} {{ pick("业务域", "domains") }} ·
           {{ ontologyStore.entities.length }} {{ pick("实体", "objects") }} ·
-          {{ ontologyStore.links.length }} {{ pick("关系边", "links") }} ·
-          {{ pick("随文档库自动演进并对外提供统一标准查询与 MCP 接口", "Dynamically evolved from documents with standard Query DSL & MCP") }}
+          {{ ontologyStore.links.length }} {{ pick("关系边", "links") }}
         </p>
       </div>
       <div class="f-page-actions">
@@ -250,8 +249,7 @@ onMounted(() => {
     <FluentDrawer
       v-model:open="linkmlDrawerOpen"
       size="lg"
-      :title="linkmlDomainScope ? pick(`业务域 LinkML 建模 (${linkmlDomainScope})`, `Domain LinkML (${linkmlDomainScope})`) : pick('全库 LinkML 本体建模', 'Knowledge Base LinkML Schema')"
-      :subtitle="pick('自动将动态本体编译为标准 LinkML YAML Schema 与强类型数据实例', 'Standards-compliant LinkML YAML + typed data instances')"
+      :title="linkmlDomainScope ? pick(`LinkML · ${linkmlDomainScope}`, `LinkML · ${linkmlDomainScope}`) : pick('全库 LinkML', 'LinkML Schema')"
     >
       <LinkMLModelPanel
         v-if="activeLinkml"

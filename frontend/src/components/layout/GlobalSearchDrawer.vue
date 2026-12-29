@@ -90,8 +90,7 @@ function onPick(row: SearchResultRow) {
     drawer-id="search-dialog"
     :open="open"
     size="sm"
-    :title="pick('全局搜索', 'Search Workspace')"
-    :subtitle="pick('快速定位文档、笔记与本体实体 (Ctrl K)', 'Jump to documents, notes, or entities')"
+    :title="pick('全局搜索', 'Search')"
     @update:open="emit('update:open', $event)"
   >
     <div class="f-form-stack">

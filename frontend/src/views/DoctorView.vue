@@ -65,9 +65,6 @@ onMounted(() => {
     <div class="f-page-head">
       <div>
         <h1 class="f-page-title">{{ pick("系统状态", "System Status") }}</h1>
-        <p class="f-page-subtitle">
-          {{ pick("检查数据库、Embedding 维度一致性、LLM 连通性与运行参数", "Inspect database, vector dimensions, LLM connectivity, and runtime config") }}
-        </p>
       </div>
       <div class="f-page-actions">
         <FluentButton :loading="fetchDoctorAction.loading.value" @click="fetchDoctorAction.run(true)">

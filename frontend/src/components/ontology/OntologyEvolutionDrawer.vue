@@ -62,8 +62,8 @@ const columns = computed<DataListColumn[]>(() => [
   <FluentDrawer
     :open="open"
     size="lg"
-    :title="pick('动态本体演进日志', 'Dynamic Ontology Evolution')"
-    :subtitle="pick(`当前全局本体版本 Rev #${revision} · 随文档收录/更新/删除自动演进`, `Current Ontology Revision #${revision}`)"
+    :title="pick('演进日志', 'Evolution Log')"
+    :subtitle="`Rev #${revision}`"
     @update:open="(v) => emit('update:open', v)"
   >
     <div class="f-evo-body">

@@ -228,3 +228,39 @@ def test_evaluate_cli_export_and_fastapi_routes(tmp_path: Path) -> None:
         doc_eval = client.get(f"/api/v1/documents/{doc_id}/evaluate")
         assert doc_eval.status_code == 200
         assert doc_eval.json()["scope"] == f"document:{doc_id}"
+
+
+def test_conditional_trigger_clause_not_misread_as_threshold_constraint(tmp_path: Path) -> None:
+    """Conditional trigger '当支付延迟超过 200ms 时' must stay an IF_THEN rule, not '> 200ms'."""
+    from doc_tor.pipeline import KnowledgeBase
+
+    kb = KnowledgeBase(
+        Settings(data_dir=tmp_path / "kb", wiki_dir=tmp_path / "wiki", enable_wiki=False)
+    )
+    kb.initialize()
+    try:
+        ing = kb.ingest_text(
+            title="PaymentGateway 微服务治理与 SLA 规范",
+            content=(
+                "# PaymentGateway 微服务治理与 SLA 规范\n\n"
+                "- 支付延迟：120ms\n\n"
+                "当支付延迟超过 200ms 时，必须触发自动熔断告警。\n"
+                "PaymentGateway 的支付延迟不得超过 200ms。\n"
+            ),
+            compile_wiki=False,
+        )
+        dissection = kb.get_document_dissection(ing["document_id"])
+        assert dissection is not None
+        # IF_THEN rule is preserved
+        assert any(r.modality == "if_then" for r in dissection.rules)
+        # Only '<= 200ms' threshold constraint exists (no inverted '> 200ms' constraint)
+        ops = [c.operator for c in dissection.constraints if c.constraint_type == "threshold"]
+        assert "<=" in ops
+        assert ">" not in ops
+
+        report = kb.evaluate_compliance(document_id=ing["document_id"])
+        assert report is not None
+        assert report.counts["breach"] == 0
+        assert report.counts["pass"] >= 1
+    finally:
+        kb.close()

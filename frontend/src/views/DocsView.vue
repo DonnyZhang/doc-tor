@@ -53,10 +53,12 @@ const cliColumns = computed<DataListColumn[]>(() => [
 ]);
 
 const cliRows = computed(() => [
-  { id: "1", cmd: "doc-tor dissect report.pdf", desc: pick("四维剖析文档实体属性、Link 状态、规则与约束", "4-dimension document dissection") },
-  { id: "2", cmd: "doc-tor evaluate --doc <id>", desc: pick("基于监管红线与实测值计算合规评分与安全垫", "Evaluate compliance scorecard & margins") },
-  { id: "3", cmd: "doc-tor diff old.pdf new.pdf", desc: pick("跨期对比两份文档的指标变动、红线收紧与下行预警", "Multi-period ontology diff & alerts") },
-  { id: "4", cmd: "doc-tor wiki lint --strict", desc: pick("校验 LLM Wiki 出处溯源与版本一致性", "Strict LLM Wiki governance lint") },
+  { id: "1", cmd: "doc-tor ingest report.pdf", desc: pick("收录文档并自动更新动态本体与业务域", "Ingest document & evolve dynamic ontology") },
+  { id: "2", cmd: "doc-tor query objects --where 'cet1_ratio >= 15'", desc: pick("按业务域、对象类与单位感知属性条件查询实体", "Query objects with domain & unit-aware filters") },
+  { id: "3", cmd: "doc-tor dissect report.pdf", desc: pick("剖析实体属性、Link 状态、规则与合规安全垫", "Dissect entities, links, rules & constraints") },
+  { id: "4", cmd: "doc-tor linkml --out-dir ./schema", desc: pick("导出标准 LinkML Schema 与强类型数据实例 YAML", "Export LinkML schema & typed data YAML") },
+  { id: "5", cmd: "doc-tor mcp --data-dir ./.doc-tor", desc: pick("启动标准 MCP stdio 服务供外部 Agent 调用", "Start MCP stdio server for external agents") },
+  { id: "6", cmd: "doc-tor wiki lint --strict", desc: pick("校验笔记出处溯源与源码版本一致性", "Strict governance lint on notes") },
 ]);
 
 const presetColumns = computed<DataListColumn[]>(() => [
@@ -69,22 +71,14 @@ const presetColumns = computed<DataListColumn[]>(() => [
 <template>
   <div class="f-docs-ref">
     <div class="f-page-head">
-      <div>
-        <h1 class="f-page-title">{{ pick("教程与参考", "Documentation") }}</h1>
-        <p class="f-page-subtitle">
-          {{ pick("doc-tor CLI、模型预设与 LLM Wiki 治理规范速查", "CLI commands, model presets, and Wiki governance") }}
-        </p>
-      </div>
+      <h1 class="f-page-title">{{ pick("教程与参考", "Documentation") }}</h1>
     </div>
 
     <FluentPivot v-model="pageTab" :tabs="tabs" :aria-label="pick('文档章节', 'Doc sections')" />
 
     <div v-if="pageTab === 'getting-started'" class="f-ref-stack">
       <div class="f-prose f-intro-prose">
-        <h2>{{ pick("1. 核心工作流", "1. Core Workflow") }}</h2>
-        <p>
-          {{ pick("在「文档」页上传 PDF / Markdown / 网页，点击「剖析」打开右侧滑出窗即可查看合规打分卡、实体属性、Link 状态与规则约束；切换到「跨期对比」即可一键识别多期财报指标变动与下行风险。", "Upload PDF/Markdown/URLs in Documents, click Dissect for the right slide-out drawer, or use Cross-Period Diff.") }}
-        </p>
+        <h2>{{ pick("常用命令", "CLI Reference") }}</h2>
       </div>
       <FluentDataList :items="cliRows" :columns="cliColumns" dense>
         <template #cell-cmd="{ item }"><code>{{ item.cmd }}</code></template>

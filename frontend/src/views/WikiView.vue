@@ -62,7 +62,7 @@ const openPageAction = useAsyncAction(async (item: WikiPageSummary) => {
 
 const compileAction = useAsyncAction(async () => {
   const res = await wikiApi.compile();
-  toast.success(pick(`已编译 ${res.compiled} 页 LLM Wiki`, `Compiled ${res.compiled} pages.`));
+  toast.success(pick(`已编译 ${res.compiled} 页笔记`, `Compiled ${res.compiled} pages.`));
   await wikiStore.fetchAll();
 });
 
@@ -115,7 +115,7 @@ onMounted(() => {
   <div class="f-wiki-view">
     <div class="f-page-head">
       <div>
-        <h1 class="f-page-title">{{ pick("笔记 · LLM Wiki", "Notes · LLM Wiki") }}</h1>
+        <h1 class="f-page-title">{{ pick("笔记", "Notes") }}</h1>
         <p class="f-page-subtitle">
           {{ wikiStore.pages.length }} {{ pick("页面", "pages") }} ·
           {{ wikiStore.errorCount }} err / {{ wikiStore.warningCount }} warn

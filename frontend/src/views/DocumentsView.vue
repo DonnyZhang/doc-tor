@@ -118,10 +118,8 @@ onMounted(() => {
   <div class="f-docs-view">
     <div class="f-page-head">
       <div>
-        <h1 class="f-page-title">{{ pick("文档", "Documents") }}</h1>
-        <p class="f-page-subtitle">
-          {{ pick(`共 ${docsStore.items.length} 篇已入库文档 · 支持四维本体剖析与跨期对比`, `${docsStore.items.length} indexed documents`) }}
-        </p>
+        <h1 class="f-page-title">{{ pick("文档源", "Sources") }}</h1>
+        <p class="f-page-subtitle">{{ docsStore.items.length }} {{ pick("篇", "docs") }}</p>
       </div>
       <div class="f-page-actions">
         <FluentButton appearance="primary" @click="ingestOpen = true">

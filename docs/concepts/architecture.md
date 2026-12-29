@@ -2,14 +2,14 @@
 title: Architecture
 type: concept
 created_at: '2026-12-24T16:38:35.132902+00:00'
-updated_at: '2026-12-29T15:38:28.418031+00:00'
-revision: 16
+updated_at: '2026-12-29T16:13:59.292105+00:00'
+revision: 17
 body_hash: b9b2fa5ffc40a1f2
 updated_by: manual
 origin: manual
 sources:
 - path: pyproject.toml
-  content_hash: e25259b6ccbd12bc10ec5079e78b35efcbb1e7df779b8c64f19ab0942f7ed8af
+  content_hash: 22b0cff9fa73a42c92761a03bd6f9964eddc90c92321eff531671741654b6074
 - path: src/doc_tor/pipeline.py
   content_hash: fce6c15db85df5bc871a1dbc3ba7a4b87f5aa487970e5a3a8634e3b0396a8bc3
 - path: src/doc_tor/wiki/linter.py
@@ -102,6 +102,12 @@ changelog:
   at: '2026-12-29T15:38:28.418031+00:00'
   by: manual
   note: Sync pyproject.toml bump for v0.2.0 release
+  body_hash: b9b2fa5ffc40a1f2
+- rev: 17
+  at: '2026-12-29T16:13:59.292105+00:00'
+  by: manual
+  note: 'v0.2.1: fix conditional trigger constraint extraction, mobile DataList vertical
+    stack, clean UI headers, add MCP Agent integration guide'
   body_hash: b9b2fa5ffc40a1f2
 ---
 

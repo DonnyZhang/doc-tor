@@ -30,8 +30,8 @@ const gradeTone = computed<BadgeTone>(() => {
 
 const columns = computed<DataListColumn[]>(() => [
   { key: "status", label: pick("状态", "Status"), width: "74px", nowrap: true },
-  { key: "metric", label: pick("指标 / 实体", "Metric / Entity"), width: "minmax(150px, 1.35fr)" },
-  { key: "threshold", label: pick("红线", "Rule"), width: "112px", nowrap: true },
+  { key: "metric", label: pick("指标 / 实体", "Metric / Entity"), width: "minmax(140px, 1.25fr)" },
+  { key: "threshold", label: pick("红线", "Rule"), width: "minmax(112px, 1fr)" },
   { key: "actual", label: pick("实测值", "Actual"), width: "84px", align: "right", nowrap: true },
   { key: "margin", label: pick("安全垫", "Margin"), width: "90px", align: "right", nowrap: true },
   { key: "message", label: pick("说明", "Details"), width: "minmax(180px, 1.6fr)" },
@@ -125,7 +125,7 @@ watch(
       </template>
 
       <template #cell-threshold="{ item }">
-        <code class="f-num">{{ item.operator }} {{ item.expected_value || "-" }}</code>
+        <code>{{ item.operator }} {{ item.expected_value || "-" }}</code>
       </template>
 
       <template #cell-actual="{ item }">

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "doc-tor"
-version = "0.2.0"
+version = "0.2.1"
 description = "Document-driven Dynamic Ontology Engine (Palantir OSDK v2-inspired): extracts evolving BusinessDomains, ObjectTypes, LinkTypes, Rules, and Constraints from documents with unified REST/CLI/MCP queries, LinkML export, RAG, and LLM Wiki."
 readme = "README.md"
 license = { text = "MIT" }
