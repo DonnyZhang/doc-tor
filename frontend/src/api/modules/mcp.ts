@@ -78,8 +78,8 @@ export const mcpApi = {
   async inspect(): Promise<McpInspectSummary> {
     const [init, toolsRes, resourcesRes] = await Promise.all([
       rpc<McpInitializeResult>("initialize", {
-        protocolVersion: "2024-11-05",
-        clientInfo: { name: "doc-tor-web", version: "0.2.1" },
+        protocolVersion: "2025-03-26",
+        clientInfo: { name: "doc-tor-web", version: "0.3.0" },
       }),
       rpc<{ tools: McpToolDefinition[] }>("tools/list"),
       rpc<{ resources: McpResourceDefinition[] }>("resources/list"),

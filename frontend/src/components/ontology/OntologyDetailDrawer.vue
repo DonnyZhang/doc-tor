@@ -1,11 +1,18 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref, watch } from "vue";
+import { ontologyApi } from "@/api/modules/ontology";
+import FluentBadge from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
 import FluentDataList, { type DataListColumn } from "@/components/ui/FluentDataList.vue";
 import FluentDrawer from "@/components/ui/FluentDrawer.vue";
 import FluentEmptyState from "@/components/ui/FluentEmptyState.vue";
 import { useI18n } from "@/composables/useI18n";
-import type { EntityInstance, EntityNeighborsResponse } from "@/types/api";
+import type {
+  EntityInstance,
+  EntityNeighborsResponse,
+  EntityTimelinePoint,
+  EntityTimelineResponse,
+} from "@/types/api";
 
 const props = defineProps<{
   open: boolean;
@@ -24,6 +31,30 @@ const emit = defineEmits<{
 
 const { pick } = useI18n();
 
+const timeline = ref<EntityTimelineResponse | null>(null);
+
+watch(
+  () => [props.open, props.entity?.id] as const,
+  async ([isOpen, entityId]) => {
+    if (!isOpen || !entityId) {
+      timeline.value = null;
+      return;
+    }
+    timeline.value = null;
+    try {
+      const resp = await ontologyApi.getObjectTimeline(entityId);
+      if (props.entity?.id === entityId) {
+        timeline.value = resp;
+      }
+    } catch {
+      if (props.entity?.id === entityId) {
+        timeline.value = null;
+      }
+    }
+  },
+  { immediate: true },
+);
+
 const propRows = computed(() =>
   Object.entries(props.entity?.properties ?? {}).map(([k, v]) => ({
     id: k,
@@ -32,9 +63,86 @@ const propRows = computed(() =>
   })),
 );
 
+const timelineRows = computed(() => {
+  const tl = timeline.value;
+  if (!tl) return [];
+
+  const seriesMap: Record<string, EntityTimelinePoint[]> =
+    (tl.series && Object.keys(tl.series).length ? tl.series : undefined) ??
+    (tl.properties && Object.keys(tl.properties).length ? tl.properties : undefined) ??
+    Object.fromEntries((tl.trajectories ?? []).map((t) => [t.property_key, t.points]));
+
+  const orderedSeries = Object.entries(seriesMap).sort(([keyA, ptsA], [keyB, ptsB]) => {
+    const aList = ptsA || [];
+    const bList = ptsB || [];
+    const aHasDelta = aList.some((p) => p.delta !== undefined && p.delta !== null) ? 1 : 0;
+    const bHasDelta = bList.some((p) => p.delta !== undefined && p.delta !== null) ? 1 : 0;
+    if (aHasDelta !== bHasDelta) return bHasDelta - aHasDelta;
+    const aMulti = aList.length >= 2 ? 1 : 0;
+    const bMulti = bList.length >= 2 ? 1 : 0;
+    if (aMulti !== bMulti) return bMulti - aMulti;
+    if (aList.length !== bList.length) return bList.length - aList.length;
+    return keyA.localeCompare(keyB);
+  });
+
+  const rows: Array<{
+    id: string;
+    period: string;
+    propertyKey: string;
+    value: string;
+    hasDelta: boolean;
+    deltaText: string;
+    deltaTone: "info" | "warning" | "neutral";
+  }> = [];
+
+  let idx = 0;
+  for (const [groupKey, points] of orderedSeries) {
+    for (const pt of points || []) {
+      const period = pt.effective_period || pt.period || pt.as_of || "latest";
+      const valStr =
+        pt.value !== undefined && pt.value !== null && String(pt.value) !== ""
+          ? String(pt.value)
+          : pt.num_value !== undefined && pt.num_value !== null
+            ? `${pt.num_value}${pt.unit || ""}`
+            : "-";
+      const d = pt.delta;
+      const pct = pt.pct_change ?? pt.delta_pct;
+      const hasDelta = d !== undefined && d !== null;
+      let deltaText = "-";
+      let deltaTone: "info" | "warning" | "neutral" = "neutral";
+      if (hasDelta) {
+        const sign = d > 0 ? "+" : "";
+        const unitSuffix = pt.unit || "";
+        const pctSuffix =
+          pct !== undefined && pct !== null ? ` (${pct > 0 ? "+" : ""}${pct}%)` : "";
+        deltaText = `${sign}${d}${unitSuffix}${pctSuffix}`;
+        deltaTone = d > 0 ? "info" : d < 0 ? "warning" : "neutral";
+      }
+      rows.push({
+        id: pt.fact_id || `${groupKey}-${period}-${idx}`,
+        period,
+        propertyKey: pt.property_key || groupKey,
+        value: valStr,
+        hasDelta,
+        deltaText,
+        deltaTone,
+      });
+      idx += 1;
+    }
+  }
+  return rows;
+});
+
 const propColumns = computed<DataListColumn[]>(() => [
-  { key: "key", label: pick("属性", "Property"), width: "160px" },
+  { key: "key", label: pick("属性", "Property"), width: "180px" },
   { key: "value", label: pick("值", "Value"), width: "minmax(160px, 1fr)", align: "right" },
+]);
+
+const timelineColumns = computed<DataListColumn[]>(() => [
+  { key: "period", label: pick("报告期", "Period"), width: "108px", nowrap: true },
+  { key: "propertyKey", label: pick("属性", "Property"), width: "minmax(140px, 1.2fr)" },
+  { key: "value", label: pick("值", "Value"), width: "minmax(120px, 1.1fr)", align: "right" },
+  { key: "delta", label: pick("环比变动", "Delta"), width: "minmax(130px, 0.95fr)", align: "right", nowrap: true },
 ]);
 
 const neighborColumns = computed<DataListColumn[]>(() => [
@@ -46,7 +154,7 @@ const neighborColumns = computed<DataListColumn[]>(() => [
 <template>
   <FluentDrawer
     :open="open"
-    size="md"
+    size="lg"
     :title="entity?.name || ''"
     :subtitle="entity?.entity_type"
     @update:open="emit('update:open', $event)"
@@ -63,6 +171,34 @@ const neighborColumns = computed<DataListColumn[]>(() => [
     <div v-if="entity" class="f-detail-stack">
       <p class="f-detail-summary">{{ entity.summary || pick("暂无摘要", "No summary") }}</p>
 
+      <section v-if="timelineRows.length" class="f-detail-sec">
+        <div class="f-detail-head-row">
+          <h3 class="f-detail-heading">{{ pick("多期属性轨迹", "Property Timeline") }}</h3>
+          <div v-if="timeline?.periods?.length" class="f-period-badges">
+            <FluentBadge v-for="p in timeline.periods" :key="p" tone="info">{{ p }}</FluentBadge>
+          </div>
+        </div>
+        <FluentDataList :items="timelineRows" :columns="timelineColumns" dense>
+          <template #cell-period="{ item }">
+            <FluentBadge :tone="item.period === 'latest' ? 'neutral' : 'info'">
+              {{ item.period }}
+            </FluentBadge>
+          </template>
+          <template #cell-propertyKey="{ item }">
+            <span>{{ item.propertyKey }}</span>
+          </template>
+          <template #cell-value="{ item }">
+            <strong class="f-tl-val">{{ item.value }}</strong>
+          </template>
+          <template #cell-delta="{ item }">
+            <FluentBadge v-if="item.hasDelta" :tone="item.deltaTone">
+              {{ item.deltaText }}
+            </FluentBadge>
+            <span v-else class="f-muted">-</span>
+          </template>
+        </FluentDataList>
+      </section>
+
       <section v-if="propRows.length" class="f-detail-sec">
         <h3 class="f-detail-heading">{{ pick("实体属性", "Properties") }}</h3>
         <FluentDataList :items="propRows" :columns="propColumns" dense hide-header>
@@ -70,7 +206,7 @@ const neighborColumns = computed<DataListColumn[]>(() => [
             <span class="f-muted">{{ item.key }}</span>
           </template>
           <template #cell-value="{ item }">
-            <strong>{{ item.value }}</strong>
+            <strong class="f-tl-val">{{ item.value }}</strong>
           </template>
         </FluentDataList>
       </section>
@@ -119,6 +255,21 @@ const neighborColumns = computed<DataListColumn[]>(() => [
   gap: var(--space-s);
 }
 
+.f-detail-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-s);
+  flex-wrap: wrap;
+}
+
+.f-period-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
 .f-detail-heading {
   margin: 0;
   font-size: var(--font-size-200);
@@ -128,6 +279,15 @@ const neighborColumns = computed<DataListColumn[]>(() => [
 
 .f-muted {
   color: var(--color-neutral-foreground-3);
+}
+
+.f-tl-val {
+  display: inline-block;
+  max-width: 100%;
+  font-variant-numeric: tabular-nums;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .f-rel-code {

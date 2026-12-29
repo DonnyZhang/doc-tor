@@ -29,9 +29,9 @@ export const MCP_TOOLS_CATALOG: McpToolDoc[] = [
   },
   {
     name: "ontology_query_objects",
-    params: "domain, object_types, query, where, include, order_by, aggregations",
-    descZh: "统一实体查询，支持单位感知 where 表达式（如 cet1_ratio >= 15）与聚合",
-    descEn: "Unified object query with unit-aware where tree and aggregations",
+    params: "domain, object_types, query, semantic, period, where, include, page_token",
+    descZh: "统一实体查询，支持四路混合检索、报告期切片、单位感知 where 表达式与游标分页",
+    descEn: "Unified object query with hybrid recall, period slice, unit-aware where tree, and cursor paging",
   },
   {
     name: "ontology_query_links",
@@ -74,6 +74,30 @@ export const MCP_TOOLS_CATALOG: McpToolDoc[] = [
     params: "domain, document_id, limit",
     descZh: "读取文档收录/更新/删除触发的本体演进审计历史",
     descEn: "Read schema evolution history triggered by document changes",
+  },
+  {
+    name: "ontology_query_object_set",
+    params: "base, steps (filter | search_around | union | intersect | subtract), include, page_size",
+    descZh: "执行链式 ObjectSet 代数运算与多跳关系穿透管道（含每步输入/输出轨迹）",
+    descEn: "Execute composable multi-step ObjectSet algebraic and search_around pipeline with step trace",
+  },
+  {
+    name: "ontology_simulate_change",
+    params: "entity, object_type, domain, set_properties, add_links, remove_links",
+    descZh: "内存隔离的 Kinetic What-If 假设推演，核验量化红线、禁连/必连边与条件触发规则",
+    descEn: "In-memory Kinetic What-If guardrail simulation over constraints, stateful links, and rules",
+  },
+  {
+    name: "ontology_get_entity_timeline",
+    params: "entity, property_key",
+    descZh: "查询实体跨报告期的多期属性事实演化轨迹与环比增减",
+    descEn: "Retrieve multi-period entity property fact trajectories and period-over-period deltas",
+  },
+  {
+    name: "ontology_manage_entity_duplicates",
+    params: "action (suggest | merge), min_score, limit, source_entity_id, target_entity_id",
+    descZh: "扫描跨文档重复实体候选对或执行受治理的实体消歧合并",
+    descEn: "Discover duplicate entity candidates or execute governed entity merges",
   },
 ];
 
@@ -123,6 +147,17 @@ export const MCP_CALL_EXAMPLES: McpExampleDoc[] = [
     titleEn: "3. Query Conditional Links",
     toolName: "ontology_query_links",
     args: { statuses: ["conditional", "prohibited"], page_size: 20 },
+  },
+  {
+    id: "simulate",
+    titleZh: "4. What-If 假设推演（Kinetic 合规护栏）",
+    titleEn: "4. Kinetic What-If Guardrail Simulation",
+    toolName: "ontology_simulate_change",
+    args: {
+      entity: "PaymentGateway",
+      set_properties: { 支付延迟: "240ms" },
+      add_links: [{ relation_type: "ACCESSES", target: "CoreLedgerDB" }],
+    },
   },
 ];
 

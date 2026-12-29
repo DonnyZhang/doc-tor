@@ -40,3 +40,5 @@ updated_at: '2026-12-24T16:38:35.144406+00:00'
 - **[2026-12-29 15:38:28 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — Sync pyproject.toml bump for v0.2.0 release
 
 - **[2026-12-29 16:13:59 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — v0.2.1: fix conditional trigger constraint extraction, mobile DataList vertical stack, clean UI headers, add MCP Agent integration guide
+
+- **[2026-12-29 18:37:37 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — v0.3.0: dynamic multi-period ontology facts, unsupervised domain clustering, hybrid SQL query, ObjectSet pipeline, Kinetic What-If simulation & MCP Streamable HTTP

@@ -479,6 +479,9 @@ export interface OntologyObjectRecord {
   summary: string;
   properties: Record<string, unknown>;
   typed_properties?: Record<string, { raw: unknown; slot: string; numeric?: number; unit?: string }>;
+  periods?: string[];
+  property_facts?: Array<Record<string, unknown>>;
+  search_score?: number;
   source_doc_ids: string[];
   provenance: Array<{ document_id: string; title: string }>;
   hop_distance?: number;
@@ -524,6 +527,8 @@ export interface PagedOntologyResponse<T> {
   offset: number;
   page_size: number;
   next_offset: number | null;
+  next_page_token?: string | null;
+  snapshot_warning?: string | null;
   data: T[];
   aggregations?: Record<string, { buckets?: Array<{ key: string; count: number; value?: unknown }>; value?: unknown }>;
   status_counts?: Record<string, number>;
@@ -580,4 +585,181 @@ export interface ConstraintQueryRecord extends OntologyConstraint {
   document_title?: string;
   evaluation_status?: string;
   evaluation?: ConstraintCheckResult | null;
+}
+
+/* ---------- Wave 3: Multi-Period Timeline, ObjectSet Pipeline, Kinetic Simulation & Resolution ---------- */
+
+export interface EntityTimelinePoint {
+  fact_id?: string;
+  property_key?: string;
+  effective_period?: string;
+  period?: string;
+  as_of?: string;
+  value: unknown;
+  text_value?: string;
+  num_value?: number | null;
+  unit?: string;
+  canonical_metric?: string;
+  confidence?: number;
+  source_doc_id?: string;
+  source_chunk_id?: string;
+  delta?: number | null;
+  pct_change?: number | null;
+  delta_pct?: number | null;
+}
+
+export interface EntityPropertyTrajectory {
+  property_key: string;
+  canonical_metric?: string;
+  unit?: string;
+  periods: string[];
+  latest_value: unknown;
+  net_delta?: number | null;
+  points: EntityTimelinePoint[];
+}
+
+export interface EntityTimelineResponse {
+  ontology_revision: number;
+  found?: boolean;
+  entity?: OntologyObjectRecord | null;
+  entity_id: string | null;
+  entity_name?: string | null;
+  name?: string | null;
+  object_type?: string;
+  periods: string[];
+  series?: Record<string, EntityTimelinePoint[]>;
+  properties?: Record<string, EntityTimelinePoint[]>;
+  trajectories?: EntityPropertyTrajectory[];
+  facts?: Array<Record<string, unknown>>;
+}
+
+export interface ObjectSetStep {
+  op: "filter" | "search_around" | "union" | "intersect" | "subtract" | string;
+  where?: WhereFilterNode | null;
+  object_types?: string[];
+  domain?: string | null;
+  domains?: string[];
+  query?: string | null;
+  period?: string | null;
+  link_types?: string[];
+  statuses?: string[];
+  direction?: "outgoing" | "incoming" | "both";
+  depth?: number;
+  target_object_types?: string[];
+  target_where?: WhereFilterNode | null;
+  other?: Record<string, unknown> | null;
+}
+
+export interface ObjectSetStepTrace {
+  step: number;
+  op: string;
+  input_count: number;
+  output_count: number;
+}
+
+export interface ObjectSetPipelineResponse {
+  ontology_revision: number;
+  total_count: number;
+  offset?: number;
+  page_size?: number;
+  next_offset?: number | null;
+  next_page_token?: string | null;
+  snapshot_warning?: string | null;
+  data: OntologyObjectRecord[];
+  step_trace: ObjectSetStepTrace[];
+  aggregations?: Record<string, { buckets?: Array<{ key: string; count: number; value?: unknown }>; value?: unknown }>;
+}
+
+export interface SimulateLinkChange {
+  source?: string;
+  relation_type: string;
+  target: string;
+  status?: string;
+  condition?: string;
+  properties?: Record<string, unknown>;
+}
+
+export interface SimulatedTriggeredRule {
+  rule_id: string;
+  name: string;
+  rule_type: string;
+  modality: string;
+  condition: string;
+  action: string;
+  matched_property: string;
+  simulated_value: unknown;
+  operator: string;
+  threshold: string;
+  evidence_excerpt?: string;
+}
+
+export interface SimulatedLinkViolation {
+  type: "prohibited_link_violation" | "broken_required_link" | string;
+  source: string;
+  relation_type: string;
+  target: string;
+  matched_guardrail_type: string;
+  matched_guardrail_id: string;
+  matched_relation_type: string;
+  evidence_excerpt?: string;
+  message: string;
+}
+
+export interface SimulatedConstraintBreach extends ConstraintCheckResult {
+  baseline_status?: string;
+  baseline_actual_value?: string;
+  baseline_margin?: number | null;
+  baseline_margin_display?: string;
+}
+
+export interface SimulateComplianceSummary {
+  score: number;
+  grade: string;
+  counts: Record<string, number>;
+}
+
+export interface SimulateChangeResponse {
+  ontology_revision: number;
+  verdict: "allow" | "warn" | "block" | string;
+  allowed?: boolean;
+  summary: string;
+  baseline_score?: number;
+  simulated_score?: number;
+  baseline_compliance?: SimulateComplianceSummary;
+  simulated_compliance?: SimulateComplianceSummary;
+  entity?: {
+    id: string | null;
+    name: string | null;
+    object_type: string;
+    hypothetical: boolean;
+    baseline_properties: Record<string, unknown>;
+    simulated_properties: Record<string, unknown>;
+  };
+  newly_breached_constraints: SimulatedConstraintBreach[];
+  all_breached_constraints: SimulatedConstraintBreach[];
+  soft_warnings?: SimulatedConstraintBreach[];
+  degraded_margins?: Array<Record<string, unknown>>;
+  prohibited_link_violations: SimulatedLinkViolation[];
+  broken_required_links: SimulatedLinkViolation[];
+  link_violations?: SimulatedLinkViolation[];
+  triggered_rules: SimulatedTriggeredRule[];
+  reasons?: string[];
+}
+
+export interface EntityDuplicateCandidate {
+  source_id: string;
+  source_name: string;
+  source_type: string;
+  target_id: string;
+  target_name: string;
+  target_type: string;
+  recommended_type: string;
+  score: number;
+  reason: string;
+}
+
+export interface EntityDuplicatesResponse {
+  ontology_revision: number;
+  total_count: number;
+  data: EntityDuplicateCandidate[];
 }

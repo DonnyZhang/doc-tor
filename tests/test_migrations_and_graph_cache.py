@@ -93,8 +93,8 @@ def _create_legacy_db(db_path: Path, version: int) -> None:
         conn.close()
 
 
-@pytest.mark.parametrize("legacy_version", [0, 1, 2, 3, 4, 5, 6])
-def test_legacy_db_migrates_to_v7_and_preserves_data(tmp_path: Path, legacy_version: int) -> None:
+@pytest.mark.parametrize("legacy_version", [0, 1, 2, 3, 4, 5, 6, 7])
+def test_legacy_db_migrates_to_v8_and_preserves_data(tmp_path: Path, legacy_version: int) -> None:
     db_path = tmp_path / f"legacy_v{legacy_version}.db"
     _create_legacy_db(db_path, version=legacy_version)
 
@@ -102,7 +102,7 @@ def test_legacy_db_migrates_to_v7_and_preserves_data(tmp_path: Path, legacy_vers
     try:
         assert db.schema_version() == legacy_version
         db.initialize()
-        assert SCHEMA_VERSION == 7
+        assert SCHEMA_VERSION == 8
         assert db.schema_version() == SCHEMA_VERSION
 
         # Existing data is preserved intact.
@@ -156,8 +156,8 @@ def test_graph_cache_reuses_and_invalidates_on_mutations(tmp_path: Path) -> None
                 id="e1",
                 name="FastAPI",
                 entity_type="Technology",
-                source_doc_ids=["doc-1"],
-                source_chunk_ids=["doc-1:chunk:0"],
+                source_doc_ids=["doc-1", "doc-2"],
+                source_chunk_ids=["doc-1:chunk:0", "doc-2:chunk:0"],
             )
         )
         e2 = store.upsert_entity(
@@ -218,13 +218,14 @@ def test_graph_cache_reuses_and_invalidates_on_mutations(tmp_path: Path) -> None
         assert {e.name for e in hop2} == {"SQLite", "NetworkX"}
         assert store.graph_rebuilds == 3
 
-        # remove_document_references invalidates cache and updates cached entity provenance.
+        # remove_document_references invalidates cache, GCs orphans, and updates provenance.
         v_before_remove = store.cache_version
         store.remove_document_references("doc-1")
         assert store.cache_version == v_before_remove + 1
+        assert store.find_matching_entities("SQLite") == []
         matched = store.find_matching_entities("FastAPI")
-        assert matched[0].source_doc_ids == []
-        assert matched[0].source_chunk_ids == []
+        assert matched[0].source_doc_ids == ["doc-2"]
+        assert matched[0].source_chunk_ids == ["doc-2:chunk:0"]
         assert store.graph_rebuilds == 4
 
         # upsert_type and delete_entity also invalidate cache cleanly.

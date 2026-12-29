@@ -174,12 +174,14 @@ function onRowClick(item: T) {
 
 .align-right {
   text-align: right;
-  justify-self: end;
+  justify-self: stretch;
+  max-width: 100%;
 }
 
 .align-center {
   text-align: center;
-  justify-self: center;
+  justify-self: stretch;
+  max-width: 100%;
 }
 
 .f-datalist-empty {

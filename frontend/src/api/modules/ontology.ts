@@ -4,10 +4,14 @@ import type {
   BusinessDomainRecord,
   ComplianceReport,
   ConstraintQueryRecord,
+  EntityDuplicatesResponse,
   EntityInstance,
   EntityNeighborsResponse,
+  EntityTimelineResponse,
   LinkMLBuildResult,
   LinkTypeView,
+  ObjectSetPipelineResponse,
+  ObjectSetStep,
   ObjectTypeView,
   OntologyDiffReport,
   OntologyEvolutionEvent,
@@ -19,6 +23,8 @@ import type {
   RelationLink,
   RuleQueryRecord,
   SearchAroundResponse,
+  SimulateChangeResponse,
+  SimulateLinkChange,
   WhereFilterNode,
 } from "@/types/api";
 
@@ -40,13 +46,38 @@ export interface CreateLinkPayload {
 
 export interface ObjectQueryPayload {
   domain?: string | null;
+  domains?: string[];
   object_types?: string[];
   query?: string | null;
+  semantic?: boolean;
+  period?: string | null;
   where?: WhereFilterNode | null;
   include?: string[];
   aggregations?: AggregationSpec[];
   page_size?: number;
   offset?: number;
+  page_token?: string | null;
+  strict_revision?: boolean;
+}
+
+export interface ObjectSetPipelinePayload {
+  base: ObjectQueryPayload;
+  steps: ObjectSetStep[];
+  include?: string[];
+  aggregations?: AggregationSpec[];
+  page_size?: number;
+  offset?: number;
+  page_token?: string | null;
+  strict_revision?: boolean;
+}
+
+export interface SimulateChangePayload {
+  entity?: string | null;
+  object_type?: string;
+  domain?: string | null;
+  set_properties?: Record<string, unknown>;
+  add_links?: SimulateLinkChange[];
+  remove_links?: SimulateLinkChange[];
 }
 
 export interface LinkQueryPayload {
@@ -168,6 +199,37 @@ export const ontologyApi = {
     return apiRequest<PagedOntologyResponse<OntologyObjectRecord>>("/api/v2/ontologies/objects/query", {
       method: "POST",
       body: payload as unknown as Record<string, unknown>,
+    });
+  },
+  getObjectTimeline(entityIdOrName: string, propertyKey?: string): Promise<EntityTimelineResponse> {
+    return apiRequest<EntityTimelineResponse>(
+      `/api/v2/ontologies/objects/${encodeURIComponent(entityIdOrName)}/timeline`,
+      {
+        params: propertyKey ? { property_key: propertyKey } : undefined,
+      },
+    );
+  },
+  queryObjectSet(payload: ObjectSetPipelinePayload): Promise<ObjectSetPipelineResponse> {
+    return apiRequest<ObjectSetPipelineResponse>("/api/v2/ontologies/objectSets/query", {
+      method: "POST",
+      body: payload as unknown as Record<string, unknown>,
+    });
+  },
+  simulateChange(payload: SimulateChangePayload): Promise<SimulateChangeResponse> {
+    return apiRequest<SimulateChangeResponse>("/api/v2/ontologies/simulate", {
+      method: "POST",
+      body: payload as unknown as Record<string, unknown>,
+    });
+  },
+  listEntityDuplicates(minScore = 0.78, limit = 50): Promise<EntityDuplicatesResponse> {
+    return apiRequest<EntityDuplicatesResponse>("/api/v2/ontologies/entities/duplicates", {
+      params: { min_score: minScore, limit },
+    });
+  },
+  mergeEntities(sourceEntityId: string, targetEntityId: string): Promise<EntityInstance> {
+    return apiRequest<EntityInstance>("/api/v2/ontologies/entities/merge", {
+      method: "POST",
+      body: { source_entity_id: sourceEntityId, target_entity_id: targetEntityId },
     });
   },
   queryLinks(payload: LinkQueryPayload): Promise<PagedOntologyResponse<OntologyLinkRecord>> {

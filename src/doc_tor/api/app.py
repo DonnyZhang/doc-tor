@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import hmac
+import json
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from doc_tor import __version__
@@ -39,6 +41,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         kb.initialize()
         application.state.kb = kb
         application.state.mcp = OntologyMCPServer(kb)
+        if not hasattr(application.state, "mcp_sessions"):
+            application.state.mcp_sessions = set()
         try:
             yield
         finally:
@@ -51,10 +55,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "Document-driven Dynamic Ontology Engine (Palantir OSDK v2-inspired): "
             "automatically extracts and evolves BusinessDomains, ObjectTypes, LinkTypes, "
             "Rules, and Constraints from knowledge base documents, exposing unified standard "
-            "REST Query DSL (/api/v2/ontologies), MCP (POST /mcp), LinkML export, and RAG/Wiki."
+            "REST Query DSL (/api/v2/ontologies), MCP Streamable HTTP (/mcp), LinkML export, "
+            "and RAG/Wiki."
         ),
         lifespan=lifespan,
     )
+    application.state.mcp_sessions = set()
 
     api_token = (resolved_settings.api_token or "").strip()
     if api_token:
@@ -93,7 +99,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @application.post("/mcp", tags=["mcp"])
     async def mcp_endpoint(request: Request) -> Response:
-        """Standard Model Context Protocol (JSON-RPC 2.0) HTTP endpoint for ontology queries."""
+        """MCP 2025-03-26 Streamable HTTP (JSON-RPC 2.0 single/batch + optional SSE) endpoint."""
         try:
             payload = await request.json()
         except Exception as exc:
@@ -105,10 +111,115 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "error": {"code": -32700, "message": f"Invalid JSON: {exc}"},
                 },
             )
-        response = request.app.state.mcp.handle_request(payload)
-        if response is None:
-            return Response(status_code=204)
-        return JSONResponse(content=response)
+
+        sessions: set[str] = request.app.state.mcp_sessions
+        incoming_sid = (request.headers.get("mcp-session-id") or "").strip()
+        is_init = (isinstance(payload, dict) and payload.get("method") == "initialize") or (
+            isinstance(payload, list)
+            and any(
+                isinstance(item, dict) and item.get("method") == "initialize" for item in payload
+            )
+        )
+
+        resp_headers: dict[str, str] = {}
+        if is_init:
+            sid = incoming_sid if (incoming_sid and incoming_sid in sessions) else str(uuid.uuid4())
+            sessions.add(sid)
+            resp_headers["Mcp-Session-Id"] = sid
+        elif incoming_sid and incoming_sid in sessions:
+            resp_headers["Mcp-Session-Id"] = incoming_sid
+
+        mcp_server: OntologyMCPServer = request.app.state.mcp
+        sse_messages: list[dict[str, Any]]
+        json_body: dict[str, Any] | list[dict[str, Any]]
+
+        if isinstance(payload, dict):
+            response = mcp_server.handle_request(payload)
+            if response is None:
+                return Response(status_code=204, headers=resp_headers)
+            json_body = response
+            sse_messages = [response]
+        elif isinstance(payload, list):
+            if not payload:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32600, "message": "Invalid Request: empty batch"},
+                    },
+                    headers=resp_headers,
+                )
+            batch_out: list[dict[str, Any]] = []
+            for item in payload:
+                item_resp = mcp_server.handle_request(item)
+                if item_resp is not None:
+                    batch_out.append(item_resp)
+            if not batch_out:
+                return Response(status_code=204, headers=resp_headers)
+            json_body = batch_out
+            sse_messages = batch_out
+        else:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": "Invalid JSON-RPC request"},
+                },
+                headers=resp_headers,
+            )
+
+        accept = (request.headers.get("accept") or "").lower()
+        if "text/event-stream" in accept and "application/json" not in accept:
+
+            async def _sse_stream() -> AsyncIterator[str]:
+                for msg in sse_messages:
+                    data = json.dumps(msg, ensure_ascii=False)
+                    yield f"event: message\ndata: {data}\n\n"
+
+            return StreamingResponse(
+                _sse_stream(),
+                media_type="text/event-stream",
+                headers={**resp_headers, "Cache-Control": "no-cache"},
+            )
+
+        return JSONResponse(content=json_body, headers=resp_headers)
+
+    @application.get("/mcp", tags=["mcp"])
+    async def mcp_sse_endpoint(request: Request) -> StreamingResponse:
+        """MCP 2025-03-26 Streamable HTTP server-to-client SSE endpoint."""
+        sessions: set[str] = request.app.state.mcp_sessions
+        incoming_sid = (request.headers.get("mcp-session-id") or "").strip()
+        headers: dict[str, str] = {"Cache-Control": "no-cache"}
+        if incoming_sid and incoming_sid in sessions:
+            headers["Mcp-Session-Id"] = incoming_sid
+
+        async def _events() -> AsyncIterator[str]:
+            yield ": mcp streamable-http endpoint ready (/mcp)\n\n"
+            ping_data = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/ping",
+                    "params": {"endpoint": "/mcp"},
+                },
+                ensure_ascii=False,
+            )
+            yield f"event: ping\ndata: {ping_data}\n\n"
+
+        return StreamingResponse(
+            _events(),
+            media_type="text/event-stream",
+            headers=headers,
+        )
+
+    @application.delete("/mcp", tags=["mcp"])
+    def mcp_delete_session(request: Request) -> Response:
+        """Terminate an MCP 2025-03-26 Streamable HTTP session."""
+        incoming_sid = (request.headers.get("mcp-session-id") or "").strip()
+        if incoming_sid:
+            request.app.state.mcp_sessions.discard(incoming_sid)
+        return Response(status_code=204)
 
     application.include_router(ontologies_v2.router, prefix="/api/v2")
     application.include_router(documents.router, prefix="/api/v1")

@@ -134,6 +134,26 @@ class EntityInstance(BaseModel):
     updated_at: datetime = Field(default_factory=utc_now)
 
 
+class PropertyFact(BaseModel):
+    """Multi-period, provenance-tracked property observation for an entity instance."""
+
+    id: str
+    entity_id: str
+    property_key: str
+    normalized_key: str = ""
+    canonical_metric: str = ""
+    value: Any = None
+    text_value: str = ""
+    num_value: float | None = None
+    unit: str = ""
+    effective_period: str = ""
+    as_of: str = ""
+    confidence: float = 0.85
+    source_doc_id: str = ""
+    source_chunk_id: str = ""
+    created_at: datetime = Field(default_factory=utc_now)
+
+
 class RelationLink(BaseModel):
     """Typed directed link between two entity instances with explicit lifecycle state."""
 
@@ -146,6 +166,7 @@ class RelationLink(BaseModel):
     evidence_excerpt: str = ""
     properties: dict[str, Any] = Field(default_factory=dict)
     weight: float = 1.0
+    source_doc_id: str = ""
     evidence_chunk_id: str | None = None
     created_at: datetime = Field(default_factory=utc_now)
 

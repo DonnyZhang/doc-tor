@@ -1656,12 +1656,34 @@ def query_objects_cli(
     domain: Annotated[str | None, typer.Option("--domain")] = None,
     object_type: Annotated[list[str] | None, typer.Option("--type", "-t")] = None,
     q: Annotated[str | None, typer.Option("--query", "-q")] = None,
+    period: Annotated[
+        str | None,
+        typer.Option("--period", help="Effective reporting period overlay (e.g. 2026-Q3)."),
+    ] = None,
+    semantic: Annotated[
+        bool,
+        typer.Option(
+            "--semantic/--no-semantic",
+            help="Enable or disable 4-channel hybrid semantic vector recall.",
+        ),
+    ] = True,
     where: Annotated[
         list[str] | None,
         typer.Option("--where", "-w", help="Filter expr, e.g. 'cet1_ratio>=15' (repeatable)."),
     ] = None,
     group_by: Annotated[str | None, typer.Option("--group-by")] = None,
     include: Annotated[list[str] | None, typer.Option("--include")] = None,
+    include_facts: Annotated[
+        bool,
+        typer.Option(
+            "--include-facts",
+            help="Attach multi-period property_facts and periods to matched objects.",
+        ),
+    ] = False,
+    page_token: Annotated[
+        str | None,
+        typer.Option("--page-token", help="Snapshot-consistent pagination cursor token."),
+    ] = None,
     limit: Annotated[int, typer.Option("--limit", "-n")] = 30,
     as_json: Annotated[bool, typer.Option("--json")] = False,
     data_dir: DataDirOption = None,
@@ -1674,12 +1696,20 @@ def query_objects_cli(
         parse_where_expression,
     )
 
-    where_ast: WhereFilter | None = None
-    if where:
-        parsed_filters = [parse_where_expression(expr) for expr in where]
-        where_ast = (
-            parsed_filters[0] if len(parsed_filters) == 1 else WhereFilter(and_=parsed_filters)
-        )
+    try:
+        where_ast: WhereFilter | None = None
+        if where:
+            parsed_filters = [parse_where_expression(expr) for expr in where]
+            where_ast = (
+                parsed_filters[0] if len(parsed_filters) == 1 else WhereFilter(and_=parsed_filters)
+            )
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    include_list = list(include or [])
+    if include_facts and "facts" not in include_list:
+        include_list.append("facts")
 
     aggs = (
         [AggregationSpec(name=f"by_{group_by}", type="count", group_by=group_by)]
@@ -1688,23 +1718,32 @@ def query_objects_cli(
     )
     kb = _open_kb(data_dir)
     try:
-        res = kb.ontology_query.query_objects(
-            ObjectQueryRequest(
-                domain=domain,
-                object_types=list(object_type or []),
-                query=q,
-                where=where_ast,
-                include=list(include or []),
-                aggregations=aggs,
-                page_size=limit,
+        try:
+            res = kb.ontology_query.query_objects(
+                ObjectQueryRequest(
+                    domain=domain,
+                    object_types=list(object_type or []),
+                    query=q,
+                    semantic=semantic,
+                    period=period,
+                    where=where_ast,
+                    include=include_list,
+                    aggregations=aggs,
+                    page_size=limit,
+                    page_token=page_token,
+                )
             )
-        )
+        except ValueError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+
         if as_json:
             typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
             return
+        period_tag = f", period={period}" if period else ""
         typer.echo(
             f"Objects matched: {res['total_count']} (showing {len(res['data'])}, "
-            f"rev #{res['ontology_revision']})"
+            f"rev #{res['ontology_revision']}{period_tag})"
         )
         for obj in res["data"]:
             props_preview = ", ".join(
@@ -1717,6 +1756,115 @@ def query_objects_cli(
             )
         if res.get("aggregations"):
             typer.echo(f"Aggregations: {json.dumps(res['aggregations'], ensure_ascii=False)}")
+        if res.get("next_page_token"):
+            typer.echo(f"Next page token: {res['next_page_token']}")
+    finally:
+        kb.close()
+
+
+@query_app.command("timeline")
+def query_timeline_cli(
+    entity: Annotated[str, typer.Argument(help="Entity ID or name.")],
+    property_key: Annotated[
+        str | None,
+        typer.Option(
+            "--property",
+            "-p",
+            help="Optional property name or canonical metric filter.",
+        ),
+    ] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Inspect multi-period property fact trajectories and deltas for an entity."""
+    kb = _open_kb(data_dir)
+    try:
+        res = kb.ontology_query.get_entity_timeline(entity, property_key=property_key)
+        if not res.get("found"):
+            if as_json:
+                typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                typer.echo(f"Entity not found: {entity}", err=True)
+            raise typer.Exit(code=1)
+
+        if as_json:
+            typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+
+        periods_str = ", ".join(res.get("periods") or []) or "-"
+        typer.echo(
+            f"Entity Timeline: {res['entity_name']} [{res.get('object_type')}] "
+            f"(periods=[{periods_str}], rev #{res['ontology_revision']})"
+        )
+        trajectories = res.get("trajectories") or []
+        if not trajectories:
+            typer.echo("  No property facts recorded.")
+            return
+        for traj in trajectories:
+            net = traj.get("net_delta")
+            net_tag = f" (net_delta={net:+g})" if isinstance(net, (int, float)) else ""
+            typer.echo(f"  - {traj['property_key']}{net_tag}:")
+            for pt in traj.get("points") or []:
+                per = pt.get("effective_period") or pt.get("as_of") or "latest"
+                delta = pt.get("delta")
+                delta_tag = f" [delta={delta:+g}]" if isinstance(delta, (int, float)) else ""
+                typer.echo(f"      [{per}] {pt['value']}{delta_tag}")
+    finally:
+        kb.close()
+
+
+@query_app.command("object-set")
+def query_object_set_cli(
+    spec_json_or_path: Annotated[
+        str,
+        typer.Argument(
+            help="ObjectSetPipelineRequest JSON string or path to a JSON specification file."
+        ),
+    ],
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Execute a composable multi-step Palantir ObjectSet algebraic & search_around pipeline."""
+    from doc_tor.ontology.kinetic import ObjectSetPipelineRequest
+
+    raw_text = spec_json_or_path.strip()
+    if not raw_text.startswith("{") and len(raw_text) < 1024:
+        spec_path = Path(raw_text)
+        if spec_path.is_file():
+            raw_text = spec_path.read_text(encoding="utf-8")
+
+    try:
+        parsed_spec = json.loads(raw_text)
+        req = ObjectSetPipelineRequest.model_validate(parsed_spec)
+    except Exception as exc:
+        typer.echo(f"Error parsing ObjectSet spec: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    kb = _open_kb(data_dir)
+    try:
+        try:
+            res = kb.ontology_query.query_object_set(req)
+        except ValueError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+
+        if as_json:
+            typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+
+        trace_parts = [
+            f"{st['op']}({st['input_count']}->{st['output_count']})"
+            for st in (res.get("step_trace") or [])
+        ]
+        typer.echo(
+            f"ObjectSet Pipeline matched: {res['total_count']} "
+            f"(rev #{res['ontology_revision']}, trace={' -> '.join(trace_parts)})"
+        )
+        for obj in res["data"]:
+            hop_tag = (
+                f", hop={obj['hop_distance']}" if obj.get("hop_distance") is not None else ""
+            )
+            typer.echo(f"  - [{obj['object_type']}] {obj['name']}{hop_tag}")
     finally:
         kb.close()
 
@@ -1901,6 +2049,111 @@ def query_constraints_cli(
                 f"  - [{c['evaluation_status'].upper()}] {c['target_entity']}."
                 f"{c['target_property']} {c['operator']} {c['value']} (actual={actual})"
             )
+    finally:
+        kb.close()
+
+
+@app.command("simulate")
+def simulate_cmd(
+    entity: Annotated[
+        str | None,
+        typer.Option("--entity", "-e", help="Target entity ID or name (existing or hypothetical)."),
+    ] = None,
+    object_type: Annotated[
+        str,
+        typer.Option("--type", "-t", help="ObjectType when simulating a hypothetical entity."),
+    ] = "Concept",
+    domain: Annotated[str | None, typer.Option("--domain", help="Optional domain scope.")] = None,
+    set_prop: Annotated[
+        list[str] | None,
+        typer.Option("--set", "-s", help="Hypothetical property KEY=VALUE (repeatable)."),
+    ] = None,
+    add_link: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--add-link",
+            help="Hypothetical link addition 'SRC:REL:TGT' or 'REL:TGT' (repeatable).",
+        ),
+    ] = None,
+    remove_link: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--remove-link",
+            help="Hypothetical link removal 'SRC:REL:TGT' or 'REL:TGT' (repeatable).",
+        ),
+    ] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit simulation report as JSON.")] = (
+        False
+    ),
+    data_dir: DataDirOption = None,
+) -> None:
+    """Run an in-memory Kinetic What-If guardrail simulation without mutating SQLite."""
+    from doc_tor.ontology.kinetic import SimulateChangeRequest, SimulateLinkChange
+
+    def _parse_link_arg(raw_spec: str) -> SimulateLinkChange:
+        parts = [p.strip() for p in raw_spec.split(":")]
+        if len(parts) == 2:
+            rel, tgt = parts
+            src = (entity or "").strip() or None
+        elif len(parts) == 3:
+            src_part, rel, tgt = parts
+            src = src_part or (entity or "").strip() or None
+        else:
+            raise ValueError(
+                f"Invalid link spec '{raw_spec}'. Expected 'REL:TGT' or 'SRC:REL:TGT'."
+            )
+        if not rel or not tgt:
+            raise ValueError(
+                f"Invalid link spec '{raw_spec}'. Both relation and target must be non-empty."
+            )
+        if src is None:
+            raise ValueError(
+                f"Link spec '{raw_spec}' omits source entity; pass --entity or use 'SRC:REL:TGT'."
+            )
+        return SimulateLinkChange(source=src, relation_type=rel.upper(), target=tgt)
+
+    props: dict[str, str] = {}
+    try:
+        for item in set_prop or []:
+            if "=" not in item:
+                raise ValueError(f"Invalid --set '{item}'. Expected 'KEY=VALUE'.")
+            k, v = item.split("=", 1)
+            clean_k = k.strip()
+            if not clean_k:
+                raise ValueError(f"Invalid --set '{item}': empty property key.")
+            props[clean_k] = v.strip()
+
+        added_links = [_parse_link_arg(item) for item in (add_link or [])]
+        removed_links = [_parse_link_arg(item) for item in (remove_link or [])]
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    kb = _open_kb(data_dir)
+    try:
+        res = kb.ontology_query.simulate_change(
+            SimulateChangeRequest(
+                entity=entity,
+                object_type=object_type,
+                domain=domain,
+                set_properties=props,
+                add_links=added_links,
+                remove_links=removed_links,
+            )
+        )
+        if as_json:
+            typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+
+        typer.echo(f"Verdict: {res['verdict'].upper()} | {res['summary']}")
+        base_comp = res.get("baseline_compliance") or {}
+        sim_comp = res.get("simulated_compliance") or {}
+        typer.echo(
+            f"Compliance Score: {base_comp.get('score')} ({base_comp.get('grade')}) -> "
+            f"{sim_comp.get('score')} ({sim_comp.get('grade')})"
+        )
+        for reason in res.get("reasons") or []:
+            typer.echo(f"  - {reason}")
     finally:
         kb.close()
 

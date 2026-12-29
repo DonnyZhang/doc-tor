@@ -33,6 +33,7 @@ from doc_tor.models.document import Document, DocumentFormat, ParsedDocument, ut
 from doc_tor.models.ontology import (
     ComplianceReport,
     DocumentDissection,
+    EntityInstance,
     ExtractionResult,
     OntologyDiffReport,
 )
@@ -114,6 +115,7 @@ class KnowledgeBase:
             db=self.db,
             graph_store=self.graph_store,
         )
+        self.ontology_query.embedder = self.embedder
         self.reranker = reranker if reranker is not None else create_reranker(self.settings)
         self.retriever = HybridRetriever(
             db=self.db,
@@ -184,6 +186,61 @@ class KnowledgeBase:
         self.db.set_meta("embedding_model", model)
         if dim is not None:
             self.db.set_meta("embedding_dim", str(dim))
+
+    @staticmethod
+    def _entity_embedding_text(e: EntityInstance) -> str:
+        props_text = " ".join(
+            f"{k}:{v}" for k, v in list(e.properties.items())[:12]
+        )
+        return (
+            f"{e.name} [{e.entity_type}] {' '.join(e.aliases)} {e.summary} {props_text}"
+        ).strip()
+
+    def _embed_and_store_entities(
+        self,
+        entities: list[EntityInstance],
+        *,
+        batch_size: int = 64,
+    ) -> int:
+        """Compute and persist dense embeddings for ontology entities into entity_vectors."""
+        if not entities:
+            return 0
+        total = 0
+        step = max(1, batch_size)
+        for start in range(0, len(entities), step):
+            batch = entities[start : start + step]
+            texts = [self._entity_embedding_text(e) for e in batch]
+            vecs = self.embedder.embed(texts)
+            pairs = [
+                (ent.id, vec)
+                for ent, vec in zip(batch, vecs, strict=True)
+                if vec
+            ]
+            if pairs:
+                self.graph_store.upsert_entity_vectors(pairs)
+                total += len(pairs)
+        return total
+
+    def _refresh_constraint_evaluations(self) -> None:
+        """Refresh cached constraint evaluations for the current ontology_revision."""
+        rev = self.graph_store.get_ontology_revision()
+        constraints = self.graph_store.list_constraints()
+        if not constraints:
+            self.graph_store.save_constraint_evaluations(rev, [])
+            return
+        doc_by_cid = {c.id: c.document_id for c in constraints}
+        report = ConstraintEvaluator().evaluate(
+            scope="knowledge_base",
+            title="Knowledge Base",
+            entities=self.graph_store.list_entities(),
+            constraints=constraints,
+            links=self.graph_store.list_links(),
+        )
+        pairs = [
+            (doc_by_cid.get(chk.constraint_id, ""), chk)
+            for chk in report.checks
+        ]
+        self.graph_store.save_constraint_evaluations(rev, pairs)
 
     def _index_parsed(
         self,
@@ -282,8 +339,10 @@ class KnowledgeBase:
 
             t0 = time.monotonic()
             emb_provider, emb_model, emb_dim = self._current_embedding_info()
+            doc_chunk_vectors: list[list[float]] | None = None
             if chunks:
                 vectors = self.embedder.embed([c.content for c in chunks])
+                doc_chunk_vectors = vectors
                 self.vector_store.upsert(chunks, vectors)
                 actual_dim = len(vectors[0]) if vectors else None
                 self._record_embedding_meta(actual_dim)
@@ -321,13 +380,19 @@ class KnowledgeBase:
                 chunks,
                 event_logger=collector.event_logger,
             )
+            self._embed_and_store_entities(extraction.entities)
 
             t0 = time.monotonic()
             evo = self.ontology_evolution.evolve_for_document(
                 doc,
                 extraction,
                 trigger="update" if updated else "ingest",
+                doc_vectors=doc_chunk_vectors,
             )
+            if updated:
+                self.ontology_evolution.reconcile_pruned_schemas(trigger="update")
+                evo["ontology_revision"] = self.graph_store.get_ontology_revision()
+            self._refresh_constraint_evaluations()
             collector.log(
                 "ontology_evolve",
                 "info",
@@ -654,10 +719,13 @@ class KnowledgeBase:
     def delete_document(self, doc_id: str, *, sync_wiki: bool = True) -> bool:
         doc = self.db.get_document(doc_id)
         self.vector_store.delete_document(doc_id)
-        self.graph_store.remove_document_references(doc_id)
+        retract_stats = self.graph_store.remove_document_references(doc_id)
         deleted = self.db.delete_document(doc_id)
         if deleted:
             self.ontology_evolution.on_document_deleted(doc_id, doc.title if doc else "")
+            if retract_stats.get("updated_entities", 0) > 0:
+                self._embed_and_store_entities(self.graph_store.list_entities())
+            self._refresh_constraint_evaluations()
             affected: list[str] = []
             if doc is not None and sync_wiki and (self.settings.wiki_dir / "index.md").exists():
                 affected = self.wiki.remove_document_page(doc_id, title=doc.title)
@@ -670,18 +738,42 @@ class KnowledgeBase:
                 )
         return deleted
 
+    def suggest_entity_merges(
+        self,
+        min_score: float = 0.78,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Return ranked duplicate entity merge suggestions across the knowledge base."""
+        return self.ontology.suggest_entity_merges(min_score=min_score, limit=limit)
+
+    def merge_entities(
+        self,
+        source_id: str,
+        target_id: str,
+    ) -> EntityInstance:
+        """Merge source entity into target entity, updating embeddings, schemas & cache."""
+        merged = self.ontology.merge_entities(source_id, target_id)
+        self._embed_and_store_entities([merged])
+        self.ontology_evolution.reconcile_pruned_schemas(trigger="merge", bump_revision=False)
+        self._refresh_constraint_evaluations()
+        return merged
+
     def rebuild_dynamic_ontology(self, *, use_llm: bool = False) -> dict[str, Any]:
         """Reconcile all dynamic BusinessDomains, ObjectTypes, and LinkTypes from stored docs."""
-        return self.ontology_evolution.rebuild_from_kb(
+        res = self.ontology_evolution.rebuild_from_kb(
             self.db.list_documents(),
             use_llm=use_llm,
         )
+        self._embed_and_store_entities(self.graph_store.list_entities())
+        self._refresh_constraint_evaluations()
+        return res
 
     def reindex_vectors(self, batch_size: int = 64) -> dict[str, Any]:
-        """Re-embed all stored chunks in batches and update vector store + kb_meta."""
+        """Re-embed all stored chunks and entities in batches and update vector store + kb_meta."""
         if batch_size < 1:
             raise ValueError("batch_size must be >= 1")
 
+        self.ontology_query.embedder = self.embedder
         all_chunks = self.db.list_all_chunks()
         existing_doc_ids = {d.id for d in self.db.list_documents()}
         chunk_doc_ids = {c.document_id for c in all_chunks}
@@ -704,6 +796,10 @@ class KnowledgeBase:
         # never wipe earlier batches of a document with > batch_size chunks.
         for doc_chunks, doc_vectors in by_doc.values():
             self.vector_store.upsert(doc_chunks, doc_vectors)
+
+        all_entities = self.graph_store.list_entities()
+        if all_entities:
+            self._embed_and_store_entities(all_entities, batch_size=batch_size)
 
         provider, model, _ = self._current_embedding_info()
         if actual_dim is not None:
