@@ -23,21 +23,98 @@ class LinkStatus(StrEnum):
 
 
 class PropertySpec(BaseModel):
-    """Definition of a property on an ontology entity type."""
+    """Definition of a property on an ontology ObjectType / entity class."""
 
     name: str
     value_type: str = "string"
     description: str = ""
     required: bool = False
+    unit: str = ""
+    min_value: float | None = None
+    max_value: float | None = None
+    enum_values: list[str] = Field(default_factory=list)
+    observed_count: int = 0
 
 
 class OntologyType(BaseModel):
-    """Schema definition for an ontology entity class/type."""
+    """Schema definition for a dynamic Palantir-style ObjectType / entity class."""
 
     name: str
+    api_name: str = ""
+    display_name: str = ""
     description: str = ""
+    primary_key: str = "id"
+    title_property: str = "name"
     properties: list[PropertySpec] = Field(default_factory=list)
     allowed_relations: list[str] = Field(default_factory=list)
+    domain_api_names: list[str] = Field(default_factory=list)
+    source_doc_ids: list[str] = Field(default_factory=list)
+    status: str = "active"  # active | experimental | deprecated
+    locked: bool = False
+    version: int = 1
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class BusinessDomain(BaseModel):
+    """Dynamic business domain grouping documents, ObjectTypes, LinkTypes, rules & constraints."""
+
+    api_name: str
+    display_name: str
+    description: str = ""
+    keywords: list[str] = Field(default_factory=list)
+    source_doc_ids: list[str] = Field(default_factory=list)
+    object_types: list[str] = Field(default_factory=list)
+    link_types: list[str] = Field(default_factory=list)
+    locked: bool = False
+    version: int = 1
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class DocumentDomainLink(BaseModel):
+    """Assignment linking a source document to a dynamic BusinessDomain."""
+
+    document_id: str
+    domain_api_name: str
+    confidence: float = 0.8
+    assigned_by: str = "auto_heuristic"  # auto_heuristic | auto_llm | manual
+    locked: bool = False
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class LinkTypeDefinition(BaseModel):
+    """First-class Palantir-style LinkType schema dynamically evolved from documents."""
+
+    api_name: str
+    display_name: str = ""
+    description: str = ""
+    source_object_types: list[str] = Field(default_factory=list)
+    target_object_types: list[str] = Field(default_factory=list)
+    cardinality: str = "MANY_TO_MANY"  # ONE_TO_ONE | ONE_TO_MANY | MANY_TO_ONE | MANY_TO_MANY
+    allowed_statuses: list[str] = Field(default_factory=lambda: [LinkStatus.ACTIVE.value])
+    domain_api_names: list[str] = Field(default_factory=list)
+    source_doc_ids: list[str] = Field(default_factory=list)
+    locked: bool = False
+    version: int = 1
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class OntologyEvolutionEvent(BaseModel):
+    """Immutable audit log entry capturing dynamic ontology schema evolution driven by documents."""
+
+    id: str
+    schema_version: int = 1
+    trigger: str = "ingest"  # ingest | update | delete | manual | merge | rebuild
+    document_id: str | None = None
+    document_title: str = ""
+    domain_api_name: str = ""
+    event_type: str = "object_type_evolved"
+    target_api_name: str = ""
+    summary: str = ""
+    diff: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=utc_now)
 
 
 class EntityInstance(BaseModel):

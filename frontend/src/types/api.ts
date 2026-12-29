@@ -399,3 +399,185 @@ export interface LinkMLBuildResult {
   valid: boolean;
   validation_issues: LinkMLValidationIssue[];
 }
+
+/* ---------- Palantir OSDK v2 Dynamic Ontology Query Types ---------- */
+
+export interface WhereFilterNode {
+  and?: WhereFilterNode[];
+  or?: WhereFilterNode[];
+  not?: WhereFilterNode;
+  field?: string;
+  op?: string;
+  value?: unknown;
+}
+
+export interface AggregationSpec {
+  name?: string;
+  type: "count" | "terms" | "avg" | "min" | "max" | "sum" | string;
+  field?: string;
+  group_by?: string;
+}
+
+export interface BusinessDomainRecord {
+  rid: string;
+  api_name: string;
+  display_name: string;
+  description: string;
+  keywords: string[];
+  locked: boolean;
+  version: number;
+  document_count: number;
+  object_count: number;
+  link_count: number;
+  rule_count: number;
+  constraint_count: number;
+  object_type_count: number;
+  link_type_count: number;
+  object_types: string[];
+  link_types: string[];
+  documents: Array<{ document_id: string; title: string }>;
+  updated_at: string;
+}
+
+export interface ObjectTypeView extends OntologyType {
+  rid?: string;
+  api_name?: string;
+  display_name?: string;
+  domain_api_names?: string[];
+  source_doc_ids?: string[];
+  status?: string;
+  locked?: boolean;
+  version?: number;
+  instance_count: number;
+  outgoing_link_count: number;
+}
+
+export interface LinkTypeView {
+  rid?: string;
+  api_name: string;
+  display_name: string;
+  description: string;
+  source_object_types: string[];
+  target_object_types: string[];
+  cardinality: string;
+  allowed_statuses: string[];
+  domain_api_names: string[];
+  locked: boolean;
+  version: number;
+  link_count: number;
+  status_distribution: Record<string, number>;
+}
+
+export interface OntologyObjectRecord {
+  rid: string;
+  id: string;
+  object_type: string;
+  name: string;
+  canonical_key?: string;
+  domains: string[];
+  aliases: string[];
+  summary: string;
+  properties: Record<string, unknown>;
+  typed_properties?: Record<string, { raw: unknown; slot: string; numeric?: number; unit?: string }>;
+  source_doc_ids: string[];
+  provenance: Array<{ document_id: string; title: string }>;
+  hop_distance?: number;
+  updated_at?: string;
+}
+
+export interface OntologyLinkRecord {
+  rid: string;
+  id: string;
+  relation_type: string;
+  link_type: string;
+  source_entity_id: string;
+  source_name: string;
+  source_object_type: string;
+  target_entity_id: string;
+  target_name: string;
+  target_object_type: string;
+  status: string;
+  condition: string;
+  evidence_excerpt: string;
+  weight: number;
+  domains: string[];
+  properties?: Record<string, unknown>;
+}
+
+export interface OntologyEvolutionEvent {
+  id: string;
+  schema_version: number;
+  trigger: string;
+  document_id?: string | null;
+  document_title: string;
+  domain_api_name: string;
+  event_type: string;
+  target_api_name: string;
+  summary: string;
+  diff: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface PagedOntologyResponse<T> {
+  ontology_revision: number;
+  total_count: number;
+  offset: number;
+  page_size: number;
+  next_offset: number | null;
+  data: T[];
+  aggregations?: Record<string, { buckets?: Array<{ key: string; count: number; value?: unknown }>; value?: unknown }>;
+  status_counts?: Record<string, number>;
+  link_type_counts?: Record<string, number>;
+  modality_counts?: Record<string, number>;
+  evaluation_counts?: Record<string, number>;
+}
+
+export interface SearchAroundResponse {
+  ontology_revision: number;
+  depth: number;
+  direction: string;
+  source_count: number;
+  target_count: number;
+  traversed_link_count: number;
+  source_objects: OntologyObjectRecord[];
+  target_objects: OntologyObjectRecord[];
+  traversed_links: OntologyLinkRecord[];
+  hops: Array<{
+    hop: number;
+    from_id: string;
+    from_name: string;
+    relation_type: string;
+    status: string;
+    to_id: string;
+    to_name: string;
+  }>;
+}
+
+export interface OntologySummaryV2 {
+  ontology_revision: number;
+  counts: {
+    documents: number;
+    domains: number;
+    object_types: number;
+    link_types: number;
+    objects: number;
+    links: number;
+    rules: number;
+    constraints: number;
+  };
+  domains: BusinessDomainRecord[];
+}
+
+export interface RuleQueryRecord extends OntologyRule {
+  rid?: string;
+  domains?: string[];
+  document_title?: string;
+}
+
+export interface ConstraintQueryRecord extends OntologyConstraint {
+  rid?: string;
+  domains?: string[];
+  document_title?: string;
+  evaluation_status?: string;
+  evaluation?: ConstraintCheckResult | null;
+}

@@ -40,9 +40,11 @@ from doc_tor.models.retrieval import RAGResponse, RetrievalHit, RetrievalQuery, 
 from doc_tor.ontology.diff import OntologyDiffEngine
 from doc_tor.ontology.dissector import DocumentOntologyDissector
 from doc_tor.ontology.evaluator import ConstraintEvaluator
+from doc_tor.ontology.evolution import DynamicOntologyEngine
 from doc_tor.ontology.extractor import OntologyExtractor
 from doc_tor.ontology.linkml import LinkMLBuildResult, LinkMLSchemaBuilder
 from doc_tor.ontology.manager import OntologyManager
+from doc_tor.ontology.query import OntologyQueryService
 from doc_tor.processing_log import ProcessingLogCollector, cap_log_items
 from doc_tor.retrieval.hybrid import HybridRetriever
 from doc_tor.retrieval.rag import RAGEngine
@@ -103,6 +105,14 @@ class KnowledgeBase:
         self.ontology = OntologyManager(
             graph_store=self.graph_store,
             extractor=OntologyExtractor(self.llm),
+        )
+        self.ontology_evolution = DynamicOntologyEngine(
+            graph_store=self.graph_store,
+            llm=self.llm,
+        )
+        self.ontology_query = OntologyQueryService(
+            db=self.db,
+            graph_store=self.graph_store,
         )
         self.reranker = reranker if reranker is not None else create_reranker(self.settings)
         self.retriever = HybridRetriever(
@@ -312,6 +322,31 @@ class KnowledgeBase:
                 event_logger=collector.event_logger,
             )
 
+            t0 = time.monotonic()
+            evo = self.ontology_evolution.evolve_for_document(
+                doc,
+                extraction,
+                trigger="update" if updated else "ingest",
+            )
+            collector.log(
+                "ontology_evolve",
+                "info",
+                (
+                    f"Evolved dynamic ontology to rev #{evo['ontology_revision']} "
+                    f"(domains={', '.join(evo['domains'])}, "
+                    f"object_types={len(evo['evolved_object_types'])}, "
+                    f"link_types={len(evo['evolved_link_types'])})."
+                ),
+                {
+                    "ontology_revision": evo["ontology_revision"],
+                    "domains": evo["domains"],
+                    "evolved_object_types": evo["evolved_object_types"],
+                    "evolved_link_types": evo["evolved_link_types"],
+                    "event_count": len(evo["events"]),
+                    "duration_ms": int((time.monotonic() - t0) * 1000),
+                },
+            )
+
             wiki_pages: list[str] = []
             if compile_wiki:
                 t0 = time.monotonic()
@@ -361,6 +396,8 @@ class KnowledgeBase:
                 "links": len(extraction.links),
                 "rules": len(extraction.rules),
                 "constraints": len(extraction.constraints),
+                "domains": evo["domains"],
+                "ontology_revision": evo["ontology_revision"],
                 "wiki_pages": len(wiki_pages),
                 "deduplicated": existing is not None,
                 "updated": updated,
@@ -390,6 +427,8 @@ class KnowledgeBase:
                 "links": len(extraction.links),
                 "rules": len(extraction.rules),
                 "constraints": len(extraction.constraints),
+                "domains": evo["domains"],
+                "ontology_revision": evo["ontology_revision"],
                 "wiki_pages": wiki_pages,
                 "deduplicated": existing is not None,
                 "updated": updated,
@@ -618,6 +657,7 @@ class KnowledgeBase:
         self.graph_store.remove_document_references(doc_id)
         deleted = self.db.delete_document(doc_id)
         if deleted:
+            self.ontology_evolution.on_document_deleted(doc_id, doc.title if doc else "")
             affected: list[str] = []
             if doc is not None and sync_wiki and (self.settings.wiki_dir / "index.md").exists():
                 affected = self.wiki.remove_document_page(doc_id, title=doc.title)
@@ -629,6 +669,13 @@ class KnowledgeBase:
                     actor="doc-tor",
                 )
         return deleted
+
+    def rebuild_dynamic_ontology(self, *, use_llm: bool = False) -> dict[str, Any]:
+        """Reconcile all dynamic BusinessDomains, ObjectTypes, and LinkTypes from stored docs."""
+        return self.ontology_evolution.rebuild_from_kb(
+            self.db.list_documents(),
+            use_llm=use_llm,
+        )
 
     def reindex_vectors(self, batch_size: int = 64) -> dict[str, Any]:
         """Re-embed all stored chunks in batches and update vector store + kb_meta."""

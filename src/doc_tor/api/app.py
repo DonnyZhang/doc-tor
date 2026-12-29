@@ -13,8 +13,17 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from doc_tor import __version__
-from doc_tor.api.routes import code, conversations, documents, ontology, retrieval, wiki
+from doc_tor.api.routes import (
+    code,
+    conversations,
+    documents,
+    ontologies_v2,
+    ontology,
+    retrieval,
+    wiki,
+)
 from doc_tor.config import Settings
+from doc_tor.mcp.server import OntologyMCPServer
 from doc_tor.pipeline import KnowledgeBase
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -29,17 +38,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         kb = KnowledgeBase(resolved_settings)
         kb.initialize()
         application.state.kb = kb
+        application.state.mcp = OntologyMCPServer(kb)
         try:
             yield
         finally:
             kb.close()
 
     application = FastAPI(
-        title="doc-tor API",
+        title="doc-tor Dynamic Ontology API",
         version=__version__,
         description=(
-            "Hybrid document knowledge base with format conversion, chunking, "
-            "FTS5 + vector + graph retrieval, ontology management, and LLM Wiki."
+            "Document-driven Dynamic Ontology Engine (Palantir OSDK v2-inspired): "
+            "automatically extracts and evolves BusinessDomains, ObjectTypes, LinkTypes, "
+            "Rules, and Constraints from knowledge base documents, exposing unified standard "
+            "REST Query DSL (/api/v2/ontologies), MCP (POST /mcp), LinkML export, and RAG/Wiki."
         ),
         lifespan=lifespan,
     )
@@ -53,7 +65,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             call_next: Callable[[Request], Awaitable[Response]],
         ) -> Response:
             path = request.url.path
-            if path == "/api/v1" or path.startswith("/api/v1/"):
+            protected = (
+                path == "/api/v1"
+                or path.startswith("/api/v1/")
+                or path == "/api/v2"
+                or path.startswith("/api/v2/")
+                or path == "/mcp"
+            )
+            if protected:
                 auth = request.headers.get("authorization", "")
                 scheme, _, token = auth.partition(" ")
                 if scheme.lower() != "bearer" or not hmac.compare_digest(token.strip(), api_token):
@@ -72,6 +91,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def reindex(request: Request) -> dict[str, Any]:
         return request.app.state.kb.reindex_vectors()
 
+    @application.post("/mcp", tags=["mcp"])
+    async def mcp_endpoint(request: Request) -> Response:
+        """Standard Model Context Protocol (JSON-RPC 2.0) HTTP endpoint for ontology queries."""
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": f"Invalid JSON: {exc}"},
+                },
+            )
+        response = request.app.state.mcp.handle_request(payload)
+        if response is None:
+            return Response(status_code=204)
+        return JSONResponse(content=response)
+
+    application.include_router(ontologies_v2.router, prefix="/api/v2")
     application.include_router(documents.router, prefix="/api/v1")
     application.include_router(retrieval.router, prefix="/api/v1")
     application.include_router(ontology.router, prefix="/api/v1")

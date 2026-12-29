@@ -2,16 +2,16 @@
 title: Architecture
 type: concept
 created_at: '2026-12-24T16:38:35.132902+00:00'
-updated_at: '2026-12-28T23:51:21.497126+00:00'
-revision: 14
+updated_at: '2026-12-29T15:28:11.349787+00:00'
+revision: 15
 body_hash: b9b2fa5ffc40a1f2
 updated_by: manual
 origin: manual
 sources:
 - path: pyproject.toml
-  content_hash: 8449f4a8eb76d93f95122c55b4990663f8bba3cf6ef2dab4bfe7dc534aafd25e
+  content_hash: c298705406d68b8a2de53fdbe0ea9ec3b896d687bdfef3ba6bff9fe5d4ac1319
 - path: src/doc_tor/pipeline.py
-  content_hash: 91bf9e74cb1218f0742c19dc6d28201e32f32ffc6121fc9410daf565599bbe94
+  content_hash: fce6c15db85df5bc871a1dbc3ba7a4b87f5aa487970e5a3a8634e3b0396a8bc3
 - path: src/doc_tor/wiki/linter.py
   content_hash: 6a2182b965153054343ebfbfa7a8b07e3dcc4670b6bae0518d90e5aaab3b827d
 changelog:
@@ -91,6 +91,12 @@ changelog:
   at: '2026-12-28T23:51:21.497126+00:00'
   by: manual
   note: Add universal LinkML ontology modeling and typed data instance export
+  body_hash: b9b2fa5ffc40a1f2
+- rev: 15
+  at: '2026-12-29T15:28:11.349787+00:00'
+  by: manual
+  note: Reposition doc-tor as Palantir-style Dynamic Document Ontology Engine (v7
+    schema, REST v2 Query DSL, MCP, Fluent 2 Workbench)
   body_hash: b9b2fa5ffc40a1f2
 ---
 

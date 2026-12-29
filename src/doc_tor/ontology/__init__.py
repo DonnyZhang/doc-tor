@@ -8,6 +8,7 @@ from doc_tor.ontology.evaluator import (
     format_compliance_markdown,
     parse_quantity,
 )
+from doc_tor.ontology.evolution import DynamicOntologyEngine, normalize_domain_api_name
 from doc_tor.ontology.extractor import OntologyExtractor
 from doc_tor.ontology.linkml import (
     LinkMLBuildResult,
@@ -17,24 +18,54 @@ from doc_tor.ontology.linkml import (
     validate_linkml_schema,
 )
 from doc_tor.ontology.manager import OntologyManager
+from doc_tor.ontology.query import (
+    AggregationSpec,
+    ConstraintQueryRequest,
+    DomainQueryRequest,
+    LinkQueryRequest,
+    ObjectQueryRequest,
+    OntologyQueryService,
+    OrderBySpec,
+    PathQueryRequest,
+    RuleQueryRequest,
+    SearchAroundRequest,
+    WhereFilter,
+    evaluate_where,
+    parse_where_expression,
+)
 from doc_tor.ontology.schema import DEFAULT_ONTOLOGY_TYPES, DEFAULT_RELATIONS
 
 __all__ = [
     "DEFAULT_ONTOLOGY_TYPES",
     "DEFAULT_RELATIONS",
+    "AggregationSpec",
     "ConstraintEvaluator",
+    "ConstraintQueryRequest",
     "DocumentOntologyDissector",
+    "DomainQueryRequest",
+    "DynamicOntologyEngine",
     "LinkMLBuildResult",
     "LinkMLSchemaBuilder",
     "LinkMLValidationIssue",
+    "LinkQueryRequest",
+    "ObjectQueryRequest",
     "OntologyDiffEngine",
     "OntologyExtractor",
     "OntologyManager",
+    "OntologyQueryService",
+    "OrderBySpec",
     "ParsedQuantity",
+    "PathQueryRequest",
+    "RuleQueryRequest",
+    "SearchAroundRequest",
+    "WhereFilter",
+    "evaluate_where",
     "format_compliance_markdown",
     "format_diff_markdown",
     "infer_link_status",
+    "normalize_domain_api_name",
     "parse_quantity",
+    "parse_where_expression",
     "render_linkml_yaml",
     "validate_linkml_schema",
 ]

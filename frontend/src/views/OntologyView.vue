@@ -1,14 +1,18 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onMounted, ref } from "vue";
 import { ontologyApi } from "@/api/modules/ontology";
-import ComplianceScorecard from "@/components/documents/ComplianceScorecard.vue";
 import LinkMLModelPanel from "@/components/ontology/LinkMLModelPanel.vue";
 import OntologyDetailDrawer from "@/components/ontology/OntologyDetailDrawer.vue";
+import OntologyDomainsPanel from "@/components/ontology/OntologyDomainsPanel.vue";
 import OntologyEntityDrawer from "@/components/ontology/OntologyEntityDrawer.vue";
+import OntologyEvolutionDrawer from "@/components/ontology/OntologyEvolutionDrawer.vue";
 import OntologyGraphCanvas from "@/components/ontology/OntologyGraphCanvas.vue";
+import OntologyLinkQueryPanel from "@/components/ontology/OntologyLinkQueryPanel.vue";
+import OntologyLogicQueryPanel from "@/components/ontology/OntologyLogicQueryPanel.vue";
+import OntologyObjectQueryPanel from "@/components/ontology/OntologyObjectQueryPanel.vue";
+import OntologySchemaPanel from "@/components/ontology/OntologySchemaPanel.vue";
 import FluentBadge from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
-import FluentDataList, { type DataListColumn } from "@/components/ui/FluentDataList.vue";
 import FluentDrawer from "@/components/ui/FluentDrawer.vue";
 import FluentEmptyState from "@/components/ui/FluentEmptyState.vue";
 import FluentPivot, { type PivotTab } from "@/components/ui/FluentPivot.vue";
@@ -17,32 +21,37 @@ import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
 import { useOntologyStore } from "@/stores/ontology";
 import type {
-  ComplianceReport,
+  BusinessDomainRecord,
   EntityInstance,
   EntityNeighborsResponse,
   LinkMLBuildResult,
+  OntologyObjectRecord,
 } from "@/types/api";
 
 const { pick } = useI18n();
 const toast = useToast();
 const ontologyStore = useOntologyStore();
 
-const activeTab = ref("graph");
-const complianceReport = ref<ComplianceReport | null>(null);
+const activeTab = ref("domains");
 const selectedEntity = ref<EntityInstance | null>(null);
 const detailOpen = ref(false);
 const neighbors = ref<EntityNeighborsResponse | null>(null);
+const aroundSeed = ref("");
 
 const formDrawerOpen = ref(false);
 const formDrawerMode = ref<"create-entity" | "edit-entity" | "create-link">("create-entity");
+const evolutionOpen = ref(false);
 const linkmlDrawerOpen = ref(false);
-const globalLinkml = ref<LinkMLBuildResult | null>(null);
+const linkmlDomainScope = ref("");
+const activeLinkml = ref<LinkMLBuildResult | null>(null);
 
 const tabs = computed<PivotTab[]>(() => [
+  { id: "domains", label: pick("业务域", "Domains"), count: ontologyStore.domains.length },
+  { id: "objects", label: pick("实体查询", "Objects"), count: ontologyStore.entities.length },
+  { id: "links", label: pick("关系边与跳查", "Links & Around"), count: ontologyStore.links.length },
+  { id: "logic", label: pick("规则与约束", "Rules & Logic") },
   { id: "graph", label: pick("图谱", "Graph") },
-  { id: "list", label: pick("实体列表", "Entities"), count: ontologyStore.entities.length },
-  { id: "types", label: pick("本体类型", "Types"), count: ontologyStore.types.length },
-  { id: "compliance", label: pick("全库合规", "Compliance") },
+  { id: "schema", label: pick("动态元模型", "Schema"), count: ontologyStore.objectTypesV2.length },
 ]);
 
 const entityMap = computed(() => {
@@ -52,24 +61,10 @@ const entityMap = computed(() => {
   return map;
 });
 
-const entityColumns = computed<DataListColumn[]>(() => [
-  { key: "name", label: pick("实体名称与摘要", "Entity & Summary"), width: "minmax(220px, 2fr)" },
-  { key: "type", label: pick("类型", "Type"), width: "130px", nowrap: true },
-  { key: "props", label: pick("属性数", "Props"), width: "86px", align: "right", nowrap: true },
-]);
-
-const typeColumns = computed<DataListColumn[]>(() => [
-  { key: "name", label: pick("类型", "Type"), width: "150px", nowrap: true },
-  { key: "description", label: pick("说明", "Description"), width: "minmax(200px, 1.5fr)" },
-  { key: "properties", label: pick("定义属性", "Properties"), width: "minmax(180px, 1.2fr)" },
-]);
-
-const loadComplianceAction = useAsyncAction(async () => {
-  complianceReport.value = await ontologyApi.evaluateGlobal();
-});
-
-const loadGlobalLinkmlAction = useAsyncAction(async () => {
-  globalLinkml.value = await ontologyApi.exportLinkML();
+const loadLinkmlAction = useAsyncAction(async (domainName: string) => {
+  activeLinkml.value = domainName
+    ? await ontologyApi.exportDomainLinkML(domainName)
+    : await ontologyApi.exportLinkML();
 });
 
 const loadNeighborsAction = useAsyncAction(async (entityId: string) => {
@@ -99,23 +94,46 @@ function inspectEntity(ent: EntityInstance) {
   loadNeighborsAction.run(ent.id);
 }
 
+function inspectObjectRecord(obj: OntologyObjectRecord) {
+  const existing = entityMap.value.get(obj.id);
+  inspectEntity(
+    existing ?? {
+      id: obj.id,
+      name: obj.name,
+      entity_type: obj.object_type,
+      summary: obj.summary,
+      aliases: obj.aliases,
+      properties: obj.properties,
+    },
+  );
+}
+
+function launchSearchAround(obj: OntologyObjectRecord) {
+  aroundSeed.value = obj.name;
+  activeTab.value = "links";
+}
+
 function openForm(mode: "create-entity" | "edit-entity" | "create-link") {
   formDrawerMode.value = mode;
   formDrawerOpen.value = true;
 }
 
-function openGlobalLinkml() {
+function openLinkmlDrawer(domain?: BusinessDomainRecord) {
+  linkmlDomainScope.value = domain?.api_name ?? "";
+  activeLinkml.value = null;
   linkmlDrawerOpen.value = true;
-  globalLinkml.value = null;
-  loadGlobalLinkmlAction.run();
+  loadLinkmlAction.run(linkmlDomainScope.value);
 }
 
-watch(activeTab, (tab) => {
-  if (tab === "compliance" && !complianceReport.value) loadComplianceAction.run();
-});
+function selectDomainScope(apiName: string) {
+  ontologyStore.activeDomain = apiName;
+  if (apiName && activeTab.value === "domains") {
+    activeTab.value = "objects";
+  }
+}
 
 onMounted(() => {
-  if (!ontologyStore.entities.length) ontologyStore.fetchAll();
+  ontologyStore.fetchAll();
 });
 </script>
 
@@ -123,28 +141,72 @@ onMounted(() => {
   <div class="f-ont-view">
     <div class="f-page-head">
       <div>
-        <h1 class="f-page-title">{{ pick("关系", "Ontology & Graph") }}</h1>
+        <div class="f-title-row">
+          <h1 class="f-page-title">{{ pick("动态本体查询台", "Dynamic Ontology Workbench") }}</h1>
+          <FluentBadge tone="brand">Rev #{{ ontologyStore.revision }}</FluentBadge>
+          <FluentBadge v-if="ontologyStore.activeDomain" tone="info">
+            {{ pick("当前域", "Domain") }}: {{ ontologyStore.activeDomain }}
+          </FluentBadge>
+        </div>
         <p class="f-page-subtitle">
-          {{ ontologyStore.entities.length }} {{ pick("实体", "entities") }} ·
-          {{ ontologyStore.links.length }} {{ pick("连边", "links") }}
+          {{ ontologyStore.domains.length }} {{ pick("业务域", "domains") }} ·
+          {{ ontologyStore.entities.length }} {{ pick("实体", "objects") }} ·
+          {{ ontologyStore.links.length }} {{ pick("关系边", "links") }} ·
+          {{ pick("随文档库自动演进并对外提供统一标准查询与 MCP 接口", "Dynamically evolved from documents with standard Query DSL & MCP") }}
         </p>
       </div>
       <div class="f-page-actions">
-        <FluentButton @click="openGlobalLinkml">
+        <FluentButton type="button" @click="evolutionOpen = true">
+          {{ pick("演进日志", "Evolution") }}
+        </FluentButton>
+        <FluentButton type="button" @click="openLinkmlDrawer()">
           {{ pick("导出 LinkML", "Export LinkML") }}
         </FluentButton>
-        <FluentButton v-if="ontologyStore.entities.length >= 2" @click="openForm('create-link')">
-          + {{ pick("新建关系", "New Link") }}
+        <FluentButton v-if="ontologyStore.entities.length >= 2" type="button" @click="openForm('create-link')">
+          + {{ pick("关系", "Link") }}
         </FluentButton>
-        <FluentButton appearance="primary" @click="openForm('create-entity')">
-          + {{ pick("新建实体", "New Entity") }}
+        <FluentButton type="button" appearance="primary" @click="openForm('create-entity')">
+          + {{ pick("实体", "Object") }}
         </FluentButton>
       </div>
     </div>
 
-    <FluentPivot v-model="activeTab" :tabs="tabs" :aria-label="pick('本体视图', 'Ontology views')" />
+    <FluentPivot v-model="activeTab" :tabs="tabs" :aria-label="pick('动态本体查询视图', 'Ontology views')" />
 
-    <section v-if="activeTab === 'graph'" class="f-ont-section">
+    <section v-if="activeTab === 'domains'" class="f-ont-section">
+      <OntologyDomainsPanel
+        :domains="ontologyStore.domains"
+        :active-domain="ontologyStore.activeDomain"
+        @select-domain="selectDomainScope"
+        @export-domain-linkml="openLinkmlDrawer"
+        @refresh="ontologyStore.fetchAll()"
+      />
+    </section>
+
+    <section v-else-if="activeTab === 'objects'" class="f-ont-section">
+      <OntologyObjectQueryPanel
+        :domains="ontologyStore.domains"
+        :object-types="ontologyStore.objectTypesV2"
+        :active-domain="ontologyStore.activeDomain"
+        @inspect-object="inspectObjectRecord"
+        @search-around="launchSearchAround"
+      />
+    </section>
+
+    <section v-else-if="activeTab === 'links'" class="f-ont-section">
+      <OntologyLinkQueryPanel
+        :domains="ontologyStore.domains"
+        :link-types="ontologyStore.linkTypesV2"
+        :active-domain="ontologyStore.activeDomain"
+        :around-seed="aroundSeed"
+      />
+    </section>
+
+    <section v-else-if="activeTab === 'logic'" class="f-ont-section">
+      <OntologyLogicQueryPanel :active-domain="ontologyStore.activeDomain" />
+    </section>
+
+    <section v-else-if="activeTab === 'graph'" class="f-ont-section">
       <OntologyGraphCanvas
         :entities="ontologyStore.entities"
         :links="ontologyStore.links"
@@ -152,46 +214,11 @@ onMounted(() => {
       />
     </section>
 
-    <section v-else-if="activeTab === 'list'" class="f-ont-section">
-      <FluentDataList :items="ontologyStore.entities" :columns="entityColumns" clickable @select="inspectEntity">
-        <template #cell-name="{ item }">
-          <div class="f-ent-title">{{ item.name }}</div>
-          <div class="f-ent-sub">{{ item.summary || "-" }}</div>
-        </template>
-        <template #cell-type="{ item }">
-          <FluentBadge tone="brand">{{ item.entity_type }}</FluentBadge>
-        </template>
-        <template #cell-props="{ item }">
-          <span class="f-num">{{ Object.keys(item.properties || {}).length }}</span>
-        </template>
-        <template #empty>
-          <FluentEmptyState :title="pick('暂无实体', 'No entities')" />
-        </template>
-      </FluentDataList>
-    </section>
-
-    <section v-else-if="activeTab === 'types'" class="f-ont-section">
-      <FluentDataList :items="ontologyStore.types" :columns="typeColumns" row-key="name">
-        <template #cell-name="{ item }">
-          <FluentBadge tone="brand">{{ item.name }}</FluentBadge>
-        </template>
-        <template #cell-properties="{ item }">
-          <code>{{ (item.properties || []).map((p) => p.name).join(", ") || "-" }}</code>
-        </template>
-      </FluentDataList>
-    </section>
-
     <section v-else class="f-ont-section">
-      <div class="f-compliance-bar">
-        <span class="f-ent-sub">
-          {{ pick("基于当前知识库已剖析实体与监管约束的实时合规评分", "Live global compliance scorecard") }}
-        </span>
-        <FluentButton size="sm" :loading="loadComplianceAction.loading.value" @click="loadComplianceAction.run()">
-          {{ pick("重新评估", "Re-evaluate") }}
-        </FluentButton>
-      </div>
-      <ComplianceScorecard v-if="complianceReport" :report="complianceReport" />
-      <FluentEmptyState v-else :title="pick('正在计算全库合规打分卡...', 'Evaluating compliance scorecard...')" />
+      <OntologySchemaPanel
+        :object-types="ontologyStore.objectTypesV2"
+        :link-types="ontologyStore.linkTypesV2"
+      />
     </section>
 
     <OntologyDetailDrawer
@@ -214,29 +241,33 @@ onMounted(() => {
       @saved="ontologyStore.fetchAll()"
     />
 
+    <OntologyEvolutionDrawer
+      v-model:open="evolutionOpen"
+      :active-domain="ontologyStore.activeDomain"
+      @rebuilt="ontologyStore.fetchAll()"
+    />
+
     <FluentDrawer
       v-model:open="linkmlDrawerOpen"
       size="lg"
-      :title="pick('全库 LinkML 本体建模', 'Knowledge Base LinkML Schema')"
-      :subtitle="pick('自动将全库实体、有状态 Link、规则与约束编译为标准 LinkML YAML 与数据实例', 'Unified LinkML YAML schema + conforming data instances')"
+      :title="linkmlDomainScope ? pick(`业务域 LinkML 建模 (${linkmlDomainScope})`, `Domain LinkML (${linkmlDomainScope})`) : pick('全库 LinkML 本体建模', 'Knowledge Base LinkML Schema')"
+      :subtitle="pick('自动将动态本体编译为标准 LinkML YAML Schema 与强类型数据实例', 'Standards-compliant LinkML YAML + typed data instances')"
     >
       <LinkMLModelPanel
-        v-if="globalLinkml"
-        :model="globalLinkml"
-        :schema-download-url="ontologyApi.downloadLinkMLUrl('schema')"
-        :data-download-url="ontologyApi.downloadLinkMLUrl('data')"
+        v-if="activeLinkml"
+        :model="activeLinkml"
+        :schema-download-url="linkmlDomainScope ? ontologyApi.downloadDomainLinkMLUrl(linkmlDomainScope, 'schema') : ontologyApi.downloadLinkMLUrl('schema')"
+        :data-download-url="linkmlDomainScope ? ontologyApi.downloadDomainLinkMLUrl(linkmlDomainScope, 'data') : ontologyApi.downloadLinkMLUrl('data')"
       />
-      <FluentEmptyState
-        v-else
-        :title="pick('正在编译全库 LinkML 本体定义...', 'Compiling knowledge base LinkML schema...')"
-      />
+      <FluentEmptyState v-else :title="pick('正在编译 LinkML 本体定义...', 'Compiling LinkML schema...')" />
     </FluentDrawer>
   </div>
 </template>
 
 <style scoped>
 .f-ont-view, .f-ont-section { display: flex; flex-direction: column; gap: var(--space-l); }
-.f-ent-title { font-weight: var(--font-weight-semibold); }
+.f-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.f-sec-title { margin: 0; font-size: var(--font-size-400); font-weight: var(--font-weight-semibold); }
 .f-ent-sub { font-size: var(--font-size-200); color: var(--color-neutral-foreground-3); }
-.f-compliance-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-m); flex-wrap: wrap; }
+.f-num { font-variant-numeric: tabular-nums; }
 </style>

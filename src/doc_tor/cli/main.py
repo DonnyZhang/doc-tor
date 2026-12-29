@@ -20,15 +20,25 @@ from doc_tor.pipeline import KnowledgeBase
 
 app = typer.Typer(
     name="doc-tor",
-    help="Hybrid document knowledge base with ontology graph, RAG, and LLM Wiki.",
+    help=(
+        "Document-driven Dynamic Ontology Engine (Palantir OSDK v2-inspired): "
+        "extracts evolving domains, ObjectTypes, LinkTypes, rules & constraints from documents "
+        "and exposes unified standard queries, LinkML export, MCP, RAG, and LLM Wiki."
+    ),
     no_args_is_help=True,
 )
-ontology_app = typer.Typer(help="Manage ontology types, entities, and links.")
+ontology_app = typer.Typer(
+    help="Manage & govern dynamic domains, ObjectTypes, LinkTypes, entities, links, and evolution."
+)
+query_app = typer.Typer(
+    help="Palantir-style unified ontology queries (domains, objects, links, around, paths, rules)."
+)
 wiki_app = typer.Typer(help="Compile, inspect, stamp, and lint the Markdown LLM Wiki.")
 code_app = typer.Typer(
     help="Python Code Ontology modeling, semantic locate, reasoning, recomposition, and Drive sync."
 )
 app.add_typer(ontology_app, name="ontology")
+app.add_typer(query_app, name="query")
 app.add_typer(wiki_app, name="wiki")
 app.add_typer(code_app, name="code")
 
@@ -1450,6 +1460,462 @@ def linkml_cmd(
             typer.echo(f"  Schema YAML -> {out}")
         if data_out is not None:
             typer.echo(f"  Data YAML   -> {data_out}")
+    finally:
+        kb.close()
+
+
+@ontology_app.command("domains")
+def ontology_domains_cmd(
+    query: Annotated[str | None, typer.Option("--query", "-q")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """List dynamically evolved BusinessDomains and their live ontology counts."""
+    from doc_tor.ontology.query import DomainQueryRequest
+
+    kb = _open_kb(data_dir)
+    try:
+        res = kb.ontology_query.query_domains(DomainQueryRequest(query=query, page_size=200))
+        if as_json:
+            typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+        typer.echo(
+            f"Dynamic Business Domains (ontology rev #{res['ontology_revision']}, "
+            f"total={res['total_count']}):"
+        )
+        for d in res["data"]:
+            lock_tag = " [LOCKED]" if d["locked"] else ""
+            typer.echo(
+                f"  - {d['api_name']} ({d['display_name']}){lock_tag} v{d['version']} | "
+                f"docs={d['document_count']} objects={d['object_count']} "
+                f"links={d['link_count']} rules={d['rule_count']} "
+                f"constraints={d['constraint_count']}"
+            )
+    finally:
+        kb.close()
+
+
+@ontology_app.command("object-types")
+def ontology_object_types_cmd(
+    domain: Annotated[str | None, typer.Option("--domain")] = None,
+    query: Annotated[str | None, typer.Option("--query", "-q")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """List dynamically evolved Palantir-style ObjectTypes."""
+    kb = _open_kb(data_dir)
+    try:
+        items = kb.ontology_query.list_object_types(domain=domain, query=query)
+        if as_json:
+            typer.echo(json.dumps(items, ensure_ascii=False, indent=2))
+            return
+        for item in items:
+            doms = ", ".join(item.get("domain_api_names") or []) or "-"
+            props = ", ".join(p["name"] for p in (item.get("properties") or [])[:8]) or "-"
+            typer.echo(
+                f"- {item['name']} (v{item.get('version', 1)}, "
+                f"instances={item['instance_count']}, domains=[{doms}]): props=[{props}]"
+            )
+    finally:
+        kb.close()
+
+
+@ontology_app.command("link-types")
+def ontology_link_types_cmd(
+    domain: Annotated[str | None, typer.Option("--domain")] = None,
+    source_type: Annotated[str | None, typer.Option("--source-type")] = None,
+    target_type: Annotated[str | None, typer.Option("--target-type")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """List dynamically evolved first-class LinkTypes with cardinality and statuses."""
+    kb = _open_kb(data_dir)
+    try:
+        items = kb.ontology_query.list_link_types(
+            domain=domain, source_type=source_type, target_type=target_type
+        )
+        if as_json:
+            typer.echo(json.dumps(items, ensure_ascii=False, indent=2))
+            return
+        for item in items:
+            src = "/".join(item.get("source_object_types") or ["*"])
+            tgt = "/".join(item.get("target_object_types") or ["*"])
+            statuses = ",".join(item.get("allowed_statuses") or [])
+            typer.echo(
+                f"- {item['api_name']} ({item.get('cardinality')}, count={item['link_count']}): "
+                f"{src} -> {tgt} | statuses=[{statuses}]"
+            )
+    finally:
+        kb.close()
+
+
+@ontology_app.command("evolution")
+def ontology_evolution_cmd(
+    domain: Annotated[str | None, typer.Option("--domain")] = None,
+    limit: Annotated[int, typer.Option("--limit", "-n")] = 30,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Inspect dynamic ontology schema evolution history."""
+    kb = _open_kb(data_dir)
+    try:
+        events = kb.graph_store.list_evolution_events(domain=domain, limit=limit)
+        if as_json:
+            dumped = [e.model_dump(mode="json") for e in events]
+            typer.echo(json.dumps(dumped, ensure_ascii=False, indent=2))
+            return
+        typer.echo(
+            f"Ontology Evolution Log (rev #{kb.graph_store.get_ontology_revision()}, "
+            f"{len(events)} event(s)):"
+        )
+        for ev in events:
+            typer.echo(
+                f"  [rev#{ev.schema_version}] ({ev.trigger}/{ev.event_type}) "
+                f"{ev.domain_api_name or '*'}: {ev.summary}"
+            )
+    finally:
+        kb.close()
+
+
+@ontology_app.command("rebuild")
+def ontology_rebuild_cmd(
+    llm: Annotated[bool, typer.Option("--llm", help="Use LLM for domain classification.")] = False,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Rebuild dynamic BusinessDomains, ObjectTypes, and LinkTypes from all stored documents."""
+    kb = _open_kb(data_dir)
+    try:
+        summary = kb.rebuild_dynamic_ontology(use_llm=llm)
+        if as_json:
+            typer.echo(json.dumps(summary, ensure_ascii=False, indent=2))
+            return
+        typer.echo(
+            f"Rebuilt dynamic ontology (rev #{summary['ontology_revision']}): "
+            f"docs={summary['documents_processed']} | domains={summary['domains']} | "
+            f"object_types={summary['object_types']} | link_types={summary['link_types']}"
+        )
+    finally:
+        kb.close()
+
+
+@ontology_app.command("merge-domain")
+def ontology_merge_domain_cmd(
+    source: Annotated[str, typer.Argument(help="Source domain api_name to merge and remove.")],
+    target: Annotated[str, typer.Argument(help="Target domain api_name to keep.")],
+    data_dir: DataDirOption = None,
+) -> None:
+    """Merge one BusinessDomain into another and migrate all document/type references."""
+    kb = _open_kb(data_dir)
+    try:
+        merged = kb.ontology_evolution.merge_domains(source, target)
+        typer.echo(
+            f"Merged '{source}' into '{merged.api_name}' ({merged.display_name}, "
+            f"docs={len(merged.source_doc_ids)}, v{merged.version})."
+        )
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    finally:
+        kb.close()
+
+
+# -- Palantir-style Unified Ontology Query CLI (`doc-tor query ...`) --
+
+
+@query_app.command("domains")
+def query_domains_cli(
+    query: Annotated[str | None, typer.Option("--query", "-q")] = None,
+    include_schema: Annotated[bool, typer.Option("--schema")] = False,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Unified Business Domain query."""
+    from doc_tor.ontology.query import DomainQueryRequest
+
+    kb = _open_kb(data_dir)
+    try:
+        res = kb.ontology_query.query_domains(
+            DomainQueryRequest(query=query, include_schema=include_schema, page_size=100)
+        )
+        if as_json:
+            typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+        for d in res["data"]:
+            typer.echo(
+                f"- {d['api_name']} ({d['display_name']}) | docs={d['document_count']} "
+                f"objects={d['object_count']} links={d['link_count']} "
+                f"rules={d['rule_count']} constraints={d['constraint_count']}"
+            )
+    finally:
+        kb.close()
+
+
+@query_app.command("objects")
+def query_objects_cli(
+    domain: Annotated[str | None, typer.Option("--domain")] = None,
+    object_type: Annotated[list[str] | None, typer.Option("--type", "-t")] = None,
+    q: Annotated[str | None, typer.Option("--query", "-q")] = None,
+    where: Annotated[
+        list[str] | None,
+        typer.Option("--where", "-w", help="Filter expr, e.g. 'cet1_ratio>=15' (repeatable)."),
+    ] = None,
+    group_by: Annotated[str | None, typer.Option("--group-by")] = None,
+    include: Annotated[list[str] | None, typer.Option("--include")] = None,
+    limit: Annotated[int, typer.Option("--limit", "-n")] = 30,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Unified Entity / ObjectSet query with unit-aware --where predicates and --group-by."""
+    from doc_tor.ontology.query import (
+        AggregationSpec,
+        ObjectQueryRequest,
+        WhereFilter,
+        parse_where_expression,
+    )
+
+    where_ast: WhereFilter | None = None
+    if where:
+        parsed_filters = [parse_where_expression(expr) for expr in where]
+        where_ast = (
+            parsed_filters[0] if len(parsed_filters) == 1 else WhereFilter(and_=parsed_filters)
+        )
+
+    aggs = (
+        [AggregationSpec(name=f"by_{group_by}", type="count", group_by=group_by)]
+        if group_by
+        else []
+    )
+    kb = _open_kb(data_dir)
+    try:
+        res = kb.ontology_query.query_objects(
+            ObjectQueryRequest(
+                domain=domain,
+                object_types=list(object_type or []),
+                query=q,
+                where=where_ast,
+                include=list(include or []),
+                aggregations=aggs,
+                page_size=limit,
+            )
+        )
+        if as_json:
+            typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+        typer.echo(
+            f"Objects matched: {res['total_count']} (showing {len(res['data'])}, "
+            f"rev #{res['ontology_revision']})"
+        )
+        for obj in res["data"]:
+            props_preview = ", ".join(
+                f"{k}={v}" for k, v in list((obj.get("properties") or {}).items())[:4]
+            )
+            doms = ",".join(obj.get("domains") or [])
+            typer.echo(
+                f"  - [{obj['object_type']}] {obj['name']} (domains={doms}) "
+                f"{'{ ' + props_preview + ' }' if props_preview else ''}"
+            )
+        if res.get("aggregations"):
+            typer.echo(f"Aggregations: {json.dumps(res['aggregations'], ensure_ascii=False)}")
+    finally:
+        kb.close()
+
+
+@query_app.command("links")
+def query_links_cli(
+    domain: Annotated[str | None, typer.Option("--domain")] = None,
+    link_type: Annotated[list[str] | None, typer.Option("--type", "-t")] = None,
+    status: Annotated[list[str] | None, typer.Option("--status", "-s")] = None,
+    source_type: Annotated[list[str] | None, typer.Option("--source-type")] = None,
+    target_type: Annotated[list[str] | None, typer.Option("--target-type")] = None,
+    q: Annotated[str | None, typer.Option("--query", "-q")] = None,
+    limit: Annotated[int, typer.Option("--limit", "-n")] = 30,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Unified stateful Relationship Edge query."""
+    from doc_tor.ontology.query import LinkQueryRequest
+
+    kb = _open_kb(data_dir)
+    try:
+        res = kb.ontology_query.query_links(
+            LinkQueryRequest(
+                domain=domain,
+                link_types=list(link_type or []),
+                statuses=list(status or []),
+                source_object_types=list(source_type or []),
+                target_object_types=list(target_type or []),
+                query=q,
+                page_size=limit,
+            )
+        )
+        if as_json:
+            typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+        typer.echo(f"Links matched: {res['total_count']} (statuses={res['status_counts']})")
+        for lk in res["data"]:
+            cond = f" IF({lk['condition']})" if lk.get("condition") else ""
+            typer.echo(
+                f"  - {lk['source_name']} -[{lk['relation_type']} | {lk['status']}]-> "
+                f"{lk['target_name']}{cond}"
+            )
+    finally:
+        kb.close()
+
+
+@query_app.command("around")
+def query_around_cli(
+    source: Annotated[str, typer.Argument(help="Starting object ID or entity name.")],
+    link_type: Annotated[list[str] | None, typer.Option("--type", "-t")] = None,
+    status: Annotated[list[str] | None, typer.Option("--status", "-s")] = None,
+    direction: Annotated[str, typer.Option("--direction")] = "both",
+    depth: Annotated[int, typer.Option("--depth")] = 1,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Palantir-style SearchAround multi-hop ObjectSet traversal."""
+    from doc_tor.ontology.query import SearchAroundRequest
+
+    kb = _open_kb(data_dir)
+    try:
+        res = kb.ontology_query.search_around(
+            SearchAroundRequest(
+                source_object_ids=[source],
+                link_types=list(link_type or []),
+                statuses=list(status or []),
+                direction=direction,
+                depth=depth,
+            )
+        )
+        if as_json:
+            typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+        typer.echo(
+            f"SearchAround depth={depth} ({direction}): "
+            f"reached {res['target_count']} object(s) via {res['traversed_link_count']} link(s)"
+        )
+        for hop in res["hops"]:
+            typer.echo(
+                f"  [hop {hop['hop']}] {hop['from_name']} -[{hop['relation_type']}|"
+                f"{hop['status']}]-> {hop['to_name']}"
+            )
+    finally:
+        kb.close()
+
+
+@query_app.command("paths")
+def query_paths_cli(
+    source: Annotated[str, typer.Argument(help="Source object ID or name.")],
+    target: Annotated[str, typer.Argument(help="Target object ID or name.")],
+    max_depth: Annotated[int, typer.Option("--max-depth")] = 4,
+    directed: Annotated[bool, typer.Option("--directed")] = False,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Find shortest relationship paths between two ontology objects."""
+    from doc_tor.ontology.query import PathQueryRequest
+
+    kb = _open_kb(data_dir)
+    try:
+        res = kb.ontology_query.query_paths(
+            PathQueryRequest(
+                source=source, target=target, max_depth=max_depth, directed=directed
+            )
+        )
+        if as_json:
+            typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+        if not res["found"]:
+            typer.echo("No path found.")
+            return
+        for idx, p in enumerate(res["paths"], 1):
+            chain = " -> ".join(n["name"] for n in p["nodes"])
+            typer.echo(f"Path #{idx} ({p['hop_count']} hops): {chain}")
+    finally:
+        kb.close()
+
+
+@query_app.command("rules")
+def query_rules_cli(
+    domain: Annotated[str | None, typer.Option("--domain")] = None,
+    modality: Annotated[list[str] | None, typer.Option("--modality", "-m")] = None,
+    q: Annotated[str | None, typer.Option("--query", "-q")] = None,
+    limit: Annotated[int, typer.Option("--limit", "-n")] = 30,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Unified Business / Policy Rules query."""
+    from doc_tor.ontology.query import RuleQueryRequest
+
+    kb = _open_kb(data_dir)
+    try:
+        res = kb.ontology_query.query_rules(
+            RuleQueryRequest(
+                domain=domain, modalities=list(modality or []), query=q, page_size=limit
+            )
+        )
+        if as_json:
+            typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+        typer.echo(f"Rules matched: {res['total_count']} (modalities={res['modality_counts']})")
+        for r in res["data"]:
+            typer.echo(f"  - [{r['modality']}] {r['name']} ({r['document_title']})")
+    finally:
+        kb.close()
+
+
+@query_app.command("constraints")
+def query_constraints_cli(
+    domain: Annotated[str | None, typer.Option("--domain")] = None,
+    eval_status: Annotated[list[str] | None, typer.Option("--eval-status")] = None,
+    severity: Annotated[list[str] | None, typer.Option("--severity")] = None,
+    q: Annotated[str | None, typer.Option("--query", "-q")] = None,
+    limit: Annotated[int, typer.Option("--limit", "-n")] = 30,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Unified Constraints query joined with live compliance status."""
+    from doc_tor.ontology.query import ConstraintQueryRequest
+
+    kb = _open_kb(data_dir)
+    try:
+        res = kb.ontology_query.query_constraints(
+            ConstraintQueryRequest(
+                domain=domain,
+                evaluation_statuses=list(eval_status or []),
+                severities=list(severity or []),
+                query=q,
+                page_size=limit,
+            )
+        )
+        if as_json:
+            typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+        typer.echo(
+            f"Constraints matched: {res['total_count']} (eval={res['evaluation_counts']})"
+        )
+        for c in res["data"]:
+            ev = c.get("evaluation") or {}
+            actual = ev.get("actual_value") or "-"
+            typer.echo(
+                f"  - [{c['evaluation_status'].upper()}] {c['target_entity']}."
+                f"{c['target_property']} {c['operator']} {c['value']} (actual={actual})"
+            )
+    finally:
+        kb.close()
+
+
+@app.command("mcp")
+def mcp_cmd(
+    data_dir: DataDirOption = None,
+    wiki_dir: WikiDirOption = None,
+) -> None:
+    """Run standard Model Context Protocol (MCP) JSON-RPC server over stdio."""
+    from doc_tor.mcp.server import run_stdio_mcp_server
+
+    kb = _open_kb(data_dir, wiki_dir=wiki_dir)
+    try:
+        run_stdio_mcp_server(kb)
     finally:
         kb.close()
 

@@ -27,10 +27,10 @@ const ingestOpen = ref(false);
 const mobileNavOpen = ref(false);
 
 const navPrimary = computed(() => [
-  { id: "ask", to: "/ask", label: t("nav_ask"), count: undefined as number | undefined },
-  { id: "documents", to: "/documents", label: t("nav_documents"), count: docsStore.items.length },
-  { id: "wiki", to: "/wiki", label: t("nav_wiki"), count: wikiStore.pages.length },
   { id: "ontology", to: "/ontology", label: t("nav_ontology"), count: ontologyStore.entities.length },
+  { id: "documents", to: "/documents", label: t("nav_documents"), count: docsStore.items.length },
+  { id: "ask", to: "/ask", label: t("nav_ask"), count: undefined as number | undefined },
+  { id: "wiki", to: "/wiki", label: t("nav_wiki"), count: wikiStore.pages.length },
 ]);
 
 const navSecondary = computed(() => [
@@ -107,7 +107,7 @@ onBeforeUnmount(() => {
           </svg>
         </button>
 
-        <a href="#/ask" class="f-brand" @click.prevent="go('/ask')">
+        <a href="#/ontology" class="f-brand" @click.prevent="go('/ontology')">
           <span class="f-brand-mark" aria-hidden="true">D</span>
           <span class="f-brand-name">doc-tor</span>
         </a>

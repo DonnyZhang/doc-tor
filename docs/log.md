@@ -34,3 +34,5 @@ updated_at: '2026-12-24T16:38:35.144406+00:00'
 - **[2026-12-28 18:00:36 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — Add OntologyDiffEngine (doc-tor diff, /api/v1/ontology/diff) and Web UI dissection/compliance/diff views
 
 - **[2026-12-28 23:51:21 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — Add universal LinkML ontology modeling and typed data instance export
+
+- **[2026-12-29 15:28:11 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — Reposition doc-tor as Palantir-style Dynamic Document Ontology Engine (v7 schema, REST v2 Query DSL, MCP, Fluent 2 Workbench)
