@@ -2,14 +2,14 @@
 title: Architecture
 type: concept
 created_at: '2026-12-24T16:38:35.132902+00:00'
-updated_at: '2026-12-29T15:28:11.349787+00:00'
-revision: 15
+updated_at: '2026-12-29T15:38:28.418031+00:00'
+revision: 16
 body_hash: b9b2fa5ffc40a1f2
 updated_by: manual
 origin: manual
 sources:
 - path: pyproject.toml
-  content_hash: c298705406d68b8a2de53fdbe0ea9ec3b896d687bdfef3ba6bff9fe5d4ac1319
+  content_hash: e25259b6ccbd12bc10ec5079e78b35efcbb1e7df779b8c64f19ab0942f7ed8af
 - path: src/doc_tor/pipeline.py
   content_hash: fce6c15db85df5bc871a1dbc3ba7a4b87f5aa487970e5a3a8634e3b0396a8bc3
 - path: src/doc_tor/wiki/linter.py
@@ -97,6 +97,11 @@ changelog:
   by: manual
   note: Reposition doc-tor as Palantir-style Dynamic Document Ontology Engine (v7
     schema, REST v2 Query DSL, MCP, Fluent 2 Workbench)
+  body_hash: b9b2fa5ffc40a1f2
+- rev: 16
+  at: '2026-12-29T15:38:28.418031+00:00'
+  by: manual
+  note: Sync pyproject.toml bump for v0.2.0 release
   body_hash: b9b2fa5ffc40a1f2
 ---
 

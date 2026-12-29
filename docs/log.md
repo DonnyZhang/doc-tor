@@ -36,3 +36,5 @@ updated_at: '2026-12-24T16:38:35.144406+00:00'
 - **[2026-12-28 23:51:21 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — Add universal LinkML ontology modeling and typed data instance export
 
 - **[2026-12-29 15:28:11 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — Reposition doc-tor as Palantir-style Dynamic Document Ontology Engine (v7 schema, REST v2 Query DSL, MCP, Fluent 2 Workbench)
+
+- **[2026-12-29 15:38:28 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — Sync pyproject.toml bump for v0.2.0 release
