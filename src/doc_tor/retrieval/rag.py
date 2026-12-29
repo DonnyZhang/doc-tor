@@ -43,8 +43,12 @@ _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _CITATION_RE = re.compile(r"\[(\d{1,2})\](?!\()")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？.!?])\s+|\n+")
 _ABSTENTION_PATTERNS = (
-    re.compile(r"未检索到足够|没有足够的相关依据|没有足够的依据|无法从.{0,12}(?:中)?(?:得知|确定|找到|回答)"),
-    re.compile(r"没有关于.{0,40}(?:直接)?(?:信息|说明|记录|内容)|未提及|并未提及|未提供.{0,20}信息"),
+    re.compile(
+        r"未检索到足够|没有足够的相关依据|没有足够的依据|无法从.{0,12}(?:中)?(?:得知|确定|找到|回答)"
+    ),
+    re.compile(
+        r"没有关于.{0,40}(?:直接)?(?:信息|说明|记录|内容)|未提及|并未提及|未提供.{0,20}信息"
+    ),
     re.compile(
         r"could not find enough relevant evidence|"
         r"not enough (?:relevant )?(?:evidence|information)|"
@@ -215,6 +219,7 @@ class RAGEngine:
                     document_title=hit.document_title,
                     chunk_id=hit.chunk_id,
                     excerpt=excerpt,
+                    location=hit.location,
                 )
             )
             heading = " > ".join(hit.heading_path)

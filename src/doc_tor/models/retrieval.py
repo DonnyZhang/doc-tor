@@ -1,6 +1,7 @@
 """Retrieval and RAG response domain models."""
 
 from enum import StrEnum
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -36,6 +37,7 @@ class RetrievalHit(BaseModel):
     scores_by_channel: dict[str, float] = Field(default_factory=dict)
     heading_path: list[str] = Field(default_factory=list)
     matched_entities: list[str] = Field(default_factory=list)
+    location: dict[str, Any] | None = None
 
 
 class Citation(BaseModel):
@@ -46,6 +48,7 @@ class Citation(BaseModel):
     document_title: str
     chunk_id: str
     excerpt: str
+    location: dict[str, Any] | None = None
 
 
 class RAGResponse(BaseModel):

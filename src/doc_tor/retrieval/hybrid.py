@@ -147,6 +147,26 @@ class HybridRetriever:
             if record is None:
                 continue
             chunk, doc_title = record
+            extra = chunk.metadata.extra or {}
+            location = (
+                {
+                    k: extra[k]
+                    for k in (
+                        "repo",
+                        "rel_path",
+                        "language",
+                        "symbol_fqn",
+                        "symbol_kind",
+                        "start_line",
+                        "end_line",
+                        "commit_sha",
+                        "maturity_score",
+                    )
+                    if k in extra
+                }
+                if ("symbol_fqn" in extra or "rel_path" in extra)
+                else None
+            )
             hits.append(
                 RetrievalHit(
                     chunk_id=chunk.id,
@@ -157,6 +177,7 @@ class HybridRetriever:
                     scores_by_channel=per_channel_scores[cid],
                     heading_path=chunk.metadata.heading_path,
                     matched_entities=entity_map.get(cid, []),
+                    location=location,
                 )
             )
         if should_rerank and self.reranker is not None:

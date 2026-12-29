@@ -25,8 +25,12 @@ app = typer.Typer(
 )
 ontology_app = typer.Typer(help="Manage ontology types, entities, and links.")
 wiki_app = typer.Typer(help="Compile, inspect, stamp, and lint the Markdown LLM Wiki.")
+code_app = typer.Typer(
+    help="Python Code Ontology modeling, semantic locate, reasoning, recomposition, and Drive sync."
+)
 app.add_typer(ontology_app, name="ontology")
 app.add_typer(wiki_app, name="wiki")
+app.add_typer(code_app, name="code")
 
 DataDirOption = Annotated[
     Path | None,
@@ -177,9 +181,7 @@ def presets() -> None:
         if info.get("free_tier_note"):
             typer.echo(f"      note:     {info['free_tier_note']}")
 
-    typer.echo(
-        "\nNote: GitHub Models is intentionally excluded (shut down on 2026-07-30)."
-    )
+    typer.echo("\nNote: GitHub Models is intentionally excluded (shut down on 2026-07-30).")
 
 
 @app.command()
@@ -704,9 +706,415 @@ def logs(
                 f"duration={summary.get('duration_ms', '-')}ms"
             )
             for entry in run.get("logs", []):
-                typer.echo(
-                    f"  [{entry['level'].upper()}] {entry['stage']}: {entry['message']}"
+                typer.echo(f"  [{entry['level'].upper()}] {entry['stage']}: {entry['message']}")
+    finally:
+        kb.close()
+
+
+@code_app.command("ingest")
+def code_ingest(
+    repo_path: Annotated[Path, typer.Argument(help="Path to local Python repository.")],
+    name: Annotated[
+        str | None, typer.Option("--name", "-n", help="Override repository name.")
+    ] = None,
+    include_tests: Annotated[
+        bool, typer.Option("--include-tests/--no-tests", help="Link unit tests via TESTED_BY.")
+    ] = True,
+    push_drive: Annotated[
+        bool,
+        typer.Option(
+            "--push-drive", help="Also push source archive & SQLite snapshot to Google Drive."
+        ),
+    ] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Print JSON summary.")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Analyze a Python repo via AST, index AST chunks, and build its Code Ontology."""
+    kb = _open_kb(data_dir)
+    try:
+        res = kb.ingest_python_repo(
+            repo_path,
+            repo_name=name,
+            include_tests=include_tests,
+            push_to_drive=push_drive,
+        )
+        if as_json:
+            typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+        typer.echo(
+            f"Indexed Python repo '{res['repo_name']}' (commit={res['commit_sha'] or '-'}): "
+            f"{res['source_modules']} modules, {res['test_modules']} test files, "
+            f"{res['chunks']} AST chunks, {res['entities']} entities, {res['links_stored']} links."
+        )
+        typer.echo("Entities by type: " + json.dumps(res["entities_by_type"], ensure_ascii=False))
+        typer.echo("Links by type:    " + json.dumps(res["links_by_type"], ensure_ascii=False))
+    finally:
+        kb.close()
+
+
+@code_app.command("locate")
+def code_locate(
+    query: Annotated[str, typer.Argument(help="Semantic or symbol query (Chinese/English).")],
+    repo: Annotated[str | None, typer.Option("--repo", "-r")] = None,
+    entity_type: Annotated[str | None, typer.Option("--type", "-t")] = None,
+    capability: Annotated[str | None, typer.Option("--capability", "-c")] = None,
+    min_maturity: Annotated[float, typer.Option("--min-maturity")] = 0.0,
+    top_k: Annotated[int, typer.Option("--top-k", "-k", min=1, max=50)] = 8,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Semantically locate mature Python symbols with exact file:line provenance."""
+    kb = _open_kb(data_dir)
+    try:
+        rows = kb.locate_code(
+            query,
+            repo=repo,
+            entity_type=entity_type,
+            capability=capability,
+            min_maturity=min_maturity,
+            top_k=top_k,
+        )
+        if as_json:
+            typer.echo(json.dumps(rows, ensure_ascii=False, indent=2))
+            return
+        if not rows:
+            typer.echo("No matching code symbols found.")
+            return
+        for idx, row in enumerate(rows, start=1):
+            loc = f"{row['rel_path']}:L{row['start_line']}-L{row['end_line']}"
+            typer.echo(
+                f"[{idx}] {row['name']} [{row['entity_type']}]  {loc}  "
+                f"score={row['combined_score']:.3f}  maturity={row['maturity_score']:.2f}  "
+                f"tests={row['test_count']}"
+            )
+            if row["capabilities"]:
+                typer.echo(f"    capabilities: {', '.join(row['capabilities'])}")
+            typer.echo(f"    fqn: {row['fqn']}")
+    finally:
+        kb.close()
+
+
+@code_app.command("trace")
+def code_trace(
+    source: Annotated[str, typer.Argument(help="Source symbol name or FQN.")],
+    target: Annotated[str, typer.Argument(help="Target symbol name or FQN.")],
+    max_depth: Annotated[int, typer.Option("--max-depth")] = 6,
+    repo: Annotated[str | None, typer.Option("--repo", "-r")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Trace directed call/import/inheritance paths between two Python symbols."""
+    kb = _open_kb(data_dir)
+    try:
+        res = kb.trace_code(source, target, max_depth=max_depth, repo=repo)
+        if as_json:
+            typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+        if not res.get("found"):
+            typer.echo(f"No path found between {source!r} and {target!r}.")
+            return
+        for idx, path in enumerate(res["paths"], start=1):
+            typer.echo(f"Path #{idx} ({path['hops']} hop(s)):")
+            for step in path["steps"]:
+                ev = (
+                    f" ({step['evidence_file']}:L{step['evidence_line']})"
+                    if step.get("evidence_file")
+                    else ""
                 )
+                typer.echo(f"  {step['from']} --[{step['relation']}]--> {step['to']}{ev}")
+    finally:
+        kb.close()
+
+
+@code_app.command("impact")
+def code_impact_cmd(
+    symbol: Annotated[str, typer.Argument(help="Symbol name or FQN to analyze.")],
+    max_depth: Annotated[int, typer.Option("--max-depth")] = 4,
+    repo: Annotated[str | None, typer.Option("--repo", "-r")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Analyze callers, exposed endpoints, and tests impacted if a symbol changes."""
+    kb = _open_kb(data_dir)
+    try:
+        res = kb.code_impact(symbol, max_depth=max_depth, repo=repo)
+        if as_json:
+            typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+        if not res.get("found"):
+            typer.echo(res.get("error", "Symbol not found."), err=True)
+            raise typer.Exit(code=1)
+        sym = res["symbol"]
+        s = res["summary"]
+        typer.echo(
+            f"Impact for {sym['fqn']} (risk={res['risk_level']}): "
+            f"{s['direct_count']} direct, {s['transitive_count']} transitive, "
+            f"{s['endpoint_count']} endpoint(s), {s['test_count']} test module(s)."
+        )
+        for item in res["direct_callers"][:10]:
+            typer.echo(f"  direct [{item['via_relation']}]: {item['fqn']}")
+        for ep in res["affected_endpoints"][:10]:
+            typer.echo(f"  endpoint: {ep['name']} ({ep['rel_path']}:L{ep['start_line']})")
+    finally:
+        kb.close()
+
+
+@code_app.command("closure")
+def code_closure_cmd(
+    entries: Annotated[list[str], typer.Argument(help="One or more entry symbol names or FQNs.")],
+    max_depth: Annotated[int, typer.Option("--max-depth")] = 8,
+    repo: Annotated[str | None, typer.Option("--repo", "-r")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Compute minimal self-contained dependency closure and boundary couplings."""
+    kb = _open_kb(data_dir)
+    try:
+        res = kb.code_closure(entries, max_depth=max_depth, repo=repo)
+        if as_json:
+            typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+        typer.echo(
+            f"Closure: {len(res['internal_symbols'])} symbol(s), "
+            f"{len(res['internal_modules'])} module(s), "
+            f"{len(res['external_packages'])} external pkg(s), "
+            f"{len(res['boundary_couplings'])} boundary coupling(s), "
+            f"{len(res['supporting_tests'])} test module(s)."
+        )
+        for sym in res["internal_symbols"]:
+            tag = " [entry]" if sym.get("is_entry") else ""
+            typer.echo(f"  - {sym['fqn']} (L{sym['start_line']}-L{sym['end_line']}){tag}")
+    finally:
+        kb.close()
+
+
+@code_app.command("insights")
+def code_insights_cmd(
+    repo: Annotated[str | None, typer.Option("--repo", "-r")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Inspect circular imports, mature reusable hubs, hotspots, and capability inventory."""
+    kb = _open_kb(data_dir)
+    try:
+        res = kb.code_insights(repo=repo)
+        if as_json:
+            typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+        typer.echo(
+            f"Scope={res['scope']} | symbols={res['production_symbols']} | "
+            f"import_cycles={len(res['circular_module_imports'])} | "
+            f"capabilities={len(res['capabilities'])}"
+        )
+        typer.echo("\nTop Mature Reusable Hubs:")
+        for hub in res["reusable_mature_hubs"][:8]:
+            typer.echo(
+                f"  - {hub['name']} [{hub['entity_type']}] maturity={hub['maturity_score']:.2f} "
+                f"in_degree={hub['in_degree']} tests={hub['test_count']} ({hub['rel_path']})"
+            )
+    finally:
+        kb.close()
+
+
+@code_app.command("recompose")
+def code_recompose_cmd(
+    requirement: Annotated[str, typer.Argument(help="Coding task or requirement description.")],
+    entry: Annotated[
+        list[str] | None, typer.Option("--entry", "-e", help="Explicit symbol FQN(s).")
+    ] = None,
+    capability: Annotated[
+        list[str] | None, typer.Option("--capability", "-c", help="Target capability slug(s).")
+    ] = None,
+    repo: Annotated[str | None, typer.Option("--repo", "-r")] = None,
+    target_package: Annotated[str, typer.Option("--package", "-p")] = "recomposed_app",
+    min_maturity: Annotated[float, typer.Option("--min-maturity")] = 0.45,
+    max_components: Annotated[int, typer.Option("--max-components")] = 5,
+    out_dir: Annotated[
+        Path | None,
+        typer.Option("--out-dir", "-o", help="Write assembled scaffold & blueprint to directory."),
+    ] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Select mature code, resolve dependencies, and assemble a provenance-tracked scaffold."""
+    kb = _open_kb(data_dir)
+    try:
+        res = kb.recompose_code(
+            requirement,
+            entry_fqns=entry,
+            capabilities=capability,
+            repo=repo,
+            target_package=target_package,
+            min_maturity=min_maturity,
+            max_components=max_components,
+            write_to=out_dir,
+        )
+        if as_json:
+            typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+        typer.echo(res["blueprint_markdown"])
+        if res["written_paths"]:
+            typer.echo(f"Wrote {len(res['written_paths'])} file(s) to {out_dir}")
+    finally:
+        kb.close()
+
+
+@code_app.command("drive-push")
+def code_drive_push(
+    repo_path: Annotated[
+        Path, typer.Argument(help="Local repository path to archive onto Google Drive.")
+    ],
+    name: Annotated[str | None, typer.Option("--name", "-n")] = None,
+    snapshot: Annotated[
+        bool,
+        typer.Option("--snapshot/--no-snapshot", help="Also sync SQLite DB & code-ontology.json."),
+    ] = True,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Archive a repository tarball + manifest (and optional SQLite snapshot) to Google Drive."""
+    kb = _open_kb(data_dir)
+    try:
+        res = kb.push_repo_to_drive(repo_path, repo_name=name, include_snapshot=snapshot)
+        typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+    finally:
+        kb.close()
+
+
+@code_app.command("drive-pull")
+def code_drive_pull(
+    repo_name: Annotated[str, typer.Argument(help="Repository name stored in Google Drive.")],
+    dest_dir: Annotated[Path, typer.Argument(help="Destination directory to unpack into.")],
+    ingest: Annotated[
+        bool, typer.Option("--ingest", help="Automatically index the pulled Python repository.")
+    ] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Download and safely unpack a repository from Google Drive (optionally indexing it)."""
+    kb = _open_kb(data_dir)
+    try:
+        res = kb.pull_repo_from_drive(repo_name, dest_dir, auto_ingest=ingest)
+        typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+    finally:
+        kb.close()
+
+
+@code_app.command("github-search")
+def code_github_search(
+    query: Annotated[str, typer.Argument(help="Natural-language or symbol query for GitHub.")],
+    language: Annotated[str, typer.Option("--language", "-l")] = "python",
+    limit: Annotated[int, typer.Option("--limit", "-k")] = 5,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Search public GitHub repositories & source files when local Code Ontology misses."""
+    kb = _open_kb(data_dir)
+    try:
+        res = kb.search_github_code(query, language=language, limit=limit)
+        if as_json:
+            typer.echo(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+        typer.echo(f"GitHub query: {res['search_query']} (lang={res['language']})")
+        typer.echo("Repositories:")
+        for r in res["repositories"]:
+            typer.echo(
+                f"  - {r['full_name']} (stars={r['stars']}, license={r['license'] or 'n/a'}) "
+                f"{r['url']}"
+            )
+            if r["description"]:
+                typer.echo(f"    {r['description']}")
+        if res["code_matches"]:
+            typer.echo("Code matches:")
+            for c in res["code_matches"]:
+                typer.echo(f"  - {c['repo']} :: {c['path']}  ({c['url']})")
+    finally:
+        kb.close()
+
+
+@code_app.command("ingest-github")
+def code_ingest_github(
+    owner_repo: Annotated[str, typer.Argument(help="Public GitHub repo in 'owner/repo' format.")],
+    name: Annotated[str | None, typer.Option("--name", "-n")] = None,
+    include_tests: Annotated[bool, typer.Option("--tests/--no-tests")] = True,
+    push_drive: Annotated[bool, typer.Option("--push-drive")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Shallow-clone a public GitHub Python repository and index it into the Code Ontology."""
+    kb = _open_kb(data_dir)
+    try:
+        stats = kb.ingest_github_repo(
+            owner_repo,
+            repo_name=name,
+            include_tests=include_tests,
+            push_to_drive=push_drive,
+        )
+        typer.echo(json.dumps(stats, ensure_ascii=False, indent=2))
+    finally:
+        kb.close()
+
+
+@code_app.command("verify")
+def code_verify(
+    goal: Annotated[str, typer.Argument(help="Target capability or business goal to verify.")],
+    repo: Annotated[str | None, typer.Option("--repo", "-r")] = None,
+    target_package: Annotated[str, typer.Option("--package", "-p")] = "verified_pkg",
+    github_fallback: Annotated[bool, typer.Option("--github-fallback/--no-github-fallback")] = True,
+    min_maturity: Annotated[float, typer.Option("--min-maturity")] = 0.45,
+    isolated_import: Annotated[bool, typer.Option("--isolated-import/--no-isolated-import")] = True,
+    out_dir: Annotated[Path | None, typer.Option("--out-dir", "-o")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Run the 4-stage Code Ontology verification loop (query/reason/recompose/improve)."""
+    kb = _open_kb(data_dir)
+    try:
+        report = kb.verify_code_ontology(
+            goal,
+            repo=repo,
+            target_package=target_package,
+            github_fallback=github_fallback,
+            min_maturity=min_maturity,
+            run_isolated_import=isolated_import,
+            write_to=out_dir,
+        )
+        if as_json:
+            typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
+            return
+        s = report["summary"]
+        typer.echo(
+            f"Goal: {report['goal']} | ready={report['overall_ready']} | "
+            f"1_query={s['query_status']} 2_reason={s['reason_status']} "
+            f"3_recompose={s['recompose_status']} | P0={s['p0_defects']} P1={s['p1_defects']}"
+        )
+        q1 = report["step_1_query"]
+        typer.echo(
+            f"[1] Query: confidence={q1['confidence']} "
+            f"(top_rel={q1['top_relevance']:.2f}, hits={q1['local_hit_count']}, "
+            f"github_fallback={q1['github_fallback_triggered']})"
+        )
+        for h in q1["top_local_hits"][:3]:
+            typer.echo(
+                f"    - {h['name']} [{h['entity_type']}] {h['location']} "
+                f"rel={h['relevance_score']:.2f} mat={h['maturity_score']:.2f}"
+            )
+        if q1.get("github_fallback"):
+            for r in q1["github_fallback"].get("repositories", [])[:3]:
+                typer.echo(f"    [GitHub] {r['full_name']} (stars={r['stars']}) {r['url']}")
+        r2 = report["step_2_reason"]
+        typer.echo(
+            f"[2] Reason: status={r2['status']} cycles={r2['circular_import_count']} "
+            f"closure={r2.get('closure', {}).get('internal_symbol_count', 0)} syms "
+            f"impact_endpoints={r2.get('impact', {}).get('affected_endpoints', 0)}"
+        )
+        r3 = report["step_3_recompose"]
+        iso_ok = (r3.get("isolated_runtime_import") or {}).get("ok")
+        typer.echo(
+            f"[3] Recompose: status={r3['status']} "
+            f"files={r3.get('assembled_file_count', 0)} isolated_import_ok={iso_ok}"
+        )
+        typer.echo("[4] Improvements:")
+        for imp in report["step_4_improvements"]:
+            typer.echo(f"    [{imp['priority']}][{imp['stage']}] {imp['issue']}")
+            typer.echo(f"       -> {imp['recommendation']}")
     finally:
         kb.close()
 

@@ -4,18 +4,33 @@ from __future__ import annotations
 
 import re
 
-from doc_tor.models.document import Chunk, Document
+from doc_tor.models.document import Chunk, Document, DocumentFormat
 from doc_tor.storage.database import Database
 
 _SEGMENT_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]+")
 _LIKE_TOKEN_RE = re.compile(r"[\w\u4e00-\u9fff]+", re.UNICODE)
+_CAMEL_PART_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|\d|\b)|[A-Z]?[a-z]+|\d+")
 
 
 def _is_cjk_run(token: str) -> bool:
     return bool(token) and "\u4e00" <= token[0] <= "\u9fff"
 
 
-def segment_for_fts(text: str) -> str:
+def split_code_identifier(token: str) -> list[str]:
+    """Split camelCase/PascalCase/snake_case identifier into lowercased sub-tokens."""
+    parts: list[str] = []
+    for piece in token.split("_"):
+        if not piece:
+            continue
+        subparts = _CAMEL_PART_RE.findall(piece)
+        if subparts:
+            parts.extend(p.lower() for p in subparts)
+        else:
+            parts.append(piece.lower())
+    return parts
+
+
+def segment_for_fts(text: str, *, split_identifiers: bool = False) -> str:
     """Segment mixed Latin/CJK text into space-separated FTS5 tokens (unigrams + bigrams)."""
     tokens: list[str] = []
     for match in _SEGMENT_RE.findall(text):
@@ -24,7 +39,12 @@ def segment_for_fts(text: str) -> str:
             if len(match) >= 2:
                 tokens.extend(match[i : i + 2] for i in range(len(match) - 1))
         else:
-            tokens.append(match.lower())
+            lower = match.lower()
+            tokens.append(lower)
+            if split_identifiers:
+                for sub in split_code_identifier(match):
+                    if sub != lower and len(sub) >= 2:
+                        tokens.append(sub)
     return " ".join(tokens)
 
 
@@ -43,7 +63,13 @@ def build_fts_query(query: str) -> str:
             else:
                 terms.append(match)
         else:
-            terms.append(match.lower())
+            lower = match.lower()
+            terms.append(lower)
+            # Emit camelCase / snake_case subparts so code queries hit both exact & split tokens.
+            if "_" in match or any(ch.isupper() for ch in match[1:]):
+                for sub in split_code_identifier(match):
+                    if sub != lower and len(sub) >= 2:
+                        terms.append(sub)
     if not terms:
         return ""
     # Deduplicate while preserving order.
@@ -59,12 +85,19 @@ class SQLiteFTSIndex:
         self.db = db
 
     def index_chunks(self, document: Document, chunks: list[Chunk]) -> None:
-        segmented_title = segment_for_fts(document.title)
-        rows = [(c.id, document.id, segmented_title, segment_for_fts(c.content)) for c in chunks]
-        with self.db.lock, self.db.conn:
-            self.db.conn.execute(
-                "DELETE FROM chunks_fts WHERE document_id = ?", (document.id,)
+        is_code = document.format in {DocumentFormat.PYTHON, DocumentFormat.CODE}
+        segmented_title = segment_for_fts(document.title, split_identifiers=is_code)
+        rows = [
+            (
+                c.id,
+                document.id,
+                segmented_title,
+                segment_for_fts(c.content, split_identifiers=is_code),
             )
+            for c in chunks
+        ]
+        with self.db.lock, self.db.conn:
+            self.db.conn.execute("DELETE FROM chunks_fts WHERE document_id = ?", (document.id,))
             self.db.conn.executemany(
                 """
                 INSERT INTO chunks_fts (chunk_id, document_id, title, content)
@@ -75,9 +108,7 @@ class SQLiteFTSIndex:
 
     def delete_document(self, document_id: str) -> None:
         with self.db.lock, self.db.conn:
-            self.db.conn.execute(
-                "DELETE FROM chunks_fts WHERE document_id = ?", (document_id,)
-            )
+            self.db.conn.execute("DELETE FROM chunks_fts WHERE document_id = ?", (document_id,))
 
     def search(
         self,
@@ -91,8 +122,7 @@ class SQLiteFTSIndex:
         if fts_query:
             params: list[object] = [fts_query]
             sql = (
-                "SELECT chunk_id, bm25(chunks_fts) AS rank "
-                "FROM chunks_fts WHERE chunks_fts MATCH ?"
+                "SELECT chunk_id, bm25(chunks_fts) AS rank FROM chunks_fts WHERE chunks_fts MATCH ?"
             )
             if doc_ids:
                 placeholders = ",".join("?" for _ in doc_ids)
