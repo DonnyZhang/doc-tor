@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
+import unicodedata
 import uuid
 from datetime import datetime
 from typing import Any
 
 import networkx as nx
+import numpy as np
 
 from doc_tor.models.document import utc_now
 from doc_tor.models.ontology import (
     BusinessDomain,
+    ConstraintCheckResult,
     DocumentDomainLink,
     EntityInstance,
     LinkTypeDefinition,
@@ -20,15 +24,238 @@ from doc_tor.models.ontology import (
     OntologyEvolutionEvent,
     OntologyRule,
     OntologyType,
+    PropertyFact,
     PropertySpec,
     RelationLink,
 )
 from doc_tor.storage.database import Database
+from doc_tor.storage.fts import build_fts_query, segment_for_fts
+
+_UNICODE_WORD_RE = re.compile(r"\w+", re.UNICODE)
+_FACT_UNIT_TOKENS = (
+    "萬億元",
+    "万亿元",
+    "百萬港元",
+    "百万港元",
+    "百萬美元",
+    "百万美元",
+    "萬港元",
+    "万港元",
+    "億港元",
+    "亿港元",
+    "億美元",
+    "亿美元",
+    "工作日",
+    "req/min",
+    "seconds",
+    "minutes",
+    "second",
+    "minute",
+    "hours",
+    "years",
+    "港元",
+    "萬元",
+    "万元",
+    "億元",
+    "亿元",
+    "美元",
+    "分钟",
+    "分鐘",
+    "小时",
+    "小時",
+    "个月",
+    "個月",
+    "days",
+    "hour",
+    "year",
+    "hkd",
+    "usd",
+    "bps",
+    "sec",
+    "min",
+    "qps",
+    "tps",
+    "day",
+    "ms",
+    "hr",
+    "bn",
+    "kb",
+    "mb",
+    "gb",
+    "tb",
+    "%",
+    "‰",
+    "s",
+    "h",
+    "d",
+    "秒",
+    "天",
+    "年",
+    "元",
+    "次",
+    "位",
+    "个",
+    "個",
+    "条",
+    "條",
+)
+_FACT_NUMERIC_RE = re.compile(
+    r"^\s*(?P<num>[+-]?\d+(?:,\d+)*(?:\.\d+)?)\s*"
+    rf"(?P<unit>{'|'.join(re.escape(u) for u in _FACT_UNIT_TOKENS)})?\s*$",
+    re.IGNORECASE,
+)
+_METRIC_ALIAS_GROUPS: dict[str, tuple[str, ...]] = {
+    "cet1": (
+        "普通股權一級比率",
+        "普通股权一级比率",
+        "普通股權一級資本比率",
+        "普通股权一级资本比率",
+        "cet1比率",
+        "cet1 capital ratio",
+        "cet1 ratio",
+        "cet1",
+    ),
+    "tier1": (
+        "一級比率",
+        "一级比率",
+        "一級資本比率",
+        "一级资本比率",
+        "tier 1 ratio",
+        "tier 1 capital ratio",
+        "tier1 ratio",
+    ),
+    "total_capital": (
+        "總資本比率",
+        "总资本比率",
+        "資本充足比率",
+        "资本充足比率",
+        "total capital ratio",
+    ),
+    "lcr": (
+        "流動性覆蓋比率",
+        "流动性覆盖率",
+        "流動資金覆蓋比率",
+        "liquidity coverage ratio",
+        "lcr",
+    ),
+    "nsfr": (
+        "穩定資金淨額比率",
+        "稳定资金净额比率",
+        "net stable funding ratio",
+        "nsfr",
+    ),
+    "leverage": (
+        "槓桿比率",
+        "杠杆比率",
+        "leverage ratio",
+        "lr",
+    ),
+    "ccyb": (
+        "逆周期緩衝資本要求",
+        "逆周期缓冲资本要求",
+        "司法管轄區逆周期緩衝資本比率",
+        "ccyb",
+    ),
+    "ecl": (
+        "預期信貸損失比率",
+        "预期信贷损失比率",
+        "ecl",
+    ),
+    "rote": (
+        "平均有形股本回報率",
+        "平均普通股股東權益回報率",
+        "rote",
+        "roe",
+    ),
+    "nim": (
+        "淨利息收益率",
+        "净利息收益率",
+        "nim",
+    ),
+    "sla": (
+        "sla",
+        "可用性",
+        "availability",
+    ),
+    "latency": (
+        "延迟",
+        "延遲",
+        "支付延迟",
+        "响应延迟",
+        "latency",
+    ),
+}
 
 
 def normalize_entity_name(name: str) -> str:
     """Normalize an entity name for deduplication and matching."""
     return " ".join(name.strip().lower().split())
+
+
+def normalize_property_key(key: str) -> str:
+    """Normalize a property key for fact deduplication and SQL pushdown lookups."""
+    return normalize_entity_name(unicodedata.normalize("NFKC", key))
+
+
+def _derive_source_doc_id(source_doc_id: str, evidence_chunk_id: str | None) -> str:
+    cleaned = (source_doc_id or "").strip()
+    if cleaned:
+        return cleaned
+    if evidence_chunk_id and ":chunk:" in evidence_chunk_id:
+        return evidence_chunk_id.split(":chunk:", 1)[0]
+    return ""
+
+
+def _infer_canonical_metric(key: str) -> str:
+    norm = normalize_property_key(key).replace("_", " ").replace("-", " ")
+    norm = " ".join(norm.split())
+    if not norm:
+        return ""
+    for canonical, aliases in _METRIC_ALIAS_GROUPS.items():
+        for alias in aliases:
+            a_norm = normalize_entity_name(alias)
+            if norm == a_norm or (len(a_norm) >= 3 and a_norm in norm):
+                return canonical
+    return ""
+
+
+def _parse_fact_numeric(raw: Any) -> tuple[float | None, str]:
+    if raw is None or isinstance(raw, bool):
+        return None, ""
+    if isinstance(raw, (int, float)):
+        return float(raw), ""
+    text = unicodedata.normalize("NFKC", str(raw)).strip()
+    if not text:
+        return None, ""
+    lead = re.split(r"[\[\(（]", text, maxsplit=1)[0].strip() or text
+    match = _FACT_NUMERIC_RE.match(lead)
+    if not match:
+        return None, ""
+    try:
+        num = float(match.group("num").replace(",", ""))
+    except ValueError:
+        return None, ""
+    unit = (match.group("unit") or "").strip()
+    return num, unit
+
+
+def _fts_text(text: str) -> str:
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+    segmented = segment_for_fts(cleaned, split_identifiers=True)
+    return f"{cleaned} {segmented}".strip() if segmented else cleaned
+
+
+def _build_entity_fts_query(query: str) -> str:
+    fts_query = build_fts_query(query)
+    if fts_query:
+        return fts_query
+    words = [w.lower() for w in _UNICODE_WORD_RE.findall(query) if w.strip()]
+    if not words:
+        return ""
+    unique = list(dict.fromkeys(words))
+    return " OR ".join('"' + tok.replace('"', '""') + '"' for tok in unique)
 
 
 def _merge_unique(existing: list[str], additions: list[str]) -> list[str]:
@@ -168,6 +395,26 @@ def _row_to_entity(row: sqlite3.Row) -> EntityInstance:
     )
 
 
+def _row_to_property_fact(row: sqlite3.Row) -> PropertyFact:
+    return PropertyFact(
+        id=str(row["id"]),
+        entity_id=str(row["entity_id"]),
+        property_key=str(row["property_key"]),
+        normalized_key=str(row["normalized_key"]),
+        canonical_metric=str(row["canonical_metric"]),
+        value=json.loads(row["raw_value_json"]),
+        text_value=str(row["text_value"]),
+        num_value=float(row["num_value"]) if row["num_value"] is not None else None,
+        unit=str(row["unit"]),
+        effective_period=str(row["effective_period"]),
+        as_of=str(row["as_of"]),
+        confidence=float(row["confidence"]),
+        source_doc_id=str(row["source_doc_id"]),
+        source_chunk_id=str(row["source_chunk_id"]),
+        created_at=datetime.fromisoformat(row["created_at"]),
+    )
+
+
 def _row_to_link(row: sqlite3.Row) -> RelationLink:
     keys = row.keys()
     status = str(row["status"]) if "status" in keys and row["status"] else "active"
@@ -177,6 +424,10 @@ def _row_to_link(row: sqlite3.Row) -> RelationLink:
         if "evidence_excerpt" in keys and row["evidence_excerpt"]
         else ""
     )
+    raw_source_doc = (
+        str(row["source_doc_id"]) if "source_doc_id" in keys and row["source_doc_id"] else ""
+    )
+    evidence_chunk_id = row["evidence_chunk_id"]
     return RelationLink(
         id=row["id"],
         source_entity_id=row["source_entity_id"],
@@ -187,7 +438,8 @@ def _row_to_link(row: sqlite3.Row) -> RelationLink:
         evidence_excerpt=excerpt,
         properties=json.loads(row["properties_json"]),
         weight=float(row["weight"]),
-        evidence_chunk_id=row["evidence_chunk_id"],
+        source_doc_id=_derive_source_doc_id(raw_source_doc, evidence_chunk_id),
+        evidence_chunk_id=evidence_chunk_id,
         created_at=datetime.fromisoformat(row["created_at"]),
     )
 
@@ -702,7 +954,146 @@ class OntologyGraphStore:
             ).fetchall()
         return [_row_to_evolution_event(r) for r in rows]
 
-    # -- Entity Instances --
+    # -- Entity Instances & Entity FTS5 / Vector Indexes --
+
+    def _sync_entity_fts_unlocked(self, entity: EntityInstance) -> None:
+        props_text = " ".join(f"{k} {v}" for k, v in entity.properties.items())
+        self.db.conn.execute("DELETE FROM entities_fts WHERE entity_id = ?", (entity.id,))
+        self.db.conn.execute(
+            """
+            INSERT INTO entities_fts (
+                entity_id, name, entity_type, aliases, summary, properties_text
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                entity.id,
+                _fts_text(f"{entity.name} {entity.canonical_key}"),
+                _fts_text(entity.entity_type),
+                _fts_text(" ".join(entity.aliases)),
+                _fts_text(entity.summary),
+                _fts_text(props_text),
+            ),
+        )
+
+    def ensure_entities_fts_synced(self) -> int:
+        """Lazily backfill or reconcile entities_fts against the entities table."""
+        with self.db.lock, self.db.conn:
+            ent_count = int(
+                self.db.conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0]
+            )
+            fts_count = int(
+                self.db.conn.execute("SELECT COUNT(*) FROM entities_fts").fetchone()[0]
+            )
+            needs_rebuild = ent_count != fts_count
+            if not needs_rebuild and ent_count > 0:
+                missing = self.db.conn.execute(
+                    """
+                    SELECT 1 FROM entities e
+                    LEFT JOIN entities_fts f ON f.entity_id = e.id
+                    WHERE f.entity_id IS NULL
+                    LIMIT 1
+                    """
+                ).fetchone()
+                needs_rebuild = missing is not None
+            if not needs_rebuild:
+                return 0
+            rows = self.db.conn.execute("SELECT * FROM entities").fetchall()
+            self.db.conn.execute("DELETE FROM entities_fts")
+            for row in rows:
+                self._sync_entity_fts_unlocked(_row_to_entity(row))
+            return len(rows)
+
+    def search_entities_fts(self, query: str, limit: int = 50) -> list[tuple[str, float]]:
+        """Search entities via FTS5 BM25 with safe token quoting for punctuation & CJK."""
+        if limit <= 0 or not query or not query.strip():
+            return []
+        fts_query = _build_entity_fts_query(query)
+        if not fts_query:
+            return []
+        self.ensure_entities_fts_synced()
+        with self.db.lock:
+            try:
+                rows = self.db.conn.execute(
+                    """
+                    SELECT entity_id,
+                           bm25(entities_fts, 0.0, 5.0, 2.0, 4.0, 1.5, 2.0) AS rank
+                    FROM entities_fts
+                    WHERE entities_fts MATCH ?
+                    ORDER BY rank ASC
+                    LIMIT ?
+                    """,
+                    (fts_query, int(limit)),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return []
+        if not rows:
+            return []
+        raw_scores = [max(1e-6, -float(r["rank"])) for r in rows]
+        max_score = max(raw_scores) if raw_scores else 1.0
+        return [
+            (str(r["entity_id"]), score / max_score if max_score > 0 else 1.0)
+            for r, score in zip(rows, raw_scores, strict=True)
+        ]
+
+    def upsert_entity_vectors(self, items: list[tuple[str, list[float]]]) -> None:
+        """Persist binary float32 embedding vectors for entity instances."""
+        if not items:
+            return
+        now = utc_now().isoformat()
+        rows: list[tuple[str, int, bytes, str]] = []
+        for entity_id, vec in items:
+            arr = np.asarray(vec, dtype=np.float32)
+            if arr.ndim != 1 or arr.size == 0:
+                continue
+            rows.append((entity_id, int(arr.size), arr.tobytes(), now))
+        if not rows:
+            return
+        with self.db.lock, self.db.conn:
+            self.db.conn.executemany(
+                """
+                INSERT INTO entity_vectors (entity_id, dim, vector, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(entity_id) DO UPDATE SET
+                    dim=excluded.dim,
+                    vector=excluded.vector,
+                    updated_at=excluded.updated_at
+                """,
+                rows,
+            )
+
+    def search_entity_vectors(
+        self, query_vector: list[float], limit: int = 50
+    ) -> list[tuple[str, float]]:
+        """Return top-(entity_id, cosine_similarity) matches sorted descending."""
+        if limit <= 0 or not query_vector:
+            return []
+        q = np.asarray(query_vector, dtype=np.float32)
+        if q.ndim != 1 or q.size == 0:
+            return []
+        q_norm = float(np.linalg.norm(q))
+        if q_norm == 0.0:
+            return []
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                "SELECT entity_id, vector FROM entity_vectors WHERE dim = ?",
+                (int(q.size),),
+            ).fetchall()
+        if not rows:
+            return []
+        entity_ids = [str(r["entity_id"]) for r in rows]
+        matrix = np.vstack([np.frombuffer(r["vector"], dtype=np.float32) for r in rows])
+        norms = np.linalg.norm(matrix, axis=1)
+        denom = np.where(norms > 0.0, norms * q_norm, 1.0)
+        sims = (matrix @ q) / denom
+        sims = np.where(norms > 0.0, sims, 0.0)
+
+        top_indices = np.argsort(-sims)[:limit]
+        results: list[tuple[str, float]] = []
+        for idx in top_indices:
+            score = float(sims[idx])
+            if score > 0.0:
+                results.append((entity_ids[int(idx)], score))
+        return results
 
     def upsert_entity(self, entity: EntityInstance) -> EntityInstance:
         """Insert entity or merge aliases/properties/sources by (canonical_key, type)."""
@@ -763,6 +1154,7 @@ class OntologyGraphStore:
                         merged.id,
                     ),
                 )
+                self._sync_entity_fts_unlocked(merged)
                 self._invalidate_cache()
                 return merged
 
@@ -798,6 +1190,7 @@ class OntologyGraphStore:
                     to_insert.updated_at.isoformat(),
                 ),
             )
+            self._sync_entity_fts_unlocked(to_insert)
             self._invalidate_cache()
             return to_insert
 
@@ -929,8 +1322,7 @@ class OntologyGraphStore:
                 raise ValueError(
                     f"Entity {new_name!r} of type {new_type!r} already exists"
                 ) from exc
-            self._invalidate_cache()
-            return existing.model_copy(
+            updated_entity = existing.model_copy(
                 update={
                     "name": new_name,
                     "canonical_key": new_canonical,
@@ -941,9 +1333,13 @@ class OntologyGraphStore:
                     "updated_at": updated_at,
                 }
             )
+            self._sync_entity_fts_unlocked(updated_entity)
+            self._invalidate_cache()
+            return updated_entity
 
     def delete_entity(self, entity_id: str) -> bool:
         with self.db.lock, self.db.conn:
+            self.db.conn.execute("DELETE FROM entities_fts WHERE entity_id = ?", (entity_id,))
             cur = self.db.conn.execute("DELETE FROM entities WHERE id = ?", (entity_id,))
             deleted = cur.rowcount > 0
             if deleted:
@@ -953,16 +1349,400 @@ class OntologyGraphStore:
     def delete_entities_by_scope(self, scope: str) -> int:
         """Delete all entities belonging to a repository scope (cascades links)."""
         with self.db.lock, self.db.conn:
+            self.db.conn.execute(
+                "DELETE FROM entities_fts WHERE entity_id IN "
+                "(SELECT id FROM entities WHERE scope = ?)",
+                (scope,),
+            )
             cur = self.db.conn.execute("DELETE FROM entities WHERE scope = ?", (scope,))
             deleted = cur.rowcount
             if deleted:
                 self._invalidate_cache()
         return deleted
 
+    # -- Multi-Period Property Fact Ledger & SQL Pushdown --
+
+    def _prepare_property_fact(self, fact: PropertyFact) -> PropertyFact:
+        prop_key = fact.property_key.strip()
+        norm_key = normalize_property_key(fact.normalized_key or prop_key)
+        metric = (
+            fact.canonical_metric.strip().lower()
+            if fact.canonical_metric and fact.canonical_metric.strip()
+            else (_infer_canonical_metric(prop_key) or _infer_canonical_metric(norm_key))
+        )
+        raw_val: Any
+        if fact.value is not None:
+            raw_val = fact.value
+        elif fact.text_value != "":
+            raw_val = fact.text_value
+        elif fact.num_value is not None:
+            raw_val = fact.num_value
+        else:
+            raw_val = None
+
+        if fact.text_value != "":
+            text_val = fact.text_value
+        elif raw_val is None:
+            text_val = ""
+        elif isinstance(raw_val, (dict, list)):
+            text_val = json.dumps(raw_val, ensure_ascii=False)
+        else:
+            text_val = str(raw_val)
+
+        if fact.num_value is not None:
+            num_val: float | None = float(fact.num_value)
+            unit_val = fact.unit
+        else:
+            parsed_num, parsed_unit = _parse_fact_numeric(raw_val)
+            num_val = parsed_num
+            unit_val = fact.unit or parsed_unit
+
+        source_doc_id = _derive_source_doc_id(
+            fact.source_doc_id, fact.source_chunk_id or None
+        )
+        return fact.model_copy(
+            update={
+                "id": fact.id or str(uuid.uuid4()),
+                "property_key": prop_key,
+                "normalized_key": norm_key,
+                "canonical_metric": metric,
+                "value": raw_val,
+                "text_value": text_val,
+                "num_value": num_val,
+                "unit": unit_val,
+                "effective_period": fact.effective_period.strip(),
+                "as_of": fact.as_of.strip(),
+                "source_doc_id": source_doc_id,
+            }
+        )
+
+    def _rematerialize_entity_properties_unlocked(
+        self,
+        entity_id: str,
+        *,
+        retracted_norm_keys: set[str] | None = None,
+    ) -> dict[str, Any]:
+        ent_row = self.db.conn.execute(
+            "SELECT * FROM entities WHERE id = ?", (entity_id,)
+        ).fetchone()
+        if ent_row is None:
+            return {}
+        entity = _row_to_entity(ent_row)
+        fact_rows = self.db.conn.execute(
+            "SELECT * FROM entity_property_facts WHERE entity_id = ?",
+            (entity_id,),
+        ).fetchall()
+        facts = [_row_to_property_fact(r) for r in fact_rows]
+        facts.sort(
+            key=lambda f: (
+                f.effective_period,
+                f.as_of,
+                f.created_at.isoformat(),
+                f.confidence,
+            )
+        )
+
+        materialized: dict[str, Any] = {}
+        norm_to_display: dict[str, str] = {}
+        keep_manual = (len(entity.source_doc_ids) == 0) or any(
+            f.source_doc_id == "manual" for f in facts
+        )
+        excluded_norms = retracted_norm_keys or set()
+        if keep_manual:
+            for k, v in entity.properties.items():
+                nk = normalize_property_key(k)
+                if nk and nk not in excluded_norms:
+                    materialized[k] = v
+                    norm_to_display[nk] = k
+
+        for fact in facts:
+            prev_key = norm_to_display.get(fact.normalized_key)
+            if prev_key and prev_key != fact.property_key:
+                materialized.pop(prev_key, None)
+            materialized[fact.property_key] = fact.value
+            norm_to_display[fact.normalized_key] = fact.property_key
+
+        now_dt = utc_now()
+        self.db.conn.execute(
+            "UPDATE entities SET properties_json = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(materialized, ensure_ascii=False), now_dt.isoformat(), entity_id),
+        )
+        updated_entity = entity.model_copy(
+            update={"properties": materialized, "updated_at": now_dt}
+        )
+        self._sync_entity_fts_unlocked(updated_entity)
+        return materialized
+
+    def rematerialize_entity_properties(self, entity_id: str) -> dict[str, Any]:
+        """Re-aggregate surviving property facts for entity_id so newest period/timestamp wins."""
+        with self.db.lock, self.db.conn:
+            materialized = self._rematerialize_entity_properties_unlocked(entity_id)
+            self._invalidate_cache()
+        return materialized
+
+    def record_property_facts(
+        self, facts: list[PropertyFact], *, rematerialize: bool = True
+    ) -> int:
+        """Upsert property facts deduplicated by (entity_id, normalized_key, doc, period)."""
+        if not facts:
+            return 0
+        dedup_map: dict[tuple[str, str, str, str], PropertyFact] = {}
+        for raw_fact in facts:
+            prepared = self._prepare_property_fact(raw_fact)
+            if not prepared.entity_id or not prepared.normalized_key:
+                continue
+            dedup_key = (
+                prepared.entity_id,
+                prepared.normalized_key,
+                prepared.source_doc_id,
+                prepared.effective_period,
+            )
+            prev = dedup_map.get(dedup_key)
+            if prev is None or (
+                prepared.as_of,
+                prepared.created_at.isoformat(),
+                prepared.confidence,
+            ) >= (
+                prev.as_of,
+                prev.created_at.isoformat(),
+                prev.confidence,
+            ):
+                dedup_map[dedup_key] = prepared
+
+        if not dedup_map:
+            return 0
+
+        affected_entities: list[str] = []
+        seen_entities: set[str] = set()
+        with self.db.lock, self.db.conn:
+            for dedup_key, item in dedup_map.items():
+                ent_id, norm_key, src_doc, period = dedup_key
+                existing_rows = self.db.conn.execute(
+                    """
+                    SELECT id FROM entity_property_facts
+                    WHERE entity_id = ?
+                      AND normalized_key = ?
+                      AND source_doc_id = ?
+                      AND effective_period = ?
+                    """,
+                    (ent_id, norm_key, src_doc, period),
+                ).fetchall()
+                target_id = item.id
+                if existing_rows:
+                    existing_ids = [str(r["id"]) for r in existing_rows]
+                    target_id = item.id if item.id in existing_ids else existing_ids[0]
+                    extra_ids = [eid for eid in existing_ids if eid != target_id]
+                    if extra_ids:
+                        placeholders = ",".join("?" for _ in extra_ids)
+                        self.db.conn.execute(
+                            f"DELETE FROM entity_property_facts WHERE id IN ({placeholders})",
+                            tuple(extra_ids),
+                        )
+                self.db.conn.execute(
+                    """
+                    INSERT INTO entity_property_facts (
+                        id, entity_id, property_key, normalized_key, canonical_metric,
+                        raw_value_json, text_value, num_value, unit,
+                        effective_period, as_of, confidence,
+                        source_doc_id, source_chunk_id, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        entity_id=excluded.entity_id,
+                        property_key=excluded.property_key,
+                        normalized_key=excluded.normalized_key,
+                        canonical_metric=excluded.canonical_metric,
+                        raw_value_json=excluded.raw_value_json,
+                        text_value=excluded.text_value,
+                        num_value=excluded.num_value,
+                        unit=excluded.unit,
+                        effective_period=excluded.effective_period,
+                        as_of=excluded.as_of,
+                        confidence=excluded.confidence,
+                        source_doc_id=excluded.source_doc_id,
+                        source_chunk_id=excluded.source_chunk_id,
+                        created_at=excluded.created_at
+                    """,
+                    (
+                        target_id,
+                        item.entity_id,
+                        item.property_key,
+                        item.normalized_key,
+                        item.canonical_metric,
+                        json.dumps(item.value, ensure_ascii=False),
+                        item.text_value,
+                        item.num_value,
+                        item.unit,
+                        item.effective_period,
+                        item.as_of,
+                        float(item.confidence),
+                        item.source_doc_id,
+                        item.source_chunk_id,
+                        item.created_at.isoformat(),
+                    ),
+                )
+                if ent_id not in seen_entities:
+                    seen_entities.add(ent_id)
+                    affected_entities.append(ent_id)
+
+            if rematerialize:
+                for eid in affected_entities:
+                    self._rematerialize_entity_properties_unlocked(eid)
+            self._invalidate_cache()
+        return len(dedup_map)
+
+    def list_property_facts(
+        self,
+        *,
+        entity_id: str | None = None,
+        property_key: str | None = None,
+        canonical_metric: str | None = None,
+        source_doc_id: str | None = None,
+        effective_period: str | None = None,
+    ) -> list[PropertyFact]:
+        """List property facts filtered by entity/key/metric/doc/period chronologically."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if entity_id is not None and entity_id != "":
+            clauses.append("entity_id = ?")
+            params.append(entity_id)
+        if property_key is not None and property_key.strip():
+            norm_key = normalize_property_key(property_key)
+            clauses.append("(normalized_key = ? OR property_key = ?)")
+            params.extend([norm_key, property_key.strip()])
+        if canonical_metric is not None and canonical_metric.strip():
+            clauses.append("canonical_metric = ?")
+            params.append(canonical_metric.strip().lower())
+        if source_doc_id is not None and source_doc_id != "":
+            clauses.append("source_doc_id = ?")
+            params.append(source_doc_id)
+        if effective_period is not None and effective_period != "":
+            clauses.append("effective_period = ?")
+            params.append(effective_period)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                f"""
+                SELECT * FROM entity_property_facts
+                {where_sql}
+                ORDER BY effective_period ASC, as_of ASC, created_at ASC, confidence ASC
+                """,
+                tuple(params),
+            ).fetchall()
+        return [_row_to_property_fact(r) for r in rows]
+
+    def query_entity_ids_by_fact_sql(
+        self,
+        *,
+        normalized_key: str | None = None,
+        canonical_metric: str | None = None,
+        op: str = "eq",
+        num_value: float | None = None,
+        num_value_hi: float | None = None,
+        text_value: str | None = None,
+        effective_period: str | None = None,
+    ) -> set[str]:
+        """Push down numeric/text/existence predicates against indexed entity_property_facts."""
+        clauses: list[str] = []
+        params: list[Any] = []
+
+        norm_k = normalize_property_key(normalized_key) if normalized_key else ""
+        metric_k = canonical_metric.strip().lower() if canonical_metric else ""
+        if norm_k and metric_k:
+            clauses.append("(normalized_key = ? OR canonical_metric = ?)")
+            params.extend([norm_k, metric_k])
+        elif norm_k:
+            clauses.append("normalized_key = ?")
+            params.append(norm_k)
+        elif metric_k:
+            clauses.append("canonical_metric = ?")
+            params.append(metric_k)
+
+        if effective_period is not None and effective_period != "":
+            clauses.append("effective_period = ?")
+            params.append(effective_period)
+
+        op_norm = op.strip().lower()
+        if op_norm in {"=", "==", "eq"}:
+            if num_value is not None:
+                clauses.append("num_value = ?")
+                params.append(float(num_value))
+            elif text_value is not None:
+                clauses.append("LOWER(text_value) = ?")
+                params.append(text_value.strip().lower())
+            else:
+                return set()
+        elif op_norm in {"!=", "<>", "neq", "ne"}:
+            if num_value is not None:
+                clauses.append("(num_value IS NOT NULL AND num_value != ?)")
+                params.append(float(num_value))
+            elif text_value is not None:
+                clauses.append("LOWER(text_value) != ?")
+                params.append(text_value.strip().lower())
+            else:
+                return set()
+        elif op_norm in {">", "gt"}:
+            if num_value is None:
+                return set()
+            clauses.append("num_value > ?")
+            params.append(float(num_value))
+        elif op_norm in {">=", "gte"}:
+            if num_value is None:
+                return set()
+            clauses.append("num_value >= ?")
+            params.append(float(num_value))
+        elif op_norm in {"<", "lt"}:
+            if num_value is None:
+                return set()
+            clauses.append("num_value < ?")
+            params.append(float(num_value))
+        elif op_norm in {"<=", "lte"}:
+            if num_value is None:
+                return set()
+            clauses.append("num_value <= ?")
+            params.append(float(num_value))
+        elif op_norm == "between":
+            if num_value is None or num_value_hi is None:
+                return set()
+            lo, hi = float(num_value), float(num_value_hi)
+            if lo > hi:
+                lo, hi = hi, lo
+            clauses.append("num_value BETWEEN ? AND ?")
+            params.extend([lo, hi])
+        elif op_norm in {"contains", "starts_with"}:
+            needle = (
+                text_value
+                if text_value is not None
+                else (str(num_value) if num_value is not None else "")
+            )
+            if not needle:
+                return set()
+            escaped = (
+                needle.lower()
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            pattern = f"%{escaped}%" if op_norm == "contains" else f"{escaped}%"
+            clauses.append("LOWER(text_value) LIKE ? ESCAPE '\\'")
+            params.append(pattern)
+        elif op_norm == "exists":
+            clauses.append("(text_value != '' OR num_value IS NOT NULL)")
+        else:
+            raise ValueError(f"Unsupported fact SQL operator: {op!r}")
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                f"SELECT DISTINCT entity_id FROM entity_property_facts {where_sql}",
+                tuple(params),
+            ).fetchall()
+        return {str(r["entity_id"]) for r in rows}
+
     # -- Relation Links --
 
     def add_link(self, link: RelationLink) -> RelationLink:
         """Add or update a directed typed link between two existing entities."""
+        derived_doc_id = _derive_source_doc_id(link.source_doc_id, link.evidence_chunk_id)
         with self.db.lock, self.db.conn:
             existing = self.db.conn.execute(
                 """
@@ -977,6 +1757,11 @@ class OntologyGraphStore:
                 merged_props = {**prev.properties, **link.properties}
                 new_weight = max(prev.weight, link.weight)
                 new_evidence = link.evidence_chunk_id or prev.evidence_chunk_id
+                new_source_doc_id = (
+                    derived_doc_id
+                    or prev.source_doc_id
+                    or _derive_source_doc_id("", new_evidence)
+                )
                 new_status = (
                     link.status
                     if (link.status and link.status != "active")
@@ -988,7 +1773,7 @@ class OntologyGraphStore:
                     """
                     UPDATE entity_links
                     SET status = ?, condition = ?, evidence_excerpt = ?,
-                        properties_json = ?, weight = ?, evidence_chunk_id = ?
+                        properties_json = ?, weight = ?, source_doc_id = ?, evidence_chunk_id = ?
                     WHERE id = ?
                     """,
                     (
@@ -997,6 +1782,7 @@ class OntologyGraphStore:
                         new_excerpt,
                         json.dumps(merged_props, ensure_ascii=False),
                         new_weight,
+                        new_source_doc_id,
                         new_evidence,
                         prev.id,
                     ),
@@ -1009,18 +1795,24 @@ class OntologyGraphStore:
                         "evidence_excerpt": new_excerpt,
                         "properties": merged_props,
                         "weight": new_weight,
+                        "source_doc_id": new_source_doc_id,
                         "evidence_chunk_id": new_evidence,
                     }
                 )
 
-            to_insert = link.model_copy(update={"id": link.id or str(uuid.uuid4())})
+            to_insert = link.model_copy(
+                update={
+                    "id": link.id or str(uuid.uuid4()),
+                    "source_doc_id": derived_doc_id,
+                }
+            )
             self.db.conn.execute(
                 """
                 INSERT INTO entity_links (
                     id, source_entity_id, relation_type, target_entity_id,
                     status, condition, evidence_excerpt,
-                    properties_json, weight, evidence_chunk_id, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    properties_json, weight, source_doc_id, evidence_chunk_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     to_insert.id,
@@ -1032,6 +1824,7 @@ class OntologyGraphStore:
                     to_insert.evidence_excerpt or "",
                     json.dumps(to_insert.properties, ensure_ascii=False),
                     to_insert.weight,
+                    to_insert.source_doc_id,
                     to_insert.evidence_chunk_id,
                     to_insert.created_at.isoformat(),
                 ),
@@ -1160,6 +1953,136 @@ class OntologyGraphStore:
             ).fetchall()
         return [_row_to_constraint(r) for r in rows]
 
+    def save_constraint_evaluations(
+        self,
+        ontology_revision: int,
+        checks: list[tuple[str, ConstraintCheckResult]],
+    ) -> None:
+        """Persist evaluated constraint check results keyed by ontology_revision."""
+        now = utc_now().isoformat()
+        rev = int(ontology_revision)
+        with self.db.lock, self.db.conn:
+            self.db.conn.execute("DELETE FROM constraint_evaluations")
+            if not checks:
+                return
+            cons_doc_rows = self.db.conn.execute(
+                "SELECT id, document_id FROM ontology_constraints"
+            ).fetchall()
+            cons_doc_map = {str(r["id"]): str(r["document_id"]) for r in cons_doc_rows}
+            rows: list[tuple[Any, ...]] = []
+            for first_str, chk in checks:
+                if chk.constraint_id not in cons_doc_map:
+                    continue
+                doc_id = (
+                    cons_doc_map[chk.constraint_id]
+                    if (not first_str or first_str == chk.constraint_id)
+                    else first_str
+                )
+                rows.append(
+                    (
+                        chk.constraint_id,
+                        doc_id,
+                        rev,
+                        chk.status,
+                        chk.actual_value,
+                        chk.margin,
+                        chk.margin_display,
+                        chk.headroom_pct,
+                        chk.matched_entity,
+                        chk.matched_property,
+                        chk.explanation,
+                        now,
+                    )
+                )
+            if rows:
+                self.db.conn.executemany(
+                    """
+                    INSERT INTO constraint_evaluations (
+                        constraint_id, document_id, ontology_revision, status,
+                        actual_value, margin, margin_display, headroom_pct,
+                        matched_entity, matched_property, explanation, evaluated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(constraint_id) DO UPDATE SET
+                        document_id=excluded.document_id,
+                        ontology_revision=excluded.ontology_revision,
+                        status=excluded.status,
+                        actual_value=excluded.actual_value,
+                        margin=excluded.margin,
+                        margin_display=excluded.margin_display,
+                        headroom_pct=excluded.headroom_pct,
+                        matched_entity=excluded.matched_entity,
+                        matched_property=excluded.matched_property,
+                        explanation=excluded.explanation,
+                        evaluated_at=excluded.evaluated_at
+                    """,
+                    rows,
+                )
+
+    def get_cached_constraint_evaluations(
+        self, ontology_revision: int
+    ) -> dict[str, ConstraintCheckResult] | None:
+        """Return cached constraint check results when matching ontology_revision, else None."""
+        rev = int(ontology_revision)
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                """
+                SELECT
+                    ce.constraint_id,
+                    ce.status,
+                    ce.actual_value,
+                    ce.margin,
+                    ce.margin_display,
+                    ce.headroom_pct,
+                    ce.matched_entity,
+                    ce.matched_property,
+                    ce.explanation,
+                    oc.name AS constraint_name,
+                    oc.constraint_type AS constraint_type,
+                    oc.severity AS severity,
+                    oc.target_entity AS target_entity,
+                    oc.target_property AS target_property,
+                    oc.operator AS operator,
+                    oc.value AS expected_value,
+                    oc.evidence_excerpt AS evidence_excerpt
+                FROM constraint_evaluations ce
+                JOIN ontology_constraints oc ON oc.id = ce.constraint_id
+                WHERE ce.ontology_revision = ?
+                """,
+                (rev,),
+            ).fetchall()
+            if not rows:
+                return None
+            total_row = self.db.conn.execute(
+                "SELECT COUNT(*) AS cnt FROM ontology_constraints"
+            ).fetchone()
+            total_constraints = int(total_row["cnt"]) if total_row else 0
+            if len(rows) < total_constraints:
+                return None
+        return {
+            str(r["constraint_id"]): ConstraintCheckResult(
+                constraint_id=str(r["constraint_id"]),
+                constraint_name=str(r["constraint_name"]),
+                constraint_type=str(r["constraint_type"]),
+                severity=str(r["severity"]),
+                target_entity=str(r["target_entity"]),
+                matched_entity=str(r["matched_entity"]),
+                target_property=str(r["target_property"]),
+                matched_property=str(r["matched_property"]),
+                operator=str(r["operator"]),
+                expected_value=str(r["expected_value"]),
+                actual_value=str(r["actual_value"]),
+                status=str(r["status"]),
+                margin=float(r["margin"]) if r["margin"] is not None else None,
+                margin_display=str(r["margin_display"]),
+                headroom_pct=(
+                    float(r["headroom_pct"]) if r["headroom_pct"] is not None else None
+                ),
+                explanation=str(r["explanation"]),
+                evidence_excerpt=str(r["evidence_excerpt"]),
+            )
+            for r in rows
+        }
+
     def delete_link(self, link_id: str) -> bool:
         with self.db.lock, self.db.conn:
             cur = self.db.conn.execute("DELETE FROM entity_links WHERE id = ?", (link_id,))
@@ -1263,34 +2186,111 @@ class OntologyGraphStore:
         scored.sort(key=lambda item: (-item[0], item[1].name))
         return [entity for _, entity in scored[:limit]]
 
-    def remove_document_references(self, doc_id: str) -> None:
-        """Detach a deleted document ID from entity provenance lists."""
+    def remove_document_references(self, doc_id: str) -> dict[str, int]:
+        """Retract facts, links, and entity provenance for doc_id; GC orphans and rematerialize."""
+        chunk_like = f"{doc_id}:chunk:%"
+        chunk_prefix = f"{doc_id}:chunk:"
+        deleted_entities = 0
+        updated_entities = 0
+
         with self.db.lock, self.db.conn:
-            rows = self.db.conn.execute("SELECT * FROM entities").fetchall()
-            changed = False
-            for row in rows:
-                doc_ids: list[str] = json.loads(row["source_doc_ids_json"])
-                if doc_id not in doc_ids:
-                    continue
-                updated_docs = [d for d in doc_ids if d != doc_id]
-                chunk_ids: list[str] = json.loads(row["source_chunk_ids_json"])
-                prefix = f"{doc_id}:chunk:"
-                updated_chunks = [c for c in chunk_ids if not c.startswith(prefix)]
-                self.db.conn.execute(
-                    """
-                    UPDATE entities
-                    SET source_doc_ids_json = ?, source_chunk_ids_json = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        json.dumps(updated_docs, ensure_ascii=False),
-                        json.dumps(updated_chunks, ensure_ascii=False),
-                        row["id"],
-                    ),
+            retracted_rows = self.db.conn.execute(
+                """
+                SELECT entity_id, normalized_key
+                FROM entity_property_facts
+                WHERE source_doc_id = ? OR source_chunk_id LIKE ?
+                """,
+                (doc_id, chunk_like),
+            ).fetchall()
+            retracted_keys_by_entity: dict[str, set[str]] = {}
+            for rr in retracted_rows:
+                retracted_keys_by_entity.setdefault(str(rr["entity_id"]), set()).add(
+                    str(rr["normalized_key"])
                 )
-                changed = True
-            if changed:
+
+            cur_facts = self.db.conn.execute(
+                "DELETE FROM entity_property_facts "
+                "WHERE source_doc_id = ? OR source_chunk_id LIKE ?",
+                (doc_id, chunk_like),
+            )
+            deleted_facts = cur_facts.rowcount
+
+            cur_links = self.db.conn.execute(
+                "DELETE FROM entity_links WHERE source_doc_id = ? OR evidence_chunk_id LIKE ?",
+                (doc_id, chunk_like),
+            )
+            deleted_links = cur_links.rowcount
+
+            handled_entities: set[str] = set()
+            rows = self.db.conn.execute("SELECT * FROM entities").fetchall()
+            for row in rows:
+                ent_id = str(row["id"])
+                doc_ids: list[str] = json.loads(row["source_doc_ids_json"])
+                chunk_ids: list[str] = json.loads(row["source_chunk_ids_json"])
+                has_doc = doc_id in doc_ids
+                has_chunk = any(c.startswith(chunk_prefix) for c in chunk_ids)
+                if not has_doc and not has_chunk:
+                    continue
+
+                handled_entities.add(ent_id)
+                updated_docs = [d for d in doc_ids if d != doc_id]
+                updated_chunks = [c for c in chunk_ids if not c.startswith(chunk_prefix)]
+
+                if not updated_docs:
+                    incident_links_row = self.db.conn.execute(
+                        """
+                        SELECT COUNT(*) AS cnt FROM entity_links
+                        WHERE source_entity_id = ? OR target_entity_id = ?
+                        """,
+                        (ent_id, ent_id),
+                    ).fetchone()
+                    deleted_links += int(incident_links_row["cnt"]) if incident_links_row else 0
+                    self.db.conn.execute(
+                        "DELETE FROM entities_fts WHERE entity_id = ?", (ent_id,)
+                    )
+                    self.db.conn.execute("DELETE FROM entities WHERE id = ?", (ent_id,))
+                    deleted_entities += 1
+                else:
+                    self.db.conn.execute(
+                        """
+                        UPDATE entities
+                        SET source_doc_ids_json = ?, source_chunk_ids_json = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            json.dumps(updated_docs, ensure_ascii=False),
+                            json.dumps(updated_chunks, ensure_ascii=False),
+                            ent_id,
+                        ),
+                    )
+                    self._rematerialize_entity_properties_unlocked(
+                        ent_id,
+                        retracted_norm_keys=retracted_keys_by_entity.get(ent_id),
+                    )
+                    updated_entities += 1
+
+            for ent_id, retracted_keys in retracted_keys_by_entity.items():
+                if ent_id in handled_entities:
+                    continue
+                exists = self.db.conn.execute(
+                    "SELECT 1 FROM entities WHERE id = ?", (ent_id,)
+                ).fetchone()
+                if exists is not None:
+                    self._rematerialize_entity_properties_unlocked(
+                        ent_id,
+                        retracted_norm_keys=retracted_keys,
+                    )
+                    updated_entities += 1
+
+            if deleted_facts or deleted_links or deleted_entities or updated_entities:
                 self._invalidate_cache()
+
+        return {
+            "deleted_facts": deleted_facts,
+            "deleted_links": deleted_links,
+            "deleted_entities": deleted_entities,
+            "updated_entities": updated_entities,
+        }
 
     def export_graph_dict(self, scope: str | None = None) -> dict[str, Any]:
         """Export ontology schema, entities, and links as a JSON-serializable snapshot dict."""
@@ -1321,7 +2321,24 @@ class OntologyGraphStore:
         }
 
     def raw_count(self, table: str) -> int:
-        if table not in {"documents", "chunks", "entities", "entity_links", "ontology_types"}:
+        allowed_tables = {
+            "documents",
+            "chunks",
+            "entities",
+            "entity_links",
+            "ontology_types",
+            "entity_property_facts",
+            "entities_fts",
+            "entity_vectors",
+            "constraint_evaluations",
+            "ontology_rules",
+            "ontology_constraints",
+            "ontology_domains",
+            "document_domains",
+            "ontology_link_types",
+            "ontology_evolution_events",
+        }
+        if table not in allowed_tables:
             raise ValueError(f"Unsupported table: {table}")
         with self.db.lock:
             row = self.db.conn.execute(f"SELECT COUNT(*) AS cnt FROM {table}").fetchone()

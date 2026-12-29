@@ -7,6 +7,7 @@ import OntologyDomainsPanel from "@/components/ontology/OntologyDomainsPanel.vue
 import OntologyEntityDrawer from "@/components/ontology/OntologyEntityDrawer.vue";
 import OntologyEvolutionDrawer from "@/components/ontology/OntologyEvolutionDrawer.vue";
 import OntologyGraphCanvas from "@/components/ontology/OntologyGraphCanvas.vue";
+import OntologyKineticPanel from "@/components/ontology/OntologyKineticPanel.vue";
 import OntologyLinkQueryPanel from "@/components/ontology/OntologyLinkQueryPanel.vue";
 import OntologyLogicQueryPanel from "@/components/ontology/OntologyLogicQueryPanel.vue";
 import OntologyObjectQueryPanel from "@/components/ontology/OntologyObjectQueryPanel.vue";
@@ -50,6 +51,7 @@ const tabs = computed<PivotTab[]>(() => [
   { id: "objects", label: pick("实体查询", "Objects"), count: ontologyStore.entities.length },
   { id: "links", label: pick("关系边与跳查", "Links & Around"), count: ontologyStore.links.length },
   { id: "logic", label: pick("规则与约束", "Rules & Logic") },
+  { id: "kinetic", label: pick("推演与管道", "Simulate & Pipeline") },
   { id: "graph", label: pick("图谱", "Graph") },
   { id: "schema", label: pick("动态元模型", "Schema"), count: ontologyStore.objectTypesV2.length },
 ]);
@@ -205,6 +207,15 @@ onMounted(() => {
       <OntologyLogicQueryPanel :active-domain="ontologyStore.activeDomain" />
     </section>
 
+    <section v-else-if="activeTab === 'kinetic'" class="f-ont-section">
+      <OntologyKineticPanel
+        :active-domain="ontologyStore.activeDomain"
+        :object-types="ontologyStore.objectTypesV2"
+        :link-types="ontologyStore.linkTypesV2"
+        @select-object="inspectObjectRecord"
+      />
+    </section>
+
     <section v-else-if="activeTab === 'graph'" class="f-ont-section">
       <OntologyGraphCanvas
         :entities="ontologyStore.entities"
@@ -265,7 +276,4 @@ onMounted(() => {
 <style scoped>
 .f-ont-view, .f-ont-section { display: flex; flex-direction: column; gap: var(--space-l); }
 .f-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.f-sec-title { margin: 0; font-size: var(--font-size-400); font-weight: var(--font-weight-semibold); }
-.f-ent-sub { font-size: var(--font-size-200); color: var(--color-neutral-foreground-3); }
-.f-num { font-variant-numeric: tabular-nums; }
 </style>

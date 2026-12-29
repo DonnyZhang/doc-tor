@@ -61,7 +61,17 @@ CREATE TABLE IF NOT EXISTS ontology_types (
     name TEXT PRIMARY KEY,
     description TEXT NOT NULL DEFAULT '',
     properties_json TEXT NOT NULL DEFAULT '[]',
-    allowed_relations_json TEXT NOT NULL DEFAULT '[]'
+    allowed_relations_json TEXT NOT NULL DEFAULT '[]',
+    api_name TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL DEFAULT '',
+    primary_key TEXT NOT NULL DEFAULT 'id',
+    title_property TEXT NOT NULL DEFAULT 'name',
+    domain_api_names_json TEXT NOT NULL DEFAULT '[]',
+    source_doc_ids_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'active',
+    locked INTEGER NOT NULL DEFAULT 0,
+    version INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS entities (
@@ -89,12 +99,192 @@ CREATE TABLE IF NOT EXISTS entity_links (
     weight REAL NOT NULL DEFAULT 1.0,
     evidence_chunk_id TEXT,
     created_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    condition TEXT NOT NULL DEFAULT '',
+    evidence_excerpt TEXT NOT NULL DEFAULT '',
+    source_doc_id TEXT NOT NULL DEFAULT '',
     FOREIGN KEY (source_entity_id) REFERENCES entities(id) ON DELETE CASCADE,
     FOREIGN KEY (target_entity_id) REFERENCES entities(id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_links_source ON entity_links(source_entity_id);
 CREATE INDEX IF NOT EXISTS idx_links_target ON entity_links(target_entity_id);
+CREATE INDEX IF NOT EXISTS idx_links_source_doc ON entity_links(source_doc_id);
+
+CREATE TABLE IF NOT EXISTS entity_property_facts (
+    id TEXT PRIMARY KEY,
+    entity_id TEXT NOT NULL,
+    property_key TEXT NOT NULL,
+    normalized_key TEXT NOT NULL,
+    canonical_metric TEXT NOT NULL DEFAULT '',
+    raw_value_json TEXT NOT NULL,
+    text_value TEXT NOT NULL DEFAULT '',
+    num_value REAL,
+    unit TEXT NOT NULL DEFAULT '',
+    effective_period TEXT NOT NULL DEFAULT '',
+    as_of TEXT NOT NULL DEFAULT '',
+    confidence REAL NOT NULL DEFAULT 0.85,
+    source_doc_id TEXT NOT NULL DEFAULT '',
+    source_chunk_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (entity_id) REFERENCES entities(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_entity_facts_entity_key
+    ON entity_property_facts(entity_id, normalized_key);
+CREATE INDEX IF NOT EXISTS idx_entity_facts_key_num
+    ON entity_property_facts(normalized_key, num_value);
+CREATE INDEX IF NOT EXISTS idx_entity_facts_metric_num
+    ON entity_property_facts(canonical_metric, num_value);
+CREATE INDEX IF NOT EXISTS idx_entity_facts_source_doc
+    ON entity_property_facts(source_doc_id);
+CREATE INDEX IF NOT EXISTS idx_entity_facts_period
+    ON entity_property_facts(effective_period);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS entities_fts USING fts5(
+    entity_id UNINDEXED,
+    name,
+    entity_type,
+    aliases,
+    summary,
+    properties_text,
+    tokenize='unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS entity_vectors (
+    entity_id TEXT PRIMARY KEY,
+    dim INTEGER NOT NULL,
+    vector BLOB NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (entity_id) REFERENCES entities(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS ontology_rules (
+    id TEXT PRIMARY KEY,
+    document_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    rule_type TEXT NOT NULL DEFAULT 'business_rule',
+    modality TEXT NOT NULL DEFAULT 'must',
+    status TEXT NOT NULL DEFAULT 'active',
+    condition TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL DEFAULT '',
+    subject_entities_json TEXT NOT NULL DEFAULT '[]',
+    evidence_chunk_id TEXT,
+    evidence_excerpt TEXT NOT NULL DEFAULT '',
+    confidence REAL NOT NULL DEFAULT 0.8,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_ontology_rules_doc
+    ON ontology_rules(document_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS ontology_constraints (
+    id TEXT PRIMARY KEY,
+    document_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    constraint_type TEXT NOT NULL DEFAULT 'threshold',
+    target_entity TEXT NOT NULL DEFAULT '',
+    target_property TEXT NOT NULL DEFAULT '',
+    operator TEXT NOT NULL DEFAULT '',
+    value TEXT NOT NULL DEFAULT '',
+    expression TEXT NOT NULL DEFAULT '',
+    severity TEXT NOT NULL DEFAULT 'hard',
+    status TEXT NOT NULL DEFAULT 'active',
+    evidence_chunk_id TEXT,
+    evidence_excerpt TEXT NOT NULL DEFAULT '',
+    confidence REAL NOT NULL DEFAULT 0.8,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_ontology_constraints_doc
+    ON ontology_constraints(document_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS constraint_evaluations (
+    constraint_id TEXT PRIMARY KEY,
+    document_id TEXT NOT NULL,
+    ontology_revision INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    actual_value TEXT NOT NULL DEFAULT '',
+    margin REAL,
+    margin_display TEXT NOT NULL DEFAULT '',
+    headroom_pct REAL,
+    matched_entity TEXT NOT NULL DEFAULT '',
+    matched_property TEXT NOT NULL DEFAULT '',
+    explanation TEXT NOT NULL DEFAULT '',
+    evaluated_at TEXT NOT NULL,
+    FOREIGN KEY (constraint_id) REFERENCES ontology_constraints(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_constraint_evals_rev
+    ON constraint_evaluations(ontology_revision);
+
+CREATE TABLE IF NOT EXISTS ontology_domains (
+    api_name TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    keywords_json TEXT NOT NULL DEFAULT '[]',
+    source_doc_ids_json TEXT NOT NULL DEFAULT '[]',
+    object_types_json TEXT NOT NULL DEFAULT '[]',
+    link_types_json TEXT NOT NULL DEFAULT '[]',
+    locked INTEGER NOT NULL DEFAULT 0,
+    version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS document_domains (
+    document_id TEXT NOT NULL,
+    domain_api_name TEXT NOT NULL,
+    confidence REAL NOT NULL DEFAULT 0.8,
+    assigned_by TEXT NOT NULL DEFAULT 'auto_heuristic',
+    locked INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (document_id, domain_api_name),
+    FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE,
+    FOREIGN KEY (domain_api_name)
+        REFERENCES ontology_domains(api_name) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_document_domains_domain
+    ON document_domains(domain_api_name, document_id);
+
+CREATE TABLE IF NOT EXISTS ontology_link_types (
+    api_name TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    source_object_types_json TEXT NOT NULL DEFAULT '[]',
+    target_object_types_json TEXT NOT NULL DEFAULT '[]',
+    cardinality TEXT NOT NULL DEFAULT 'MANY_TO_MANY',
+    allowed_statuses_json TEXT NOT NULL DEFAULT '["active"]',
+    domain_api_names_json TEXT NOT NULL DEFAULT '[]',
+    source_doc_ids_json TEXT NOT NULL DEFAULT '[]',
+    locked INTEGER NOT NULL DEFAULT 0,
+    version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ontology_evolution_events (
+    id TEXT PRIMARY KEY,
+    schema_version INTEGER NOT NULL DEFAULT 1,
+    trigger TEXT NOT NULL DEFAULT 'ingest',
+    document_id TEXT,
+    document_title TEXT NOT NULL DEFAULT '',
+    domain_api_name TEXT NOT NULL DEFAULT '',
+    event_type TEXT NOT NULL,
+    target_api_name TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    diff_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ontology_evolution_created
+    ON ontology_evolution_events(schema_version DESC, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ontology_evolution_domain
+    ON ontology_evolution_events(domain_api_name, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS kb_meta (
     key TEXT PRIMARY KEY,
@@ -189,7 +379,7 @@ def _row_to_chunk(row: sqlite3.Row) -> Chunk:
     )
 
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 class Database:
@@ -553,12 +743,151 @@ class Database:
                 ON ontology_evolution_events(domain_api_name, created_at DESC)
             """
         )
+        self.conn.execute("PRAGMA user_version = 7;")
+
+    def _migrate_to_v8(self) -> None:
+        """Migrate databases below v8 to add property fact ledger, entity FTS5/vectors & evals."""
+        link_cols = {
+            str(r["name"]) for r in self.conn.execute("PRAGMA table_info(entity_links)").fetchall()
+        }
+        if "source_doc_id" not in link_cols:
+            self.conn.execute(
+                "ALTER TABLE entity_links ADD COLUMN source_doc_id TEXT NOT NULL DEFAULT ''"
+            )
+        self.conn.execute(
+            """
+            UPDATE entity_links
+            SET source_doc_id = substr(
+                evidence_chunk_id, 1, instr(evidence_chunk_id, ':chunk:') - 1
+            )
+            WHERE source_doc_id = ''
+              AND evidence_chunk_id IS NOT NULL
+              AND evidence_chunk_id LIKE '%:chunk:%'
+              AND instr(evidence_chunk_id, ':chunk:') > 1
+            """
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_links_source_doc ON entity_links(source_doc_id)"
+        )
+
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS entity_property_facts (
+                id TEXT PRIMARY KEY,
+                entity_id TEXT NOT NULL,
+                property_key TEXT NOT NULL,
+                normalized_key TEXT NOT NULL,
+                canonical_metric TEXT NOT NULL DEFAULT '',
+                raw_value_json TEXT NOT NULL,
+                text_value TEXT NOT NULL DEFAULT '',
+                num_value REAL,
+                unit TEXT NOT NULL DEFAULT '',
+                effective_period TEXT NOT NULL DEFAULT '',
+                as_of TEXT NOT NULL DEFAULT '',
+                confidence REAL NOT NULL DEFAULT 0.85,
+                source_doc_id TEXT NOT NULL DEFAULT '',
+                source_chunk_id TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (entity_id) REFERENCES entities(id) ON DELETE CASCADE
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_entity_facts_entity_key
+                ON entity_property_facts(entity_id, normalized_key)
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_entity_facts_key_num
+                ON entity_property_facts(normalized_key, num_value)
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_entity_facts_metric_num
+                ON entity_property_facts(canonical_metric, num_value)
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_entity_facts_source_doc
+                ON entity_property_facts(source_doc_id)
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_entity_facts_period
+                ON entity_property_facts(effective_period)
+            """
+        )
+
+        self.conn.execute(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS entities_fts USING fts5(
+                entity_id UNINDEXED,
+                name,
+                entity_type,
+                aliases,
+                summary,
+                properties_text,
+                tokenize='unicode61'
+            )
+            """
+        )
+
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS entity_vectors (
+                entity_id TEXT PRIMARY KEY,
+                dim INTEGER NOT NULL,
+                vector BLOB NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (entity_id) REFERENCES entities(id) ON DELETE CASCADE
+            )
+            """
+        )
+
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS constraint_evaluations (
+                constraint_id TEXT PRIMARY KEY,
+                document_id TEXT NOT NULL,
+                ontology_revision INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL,
+                actual_value TEXT NOT NULL DEFAULT '',
+                margin REAL,
+                margin_display TEXT NOT NULL DEFAULT '',
+                headroom_pct REAL,
+                matched_entity TEXT NOT NULL DEFAULT '',
+                matched_property TEXT NOT NULL DEFAULT '',
+                explanation TEXT NOT NULL DEFAULT '',
+                evaluated_at TEXT NOT NULL,
+                FOREIGN KEY (constraint_id) REFERENCES ontology_constraints(id) ON DELETE CASCADE
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_constraint_evals_rev
+                ON constraint_evaluations(ontology_revision)
+            """
+        )
         self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
     def initialize(self) -> None:
         """Create schema tables and apply pending migrations idempotently."""
         with self._lock:
             current_version = self.schema_version()
+            existing_link_cols = {
+                str(r["name"])
+                for r in self.conn.execute("PRAGMA table_info(entity_links)").fetchall()
+            }
+            if existing_link_cols and "source_doc_id" not in existing_link_cols:
+                self.conn.execute(
+                    "ALTER TABLE entity_links ADD COLUMN source_doc_id TEXT NOT NULL DEFAULT ''"
+                )
             self.conn.executescript(_SCHEMA_SQL)
             with self.conn:
                 if current_version < 2:
@@ -581,6 +910,21 @@ class Database:
                     }
                     if "api_name" not in type_cols:
                         self._migrate_to_v7()
+                if current_version < 8:
+                    self._migrate_to_v8()
+                elif current_version == 8:
+                    tables = {
+                        str(r["name"])
+                        for r in self.conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type IN ('table', 'virtual')"
+                        ).fetchall()
+                    }
+                    link_cols = {
+                        str(r["name"])
+                        for r in self.conn.execute("PRAGMA table_info(entity_links)").fetchall()
+                    }
+                    if "entity_property_facts" not in tables or "source_doc_id" not in link_cols:
+                        self._migrate_to_v8()
                 elif current_version < SCHEMA_VERSION:
                     self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 

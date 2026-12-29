@@ -11,12 +11,16 @@ Provides standardized queries over the dynamically evolved document ontology:
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, NoReturn
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
+from doc_tor.ontology.kinetic import (
+    ObjectSetPipelineRequest,
+    SimulateChangeRequest,
+)
 from doc_tor.ontology.query import (
     ConstraintQueryRequest,
     DomainQueryRequest,
@@ -35,6 +39,25 @@ def _kb(request: Request) -> KnowledgeBase:
     return request.app.state.kb
 
 
+def _raise_query_http_error(exc: ValueError) -> NoReturn:
+    """Translate ontology query ValueErrors into 409 (stale snapshot revision) or 400."""
+    msg = str(exc)
+    low = msg.lower()
+    is_token_parse_err = low.startswith(
+        (
+            "invalid page_token",
+            "malformed page_token",
+            "negative page_token",
+            "page_token must",
+        )
+    )
+    if not is_token_parse_err and (
+        "ontology advanced from rev" in low or "stale" in low or "revision" in low
+    ):
+        raise HTTPException(status_code=409, detail=msg) from exc
+    raise HTTPException(status_code=400, detail=msg) from exc
+
+
 # -- Governance request payloads --
 
 
@@ -48,6 +71,11 @@ class UpdateDomainRequest(BaseModel):
 class MergeDomainsRequest(BaseModel):
     source_domain: str
     target_domain: str
+
+
+class MergeEntitiesRequest(BaseModel):
+    source_entity_id: str
+    target_entity_id: str
 
 
 class AssignDocumentDomainRequest(BaseModel):
@@ -128,15 +156,21 @@ def list_domains(
     include_schema: bool = Query(default=False),
 ) -> dict[str, Any]:
     """List dynamically discovered BusinessDomains with live object/link/rule counts."""
-    return _kb(request).ontology_query.query_domains(
-        DomainQueryRequest(query=q, include_schema=include_schema, page_size=200)
-    )
+    try:
+        return _kb(request).ontology_query.query_domains(
+            DomainQueryRequest(query=q, include_schema=include_schema, page_size=200)
+        )
+    except ValueError as exc:
+        _raise_query_http_error(exc)
 
 
 @router.post("/domains/query")
 def query_domains(payload: DomainQueryRequest, request: Request) -> dict[str, Any]:
     """Unified Business Domain query supporting filters, schema embedding, and aggregations."""
-    return _kb(request).ontology_query.query_domains(payload)
+    try:
+        return _kb(request).ontology_query.query_domains(payload)
+    except ValueError as exc:
+        _raise_query_http_error(exc)
 
 
 @router.get("/domains/{domain_api_name}")
@@ -285,37 +319,124 @@ def list_link_types(
 @router.post("/objects/query")
 def query_objects(payload: ObjectQueryRequest, request: Request) -> dict[str, Any]:
     """Unified Entity / ObjectSet query with `where` DSL, sorting, paging, and aggregations."""
-    return _kb(request).ontology_query.query_objects(payload)
+    try:
+        return _kb(request).ontology_query.query_objects(payload)
+    except ValueError as exc:
+        _raise_query_http_error(exc)
 
 
 @router.post("/objects/searchAround")
 def search_around_objects(payload: SearchAroundRequest, request: Request) -> dict[str, Any]:
     """Palantir-style multi-hop ObjectSet traversal along filtered LinkTypes and LinkStatuses."""
-    return _kb(request).ontology_query.search_around(payload)
+    try:
+        return _kb(request).ontology_query.search_around(payload)
+    except ValueError as exc:
+        _raise_query_http_error(exc)
+
+
+@router.get("/objects/{entity_id_or_name}/timeline")
+def get_object_timeline(
+    entity_id_or_name: str,
+    request: Request,
+    property_key: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """Return multi-period chronological property fact trajectories for an entity."""
+    res = _kb(request).ontology_query.get_entity_timeline(
+        entity_id_or_name,
+        property_key=property_key,
+    )
+    if not res.get("found"):
+        raise HTTPException(status_code=404, detail=f"Entity '{entity_id_or_name}' not found")
+    return res
+
+
+@router.post("/objectSets/query")
+@router.post("/object-sets/query")
+def query_object_set(payload: ObjectSetPipelineRequest, request: Request) -> dict[str, Any]:
+    """Execute a composable multi-step Palantir ObjectSet algebraic & search_around pipeline."""
+    try:
+        return _kb(request).ontology_query.query_object_set(payload)
+    except ValueError as exc:
+        _raise_query_http_error(exc)
+
+
+@router.post("/simulate")
+def simulate_ontology_change(payload: SimulateChangeRequest, request: Request) -> dict[str, Any]:
+    """Run an in-memory Kinetic What-If guardrail simulation without mutating SQLite."""
+    try:
+        return _kb(request).ontology_query.simulate_change(payload)
+    except ValueError as exc:
+        _raise_query_http_error(exc)
+
+
+@router.get("/entities/duplicates")
+def list_entity_duplicates(
+    request: Request,
+    min_score: float = Query(default=0.78, ge=0.0, le=1.0),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict[str, Any]:
+    """Return ranked cross-document duplicate entity merge suggestions."""
+    kb = _kb(request)
+    items = kb.suggest_entity_merges(min_score=min_score, limit=limit)
+    return {
+        "ontology_revision": kb.graph_store.get_ontology_revision(),
+        "total_count": len(items),
+        "data": items,
+    }
+
+
+@router.post("/entities/merge")
+def merge_entities_endpoint(
+    payload: MergeEntitiesRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Merge duplicate source entity into canonical target entity and rewire facts/links."""
+    try:
+        merged = _kb(request).merge_entities(
+            payload.source_entity_id,
+            payload.target_entity_id,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        status_code = 404 if "not found" in msg.lower() else 400
+        raise HTTPException(status_code=status_code, detail=msg) from exc
+    return merged.model_dump(mode="json")
 
 
 @router.post("/links/query")
 def query_links(payload: LinkQueryRequest, request: Request) -> dict[str, Any]:
     """Unified stateful Relationship Edge query with domain, type, status, and evidence filters."""
-    return _kb(request).ontology_query.query_links(payload)
+    try:
+        return _kb(request).ontology_query.query_links(payload)
+    except ValueError as exc:
+        _raise_query_http_error(exc)
 
 
 @router.post("/paths/query")
 def query_paths(payload: PathQueryRequest, request: Request) -> dict[str, Any]:
     """Find shortest or constrained relationship paths between two ontology objects."""
-    return _kb(request).ontology_query.query_paths(payload)
+    try:
+        return _kb(request).ontology_query.query_paths(payload)
+    except ValueError as exc:
+        _raise_query_http_error(exc)
 
 
 @router.post("/rules/query")
 def query_rules(payload: RuleQueryRequest, request: Request) -> dict[str, Any]:
     """Unified query across extracted business/policy/regulatory rules."""
-    return _kb(request).ontology_query.query_rules(payload)
+    try:
+        return _kb(request).ontology_query.query_rules(payload)
+    except ValueError as exc:
+        _raise_query_http_error(exc)
 
 
 @router.post("/constraints/query")
 def query_constraints(payload: ConstraintQueryRequest, request: Request) -> dict[str, Any]:
     """Unified query across constraints joined with live ConstraintEvaluator compliance status."""
-    return _kb(request).ontology_query.query_constraints(payload)
+    try:
+        return _kb(request).ontology_query.query_constraints(payload)
+    except ValueError as exc:
+        _raise_query_http_error(exc)
 
 
 # ---------------------------------------------------------------------------
@@ -331,7 +452,10 @@ def query_domain_objects(
 ) -> dict[str, Any]:
     """Query ObjectSet scoped to a specific BusinessDomain."""
     scoped = payload.model_copy(update={"domain": domain_api_name})
-    return _kb(request).ontology_query.query_objects(scoped)
+    try:
+        return _kb(request).ontology_query.query_objects(scoped)
+    except ValueError as exc:
+        _raise_query_http_error(exc)
 
 
 @router.post("/domains/{domain_api_name}/links/query")
@@ -342,7 +466,10 @@ def query_domain_links(
 ) -> dict[str, Any]:
     """Query stateful relationship links scoped to a specific BusinessDomain."""
     scoped = payload.model_copy(update={"domain": domain_api_name})
-    return _kb(request).ontology_query.query_links(scoped)
+    try:
+        return _kb(request).ontology_query.query_links(scoped)
+    except ValueError as exc:
+        _raise_query_http_error(exc)
 
 
 @router.get("/domains/{domain_api_name}/linkml")
@@ -375,3 +502,63 @@ def export_domain_linkml(
             },
         )
     return built.model_dump(mode="json")
+
+
+# ---------------------------------------------------------------------------
+# 5. Palantir OSDK v2 Direct Domain/ObjectType Resource Routes
+#    (Registered last so literal routes like /summary, /domains, /objects,
+#     /objectSets, /entities, /simulate are never shadowed.)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/{domain_api_name}/objects/{object_type}")
+def osdk_list_domain_objects_by_type(
+    domain_api_name: str,
+    object_type: str,
+    request: Request,
+    q: str | None = Query(default=None),
+    period: str | None = Query(default=None),
+    semantic: bool = Query(default=True),
+    page_size: int = Query(default=50, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    page_token: str | None = Query(default=None),
+    strict_revision: bool = Query(default=False),
+) -> dict[str, Any]:
+    """Palantir OSDK v2 direct resource listing: GET /api/v2/ontologies/{domain}/objects/{type}."""
+    try:
+        return _kb(request).ontology_query.query_objects(
+            ObjectQueryRequest(
+                domain=domain_api_name,
+                object_types=[object_type],
+                query=q,
+                period=period,
+                semantic=semantic,
+                page_size=page_size,
+                offset=offset,
+                page_token=page_token,
+                strict_revision=strict_revision,
+            )
+        )
+    except ValueError as exc:
+        _raise_query_http_error(exc)
+
+
+@router.post("/{domain_api_name}/objects/{object_type}/search")
+def osdk_search_domain_objects_by_type(
+    domain_api_name: str,
+    object_type: str,
+    request: Request,
+    payload: ObjectQueryRequest | None = None,
+) -> dict[str, Any]:
+    """Palantir OSDK v2 direct resource search scoped to /{domain}/objects/{type}/search."""
+    body = payload or ObjectQueryRequest()
+    scoped = body.model_copy(
+        update={
+            "domain": domain_api_name,
+            "object_types": [object_type],
+        }
+    )
+    try:
+        return _kb(request).ontology_query.query_objects(scoped)
+    except ValueError as exc:
+        _raise_query_http_error(exc)

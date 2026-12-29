@@ -13,6 +13,10 @@ import sys
 from typing import Any, TextIO
 
 from doc_tor import __version__
+from doc_tor.ontology.kinetic import (
+    ObjectSetPipelineRequest,
+    SimulateChangeRequest,
+)
 from doc_tor.ontology.query import (
     ConstraintQueryRequest,
     DomainQueryRequest,
@@ -24,7 +28,8 @@ from doc_tor.ontology.query import (
 )
 from doc_tor.pipeline import KnowledgeBase
 
-MCP_PROTOCOL_VERSION = "2024-11-05"
+MCP_PROTOCOL_VERSION = "2025-03-26"
+SUPPORTED_MCP_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
 
 
 def _tool_definitions() -> list[dict[str, Any]]:
@@ -44,6 +49,9 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "link_types": {"type": "array", "items": {"type": "string"}},
                     "include_schema": {"type": "boolean", "default": False},
                     "page_size": {"type": "integer", "default": 50},
+                    "offset": {"type": "integer", "default": 0},
+                    "page_token": {"type": "string"},
+                    "strict_revision": {"type": "boolean", "default": False},
                 },
             },
         },
@@ -51,8 +59,9 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "name": "ontology_query_objects",
             "description": (
                 "Unified Palantir-style Object / Entity query with domain scoping, ObjectType "
-                "filters, full-text search, recursive `where` filter tree (unit-aware numeric "
-                "comparisons like cet1_ratio >= 15), sorting, and aggregations."
+                "filters, 4-channel hybrid semantic + FTS5 search, multi-period fact overlay, "
+                "recursive `where` filter tree (unit-aware numeric comparisons like "
+                "cet1_ratio >= 15), snapshot cursor pagination, sorting, and aggregations."
             ),
             "inputSchema": {
                 "type": "object",
@@ -61,16 +70,25 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "domains": {"type": "array", "items": {"type": "string"}},
                     "object_types": {"type": "array", "items": {"type": "string"}},
                     "query": {"type": "string"},
+                    "semantic": {"type": "boolean", "default": True},
+                    "period": {
+                        "type": "string",
+                        "description": "Effective reporting period overlay (e.g. '2026-Q3').",
+                    },
                     "where": {"type": "object"},
                     "include": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Optional enrichments: links, rules, constraints.",
+                        "description": (
+                            "Optional enrichments: links, rules, constraints, facts, provenance."
+                        ),
                     },
                     "order_by": {"type": "array", "items": {"type": "object"}},
                     "aggregations": {"type": "array", "items": {"type": "object"}},
                     "page_size": {"type": "integer", "default": 50},
                     "offset": {"type": "integer", "default": 0},
+                    "page_token": {"type": "string"},
+                    "strict_revision": {"type": "boolean", "default": False},
                 },
             },
         },
@@ -95,6 +113,8 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "aggregations": {"type": "array", "items": {"type": "object"}},
                     "page_size": {"type": "integer", "default": 50},
                     "offset": {"type": "integer", "default": 0},
+                    "page_token": {"type": "string"},
+                    "strict_revision": {"type": "boolean", "default": False},
                 },
             },
         },
@@ -157,6 +177,9 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "subject_entity": {"type": "string"},
                     "query": {"type": "string"},
                     "page_size": {"type": "integer", "default": 50},
+                    "offset": {"type": "integer", "default": 0},
+                    "page_token": {"type": "string"},
+                    "strict_revision": {"type": "boolean", "default": False},
                 },
             },
         },
@@ -175,6 +198,9 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "target_entity": {"type": "string"},
                     "query": {"type": "string"},
                     "page_size": {"type": "integer", "default": 50},
+                    "offset": {"type": "integer", "default": 0},
+                    "page_token": {"type": "string"},
+                    "strict_revision": {"type": "boolean", "default": False},
                 },
             },
         },
@@ -212,6 +238,99 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 },
             },
         },
+        {
+            "name": "ontology_query_object_set",
+            "description": (
+                "Execute a composable multi-step Palantir ObjectSet algebraic & graph traversal "
+                "pipeline (base ObjectQuery followed by filter, search_around, union, intersect, "
+                "or subtract steps)."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "base": {"type": "object"},
+                    "steps": {"type": "array", "items": {"type": "object"}},
+                    "include": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Optional enrichments: links, rules, constraints, facts, provenance."
+                        ),
+                    },
+                    "order_by": {"type": "array", "items": {"type": "object"}},
+                    "aggregations": {"type": "array", "items": {"type": "object"}},
+                    "page_size": {"type": "integer", "default": 50},
+                    "offset": {"type": "integer", "default": 0},
+                    "page_token": {"type": "string"},
+                    "strict_revision": {"type": "boolean", "default": False},
+                },
+            },
+        },
+        {
+            "name": "ontology_simulate_change",
+            "description": (
+                "Run an in-memory Kinetic What-If guardrail simulation (zero SQLite mutation) "
+                "testing hypothetical property updates and link additions/removals against "
+                "ontology constraints, prohibited/required links, and IF_THEN rules."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "entity": {"type": "string"},
+                    "object_type": {"type": "string", "default": "Concept"},
+                    "domain": {"type": "string"},
+                    "set_properties": {"type": "object"},
+                    "add_links": {"type": "array", "items": {"type": "object"}},
+                    "remove_links": {"type": "array", "items": {"type": "object"}},
+                },
+            },
+        },
+        {
+            "name": "ontology_get_entity_timeline",
+            "description": (
+                "Retrieve multi-period chronological property fact trajectories, step deltas, "
+                "and provenance for an ontology entity (by ID or name)."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "required": ["entity"],
+                "properties": {
+                    "entity": {"type": "string"},
+                    "property_key": {"type": "string"},
+                },
+            },
+        },
+        {
+            "name": "ontology_manage_entity_duplicates",
+            "description": (
+                "Suggest ranked duplicate ontology entity pairs across documents or merge a "
+                "duplicate source entity into a canonical target entity."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["suggest", "merge"],
+                        "default": "suggest",
+                    },
+                    "min_score": {
+                        "type": "number",
+                        "default": 0.78,
+                        "minimum": 0.0,
+                        "maximum": 1.0,
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "default": 50,
+                        "minimum": 1,
+                        "maximum": 200,
+                    },
+                    "source_entity_id": {"type": "string"},
+                    "target_entity_id": {"type": "string"},
+                },
+            },
+        },
     ]
 
 
@@ -246,6 +365,9 @@ class OntologyMCPServer:
 
     def handle_request(self, payload: dict[str, Any]) -> dict[str, Any] | None:
         """Process a single JSON-RPC 2.0 MCP message and return response dict (or None)."""
+        if not isinstance(payload, dict):
+            return self._error(None, -32600, "Invalid Request: expected JSON object")
+
         req_id = payload.get("id")
         method = str(payload.get("method") or "")
         params = payload.get("params") or {}
@@ -256,8 +378,14 @@ class OntologyMCPServer:
 
         try:
             if method == "initialize":
+                requested_version = str(params.get("protocolVersion") or "").strip()
+                negotiated_version = (
+                    requested_version
+                    if requested_version in SUPPORTED_MCP_PROTOCOL_VERSIONS
+                    else MCP_PROTOCOL_VERSION
+                )
                 result: Any = {
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "protocolVersion": negotiated_version,
                     "capabilities": {
                         "tools": {"listChanged": False},
                         "resources": {"subscribe": False, "listChanged": False},
@@ -344,6 +472,46 @@ class OntologyMCPServer:
                 "total_count": len(events),
                 "data": [e.model_dump(mode="json") for e in events],
             }
+        if name == "ontology_query_object_set":
+            return q.query_object_set(ObjectSetPipelineRequest.model_validate(args))
+        if name == "ontology_simulate_change":
+            return q.simulate_change(SimulateChangeRequest.model_validate(args))
+        if name == "ontology_get_entity_timeline":
+            entity_ref = str(args.get("entity") or "").strip()
+            if not entity_ref:
+                raise ValueError("Missing required parameter 'entity'")
+            prop_key = args.get("property_key")
+            return q.get_entity_timeline(
+                entity_ref,
+                property_key=str(prop_key) if prop_key is not None else None,
+            )
+        if name == "ontology_manage_entity_duplicates":
+            action = str(args.get("action") or "suggest").strip().lower()
+            if action == "suggest":
+                min_score = float(args.get("min_score", 0.78))
+                limit = int(args.get("limit", 50))
+                items = self.kb.suggest_entity_merges(min_score=min_score, limit=limit)
+                return {
+                    "ontology_revision": self.kb.graph_store.get_ontology_revision(),
+                    "action": "suggest",
+                    "total_count": len(items),
+                    "data": items,
+                }
+            if action == "merge":
+                src_id = str(args.get("source_entity_id") or "").strip()
+                tgt_id = str(args.get("target_entity_id") or "").strip()
+                if not src_id or not tgt_id:
+                    raise ValueError(
+                        "Both 'source_entity_id' and 'target_entity_id' are required "
+                        "when action='merge'"
+                    )
+                merged = self.kb.merge_entities(src_id, tgt_id)
+                return {
+                    "ontology_revision": self.kb.graph_store.get_ontology_revision(),
+                    "action": "merge",
+                    "merged_entity": merged.model_dump(mode="json"),
+                }
+            raise ValueError(f"Unsupported action '{action}'. Expected 'suggest' or 'merge'.")
         raise ValueError(f"Unknown MCP tool: {name}")
 
     def _read_resource(self, uri: str) -> dict[str, Any]:

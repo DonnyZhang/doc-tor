@@ -7,6 +7,7 @@ import FluentDataList, { type DataListColumn } from "@/components/ui/FluentDataL
 import FluentEmptyState from "@/components/ui/FluentEmptyState.vue";
 import { useAsyncAction } from "@/composables/useAsyncAction";
 import { useI18n } from "@/composables/useI18n";
+import { useToast } from "@/composables/useToast";
 import type {
   BusinessDomainRecord,
   ObjectTypeView,
@@ -27,24 +28,28 @@ const emit = defineEmits<{
 }>();
 
 const { pick } = useI18n();
+const toast = useToast();
 
 const domainFilter = ref(props.activeDomain);
 const objectTypeFilter = ref("");
 const keyword = ref("");
+const periodFilter = ref("");
+const semanticEnabled = ref(true);
 const whereField = ref("");
 const whereOp = ref("gte");
 const whereValue = ref("");
+const activePageToken = ref<string | null>(null);
 const result = ref<PagedOntologyResponse<OntologyObjectRecord> | null>(null);
 
 watch(
   () => props.activeDomain,
   (val) => {
     domainFilter.value = val;
-    runQueryAction.run();
+    submitFreshQuery();
   },
 );
 
-const runQueryAction = useAsyncAction(async () => {
+const runQueryAction = useAsyncAction(async (pageToken: string | null = null) => {
   let where: WhereFilterNode | undefined;
   if (whereField.value.trim()) {
     const op = whereOp.value;
@@ -60,24 +65,57 @@ const runQueryAction = useAsyncAction(async () => {
             : rawVal,
     };
   }
-  result.value = await ontologyApi.queryObjects({
+  const resp = await ontologyApi.queryObjects({
     domain: domainFilter.value || undefined,
     object_types: objectTypeFilter.value ? [objectTypeFilter.value] : undefined,
     query: keyword.value.trim() || undefined,
+    semantic: semanticEnabled.value,
+    period: periodFilter.value.trim() || undefined,
     where: where ?? null,
+    include: ["facts"],
     aggregations: [{ name: "by_type", type: "count", group_by: "object_type" }],
-    page_size: 80,
+    page_size: 50,
+    page_token: pageToken || undefined,
   });
+  result.value = resp;
+  if (resp.snapshot_warning) {
+    toast.warning(resp.snapshot_warning);
+  }
 });
+
+function submitFreshQuery() {
+  activePageToken.value = null;
+  runQueryAction.run(null);
+}
+
+function goNextPage() {
+  const nextTok = result.value?.next_page_token ?? null;
+  if (!nextTok) return;
+  activePageToken.value = nextTok;
+  runQueryAction.run(nextTok);
+}
+
+function resetFirstPage() {
+  activePageToken.value = null;
+  runQueryAction.run(null);
+}
 
 function resetFilters() {
   domainFilter.value = props.activeDomain;
   objectTypeFilter.value = "";
   keyword.value = "";
+  periodFilter.value = "";
+  semanticEnabled.value = true;
   whereField.value = "";
   whereOp.value = "gte";
   whereValue.value = "";
-  runQueryAction.run();
+  activePageToken.value = null;
+  runQueryAction.run(null);
+}
+
+function toggleTypeBucket(typeKey: string) {
+  objectTypeFilter.value = objectTypeFilter.value === typeKey ? "" : typeKey;
+  submitFreshQuery();
 }
 
 const typeBuckets = computed(
@@ -98,14 +136,14 @@ function previewProps(propsMap: Record<string, unknown>): Array<[string, string]
 }
 
 onMounted(() => {
-  runQueryAction.run();
+  runQueryAction.run(null);
 });
 </script>
 
 <template>
   <div class="f-obj-query">
     <search>
-      <form class="f-query-form" @submit.prevent="runQueryAction.run()">
+      <form class="f-query-form" @submit.prevent="submitFreshQuery">
         <div class="f-query-row">
           <div class="f-field">
             <label for="obj-domain-sel" class="f-label">{{ pick("业务域", "Domain") }}</label>
@@ -125,6 +163,21 @@ onMounted(() => {
                 {{ ot.name }} ({{ ot.instance_count }})
               </option>
             </select>
+          </div>
+
+          <div class="f-field f-field-period">
+            <label for="obj-period-in" class="f-label">{{ pick("报告期", "Period") }}</label>
+            <input
+              id="obj-period-in"
+              v-model="periodFilter"
+              name="period"
+              type="text"
+              class="f-input"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              placeholder="2026-Q3"
+            />
           </div>
 
           <div class="f-field f-field-grow">
@@ -189,6 +242,11 @@ onMounted(() => {
             />
           </div>
 
+          <label class="f-check-inline" for="obj-semantic-chk">
+            <input id="obj-semantic-chk" v-model="semanticEnabled" type="checkbox" name="semantic" />
+            <span>{{ pick("语义检索", "Semantic") }}</span>
+          </label>
+
           <div class="f-query-btns">
             <FluentButton type="submit" appearance="primary" :loading="runQueryAction.loading.value">
               {{ pick("执行查询", "Query Objects") }}
@@ -211,10 +269,31 @@ onMounted(() => {
         type="button"
         class="f-agg-chip"
         :class="{ 'is-active': objectTypeFilter === b.key }"
-        @click="objectTypeFilter = objectTypeFilter === b.key ? '' : b.key; runQueryAction.run()"
+        @click="toggleTypeBucket(b.key)"
       >
         {{ b.key }} · {{ b.count }}
       </button>
+
+      <div v-if="result?.next_page_token || activePageToken" class="f-pager-btns">
+        <FluentButton
+          type="button"
+          size="sm"
+          appearance="subtle"
+          :disabled="!activePageToken || runQueryAction.loading.value"
+          @click="resetFirstPage"
+        >
+          {{ pick("重置首页", "First Page") }}
+        </FluentButton>
+        <FluentButton
+          type="button"
+          size="sm"
+          appearance="secondary"
+          :disabled="!result?.next_page_token || runQueryAction.loading.value"
+          @click="goNextPage"
+        >
+          {{ pick("下一页", "Next Page") }}
+        </FluentButton>
+      </div>
     </div>
 
     <FluentDataList
@@ -232,6 +311,7 @@ onMounted(() => {
         <div class="f-chip-row">
           <FluentBadge tone="brand">{{ item.object_type }}</FluentBadge>
           <FluentBadge v-for="d in item.domains.slice(0, 2)" :key="d" tone="neutral">{{ d }}</FluentBadge>
+          <FluentBadge v-for="p in (item.periods || []).slice(-2)" :key="p" tone="info">{{ p }}</FluentBadge>
         </div>
       </template>
 
@@ -258,7 +338,7 @@ onMounted(() => {
       <template #empty>
         <FluentEmptyState
           :title="pick('未命中实体对象', 'No matching objects')"
-          :description="pick('调整业务域、对象类型或属性过滤条件后重新查询。', 'Adjust domain, type, or property filters to query again.')"
+          :description="pick('调整业务域、对象类型、报告期或属性过滤条件后重新查询。', 'Adjust domain, type, period, or property filters to query again.')"
         />
       </template>
     </FluentDataList>
@@ -292,17 +372,22 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  min-inline-size: 150px;
-  flex: 1 1 170px;
+  min-inline-size: 140px;
+  flex: 1 1 160px;
+}
+
+.f-field-period {
+  flex: 0 1 135px;
+  min-inline-size: 120px;
 }
 
 .f-field-grow {
-  flex: 2 1 240px;
+  flex: 2 1 220px;
 }
 
 .f-field-op {
-  flex: 0 0 110px;
-  min-inline-size: 100px;
+  flex: 0 0 105px;
+  min-inline-size: 96px;
 }
 
 .f-label {
@@ -311,10 +396,27 @@ onMounted(() => {
   color: var(--color-neutral-foreground-2);
 }
 
-.f-query-btns {
+.f-check-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-block-size: 32px;
+  padding-inline: 4px;
+  font-size: var(--font-size-200);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-neutral-foreground-2);
+  cursor: pointer;
+}
+
+.f-query-btns,
+.f-pager-btns {
   display: inline-flex;
   align-items: center;
   gap: var(--space-xs);
+}
+
+.f-pager-btns {
+  margin-inline-start: auto;
 }
 
 .f-agg-strip {

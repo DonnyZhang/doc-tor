@@ -2,16 +2,16 @@
 title: Architecture
 type: concept
 created_at: '2026-12-24T16:38:35.132902+00:00'
-updated_at: '2026-12-29T16:13:59.292105+00:00'
-revision: 17
-body_hash: b9b2fa5ffc40a1f2
+updated_at: '2026-12-29T18:37:37.537965+00:00'
+revision: 18
+body_hash: 78835ae02b4130d0
 updated_by: manual
 origin: manual
 sources:
 - path: pyproject.toml
-  content_hash: 22b0cff9fa73a42c92761a03bd6f9964eddc90c92321eff531671741654b6074
+  content_hash: 519c9f08577db30d32fafe1ef828c65fe82775c50a9eab5010faf886343fca67
 - path: src/doc_tor/pipeline.py
-  content_hash: fce6c15db85df5bc871a1dbc3ba7a4b87f5aa487970e5a3a8634e3b0396a8bc3
+  content_hash: 293b1722bf7bd07df870a8d858520f414dc756bf7d24fdeb832c1c145ade86db
 - path: src/doc_tor/wiki/linter.py
   content_hash: 6a2182b965153054343ebfbfa7a8b07e3dcc4670b6bae0518d90e5aaab3b827d
 changelog:
@@ -109,6 +109,13 @@ changelog:
   note: 'v0.2.1: fix conditional trigger constraint extraction, mobile DataList vertical
     stack, clean UI headers, add MCP Agent integration guide'
   body_hash: b9b2fa5ffc40a1f2
+- rev: 18
+  at: '2026-12-29T18:37:37.537965+00:00'
+  by: manual
+  note: 'v0.3.0: dynamic multi-period ontology facts, unsupervised domain clustering,
+    hybrid SQL query, ObjectSet pipeline, Kinetic What-If simulation & MCP Streamable
+    HTTP'
+  body_hash: 78835ae02b4130d0
 ---
 
 # Architecture
@@ -130,10 +137,10 @@ flowchart TD
     KB --> RET["Hybrid Retriever & RAG<br/>RRF + citations"]
     KB --> WIKI["LLM Wiki (docs/)<br/>WikiStore, WikiCompiler, WikiLinter"]
 
-    ING --> DB["SQLite Database (v6)<br/>documents, chunks, rules, constraints"]
-    ING --> FTS["SQLite FTS5<br/>CJK + identifier BM25"]
-    ING --> VEC["VectorStore<br/>SQLite/NumPy or LanceDB"]
-    ONT --> GRAPH["OntologyGraphStore<br/>SQLite + NetworkX MultiDiGraph"]
+    ING --> DB["SQLite Database (v8)<br/>docs, facts, domains, rules, constraints"]
+    ING --> FTS["SQLite FTS5<br/>chunks_fts + entities_fts"]
+    ING --> VEC["VectorStore<br/>chunk_vectors + entity_vectors"]
+    ONT --> GRAPH["OntologyGraphStore<br/>PropertyFact ledger + MultiDiGraph"]
     CODE --> DB
     CODE --> GRAPH
     CODE --> RET
@@ -151,16 +158,16 @@ flowchart TD
 ## Key Subsystems
 
 - **`doc_tor.config`**: `Settings` via `pydantic-settings` (`DOC_TOR_*` env vars), defaulting `wiki_dir` to `docs/`.
-- **`doc_tor.models`**: Pydantic v2 domain models (`Document`, `Chunk`, `OntologyType`, `EntityInstance` with `canonical_key`/`scope`, stateful `RelationLink` + `LinkStatus`, `OntologyRule`, `OntologyConstraint`, `DocumentDissection`, `RetrievalHit`/`Citation` with code `location`, `RAGResponse`, `WikiPage`, `WikiLintCategory`, `WikiLintIssue`).
+- **`doc_tor.models`**: Pydantic v2 domain models (`Document`, `Chunk`, `BusinessDomain`, `OntologyType`, `LinkTypeDefinition`, `PropertyFact`, `EntityInstance` with `canonical_key`/`scope`, stateful `RelationLink` + `LinkStatus` + `source_doc_id`, `OntologyRule`, `OntologyConstraint`, `OntologyEvolutionEvent`, `DocumentDissection`, `RetrievalHit`/`Citation`, `RAGResponse`, `WikiPage`, `WikiLintCategory`, `WikiLintIssue`).
 - **`doc_tor.ingestion`**:
   - `ConverterRegistry` maps extensions to `FormatConverter` implementations returning `(canonical_markdown, metadata)`.
   - `DocumentParser` extracts heading hierarchy (`Section`) and SHA-256 `content_hash`.
   - `HeadingAwareChunker` splits long sections with overlap while preserving `heading_path`.
 - **`doc_tor.storage`**:
-  - `Database` manages SQLite (schema v6) with WAL mode, `PRAGMA foreign_keys = ON`, `ontology_rules`/`ontology_constraints` tables, stateful `entity_links`, and WAL-safe `backup_to()`.
+  - `Database` manages SQLite (schema v8) with WAL mode, `PRAGMA foreign_keys = ON`, `entity_property_facts` multi-period provenance ledger, `entities_fts` & `entity_vectors` hybrid entity indexes, `ontology_domains`/`ontology_link_types`/`ontology_evolution_events`, `constraint_evaluations` cache, and WAL-safe `backup_to()`.
   - `SQLiteFTSIndex` provides BM25 search with CJK unigram/bigram segmentation, camelCase/snake_case code identifier splitting, safe FTS5 quoting, and a parameterized `LIKE` fallback.
   - `SQLiteVectorStore` stores `float32` BLOBs and runs vectorized NumPy cosine similarity; `LanceDBVectorStore` provides an optional drop-in backend.
-  - `OntologyGraphStore` persists schema types, FQN-isolated entity instances (`canonical_key`, `scope`), stateful typed directed links, business rules, and constraints, building a NetworkX `MultiDiGraph` for multi-relation traversal.
+  - `OntologyGraphStore` persists evolving `BusinessDomain`s, `OntologyType`s, `LinkTypeDefinition`s, multi-period `PropertyFact`s (rematerializing latest period values while supporting exact document retraction and orphan entity/link garbage collection), SQL-pushdown numeric/text fact queries, and a NetworkX `MultiDiGraph`.
   - `GoogleDriveCodeStore` archives clean repository tarballs and syncs atomic SQLite + ontology JSON snapshots to Google Drive.
 - **`doc_tor.code`**:
   - `schema.py`: Code Ontology types (`Repository`, `CodeModule`, `CodeClass`, `CodeFunction`, `CodeMethod`, `DataSchema`, `ApiEndpoint`, `ExternalDep`, `Capability`) and bilingual capability classification rules.
@@ -170,8 +177,11 @@ flowchart TD
 - **`doc_tor.llm`**:
   - `OpenAICompatibleLLM` / `OpenAICompatibleEmbedding` work with OpenAI, DeepSeek, Ollama, and vLLM.
   - `HashingEmbeddingProvider` and `HeuristicLLMProvider` run completely offline with zero external dependencies.
-- **`doc_tor.ontology`**:
-  - Starter schema in `schema.py`, dual-mode extractor in `extractor.py`, bilingual `DocumentOntologyDissector` in `dissector.py` (entity properties, 6-state links, business rules, and constraints), and facade in `manager.py` (with `seed_code_types()`).
+- **`doc_tor.ontology` & `doc_tor.mcp`**:
+  - `schema.py` & `dissector.py`: 12 fine-grained Palantir `OntologyType`s (`Organization`, `Regulation`, `Service`, `DataStore`, `FinancialReport`, `Product`, etc.), primary business subject & reporting period (`effective_period`/`as_of`) grounding, strict slot hygiene, 6-state links, business rules, and constraints.
+  - `resolution.py`: 4-tier cross-document entity resolution (1,983-char CJK Traditional-to-Simplified folding, PDF whitespace normalization, corporate suffix stemming, n-gram & vector cosine matching with numeric/period non-collision guards) and duplicate merge governance.
+  - `evolution.py`: Dynamic `BusinessDomain`, `ObjectType`, and `LinkType` evolution, dead-slot/empty-domain pruning on document update/delete, and unsupervised semantic domain clustering (`auto_cluster`).
+  - `query.py`, `kinetic.py`, & `linkml.py`: Unified Palantir OSDK v2-style Query Engine with SQL index pushdown, 4-channel Hybrid RRF entity search, multi-period timelines, `ontology_revision` snapshot cursor pagination (`page_token`), chained `ObjectSet` algebraic pipelines, in-memory Kinetic What-If guardrail simulation (`simulate_change`), LinkML schema/instance export, and MCP 2025-03-26 Streamable HTTP / stdio server exposing 13 standard tools.
 - **`doc_tor.retrieval`**:
   - `HybridRetriever` fuses `fulltext`, `vector`, and `graph` channels via Reciprocal Rank Fusion (`k = 60`) while preserving code provenance (`location`).
   - `RAGEngine` synthesizes cited responses with ontology entity context.
