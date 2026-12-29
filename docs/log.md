@@ -38,3 +38,5 @@ updated_at: '2026-12-24T16:38:35.144406+00:00'
 - **[2026-12-29 15:28:11 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — Reposition doc-tor as Palantir-style Dynamic Document Ontology Engine (v7 schema, REST v2 Query DSL, MCP, Fluent 2 Workbench)
 
 - **[2026-12-29 15:38:28 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — Sync pyproject.toml bump for v0.2.0 release
+
+- **[2026-12-29 16:13:59 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — v0.2.1: fix conditional trigger constraint extraction, mobile DataList vertical stack, clean UI headers, add MCP Agent integration guide

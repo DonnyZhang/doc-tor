@@ -1,0 +1,264 @@
+<script setup lang="ts">
+import { computed, ref } from "vue";
+import { mcpApi, type McpInspectSummary } from "@/api/modules/mcp";
+import FluentBadge from "@/components/ui/FluentBadge.vue";
+import FluentButton from "@/components/ui/FluentButton.vue";
+import FluentDataList, { type DataListColumn } from "@/components/ui/FluentDataList.vue";
+import FluentPivot, { type PivotTab } from "@/components/ui/FluentPivot.vue";
+import { useAsyncAction } from "@/composables/useAsyncAction";
+import { useI18n } from "@/composables/useI18n";
+import { useToast } from "@/composables/useToast";
+import {
+  buildCurlSnippet,
+  buildHttpConfig,
+  buildJsonRpcPayload,
+  buildStdioConfig,
+  MCP_CALL_EXAMPLES,
+  MCP_RESOURCES_CATALOG,
+  MCP_TOOLS_CATALOG,
+  type McpExampleDoc,
+} from "@/data/mcpGuide";
+import { copyToClipboard } from "@/utils/format";
+
+const { pick, t } = useI18n();
+const toast = useToast();
+
+const activeTab = ref<"connect" | "catalog" | "examples">("connect");
+const liveInfo = ref<McpInspectSummary | null>(null);
+const runningExampleId = ref("");
+const exampleOutputs = ref<Record<string, string>>({});
+
+const origin = computed(() =>
+  typeof window !== "undefined" && window.location.origin !== "null"
+    ? window.location.origin
+    : "http://127.0.0.1:8000",
+);
+const httpEndpoint = computed(() => `${origin.value}/mcp`);
+const stdioSnippet = computed(() => buildStdioConfig());
+const httpSnippet = computed(() => buildHttpConfig(origin.value));
+const curlSnippet = computed(() => buildCurlSnippet(origin.value));
+
+const tabs = computed<PivotTab[]>(() => [
+  { id: "connect", label: pick("接入配置", "Client Config") },
+  { id: "catalog", label: pick("Tools & Resources", "Tools & Resources"), count: toolRows.value.length },
+  { id: "examples", label: pick("调用示例", "Call Examples"), count: MCP_CALL_EXAMPLES.length },
+]);
+
+const toolColumns = computed<DataListColumn[]>(() => [
+  { key: "name", label: "Tool", width: "minmax(180px, 1.1fr)" },
+  { key: "params", label: pick("主要参数", "Arguments"), width: "minmax(180px, 1.2fr)" },
+  { key: "desc", label: pick("说明", "Description"), width: "minmax(220px, 1.7fr)" },
+]);
+
+const resourceColumns = computed<DataListColumn[]>(() => [
+  { key: "uri", label: "Resource URI", width: "minmax(160px, 1fr)" },
+  { key: "mimeType", label: "MIME", width: "140px", nowrap: true },
+  { key: "desc", label: pick("内容", "Content"), width: "minmax(220px, 2fr)" },
+]);
+
+const toolRows = computed(() => {
+  const byName = new Map(MCP_TOOLS_CATALOG.map((item) => [item.name, item]));
+  if (liveInfo.value?.tools.length) {
+    return liveInfo.value.tools.map((tool) => {
+      const doc = byName.get(tool.name);
+      const schemaKeys = Object.keys(tool.inputSchema?.properties || {}).join(", ");
+      return {
+        name: tool.name,
+        params: doc?.params || schemaKeys || "-",
+        desc: doc ? pick(doc.descZh, doc.descEn) : tool.description,
+      };
+    });
+  }
+  return MCP_TOOLS_CATALOG.map((item) => ({
+    name: item.name,
+    params: item.params,
+    desc: pick(item.descZh, item.descEn),
+  }));
+});
+
+const resourceRows = computed(() =>
+  MCP_RESOURCES_CATALOG.map((item) => ({
+    uri: item.uri,
+    mimeType: item.mimeType,
+    desc: pick(item.descZh, item.descEn),
+  })),
+);
+
+const pingAction = useAsyncAction(async () => {
+  const info = await mcpApi.inspect();
+  liveInfo.value = info;
+  toast.success(
+    pick(
+      `MCP 已连通 · ${info.serverName} v${info.serverVersion}（${info.tools.length} Tools / ${info.resources.length} Resources）`,
+      `MCP online: ${info.serverName} v${info.serverVersion} (${info.tools.length} tools / ${info.resources.length} resources)`,
+    ),
+  );
+});
+
+async function copyText(text: string) {
+  await copyToClipboard(text);
+  toast.success(t("copied"));
+}
+
+async function runExample(ex: McpExampleDoc) {
+  runningExampleId.value = ex.id;
+  try {
+    const res = await mcpApi.callTool(ex.toolName, ex.args);
+    const body = res.structuredContent ?? res;
+    exampleOutputs.value = {
+      ...exampleOutputs.value,
+      [ex.id]: JSON.stringify(body, null, 2),
+    };
+    toast.success(pick(`${ex.toolName} 执行成功`, `${ex.toolName} succeeded`));
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : String(err));
+  } finally {
+    runningExampleId.value = "";
+  }
+}
+</script>
+
+<template>
+  <div class="f-mcp-view">
+    <div class="f-page-head">
+      <div class="f-title-row">
+        <h1 class="f-page-title">{{ pick("MCP 接入", "MCP Integration") }}</h1>
+        <FluentBadge :tone="liveInfo ? 'success' : 'brand'">
+          {{
+            liveInfo
+              ? pick(`已连通 · ${liveInfo.tools.length} Tools`, `Online · ${liveInfo.tools.length} tools`)
+              : "JSON-RPC 2.0"
+          }}
+        </FluentBadge>
+      </div>
+      <div class="f-page-actions">
+        <FluentButton
+          type="button"
+          appearance="primary"
+          :loading="pingAction.loading.value"
+          @click="pingAction.run()"
+        >
+          {{ pick("连通测试", "Ping MCP") }}
+        </FluentButton>
+      </div>
+    </div>
+
+    <FluentPivot v-model="activeTab" :tabs="tabs" :aria-label="pick('MCP 章节', 'MCP sections')" />
+
+    <section v-if="activeTab === 'connect'" class="f-mcp-stack">
+      <div class="f-endpoint-strip">
+        <div class="f-endpoint-item">
+          <span class="f-label">HTTP Endpoint</span>
+          <code>POST {{ httpEndpoint }}</code>
+        </div>
+        <div class="f-endpoint-item">
+          <span class="f-label">Stdio CLI</span>
+          <code>doc-tor mcp --data-dir ./.doc-tor</code>
+        </div>
+        <FluentButton type="button" size="sm" appearance="subtle" @click="copyText(httpEndpoint)">
+          {{ pick("复制地址", "Copy URL") }}
+        </FluentButton>
+      </div>
+
+      <div class="f-code-section">
+        <div class="f-code-head">
+          <h2 class="f-section-h2">Stdio · Claude Desktop / Cursor / Windsurf / Antigravity</h2>
+          <FluentButton type="button" size="sm" appearance="subtle" @click="copyText(stdioSnippet)">
+            {{ pick("复制配置", "Copy JSON") }}
+          </FluentButton>
+        </div>
+        <pre class="f-code-pre"><code>{{ stdioSnippet }}</code></pre>
+      </div>
+
+      <div class="f-code-section">
+        <div class="f-code-head">
+          <h2 class="f-section-h2">{{ pick("HTTP JSON-RPC · 远程 Agent / Cloud Run", "HTTP JSON-RPC · Remote Agents") }}</h2>
+          <FluentButton type="button" size="sm" appearance="subtle" @click="copyText(httpSnippet)">
+            {{ pick("复制配置", "Copy JSON") }}
+          </FluentButton>
+        </div>
+        <pre class="f-code-pre"><code>{{ httpSnippet }}</code></pre>
+      </div>
+
+      <div class="f-code-section">
+        <div class="f-code-head">
+          <h2 class="f-section-h2">cURL</h2>
+          <FluentButton type="button" size="sm" appearance="subtle" @click="copyText(curlSnippet)">
+            {{ pick("复制命令", "Copy cURL") }}
+          </FluentButton>
+        </div>
+        <pre class="f-code-pre"><code>{{ curlSnippet }}</code></pre>
+      </div>
+    </section>
+
+    <section v-else-if="activeTab === 'catalog'" class="f-mcp-stack">
+      <div class="f-catalog-group">
+        <h2 class="f-section-h2">{{ pick(`标准本体查询 Tools (${toolRows.length})`, `Ontology Query Tools (${toolRows.length})`) }}</h2>
+        <FluentDataList :items="toolRows" :columns="toolColumns" row-key="name" dense>
+          <template #cell-name="{ item }"><code>{{ item.name }}</code></template>
+          <template #cell-params="{ item }"><span class="f-params-text">{{ item.params }}</span></template>
+        </FluentDataList>
+      </div>
+
+      <div class="f-catalog-group">
+        <h2 class="f-section-h2">{{ pick(`只读 Resources (${resourceRows.length})`, `Read-only Resources (${resourceRows.length})`) }}</h2>
+        <FluentDataList :items="resourceRows" :columns="resourceColumns" row-key="uri" dense>
+          <template #cell-uri="{ item }"><code>{{ item.uri }}</code></template>
+          <template #cell-mimeType="{ item }"><FluentBadge tone="neutral">{{ item.mimeType }}</FluentBadge></template>
+        </FluentDataList>
+      </div>
+    </section>
+
+    <section v-else class="f-mcp-stack">
+      <div v-for="ex in MCP_CALL_EXAMPLES" :key="ex.id" class="f-code-section">
+        <div class="f-code-head">
+          <h2 class="f-section-h2">{{ pick(ex.titleZh, ex.titleEn) }}</h2>
+          <div class="f-code-actions">
+            <FluentButton
+              type="button"
+              size="sm"
+              appearance="subtle"
+              @click="copyText(buildJsonRpcPayload(ex.toolName, ex.args))"
+            >
+              {{ pick("复制 JSON", "Copy JSON") }}
+            </FluentButton>
+            <FluentButton
+              type="button"
+              size="sm"
+              appearance="primary"
+              :loading="runningExampleId === ex.id"
+              @click="runExample(ex)"
+            >
+              {{ pick("实时运行", "Run Live") }}
+            </FluentButton>
+          </div>
+        </div>
+        <pre class="f-code-pre"><code>{{ buildJsonRpcPayload(ex.toolName, ex.args) }}</code></pre>
+        <pre v-if="exampleOutputs[ex.id]" class="f-code-pre f-code-out"><code>{{ exampleOutputs[ex.id] }}</code></pre>
+      </div>
+    </section>
+  </div>
+</template>
+
+<style scoped>
+.f-mcp-view, .f-mcp-stack, .f-catalog-group { display: flex; flex-direction: column; gap: var(--space-l); }
+.f-catalog-group { gap: var(--space-s); }
+.f-title-row, .f-code-actions { display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.f-endpoint-strip {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--space-m);
+  flex-wrap: wrap; padding: var(--space-m) var(--space-l); border-radius: var(--radius-xlarge);
+  background: var(--color-neutral-background-2);
+}
+.f-endpoint-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.f-endpoint-item code { overflow-wrap: anywhere; }
+.f-code-section { display: flex; flex-direction: column; gap: var(--space-xs); }
+.f-code-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-s); flex-wrap: wrap; }
+.f-section-h2 { margin: 0; font-size: var(--font-size-400); font-weight: var(--font-weight-semibold); }
+.f-params-text { font-size: var(--font-size-200); color: var(--color-neutral-foreground-3); font-family: var(--font-mono); }
+.f-code-pre {
+  margin: 0; padding: var(--space-m) var(--space-l); border-radius: var(--radius-xlarge);
+  background: var(--color-neutral-background-2); font-size: var(--font-size-200);
+  line-height: 1.55; overflow-x: auto; max-width: 100%;
+}
+.f-code-out { max-height: 300px; overflow-y: auto; border-inline-start: 3px solid var(--color-brand-background); }
+</style>

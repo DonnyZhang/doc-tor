@@ -141,7 +141,6 @@ async function copyJson() {
     :open="open"
     size="lg"
     :title="documentTitle || pick('文档本体剖析', 'Document Dissection')"
-    :subtitle="pick('四维本体剖析与监管约束安全垫评估', '4-dimension ontology dissection & compliance evaluation')"
     @update:open="emit('update:open', $event)"
   >
     <template #header-actions>

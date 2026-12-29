@@ -85,7 +85,6 @@ const submitAction = useAsyncAction(async () => {
     :open="open"
     size="sm"
     :title="pick('添加文档', 'Add Document')"
-    :subtitle="pick('支持 PDF、Markdown、Office 文档、网页 URL 或纯文本', 'Upload PDF, Markdown, Office files, URLs, or text')"
     @update:open="emit('update:open', $event)"
   >
     <div class="f-form-stack">

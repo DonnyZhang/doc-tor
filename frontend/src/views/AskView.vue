@@ -135,10 +135,7 @@ onMounted(() => {
   <div class="f-ask-view">
     <div class="f-page-head">
       <div>
-        <h1 class="f-page-title">{{ pick("问答与混合检索", "Ask & Hybrid Search") }}</h1>
-        <p class="f-page-subtitle">
-          {{ pick("结合 FTS5、向量与知识图谱三路检索，自动进行引用溯源与证据校验", "Hybrid FTS5 + vector + graph retrieval with grounded citation checks") }}
-        </p>
+        <h1 class="f-page-title">{{ pick("问答", "Ask") }}</h1>
       </div>
       <div class="f-page-actions">
         <FluentButton appearance="subtle" @click="convDrawerOpen = true">
@@ -155,14 +152,14 @@ onMounted(() => {
         v-model="queryInput"
         class="f-textarea f-ask-input"
         rows="3"
-        :placeholder="pick('输入你的问题，例如：香港汇丰 2026 年 CET1 比率与 HKMA 监管红线对比如何？', 'Ask anything about your documents...')"
+        :placeholder="pick('输入问题或关键词...', 'Ask or search...')"
         @keydown.ctrl.enter.prevent="submitAction.run()"
         @keydown.meta.enter.prevent="submitAction.run()"
       />
       <div class="f-ask-bar">
         <div class="f-chip-row">
           <button type="button" class="f-chip" :aria-pressed="mode === 'rag'" @click="mode = 'rag'">
-            {{ pick("AI 问答", "RAG Ask") }}
+            {{ pick("问答", "Ask") }}
           </button>
           <button type="button" class="f-chip" :aria-pressed="mode === 'search'" @click="mode = 'search'">
             {{ pick("仅检索", "Search Only") }}

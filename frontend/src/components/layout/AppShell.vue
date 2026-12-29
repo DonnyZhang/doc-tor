@@ -34,6 +34,7 @@ const navPrimary = computed(() => [
 ]);
 
 const navSecondary = computed(() => [
+  { id: "mcp", to: "/mcp", label: t("nav_mcp") },
   { id: "doctor", to: "/doctor", label: t("nav_doctor") },
   { id: "docs", to: "/docs/getting-started", label: t("nav_docs") },
 ]);
@@ -207,7 +208,10 @@ onBeforeUnmount(() => {
             @click.prevent="go(item.to)"
           >
             <span class="f-nav-lead">
-              <svg v-if="item.id === 'doctor'" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+              <svg v-if="item.id === 'mcp'" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+                <path d="M7 3.5v4M13 3.5v4M5 7.5h10v2.5a5 5 0 0 1-10 0V7.5ZM10 15v2" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <svg v-else-if="item.id === 'doctor'" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
                 <path d="M2.5 10h3.2l2.1-5 3.4 10 2.1-5h4.2" stroke-linecap="round" stroke-linejoin="round" />
               </svg>
               <svg v-else width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">

@@ -91,9 +91,11 @@ function onRowClick(item: T) {
             :class="[`align-${col.align ?? 'left'}`, { 'is-nowrap': col.nowrap }]"
             :data-label="col.label"
           >
-            <slot :name="`cell-${col.key}`" :item="item" :index="idx">
-              {{ item[col.key] ?? "-" }}
-            </slot>
+            <div class="f-datalist-val">
+              <slot :name="`cell-${col.key}`" :item="item" :index="idx">
+                {{ item[col.key] ?? "-" }}
+              </slot>
+            </div>
           </div>
         </div>
       </template>
@@ -160,6 +162,10 @@ function onRowClick(item: T) {
   overflow-wrap: anywhere;
 }
 
+.f-datalist-val {
+  display: contents;
+}
+
 .f-datalist-cell.is-nowrap {
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
@@ -189,31 +195,43 @@ function onRowClick(item: T) {
     display: flex;
     flex-direction: column;
     align-items: stretch;
-    gap: 6px;
-    padding: 12px 8px;
+    gap: 10px;
+    padding: 14px 4px;
   }
 
   .f-datalist-cell {
     display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 12px;
-    text-align: right;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 3px;
+    text-align: left;
+  }
+
+  .f-datalist-cell.is-nowrap {
+    white-space: normal;
   }
 
   .f-datalist-cell::before {
     content: attr(data-label);
-    font-size: var(--font-size-200);
+    font-size: 11px;
     font-weight: var(--font-weight-semibold);
     color: var(--color-neutral-foreground-3);
     text-align: left;
-    flex-shrink: 0;
+  }
+
+  .f-datalist-val {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    width: 100%;
+    text-align: left;
   }
 
   .align-right,
   .align-center {
     justify-self: stretch;
-    text-align: right;
+    text-align: left;
   }
 }
 </style>

@@ -1467,6 +1467,71 @@ class DocumentOntologyDissector:
                 )
             )
 
+    @staticmethod
+    def _is_conditional_antecedent_clause(clause: str) -> bool:
+        """Detect trigger/IF antecedent clauses (e.g. '当支付延迟超过 200ms 时')."""
+        stripped = clause.strip()
+        if not stripped:
+            return False
+        low = stripped.lower()
+        # Keep clauses that explicitly assert a normative requirement/cap/floor
+        normative_cues = (
+            "不得",
+            "不能",
+            "严禁",
+            "嚴禁",
+            "禁止",
+            "必须",
+            "必須",
+            "须",
+            "須",
+            "至少",
+            "不少于",
+            "不少於",
+            "不低于",
+            "不低於",
+            "不超过",
+            "不超過",
+            "保持",
+            "维持",
+            "維持",
+            "上限",
+            "下限",
+            "最低",
+            "最高",
+            "must",
+            "shall",
+            "should",
+            "at least",
+            "at most",
+            "no more than",
+            "no less than",
+        )
+        if any(cue in low for cue in normative_cues):
+            return False
+        cond_prefixes = (
+            "当",
+            "當",
+            "若",
+            "倘",
+            "倘若",
+            "如果",
+            "一旦",
+            "如",
+            "假如",
+            "凡",
+            "只要",
+            "when ",
+            "if ",
+            "whenever ",
+            "once ",
+            "in case ",
+        )
+        cond_suffixes = ("时", "時", "的情况下", "的情況下", "的情形下", "的话", "的話")
+        starts_cond = any(low.startswith(p) for p in cond_prefixes)
+        ends_cond = any(low.endswith(s) for s in cond_suffixes)
+        return starts_cond or ends_cond
+
     def _extract_constraints_from_sentence(
         self,
         *,
@@ -1520,6 +1585,8 @@ class DocumentOntologyDissector:
         # are BOTH captured cleanly without masking each other.
         clauses = [c.strip() for c in re.split(r"[，,]", sent) if len(c.strip()) >= 4] or [sent]
         for clause in clauses:
+            if self._is_conditional_antecedent_clause(clause):
+                continue
             clause_has_range = False
             for m in _RANGE_RE.finditer(clause):
                 ent, prop = _split_entity_property(m.group("lhs"), fallback_entity)

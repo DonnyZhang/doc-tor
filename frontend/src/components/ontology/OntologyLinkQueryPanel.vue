@@ -210,7 +210,7 @@ onMounted(() => {
     <!-- Palantir SearchAround Multi-Hop Traversal -->
     <form class="f-around-box" @submit.prevent="runAroundAction.run()">
       <div class="f-around-head">
-        <span class="f-around-title">{{ pick("多跳关系穿透 (Palantir SearchAround)", "Multi-hop Traversal (SearchAround)") }}</span>
+        <span class="f-around-title">{{ pick("多跳关系穿透", "Multi-hop Traversal") }}</span>
       </div>
       <div class="f-query-row">
         <div class="f-field f-field-grow">
