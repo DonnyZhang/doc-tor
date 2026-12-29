@@ -7,7 +7,15 @@ from collections.abc import Callable
 from typing import Any
 
 from doc_tor.models.document import Chunk, Document
-from doc_tor.models.ontology import EntityInstance, ExtractionResult, OntologyType, RelationLink
+from doc_tor.models.ontology import (
+    EntityInstance,
+    ExtractionResult,
+    OntologyConstraint,
+    OntologyRule,
+    OntologyType,
+    RelationLink,
+)
+from doc_tor.ontology.dissector import DocumentOntologyDissector
 from doc_tor.ontology.extractor import (
     OntologyExtractor,
     find_matching_entity,
@@ -22,15 +30,17 @@ from doc_tor.storage.graph import OntologyGraphStore
 
 
 class OntologyManager:
-    """Facade over OntologyGraphStore and OntologyExtractor."""
+    """Facade over OntologyGraphStore, OntologyExtractor, and DocumentOntologyDissector."""
 
     def __init__(
         self,
         graph_store: OntologyGraphStore,
         extractor: OntologyExtractor,
+        dissector: DocumentOntologyDissector | None = None,
     ) -> None:
         self.graph_store = graph_store
         self.extractor = extractor
+        self.dissector = dissector or DocumentOntologyDissector(llm=extractor.llm)
 
     @property
     def last_extraction_error(self) -> str | None:
@@ -161,18 +171,34 @@ class OntologyManager:
     ) -> tuple[list[EntityInstance], list[RelationLink]]:
         return self.graph_store.get_neighbors(entity_id, depth=depth)
 
+    def list_rules(
+        self, document_id: str | None = None, *, status: str | None = None
+    ) -> list[OntologyRule]:
+        return self.graph_store.list_rules(document_id=document_id, status=status)
+
+    def list_constraints(
+        self, document_id: str | None = None, *, severity: str | None = None
+    ) -> list[OntologyConstraint]:
+        return self.graph_store.list_constraints(document_id=document_id, severity=severity)
+
     def extract_and_store(
         self,
         document: Document,
         chunks: list[Chunk],
         event_logger: Callable[[str, str, str, dict[str, Any]], None] | None = None,
     ) -> ExtractionResult:
-        """Extract entities/properties/links for a document and persist merged graph state."""
-        result = self.extractor.extract(
+        """Extract entities, properties, stateful links, rules & constraints and persist them."""
+        raw_result = self.extractor.extract(
             document,
             chunks,
             self.list_types(),
             event_logger=event_logger,
+        )
+        result = self.dissector.dissect(
+            document,
+            chunks,
+            raw_result.entities,
+            raw_result.links,
         )
         existing_entities = self.graph_store.list_entities()
         id_remap: dict[str, str] = {}
@@ -291,32 +317,75 @@ class OntologyManager:
                     "source_name": stored_by_id[src_id].name,
                     "relation_type": saved_link.relation_type,
                     "target_name": stored_by_id[tgt_id].name,
+                    "status": saved_link.status,
+                    "condition": saved_link.condition,
                     "weight": saved_link.weight,
                     "evidence_chunk_id": saved_link.evidence_chunk_id,
                 }
             )
 
+        stored_rules = self.graph_store.replace_document_rules(document.id, result.rules)
+        stored_constraints = self.graph_store.replace_document_constraints(
+            document.id, result.constraints
+        )
+
         if event_logger is not None:
             ent_items, ent_truncated = cap_log_items(entity_events)
             link_items, link_truncated = cap_log_items(link_events)
+            link_status_counts: dict[str, int] = {}
+            for lk in stored_links:
+                link_status_counts[lk.status] = link_status_counts.get(lk.status, 0) + 1
             event_logger(
                 "ontology_store",
                 "info",
                 (
                     f"Stored ontology instances: {created_count} created, "
                     f"{merged_count} merged; {len(stored_links)} link(s) stored, "
-                    f"{skipped_links} skipped."
+                    f"{skipped_links} skipped; {len(stored_rules)} rule(s), "
+                    f"{len(stored_constraints)} constraint(s)."
                 ),
                 {
                     "entities_created": created_count,
                     "entities_merged": merged_count,
                     "links_stored": len(stored_links),
                     "links_skipped": skipped_links,
+                    "link_status_counts": link_status_counts,
+                    "rules_stored": len(stored_rules),
+                    "constraints_stored": len(stored_constraints),
                     "entity_events": ent_items,
                     "entity_events_truncated": ent_truncated,
                     "link_events": link_items,
                     "link_events_truncated": link_truncated,
                 },
             )
+            rules_capped, rules_truncated = cap_log_items(
+                [r.model_dump(mode="json") for r in stored_rules], limit=30
+            )
+            cons_capped, cons_truncated = cap_log_items(
+                [c.model_dump(mode="json") for c in stored_constraints], limit=30
+            )
+            event_logger(
+                "ontology_dissect",
+                "info",
+                (
+                    f"Dissected document anatomy: {len(stored_rules)} rule(s), "
+                    f"{len(stored_constraints)} constraint(s), "
+                    f"link states={link_status_counts}."
+                ),
+                {
+                    "link_status_counts": link_status_counts,
+                    "rule_count": len(stored_rules),
+                    "constraint_count": len(stored_constraints),
+                    "rules": rules_capped,
+                    "rules_truncated": rules_truncated,
+                    "constraints": cons_capped,
+                    "constraints_truncated": cons_truncated,
+                },
+            )
 
-        return ExtractionResult(entities=list(stored_by_id.values()), links=stored_links)
+        return ExtractionResult(
+            entities=list(stored_by_id.values()),
+            links=stored_links,
+            rules=stored_rules,
+            constraints=stored_constraints,
+        )

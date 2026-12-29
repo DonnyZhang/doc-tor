@@ -30,9 +30,21 @@ from doc_tor.llm import (
     create_llm_provider,
 )
 from doc_tor.models.document import Document, DocumentFormat, ParsedDocument, utc_now
+from doc_tor.models.ontology import (
+    ComplianceReport,
+    DocumentDissection,
+    ExtractionResult,
+    OntologyDiffReport,
+)
 from doc_tor.models.retrieval import RAGResponse, RetrievalHit, RetrievalQuery, SearchMode
+from doc_tor.ontology.diff import OntologyDiffEngine
+from doc_tor.ontology.dissector import DocumentOntologyDissector
+from doc_tor.ontology.evaluator import ConstraintEvaluator
+from doc_tor.ontology.evolution import DynamicOntologyEngine
 from doc_tor.ontology.extractor import OntologyExtractor
+from doc_tor.ontology.linkml import LinkMLBuildResult, LinkMLSchemaBuilder
 from doc_tor.ontology.manager import OntologyManager
+from doc_tor.ontology.query import OntologyQueryService
 from doc_tor.processing_log import ProcessingLogCollector, cap_log_items
 from doc_tor.retrieval.hybrid import HybridRetriever
 from doc_tor.retrieval.rag import RAGEngine
@@ -93,6 +105,14 @@ class KnowledgeBase:
         self.ontology = OntologyManager(
             graph_store=self.graph_store,
             extractor=OntologyExtractor(self.llm),
+        )
+        self.ontology_evolution = DynamicOntologyEngine(
+            graph_store=self.graph_store,
+            llm=self.llm,
+        )
+        self.ontology_query = OntologyQueryService(
+            db=self.db,
+            graph_store=self.graph_store,
         )
         self.reranker = reranker if reranker is not None else create_reranker(self.settings)
         self.retriever = HybridRetriever(
@@ -302,6 +322,31 @@ class KnowledgeBase:
                 event_logger=collector.event_logger,
             )
 
+            t0 = time.monotonic()
+            evo = self.ontology_evolution.evolve_for_document(
+                doc,
+                extraction,
+                trigger="update" if updated else "ingest",
+            )
+            collector.log(
+                "ontology_evolve",
+                "info",
+                (
+                    f"Evolved dynamic ontology to rev #{evo['ontology_revision']} "
+                    f"(domains={', '.join(evo['domains'])}, "
+                    f"object_types={len(evo['evolved_object_types'])}, "
+                    f"link_types={len(evo['evolved_link_types'])})."
+                ),
+                {
+                    "ontology_revision": evo["ontology_revision"],
+                    "domains": evo["domains"],
+                    "evolved_object_types": evo["evolved_object_types"],
+                    "evolved_link_types": evo["evolved_link_types"],
+                    "event_count": len(evo["events"]),
+                    "duration_ms": int((time.monotonic() - t0) * 1000),
+                },
+            )
+
             wiki_pages: list[str] = []
             if compile_wiki:
                 t0 = time.monotonic()
@@ -349,6 +394,10 @@ class KnowledgeBase:
                 "chunks": len(chunks),
                 "entities": len(extraction.entities),
                 "links": len(extraction.links),
+                "rules": len(extraction.rules),
+                "constraints": len(extraction.constraints),
+                "domains": evo["domains"],
+                "ontology_revision": evo["ontology_revision"],
                 "wiki_pages": len(wiki_pages),
                 "deduplicated": existing is not None,
                 "updated": updated,
@@ -360,7 +409,10 @@ class KnowledgeBase:
                 (
                     f"Finished '{doc.title}': {len(chunks)} chunk(s), "
                     f"{len(extraction.entities)} entity(ies), "
-                    f"{len(extraction.links)} link(s) in {collector.elapsed_ms()} ms."
+                    f"{len(extraction.links)} link(s), "
+                    f"{len(extraction.rules)} rule(s), "
+                    f"{len(extraction.constraints)} constraint(s) "
+                    f"in {collector.elapsed_ms()} ms."
                 ),
                 summary,
             )
@@ -373,6 +425,10 @@ class KnowledgeBase:
                 "chunks": len(chunks),
                 "entities": len(extraction.entities),
                 "links": len(extraction.links),
+                "rules": len(extraction.rules),
+                "constraints": len(extraction.constraints),
+                "domains": evo["domains"],
+                "ontology_revision": evo["ontology_revision"],
                 "wiki_pages": wiki_pages,
                 "deduplicated": existing is not None,
                 "updated": updated,
@@ -601,6 +657,7 @@ class KnowledgeBase:
         self.graph_store.remove_document_references(doc_id)
         deleted = self.db.delete_document(doc_id)
         if deleted:
+            self.ontology_evolution.on_document_deleted(doc_id, doc.title if doc else "")
             affected: list[str] = []
             if doc is not None and sync_wiki and (self.settings.wiki_dir / "index.md").exists():
                 affected = self.wiki.remove_document_page(doc_id, title=doc.title)
@@ -612,6 +669,13 @@ class KnowledgeBase:
                     actor="doc-tor",
                 )
         return deleted
+
+    def rebuild_dynamic_ontology(self, *, use_llm: bool = False) -> dict[str, Any]:
+        """Reconcile all dynamic BusinessDomains, ObjectTypes, and LinkTypes from stored docs."""
+        return self.ontology_evolution.rebuild_from_kb(
+            self.db.list_documents(),
+            use_llm=use_llm,
+        )
 
     def reindex_vectors(self, batch_size: int = 64) -> dict[str, Any]:
         """Re-embed all stored chunks in batches and update vector store + kb_meta."""
@@ -1142,4 +1206,239 @@ class KnowledgeBase:
             min_maturity=min_maturity,
             run_isolated_import=run_isolated_import,
             write_to=write_to,
+        )
+
+    def get_document_dissection(self, document_id: str) -> DocumentDissection | None:
+        """Return entities+properties, link states, rules, and constraints for a document."""
+        doc = self.db.get_document(document_id)
+        if doc is None:
+            return None
+        all_entities = self.graph_store.list_entities()
+        doc_entities = [e for e in all_entities if document_id in e.source_doc_ids]
+        ent_by_id = {e.id: e for e in all_entities}
+        doc_ent_ids = {e.id for e in doc_entities}
+        doc_chunk_ids = {c.id for c in self.db.get_chunks_by_document(document_id)}
+
+        doc_links = [
+            lk
+            for lk in self.graph_store.list_links()
+            if (lk.evidence_chunk_id and lk.evidence_chunk_id in doc_chunk_ids)
+            or (lk.source_entity_id in doc_ent_ids and lk.target_entity_id in doc_ent_ids)
+        ]
+        rules = self.graph_store.list_rules(document_id=document_id)
+        constraints = self.graph_store.list_constraints(document_id=document_id)
+
+        link_status_counts: dict[str, int] = {}
+        formatted_links: list[dict[str, Any]] = []
+        for lk in doc_links:
+            link_status_counts[lk.status] = link_status_counts.get(lk.status, 0) + 1
+            src_ent = ent_by_id.get(lk.source_entity_id)
+            tgt_ent = ent_by_id.get(lk.target_entity_id)
+            formatted_links.append(
+                {
+                    "id": lk.id,
+                    "source_id": lk.source_entity_id,
+                    "source": src_ent.name if src_ent else lk.source_entity_id,
+                    "relation_type": lk.relation_type,
+                    "target_id": lk.target_entity_id,
+                    "target": tgt_ent.name if tgt_ent else lk.target_entity_id,
+                    "status": lk.status,
+                    "condition": lk.condition,
+                    "evidence_excerpt": lk.evidence_excerpt,
+                    "properties": lk.properties,
+                    "weight": lk.weight,
+                }
+            )
+
+        formatted_entities = [
+            {
+                "id": e.id,
+                "name": e.name,
+                "entity_type": e.entity_type,
+                "aliases": e.aliases,
+                "properties": e.properties,
+                "summary": e.summary,
+            }
+            for e in doc_entities
+        ]
+        return DocumentDissection(
+            document_id=doc.id,
+            title=doc.title,
+            format=doc.format.value,
+            entities=formatted_entities,
+            links=formatted_links,
+            rules=rules,
+            constraints=constraints,
+            summary={
+                "entity_count": len(formatted_entities),
+                "entities_with_properties": sum(1 for e in doc_entities if e.properties),
+                "link_count": len(formatted_links),
+                "link_status_counts": link_status_counts,
+                "rule_count": len(rules),
+                "constraint_count": len(constraints),
+            },
+        )
+
+    def dissect_text(
+        self,
+        content: str,
+        *,
+        title: str = "Untitled",
+        fmt: DocumentFormat = DocumentFormat.TEXT,
+        metadata: dict[str, Any] | None = None,
+        compile_wiki: bool = False,
+    ) -> DocumentDissection:
+        """Ingest raw text and immediately return its full structured ontology dissection."""
+        res = self.ingest_text(
+            content=content,
+            title=title,
+            fmt=fmt,
+            metadata=metadata,
+            compile_wiki=compile_wiki,
+        )
+        dissection = self.get_document_dissection(res["document_id"])
+        assert dissection is not None
+        return dissection
+
+    def evaluate_compliance(
+        self,
+        document_id: str | None = None,
+        *,
+        warning_headroom_pct: float = 10.0,
+    ) -> ComplianceReport | None:
+        """Evaluate dissected constraints against entity properties with safety margins & alerts."""
+        evaluator = ConstraintEvaluator(warning_headroom_pct=warning_headroom_pct)
+        all_entities = self.graph_store.list_entities()
+        all_links = self.graph_store.list_links()
+
+        if document_id is not None:
+            doc = self.db.get_document(document_id)
+            if doc is None:
+                return None
+            constraints = self.graph_store.list_constraints(document_id=document_id)
+            doc_entities = [e for e in all_entities if document_id in e.source_doc_ids]
+            doc_chunk_ids = {c.id for c in self.db.get_chunks_by_document(document_id)}
+            doc_links = [
+                lk
+                for lk in all_links
+                if lk.evidence_chunk_id and lk.evidence_chunk_id in doc_chunk_ids
+            ]
+            return evaluator.evaluate(
+                scope=f"document:{doc.id}",
+                title=doc.title,
+                entities=doc_entities or all_entities,
+                constraints=constraints,
+                links=doc_links,
+            )
+
+        constraints = self.graph_store.list_constraints()
+        docs = self.db.list_documents()
+        title = (
+            docs[0].title
+            if len(docs) == 1
+            else f"Knowledge Base ({len(docs)} documents)"
+        )
+        return evaluator.evaluate(
+            scope="knowledge_base",
+            title=title,
+            entities=all_entities,
+            constraints=constraints,
+            links=all_links,
+        )
+
+    def diff_documents(
+        self,
+        base_doc_id: str,
+        target_doc_id: str,
+    ) -> OntologyDiffReport | None:
+        """Compare isolated per-document ontology dissections across two periods or versions."""
+        base_doc = self.db.get_document(base_doc_id)
+        target_doc = self.db.get_document(target_doc_id)
+        if base_doc is None or target_doc is None:
+            return None
+
+        dissector = DocumentOntologyDissector()
+        base_chunks = self.db.get_chunks_by_document(base_doc.id)
+        target_chunks = self.db.get_chunks_by_document(target_doc.id)
+        base_res = dissector.dissect(base_doc, base_chunks, [], [])
+        target_res = dissector.dissect(target_doc, target_chunks, [], [])
+
+        return OntologyDiffEngine().diff(
+            base_doc_id=base_doc.id,
+            base_title=base_doc.title,
+            base_result=base_res,
+            target_doc_id=target_doc.id,
+            target_title=target_doc.title,
+            target_result=target_res,
+        )
+
+    def export_document_linkml(
+        self,
+        document_id: str,
+        *,
+        use_llm: bool | None = None,
+    ) -> LinkMLBuildResult | None:
+        """Model a single stored document into a LinkML YAML schema + data instances list."""
+        doc = self.db.get_document(document_id)
+        if doc is None:
+            return None
+
+        if use_llm:
+            chunks = self.db.get_chunks_by_document(doc.id)
+            dissector = DocumentOntologyDissector(
+                llm=self.llm,
+                enable_llm_enrichment=True,
+            )
+            extraction = dissector.dissect(doc, chunks, [], [], use_llm=True)
+            return LinkMLSchemaBuilder().build(
+                title=doc.title,
+                source_id=doc.id,
+                extraction=extraction,
+            )
+
+        dissection = self.get_document_dissection(document_id)
+        if dissection is None:
+            return None
+        return LinkMLSchemaBuilder().build_from_dissection(dissection)
+
+    def export_text_linkml(
+        self,
+        content: str,
+        *,
+        title: str = "Untitled",
+        fmt: DocumentFormat = DocumentFormat.TEXT,
+        metadata: dict[str, Any] | None = None,
+        compile_wiki: bool = False,
+        use_llm: bool | None = None,
+    ) -> LinkMLBuildResult:
+        """Ingest arbitrary document text and emit its LinkML schema + data instances list."""
+        res = self.ingest_text(
+            content=content,
+            title=title,
+            fmt=fmt,
+            metadata=metadata,
+            compile_wiki=compile_wiki,
+        )
+        built = self.export_document_linkml(res["document_id"], use_llm=use_llm)
+        assert built is not None
+        return built
+
+    def export_kb_linkml(self) -> LinkMLBuildResult:
+        """Compile the entire knowledge base into a unified LinkML schema + data instances."""
+        docs = self.db.list_documents()
+        title = (
+            docs[0].title
+            if len(docs) == 1
+            else f"doc-tor Knowledge Base ({len(docs)} documents)"
+        )
+        extraction = ExtractionResult(
+            entities=self.graph_store.list_entities(),
+            links=self.graph_store.list_links(),
+            rules=self.graph_store.list_rules(),
+            constraints=self.graph_store.list_constraints(),
+        )
+        return LinkMLSchemaBuilder().build(
+            title=title,
+            source_id="knowledge_base",
+            extraction=extraction,
         )

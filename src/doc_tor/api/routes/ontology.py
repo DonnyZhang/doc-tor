@@ -166,3 +166,63 @@ def delete_link(link_id: str, request: Request) -> dict[str, Any]:
     if not deleted:
         raise HTTPException(status_code=404, detail="Link not found")
     return {"deleted": True, "link_id": link_id}
+
+
+@router.get("/evaluate")
+def evaluate_ontology_compliance(
+    request: Request,
+    document_id: str | None = Query(default=None),
+    warning_headroom_pct: float = Query(default=10.0, ge=0.0, le=100.0),
+) -> dict[str, Any]:
+    """Evaluate ontology constraints across the entire knowledge base or one document."""
+    report = _kb(request).evaluate_compliance(
+        document_id=document_id,
+        warning_headroom_pct=warning_headroom_pct,
+    )
+    if report is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+    return report.model_dump(mode="json")
+
+
+@router.get("/diff")
+def diff_ontology_documents(
+    request: Request,
+    base_doc_id: str = Query(..., description="Baseline / earlier period document ID"),
+    target_doc_id: str = Query(..., description="Target / newer period document ID"),
+) -> dict[str, Any]:
+    """Compare dissected entities, link states, rules, and constraints of two documents."""
+    report = _kb(request).diff_documents(base_doc_id, target_doc_id)
+    if report is None:
+        raise HTTPException(status_code=404, detail="One or both documents not found")
+    return report.model_dump(mode="json")
+
+
+@router.get("/linkml")
+def export_ontology_linkml(
+    request: Request,
+    download: str | None = Query(
+        default=None,
+        description="Set 'schema' or 'data' to download raw YAML directly.",
+    ),
+) -> Any:
+    """Export the entire knowledge base ontology as a LinkML schema + data instances list."""
+    from fastapi.responses import Response
+
+    built = _kb(request).export_kb_linkml()
+    if download == "schema":
+        return Response(
+            content=built.yaml_text,
+            media_type="application/yaml; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{built.schema_name}.linkml.yaml"'
+            },
+        )
+    if download == "data":
+        return Response(
+            content=built.data_yaml_text,
+            media_type="application/yaml; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{built.schema_name}.data.yaml"'
+            },
+        )
+    return built.model_dump(mode="json")

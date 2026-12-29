@@ -189,7 +189,7 @@ def _row_to_chunk(row: sqlite3.Row) -> Chunk:
     )
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
 
 
 class Database:
@@ -338,6 +338,221 @@ class Database:
             "CREATE INDEX IF NOT EXISTS idx_entities_norm_name ON entities(normalized_name)"
         )
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_entities_scope ON entities(scope)")
+        self.conn.execute("PRAGMA user_version = 5;")
+
+    def _migrate_to_v6(self) -> None:
+        """Migrate databases below v6 to store link states, rules, and constraints."""
+        link_cols = {
+            str(r["name"]) for r in self.conn.execute("PRAGMA table_info(entity_links)").fetchall()
+        }
+        if "status" not in link_cols:
+            self.conn.execute(
+                "ALTER TABLE entity_links ADD COLUMN status TEXT NOT NULL DEFAULT 'active'"
+            )
+        if "condition" not in link_cols:
+            self.conn.execute(
+                "ALTER TABLE entity_links ADD COLUMN condition TEXT NOT NULL DEFAULT ''"
+            )
+        if "evidence_excerpt" not in link_cols:
+            self.conn.execute(
+                "ALTER TABLE entity_links ADD COLUMN evidence_excerpt TEXT NOT NULL DEFAULT ''"
+            )
+
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ontology_rules (
+                id TEXT PRIMARY KEY,
+                document_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                rule_type TEXT NOT NULL DEFAULT 'business_rule',
+                modality TEXT NOT NULL DEFAULT 'must',
+                status TEXT NOT NULL DEFAULT 'active',
+                condition TEXT NOT NULL DEFAULT '',
+                action TEXT NOT NULL DEFAULT '',
+                subject_entities_json TEXT NOT NULL DEFAULT '[]',
+                evidence_chunk_id TEXT,
+                evidence_excerpt TEXT NOT NULL DEFAULT '',
+                confidence REAL NOT NULL DEFAULT 0.8,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_ontology_rules_doc
+                ON ontology_rules(document_id, created_at ASC)
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ontology_constraints (
+                id TEXT PRIMARY KEY,
+                document_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                constraint_type TEXT NOT NULL DEFAULT 'threshold',
+                target_entity TEXT NOT NULL DEFAULT '',
+                target_property TEXT NOT NULL DEFAULT '',
+                operator TEXT NOT NULL DEFAULT '',
+                value TEXT NOT NULL DEFAULT '',
+                expression TEXT NOT NULL DEFAULT '',
+                severity TEXT NOT NULL DEFAULT 'hard',
+                status TEXT NOT NULL DEFAULT 'active',
+                evidence_chunk_id TEXT,
+                evidence_excerpt TEXT NOT NULL DEFAULT '',
+                confidence REAL NOT NULL DEFAULT 0.8,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_ontology_constraints_doc
+                ON ontology_constraints(document_id, created_at ASC)
+            """
+        )
+        self.conn.execute("PRAGMA user_version = 6;")
+
+    def _migrate_to_v7(self) -> None:
+        """Migrate databases below v7 to add dynamic BusinessDomains, LinkTypes, and Evolution."""
+        type_cols = {
+            str(r["name"])
+            for r in self.conn.execute("PRAGMA table_info(ontology_types)").fetchall()
+        }
+        alter_statements = [
+            ("api_name", "ALTER TABLE ontology_types ADD COLUMN api_name TEXT NOT NULL DEFAULT ''"),
+            (
+                "display_name",
+                "ALTER TABLE ontology_types ADD COLUMN display_name TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "primary_key",
+                "ALTER TABLE ontology_types ADD COLUMN primary_key TEXT NOT NULL DEFAULT 'id'",
+            ),
+            (
+                "title_property",
+                "ALTER TABLE ontology_types ADD COLUMN title_property TEXT NOT NULL DEFAULT 'name'",
+            ),
+            (
+                "domain_api_names_json",
+                "ALTER TABLE ontology_types "
+                "ADD COLUMN domain_api_names_json TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "source_doc_ids_json",
+                "ALTER TABLE ontology_types "
+                "ADD COLUMN source_doc_ids_json TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "status",
+                "ALTER TABLE ontology_types ADD COLUMN status TEXT NOT NULL DEFAULT 'active'",
+            ),
+            ("locked", "ALTER TABLE ontology_types ADD COLUMN locked INTEGER NOT NULL DEFAULT 0"),
+            ("version", "ALTER TABLE ontology_types ADD COLUMN version INTEGER NOT NULL DEFAULT 1"),
+            (
+                "updated_at",
+                "ALTER TABLE ontology_types ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''",
+            ),
+        ]
+        for col_name, stmt in alter_statements:
+            if col_name not in type_cols:
+                self.conn.execute(stmt)
+        self.conn.execute(
+            "UPDATE ontology_types SET api_name = name WHERE api_name = ''"
+        )
+        self.conn.execute(
+            "UPDATE ontology_types SET display_name = name WHERE display_name = ''"
+        )
+
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ontology_domains (
+                api_name TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                keywords_json TEXT NOT NULL DEFAULT '[]',
+                source_doc_ids_json TEXT NOT NULL DEFAULT '[]',
+                object_types_json TEXT NOT NULL DEFAULT '[]',
+                link_types_json TEXT NOT NULL DEFAULT '[]',
+                locked INTEGER NOT NULL DEFAULT 0,
+                version INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS document_domains (
+                document_id TEXT NOT NULL,
+                domain_api_name TEXT NOT NULL,
+                confidence REAL NOT NULL DEFAULT 0.8,
+                assigned_by TEXT NOT NULL DEFAULT 'auto_heuristic',
+                locked INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (document_id, domain_api_name),
+                FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE,
+                FOREIGN KEY (domain_api_name)
+                    REFERENCES ontology_domains(api_name) ON DELETE CASCADE
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_document_domains_domain
+                ON document_domains(domain_api_name, document_id)
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ontology_link_types (
+                api_name TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                source_object_types_json TEXT NOT NULL DEFAULT '[]',
+                target_object_types_json TEXT NOT NULL DEFAULT '[]',
+                cardinality TEXT NOT NULL DEFAULT 'MANY_TO_MANY',
+                allowed_statuses_json TEXT NOT NULL DEFAULT '["active"]',
+                domain_api_names_json TEXT NOT NULL DEFAULT '[]',
+                source_doc_ids_json TEXT NOT NULL DEFAULT '[]',
+                locked INTEGER NOT NULL DEFAULT 0,
+                version INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ontology_evolution_events (
+                id TEXT PRIMARY KEY,
+                schema_version INTEGER NOT NULL DEFAULT 1,
+                trigger TEXT NOT NULL DEFAULT 'ingest',
+                document_id TEXT,
+                document_title TEXT NOT NULL DEFAULT '',
+                domain_api_name TEXT NOT NULL DEFAULT '',
+                event_type TEXT NOT NULL,
+                target_api_name TEXT NOT NULL DEFAULT '',
+                summary TEXT NOT NULL DEFAULT '',
+                diff_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_ontology_evolution_created
+                ON ontology_evolution_events(schema_version DESC, created_at DESC)
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_ontology_evolution_domain
+                ON ontology_evolution_events(domain_api_name, created_at DESC)
+            """
+        )
         self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
     def initialize(self) -> None:
@@ -354,6 +569,18 @@ class Database:
                     self._migrate_to_v4()
                 if current_version < 5:
                     self._migrate_to_v5()
+                if current_version < 6:
+                    self._migrate_to_v6()
+                if current_version < 7:
+                    self._migrate_to_v7()
+                elif current_version == 7:
+                    # Self-heal if a mid-reload startup bumped user_version before v7 DDL applied
+                    type_cols = {
+                        str(r["name"])
+                        for r in self.conn.execute("PRAGMA table_info(ontology_types)").fetchall()
+                    }
+                    if "api_name" not in type_cols:
+                        self._migrate_to_v7()
                 elif current_version < SCHEMA_VERSION:
                     self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 

@@ -221,15 +221,34 @@ function formatAnswerWithCitations(text, hitCount) {
   });
 }
 
-function toast(msg) {
-  const el = document.getElementById("toast");
-  if (!el) return;
-  el.textContent = String(msg || "");
-  el.hidden = false;
-  clearTimeout(toast._t);
-  toast._t = setTimeout(() => {
-    el.hidden = true;
-  }, 2600);
+function toast(msg, severity = "info") {
+  const host = document.getElementById("toast-host");
+  if (!host) return;
+  const text = String(msg || "");
+  if (!text) return;
+
+  const item = document.createElement("div");
+  item.className = `f-toast-item is-${severity}`;
+  item.setAttribute("role", "status");
+  item.innerHTML = `<span>${esc(text)}</span><button type="button" class="f-toast-close" aria-label="关闭通知">×</button>`;
+
+  const remove = () => {
+    item.remove();
+  };
+  let timer = setTimeout(remove, severity === "error" ? 5500 : 3200);
+  item.addEventListener("mouseenter", () => clearTimeout(timer));
+  item.addEventListener("mouseleave", () => {
+    timer = setTimeout(remove, 2400);
+  });
+  item.querySelector(".f-toast-close")?.addEventListener("click", () => {
+    clearTimeout(timer);
+    remove();
+  });
+
+  while (host.children.length >= 4) {
+    host.firstElementChild?.remove();
+  }
+  host.appendChild(item);
 }
 
 function parseHash() {
@@ -1308,35 +1327,23 @@ function renderMobileNav() {
     .join("");
 }
 
+let _guestToastShown = false;
 function authBannerHtml() {
-  if (state.user) return "";
-  const zh = isZh();
-  return `
-    <div class="auth-banner">
-      <div class="auth-banner-main">
-        <span class="auth-banner-icon" aria-hidden="true">
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-        </span>
-        <div>
-          <div class="auth-banner-title">${zh ? "开启你的私有云端知识库" : "Sync your private knowledge base"}</div>
-          <div class="auth-banner-desc">${
-            zh
-              ? "使用 Google 登录后，文档、知识图谱与笔记自动安全同步，随时在手机与电脑继续。"
-              : "Sign in with Google to keep documents, graph links, and notes safely synced across devices."
-          }</div>
-        </div>
-      </div>
-      <div class="row-actions">
-        <button type="button" class="m3-btn m3-btn-filled" id="banner-signin-btn">
-          ${zh ? "Google 登录" : "Sign in"}
-        </button>
-      </div>
-    </div>
-  `;
+  if (!state.user && !_guestToastShown) {
+    _guestToastShown = true;
+    const zh = isZh();
+    toast(
+      zh
+        ? "未登录状态：点击右上角登录 Google 账号以同步私有云端知识库。"
+        : "Signed out: sign in with Google in the top bar to sync your private KB.",
+      "info"
+    );
+  }
+  return "";
 }
 
 function bindAuthBanner() {
-  document.getElementById("banner-signin-btn")?.addEventListener("click", openSignInDialog);
+  // No inline DOM banner to bind — sign-in lives in the Fluent topbar drawer trigger.
 }
 
 /* =====================================================================
@@ -2020,12 +2027,19 @@ function renderDoctor(inner) {
     </div>
     <div class="list-card card-padded stagger-card" style="--i:3">
       <div class="section-label">${zh ? "云端连接" : "Cloud Connection"}</div>
-      <div class="table-scroll" role="region" aria-label="${zh ? "云端连接信息表" : "Cloud connection details"}" tabindex="0">
-        <table class="meta-table"><tbody>
-          <tr><td>${zh ? "项目 ID" : "projectId"}</td><td><code>${esc(firebaseConfig.projectId)}</code></td></tr>
-          <tr><td>${zh ? "数据库" : "database"}</td><td><code>${esc(firebaseConfig.firestoreDatabaseId)}</code></td></tr>
-          <tr><td>${zh ? "当前账号" : "account"}</td><td><code>${esc(state.user ? state.user.email || state.user.uid : zh ? "未登录" : "signed out")}</code></td></tr>
-        </tbody></table>
+      <div class="f-datalist" role="list" aria-label="${zh ? "云端连接信息列表" : "Cloud connection details"}">
+        <div class="f-datalist-row" role="listitem">
+          <span class="f-datalist-key">${zh ? "项目 ID" : "projectId"}</span>
+          <span class="f-datalist-val"><code>${esc(firebaseConfig.projectId)}</code></span>
+        </div>
+        <div class="f-datalist-row" role="listitem">
+          <span class="f-datalist-key">${zh ? "数据库" : "database"}</span>
+          <span class="f-datalist-val"><code>${esc(firebaseConfig.firestoreDatabaseId)}</code></span>
+        </div>
+        <div class="f-datalist-row" role="listitem">
+          <span class="f-datalist-key">${zh ? "当前账号" : "account"}</span>
+          <span class="f-datalist-val"><code>${esc(state.user ? state.user.email || state.user.uid : zh ? "未登录" : "signed out")}</code></span>
+        </div>
       </div>
     </div>
     <div class="list-card card-padded stagger-card" style="--i:4">

@@ -1,8 +1,8 @@
-"""doc-tor: Hybrid document knowledge base with ontology and LLM Wiki."""
+"""doc-tor: Document-driven Dynamic Ontology Engine (Palantir OSDK v2-inspired)."""
 
 from doc_tor.config import Settings
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = ["KnowledgeBase", "Settings", "__version__"]
 

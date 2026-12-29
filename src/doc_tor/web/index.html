@@ -1,206 +1,22 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="zh-CN" data-theme="light">
   <head>
-    <meta charset="utf-8" />
+    <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="light dark" />
-    <title>doc-tor</title>
+    <title>doc-tor · 本地文档知识库与本体工作台</title>
     <meta
       name="description"
-      content="doc-tor 本地文档知识库：问答、检索、文档管理、笔记与关系图谱。"
+      content="doc-tor — Microsoft Fluent 2 本地文档知识库、本体剖析、合规评估与跨期对比工作台。"
     />
     <link
       rel="icon"
       type="image/svg+xml"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='3' y='3' width='18' height='18' rx='4' fill='%2318181b'/%3E%3Cpath d='M8 8h5a4 4 0 0 1 0 8H8V8Z' fill='none' stroke='%23ffffff' stroke-width='2'/%3E%3C/svg%3E"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%230f6cbd'/%3E%3Ctext x='12' y='16.5' text-anchor='middle' font-family='Segoe UI,sans-serif' font-weight='700' font-size='13' fill='%23fff'%3ED%3C/text%3E%3C/svg%3E"
     />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Noto+Sans+SC:wght@400;500;600&display=swap"
-      rel="stylesheet"
-    />
-    <link rel="stylesheet" href="/static/styles.css" />
-    <script>
-      (() => {
-        try {
-          const pref = localStorage.getItem("doc-tor-theme") || "light";
-          const dark =
-            pref === "dark" ||
-            (pref === "auto" &&
-              window.matchMedia("(prefers-color-scheme: dark)").matches);
-          document.documentElement.dataset.theme = dark ? "dark" : "light";
-          document.documentElement.dataset.themePref = pref;
-        } catch {}
-      })();
-    </script>
+    <script type="module" crossorigin src="/static/app.js"></script>
+    <link rel="stylesheet" crossorigin href="/static/styles.css">
   </head>
   <body>
-    <a class="skip-link visually-hidden" href="#workspace-main" data-i18n="skip_to_content">
-      跳至主要内容
-    </a>
-
-    <!-- Minimal single-row top bar -->
-    <header class="topbar" id="topbar">
-      <div class="topbar-left">
-        <button
-          type="button"
-          class="icon-btn mobile-menu-btn"
-          id="mobile-menu-btn"
-          aria-label="打开菜单"
-          aria-expanded="false"
-          aria-controls="sidebar"
-        >
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
-            <path d="M4 7h16M4 12h16M4 17h16" />
-          </svg>
-        </button>
-        <a href="#/ask" class="brand" id="brand-link">
-          <svg class="brand-mark" width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <rect x="3" y="3" width="18" height="18" rx="4.5" fill="currentColor" />
-            <path d="M8.5 8h4a4 4 0 0 1 0 8h-4V8Z" stroke="var(--bg)" stroke-width="2" />
-          </svg>
-          <span class="brand-name">doc-tor</span>
-        </a>
-      </div>
-
-      <button
-        type="button"
-        class="search-trigger"
-        id="search-trigger"
-        aria-label="搜索文档或跳转"
-      >
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
-          <circle cx="11" cy="11" r="7" />
-          <path d="m20 20-3.5-3.5" />
-        </svg>
-        <span class="search-trigger-label" data-i18n="search_placeholder">搜索文档、笔记...</span>
-        <kbd class="kbd-hint">Ctrl K</kbd>
-      </button>
-
-      <div class="topbar-right">
-        <button type="button" class="btn btn-primary btn-sm" id="quick-ingest-btn">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
-            <path d="M12 5v14M5 12h14" />
-          </svg>
-          <span data-i18n="ingest_cta">添加</span>
-        </button>
-
-        <button
-          type="button"
-          class="icon-btn"
-          id="theme-toggle-btn"
-          aria-label="切换主题"
-          title="切换主题"
-        >
-          <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="4" />
-            <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41" />
-          </svg>
-          <svg class="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z" />
-          </svg>
-        </button>
-
-        <button
-          type="button"
-          class="btn btn-ghost btn-sm lang-toggle-btn"
-          id="lang-toggle-btn"
-          aria-label="切换语言"
-        >中</button>
-      </div>
-    </header>
-
-    <!-- Mobile drawer backdrop -->
-    <div class="sidebar-backdrop" id="sidebar-backdrop" hidden></div>
-
-    <!-- Clean 2-column app shell -->
-    <div class="app-shell" id="app-shell">
-      <aside class="sidebar" id="sidebar" aria-label="主导航">
-        <nav class="sidebar-nav" id="sidebar-nav"></nav>
-        <div class="sidebar-footer" id="sidebar-footer"></div>
-      </aside>
-
-      <main class="workspace" id="workspace-main" tabindex="-1">
-        <div class="workspace-inner" id="workspace-inner"></div>
-      </main>
-    </div>
-
-    <!-- Command & Quick Search Dialog (Ctrl+K) -->
-    <dialog id="search-dialog" class="dialog search-dialog" closedby="any" aria-labelledby="search-dialog-title">
-      <div class="search-dialog-head">
-        <h1 id="search-dialog-title" class="visually-hidden" data-i18n="search_dialog_title">搜索文档与功能</h1>
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
-          <circle cx="11" cy="11" r="7" />
-          <path d="m20 20-3.5-3.5" />
-        </svg>
-        <input
-          type="search"
-          id="cmd-search-input"
-          class="cmd-input"
-          placeholder="搜索页面、文档、笔记，回车直接提问..."
-          autocomplete="off"
-          autofocus
-        />
-        <form method="dialog">
-          <button type="submit" class="kbd-btn" aria-label="关闭">ESC</button>
-        </form>
-      </div>
-      <div class="search-dialog-body" id="cmd-search-results"></div>
-    </dialog>
-
-    <!-- Quick Ingest Modal -->
-    <dialog id="ingest-dialog" class="dialog" closedby="any" aria-labelledby="ingest-dialog-title">
-      <div class="dialog-head">
-        <h1 id="ingest-dialog-title" data-i18n="quick_ingest_title">添加文档</h1>
-        <form method="dialog">
-          <button type="submit" class="icon-btn" aria-label="关闭">×</button>
-        </form>
-      </div>
-      <div class="dialog-body" id="ingest-dialog-body"></div>
-    </dialog>
-
-    <!-- Add Entity Modal -->
-    <dialog id="entity-dialog" class="dialog" closedby="any" aria-labelledby="entity-dialog-title">
-      <div class="dialog-head">
-        <h1 id="entity-dialog-title" data-i18n="add_entity_title">新建实体</h1>
-        <form method="dialog">
-          <button type="submit" class="icon-btn" aria-label="关闭">×</button>
-        </form>
-      </div>
-      <div class="dialog-body" id="entity-dialog-body"></div>
-    </dialog>
-
-    <!-- Reusable Form / Editor Modal -->
-    <dialog id="form-dialog" class="dialog" closedby="any" aria-labelledby="form-dialog-title">
-      <div class="dialog-head">
-        <h1 id="form-dialog-title"></h1>
-        <form method="dialog">
-          <button type="submit" class="icon-btn" aria-label="关闭">×</button>
-        </form>
-      </div>
-      <div class="dialog-body" id="form-dialog-body"></div>
-    </dialog>
-
-    <!-- Raw / Document Preview Dialog -->
-    <dialog id="raw-dialog" class="dialog dialog-wide" closedby="any" aria-labelledby="raw-dialog-title">
-      <div class="dialog-head">
-        <h1 id="raw-dialog-title" data-i18n="raw_md_title">内容预览</h1>
-        <div class="dialog-head-actions">
-          <button type="button" class="btn btn-ghost btn-sm" id="raw-dialog-copy" data-i18n="copy_btn">复制</button>
-          <form method="dialog">
-            <button type="submit" class="icon-btn" aria-label="关闭">×</button>
-          </form>
-        </div>
-      </div>
-      <div class="dialog-body" id="raw-dialog-body">
-        <pre class="code-pre"><code id="raw-dialog-code"></code></pre>
-      </div>
-    </dialog>
-
-    <!-- Toast -->
-    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-
-    <script type="module" src="/static/app.js"></script>
+    <div id="app"></div>
   </body>
 </html>

@@ -767,8 +767,16 @@ class OntologyExtractor:
         for chunk in chunks:
             if include_headings:
                 for heading in chunk.metadata.heading_path:
+                    is_page_hdr = bool(
+                        re.match(
+                            r"^(?:page\s+\d+|第\s*\d+\s*[页頁])$",
+                            heading.strip(),
+                            re.IGNORECASE,
+                        )
+                    )
                     if (
                         heading
+                        and not is_page_hdr
                         and normalize_entity_name(heading) != normalize_entity_name(document.title)
                         and register(heading, "Concept", chunk_id=chunk.id)
                     ):

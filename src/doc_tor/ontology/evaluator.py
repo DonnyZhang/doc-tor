@@ -1,0 +1,812 @@
+"""Ontology Constraint Compliance Evaluator & Red-Line Margin Engine.
+
+Evaluates dissected ``OntologyConstraint`` records against observed ``EntityInstance``
+properties (and optional stateful ``RelationLink`` records), computing unit-normalized
+safety margins, compliance scores (0-100), and red-line breach/warning alerts.
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from dataclasses import dataclass
+from typing import Any
+
+from doc_tor.models.ontology import (
+    ComplianceReport,
+    ConstraintCheckResult,
+    EntityInstance,
+    EvaluationStatus,
+    OntologyConstraint,
+    RelationLink,
+)
+from doc_tor.storage.graph import normalize_entity_name
+
+_CHINESE_SMALL_NUMS: dict[str, float] = {
+    "一": 1.0,
+    "二": 2.0,
+    "两": 2.0,
+    "兩": 2.0,
+    "三": 3.0,
+    "四": 4.0,
+    "五": 5.0,
+    "六": 6.0,
+    "七": 7.0,
+    "八": 8.0,
+    "九": 9.0,
+    "十": 10.0,
+    "十二": 12.0,
+    "十八": 18.0,
+    "二十四": 24.0,
+}
+
+# Unit table: unit_token_lower -> (family, multiplier_to_base, display_label)
+_UNIT_SPECS: dict[str, tuple[str, float, str]] = {
+    "%": ("ratio", 1.0, "%"),
+    "‰": ("ratio", 0.1, "‰"),
+    "bps": ("ratio", 0.01, "bps"),
+    "個基點": ("ratio", 0.01, "bps"),
+    "个基点": ("ratio", 0.01, "bps"),
+    "基點": ("ratio", 0.01, "bps"),
+    "基点": ("ratio", 0.01, "bps"),
+    "ms": ("time", 0.001, "ms"),
+    "s": ("time", 1.0, "s"),
+    "sec": ("time", 1.0, "s"),
+    "second": ("time", 1.0, "s"),
+    "seconds": ("time", 1.0, "s"),
+    "秒": ("time", 1.0, "秒"),
+    "min": ("time", 60.0, "min"),
+    "minute": ("time", 60.0, "min"),
+    "minutes": ("time", 60.0, "min"),
+    "分钟": ("time", 60.0, "分钟"),
+    "分鐘": ("time", 60.0, "分鐘"),
+    "h": ("time", 3600.0, "h"),
+    "hr": ("time", 3600.0, "h"),
+    "hour": ("time", 3600.0, "h"),
+    "hours": ("time", 3600.0, "h"),
+    "小时": ("time", 3600.0, "小时"),
+    "小時": ("time", 3600.0, "小時"),
+    "d": ("time", 86400.0, "d"),
+    "day": ("time", 86400.0, "d"),
+    "days": ("time", 86400.0, "d"),
+    "天": ("time", 86400.0, "天"),
+    "工作日": ("time", 86400.0, "工作日"),
+    "个月": ("time", 2592000.0, "个月"),
+    "個月": ("time", 2592000.0, "個月"),
+    "年": ("time", 31536000.0, "年"),
+    "year": ("time", 31536000.0, "year"),
+    "years": ("time", 31536000.0, "years"),
+    "港元": ("currency_hkd", 1.0, "港元"),
+    "hkd": ("currency_hkd", 1.0, "HKD"),
+    "萬港元": ("currency_hkd", 1e4, "萬港元"),
+    "万港元": ("currency_hkd", 1e4, "万港元"),
+    "百萬港元": ("currency_hkd", 1e6, "百萬港元"),
+    "百万港元": ("currency_hkd", 1e6, "百万港元"),
+    "億港元": ("currency_hkd", 1e8, "億港元"),
+    "亿港元": ("currency_hkd", 1e8, "亿港元"),
+    "元": ("currency_cny", 1.0, "元"),
+    "万元": ("currency_cny", 1e4, "万元"),
+    "萬元": ("currency_cny", 1e4, "萬元"),
+    "亿元": ("currency_cny", 1e8, "亿元"),
+    "億元": ("currency_cny", 1e8, "億元"),
+    "万亿元": ("currency_cny", 1e12, "万亿元"),
+    "萬億元": ("currency_cny", 1e12, "萬億元"),
+    "美元": ("currency_usd", 1.0, "美元"),
+    "usd": ("currency_usd", 1.0, "USD"),
+    "百萬美元": ("currency_usd", 1e6, "百萬美元"),
+    "百万美元": ("currency_usd", 1e6, "百万美元"),
+    "億美元": ("currency_usd", 1e8, "億美元"),
+    "亿美元": ("currency_usd", 1e8, "亿美元"),
+    "bn": ("currency_usd", 1e9, "bn"),
+    "次": ("count", 1.0, "次"),
+    "位": ("count", 1.0, "位"),
+    "个": ("count", 1.0, "个"),
+    "個": ("count", 1.0, "個"),
+    "条": ("count", 1.0, "条"),
+    "條": ("count", 1.0, "條"),
+    "qps": ("rate", 1.0, "qps"),
+    "tps": ("rate", 1.0, "tps"),
+    "req/min": ("rate", 1.0 / 60.0, "req/min"),
+    "kb": ("bytes", 1024.0, "KB"),
+    "mb": ("bytes", 1024.0**2, "MB"),
+    "gb": ("bytes", 1024.0**3, "GB"),
+    "tb": ("bytes", 1024.0**4, "TB"),
+}
+
+_SORTED_UNIT_PAT = "|".join(
+    re.escape(u) for u in sorted(_UNIT_SPECS.keys(), key=len, reverse=True)
+)
+_QUANTITY_RE = re.compile(
+    rf"(?P<num>-?\d+(?:,\d+)*(?:\.\d+)?|{'|'.join(_CHINESE_SMALL_NUMS.keys())})\s*"
+    rf"(?P<unit>{_SORTED_UNIT_PAT})?",
+    re.IGNORECASE,
+)
+
+# Canonical metric alias groups for cross-filing bilingual property matching
+_METRIC_ALIAS_GROUPS: dict[str, tuple[str, ...]] = {
+    "cet1": (
+        "普通股權一級比率",
+        "普通股权一级比率",
+        "普通股權一級資本比率",
+        "普通股权一级资本比率",
+        "cet1比率",
+        "cet1 capital ratio",
+        "cet1",
+    ),
+    "tier1": (
+        "一級比率",
+        "一级比率",
+        "一級資本比率",
+        "一级资本比率",
+        "tier 1 ratio",
+        "tier 1 capital ratio",
+    ),
+    "total_capital": (
+        "總資本比率",
+        "总资本比率",
+        "資本充足比率",
+        "资本充足比率",
+        "total capital ratio",
+    ),
+    "lcr": (
+        "流動性覆蓋比率",
+        "流动性覆盖率",
+        "流動資金覆蓋比率",
+        "liquidity coverage ratio",
+        "lcr",
+    ),
+    "nsfr": (
+        "穩定資金淨額比率",
+        "稳定资金净额比率",
+        "net stable funding ratio",
+        "nsfr",
+    ),
+    "leverage": (
+        "槓桿比率",
+        "杠杆比率",
+        "leverage ratio",
+        "lr",
+    ),
+    "ccyb": (
+        "逆周期緩衝資本要求",
+        "逆周期缓冲资本要求",
+        "司法管轄區逆周期緩衝資本比率",
+        "ccyb",
+    ),
+    "ecl": (
+        "預期信貸損失比率",
+        "预期信贷损失比率",
+        "ecl",
+    ),
+    "rote": (
+        "平均有形股本回報率",
+        "平均普通股股東權益回報率",
+        "rote",
+        "roe",
+    ),
+    "nim": (
+        "淨利息收益率",
+        "净利息收益率",
+        "nim",
+    ),
+    "sla": (
+        "sla",
+        "可用性",
+        "availability",
+    ),
+}
+
+_REQUIREMENT_PROP_CUES = ("最低", "緩衝", "缓冲", "規定", "规定", "要求", "下限", "上限", "minimum")
+
+
+@dataclass(frozen=True)
+class ParsedQuantity:
+    """Normalized numeric quantity parsed from free-form Chinese/English text."""
+
+    raw_value: float
+    base_value: float
+    family: str
+    unit: str
+    scale: float
+    raw: str
+
+
+def parse_quantity(raw: Any) -> ParsedQuantity | None:
+    """Extract the leading numeric value + unit from strings like '135.9%' or '17% [2025:19.1%]'."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return ParsedQuantity(val, val, "scalar", "", 1.0, str(raw))
+
+    text = unicodedata.normalize("NFKC", str(raw)).strip()
+    if not text:
+        return None
+    # Strip trailing historical comparison brackets like "[2025年底為19.1%]" before parsing
+    lead = re.split(r"[\[\(（]", text, maxsplit=1)[0].strip() or text
+    m = _QUANTITY_RE.search(lead)
+    if not m:
+        return None
+    num_tok = m.group("num")
+    if num_tok in _CHINESE_SMALL_NUMS:
+        raw_val = _CHINESE_SMALL_NUMS[num_tok]
+    else:
+        try:
+            raw_val = float(num_tok.replace(",", ""))
+        except ValueError:
+            return None
+    unit_tok = (m.group("unit") or "").strip()
+    if unit_tok:
+        spec = _UNIT_SPECS.get(unit_tok) or _UNIT_SPECS.get(unit_tok.lower())
+        if spec:
+            fam, scale, disp = spec
+            return ParsedQuantity(raw_val, raw_val * scale, fam, disp, scale, text)
+    return ParsedQuantity(raw_val, raw_val, "scalar", "", 1.0, text)
+
+
+def _canonical_metric_key(name: str) -> str:
+    norm = normalize_entity_name(unicodedata.normalize("NFKC", name))
+    for canonical, aliases in _METRIC_ALIAS_GROUPS.items():
+        for alias in aliases:
+            a_norm = normalize_entity_name(alias)
+            if norm == a_norm or (len(a_norm) >= 3 and a_norm in norm):
+                return canonical
+    return ""
+
+
+def _is_requirement_label(label: str) -> bool:
+    low = label.lower()
+    return any(cue in low for cue in _REQUIREMENT_PROP_CUES)
+
+
+def _format_margin(margin_in_expected_unit: float, unit: str) -> str:
+    sign = "+" if margin_in_expected_unit >= 0 else ""
+    if abs(margin_in_expected_unit) >= 100 or margin_in_expected_unit.is_integer():
+        num_str = f"{margin_in_expected_unit:.2f}".rstrip("0").rstrip(".")
+    else:
+        num_str = f"{margin_in_expected_unit:.2f}"
+    sep = "" if unit in {"%", "‰", ""} else " "
+    return f"{sign}{num_str}{sep}{unit}"
+
+
+def _score_to_grade(score: float, evaluated: int) -> str:
+    if evaluated == 0:
+        return "N/A"
+    if score >= 90.0:
+        return "A"
+    if score >= 80.0:
+        return "B"
+    if score >= 70.0:
+        return "C"
+    if score >= 60.0:
+        return "D"
+    return "F"
+
+
+class ConstraintEvaluator:
+    """Evaluate dissected OntologyConstraints against observed EntityInstance properties."""
+
+    def __init__(self, *, warning_headroom_pct: float = 10.0) -> None:
+        self.warning_headroom_pct = max(0.0, warning_headroom_pct)
+
+    def evaluate(
+        self,
+        *,
+        scope: str,
+        title: str,
+        entities: list[EntityInstance],
+        constraints: list[OntologyConstraint],
+        links: list[RelationLink] | None = None,
+    ) -> ComplianceReport:
+        """Evaluate every constraint, compute safety margins, score, and red-line alerts."""
+        checks: list[ConstraintCheckResult] = []
+        alerts: list[dict[str, Any]] = []
+        prohibited_links = [
+            lk for lk in (links or []) if lk.status == "prohibited"
+        ]
+
+        for cons in constraints:
+            check = self._evaluate_one(cons, entities, prohibited_links)
+            checks.append(check)
+
+            if check.status == EvaluationStatus.BREACH.value:
+                alerts.append(
+                    {
+                        "level": "critical",
+                        "status": check.status,
+                        "severity": check.severity,
+                        "entity": check.matched_entity or check.target_entity,
+                        "property": check.matched_property or check.target_property,
+                        "expression": cons.expression or cons.name,
+                        "actual": check.actual_value,
+                        "expected": check.expected_value,
+                        "margin": check.margin_display,
+                        "message": check.explanation,
+                    }
+                )
+            elif check.status == EvaluationStatus.WARNING.value:
+                alerts.append(
+                    {
+                        "level": "warning",
+                        "status": check.status,
+                        "severity": check.severity,
+                        "entity": check.matched_entity or check.target_entity,
+                        "property": check.matched_property or check.target_property,
+                        "expression": cons.expression or cons.name,
+                        "actual": check.actual_value,
+                        "expected": check.expected_value,
+                        "margin": check.margin_display,
+                        "message": check.explanation,
+                    }
+                )
+            elif cons.constraint_type in {"restriction", "prohibition"}:
+                alerts.append(
+                    {
+                        "level": "watch",
+                        "status": check.status,
+                        "severity": check.severity,
+                        "entity": check.matched_entity or check.target_entity,
+                        "property": check.target_property,
+                        "expression": cons.expression or cons.name,
+                        "actual": check.actual_value,
+                        "expected": check.expected_value,
+                        "margin": "",
+                        "message": check.explanation,
+                    }
+                )
+
+        counts = {
+            "total": len(checks),
+            "pass": sum(1 for c in checks if c.status == EvaluationStatus.PASS.value),
+            "warning": sum(1 for c in checks if c.status == EvaluationStatus.WARNING.value),
+            "breach": sum(1 for c in checks if c.status == EvaluationStatus.BREACH.value),
+            "missing": sum(1 for c in checks if c.status == EvaluationStatus.MISSING.value),
+            "info": sum(1 for c in checks if c.status == EvaluationStatus.INFO.value),
+        }
+        counts["evaluated"] = counts["pass"] + counts["warning"] + counts["breach"]
+
+        weighted_earned = 0.0
+        weighted_total = 0.0
+        for c in checks:
+            if c.status not in {
+                EvaluationStatus.PASS.value,
+                EvaluationStatus.WARNING.value,
+                EvaluationStatus.BREACH.value,
+            }:
+                continue
+            w = 2.0 if c.severity == "hard" else 1.0
+            weighted_total += w
+            if c.status == EvaluationStatus.PASS.value:
+                weighted_earned += w * 100.0
+            elif c.status == EvaluationStatus.WARNING.value:
+                weighted_earned += w * 75.0
+
+        score = round(weighted_earned / weighted_total, 1) if weighted_total > 0 else 100.0
+        grade = _score_to_grade(score, counts["evaluated"])
+
+        # Per-entity summary rollup
+        by_ent: dict[str, dict[str, Any]] = {}
+        for c in checks:
+            ename = c.matched_entity or c.target_entity or "Unknown"
+            entry = by_ent.setdefault(
+                ename,
+                {"entity": ename, "pass": 0, "warning": 0, "breach": 0, "missing": 0, "info": 0},
+            )
+            entry[c.status] = entry.get(c.status, 0) + 1
+
+        # Sort alerts: critical -> warning -> watch
+        order = {"critical": 0, "warning": 1, "watch": 2}
+        alerts.sort(key=lambda a: order.get(a["level"], 9))
+
+        return ComplianceReport(
+            scope=scope,
+            title=title,
+            score=score,
+            grade=grade,
+            counts=counts,
+            checks=checks,
+            alerts=alerts,
+            entity_summaries=sorted(by_ent.values(), key=lambda x: x["entity"]),
+        )
+
+    def _find_observed_property(
+        self,
+        cons: OntologyConstraint,
+        entities: list[EntityInstance],
+    ) -> tuple[EntityInstance | None, str, Any]:
+        target_ent_norm = normalize_entity_name(cons.target_entity)
+        target_prop_norm = normalize_entity_name(cons.target_property)
+        target_canonical = _canonical_metric_key(cons.target_property)
+        target_is_req = _is_requirement_label(cons.target_property)
+
+        # Rank entities: matching target_entity first, then Organization/Concept with properties
+        def entity_priority(ent: EntityInstance) -> tuple[int, int]:
+            names = [
+                normalize_entity_name(ent.name),
+                *(normalize_entity_name(a) for a in ent.aliases),
+            ]
+            if target_ent_norm and any(
+                n == target_ent_norm or target_ent_norm in n or n in target_ent_norm
+                for n in names
+                if n
+            ):
+                return (0, -len(ent.properties))
+            if ent.entity_type == "Organization":
+                return (1, -len(ent.properties))
+            return (2, -len(ent.properties))
+
+        ordered = sorted(
+            (e for e in entities if e.properties),
+            key=entity_priority,
+        )
+
+        # 3-pass property lookup: exact -> canonical alias -> high-overlap fuzzy match
+        generic_suffixes = frozenset(
+            {
+                "比率",
+                "比例",
+                "金额",
+                "金額",
+                "数值",
+                "數值",
+                "值",
+                "数量",
+                "數量",
+                "状态",
+                "狀態",
+                "rate",
+                "ratio",
+                "value",
+                "amount",
+                "status",
+            }
+        )
+        for pass_mode in ("exact", "canonical", "fuzzy"):
+            if pass_mode == "fuzzy" and target_canonical:
+                # Known canonical metrics must not fall back to unrelated substring matches
+                break
+            for ent in ordered:
+                for pkey, pval in ent.properties.items():
+                    if pval is None or str(pval).strip() == "":
+                        continue
+                    pkey_norm = normalize_entity_name(pkey)
+                    if not target_is_req and _is_requirement_label(pkey):
+                        continue
+                    if pass_mode == "exact" and target_prop_norm and pkey_norm == target_prop_norm:
+                        return ent, pkey, pval
+                    if (
+                        pass_mode == "canonical"
+                        and target_canonical
+                        and _canonical_metric_key(pkey) == target_canonical
+                    ):
+                        return ent, pkey, pval
+                    if (
+                        pass_mode == "fuzzy"
+                        and pkey_norm not in generic_suffixes
+                        and target_prop_norm not in generic_suffixes
+                        and len(target_prop_norm) >= 3
+                        and len(pkey_norm) >= 3
+                        and (target_prop_norm in pkey_norm or pkey_norm in target_prop_norm)
+                    ):
+                        shorter = min(len(target_prop_norm), len(pkey_norm))
+                        longer = max(len(target_prop_norm), len(pkey_norm))
+                        if shorter / longer >= 0.45:
+                            return ent, pkey, pval
+        return None, "", None
+
+    def _evaluate_one(
+        self,
+        cons: OntologyConstraint,
+        entities: list[EntityInstance],
+        prohibited_links: list[RelationLink],
+    ) -> ConstraintCheckResult:
+        base_kwargs = {
+            "constraint_id": cons.id,
+            "constraint_name": cons.name,
+            "constraint_type": cons.constraint_type,
+            "severity": cons.severity,
+            "target_entity": cons.target_entity,
+            "target_property": cons.target_property,
+            "operator": cons.operator,
+            "expected_value": cons.value,
+            "evidence_excerpt": cons.evidence_excerpt,
+        }
+
+        # Restrictions & prohibitions are red-line watch items
+        if cons.constraint_type == "restriction" or cons.operator == "restricted":
+            return ConstraintCheckResult(
+                **base_kwargs,
+                status=EvaluationStatus.INFO.value,
+                explanation=f"受限资产/红线监控项：{cons.expression or cons.value}",
+            )
+
+        if cons.constraint_type == "prohibition" or cons.operator == "forbidden":
+            return ConstraintCheckResult(
+                **base_kwargs,
+                status=EvaluationStatus.INFO.value,
+                explanation=(
+                    f"禁止性红线策略（已识别 {len(prohibited_links)} 条 prohibited 关系约束）："
+                    f"{cons.value[:100]}"
+                ),
+            )
+
+        ent, matched_prop, raw_val = self._find_observed_property(cons, entities)
+
+        # Required / non-empty check
+        if cons.operator == "required" or cons.constraint_type == "required":
+            if ent is not None and str(raw_val).strip():
+                return ConstraintCheckResult(
+                    **base_kwargs,
+                    matched_entity=ent.name,
+                    matched_property=matched_prop,
+                    actual_value=str(raw_val),
+                    status=EvaluationStatus.PASS.value,
+                    explanation=f"必填属性 `{matched_prop}` 已存在且非空。",
+                )
+            return ConstraintCheckResult(
+                **base_kwargs,
+                status=EvaluationStatus.MISSING.value,
+                explanation=f"文档中未观测到属性 `{cons.target_property}` 的实测值。",
+            )
+
+        # Enum membership check
+        if cons.operator == "in" or cons.constraint_type == "enum":
+            if ent is None:
+                return ConstraintCheckResult(
+                    **base_kwargs,
+                    status=EvaluationStatus.MISSING.value,
+                    explanation=f"未观测到 `{cons.target_property}` 的当前取值。",
+                )
+            allowed = [
+                normalize_entity_name(tok)
+                for tok in re.split(r"[/、,|，]", cons.value)
+                if tok.strip()
+            ]
+            actual_str = str(raw_val).strip()
+            actual_norm = normalize_entity_name(actual_str)
+            if actual_norm in allowed:
+                return ConstraintCheckResult(
+                    **base_kwargs,
+                    matched_entity=ent.name,
+                    matched_property=matched_prop,
+                    actual_value=actual_str,
+                    status=EvaluationStatus.PASS.value,
+                    explanation=f"取值 `{actual_str}` 属于允许枚举集合。",
+                )
+            return ConstraintCheckResult(
+                **base_kwargs,
+                matched_entity=ent.name,
+                matched_property=matched_prop,
+                actual_value=actual_str,
+                status=EvaluationStatus.BREACH.value,
+                explanation=f"取值 `{actual_str}` 不在允许枚举集合 [{cons.value}] 内。",
+            )
+
+        # Numeric range ("between") check
+        if cons.operator == "between" or cons.constraint_type == "range":
+            if ent is None:
+                return ConstraintCheckResult(
+                    **base_kwargs,
+                    status=EvaluationStatus.MISSING.value,
+                    explanation=f"未找到与 `{cons.target_property}` 对应的观测值用于区间校验。",
+                )
+            parts = re.split(r"\s*(?:~|至|到|-)\s*", cons.value, maxsplit=1)
+            if len(parts) != 2:
+                return ConstraintCheckResult(
+                    **base_kwargs,
+                    matched_entity=ent.name,
+                    matched_property=matched_prop,
+                    actual_value=str(raw_val),
+                    status=EvaluationStatus.INFO.value,
+                    explanation=f"区间表达式 `{cons.value}` 无法解析为上下界。",
+                )
+            hi_q = parse_quantity(parts[1])
+            lo_q = parse_quantity(parts[0])
+            act_q = parse_quantity(raw_val)
+            if lo_q is None or hi_q is None or act_q is None:
+                return ConstraintCheckResult(
+                    **base_kwargs,
+                    matched_entity=ent.name,
+                    matched_property=matched_prop,
+                    actual_value=str(raw_val),
+                    status=EvaluationStatus.MISSING.value,
+                    explanation=f"实测值 `{raw_val}` 无法解析为可比较数值。",
+                )
+            # Inherit unit from upper bound when lower bound omitted unit (e.g. "8 ~ 32 位")
+            if lo_q.family == "scalar" and hi_q.family != "scalar":
+                lo_q = ParsedQuantity(
+                    lo_q.raw_value,
+                    lo_q.raw_value * hi_q.scale,
+                    hi_q.family,
+                    hi_q.unit,
+                    hi_q.scale,
+                    lo_q.raw,
+                )
+            if not self._compatible_units(act_q, hi_q):
+                return ConstraintCheckResult(
+                    **base_kwargs,
+                    matched_entity=ent.name,
+                    matched_property=matched_prop,
+                    actual_value=str(raw_val),
+                    status=EvaluationStatus.MISSING.value,
+                    explanation=f"单位不兼容：实测 `{act_q.unit}` vs 约束 `{hi_q.unit}`。",
+                )
+            act_in_unit = self._to_unit(act_q, hi_q)
+            lo_in_unit = self._to_unit(lo_q, hi_q)
+            hi_in_unit = hi_q.raw_value
+            margin = min(act_in_unit - lo_in_unit, hi_in_unit - act_in_unit)
+            half_span = max(abs(hi_in_unit - lo_in_unit) / 2.0, 1e-9)
+            headroom_pct = round((margin / half_span) * 100.0, 2)
+            margin_disp = _format_margin(margin, hi_q.unit)
+            if margin < 0:
+                status = EvaluationStatus.BREACH.value
+                expl = (
+                    f"越界预警：`{matched_prop}`={act_in_unit:g}{hi_q.unit} "
+                    f"超出区间 [{lo_in_unit:g}, {hi_in_unit:g}]{hi_q.unit}（偏差 {margin_disp}）。"
+                )
+            elif headroom_pct < self.warning_headroom_pct:
+                status = EvaluationStatus.WARNING.value
+                expl = (
+                    f"临近边界：`{matched_prop}`={act_in_unit:g}{hi_q.unit} "
+                    f"位于 [{lo_in_unit:g}, {hi_in_unit:g}]{hi_q.unit} 边缘（余量 {margin_disp}）。"
+                )
+            else:
+                status = EvaluationStatus.PASS.value
+                expl = (
+                    f"合规通过：`{matched_prop}`={act_in_unit:g}{hi_q.unit} "
+                    f"位于 [{lo_in_unit:g}, {hi_in_unit:g}]{hi_q.unit}"
+                    f"（安全垫 {margin_disp}）。"
+                )
+            return ConstraintCheckResult(
+                **base_kwargs,
+                matched_entity=ent.name,
+                matched_property=matched_prop,
+                actual_value=str(raw_val),
+                status=status,
+                margin=round(margin, 4),
+                margin_display=margin_disp,
+                headroom_pct=headroom_pct,
+                explanation=expl,
+            )
+
+        # Numeric threshold (<=, <, >=, >, within)
+        if cons.operator in {"<=", "<", ">=", ">", "within"}:
+            if ent is None:
+                return ConstraintCheckResult(
+                    **base_kwargs,
+                    status=EvaluationStatus.MISSING.value,
+                    explanation=f"未找到与 `{cons.target_property}` 对应的实测指标。",
+                )
+            exp_q = parse_quantity(cons.value)
+            act_q = parse_quantity(raw_val)
+            if exp_q is None or act_q is None:
+                return ConstraintCheckResult(
+                    **base_kwargs,
+                    matched_entity=ent.name,
+                    matched_property=matched_prop,
+                    actual_value=str(raw_val),
+                    status=EvaluationStatus.MISSING.value,
+                    explanation=f"无法将 `{raw_val}` 与 `{cons.value}` 解析为数值。",
+                )
+            if not self._compatible_units(act_q, exp_q):
+                return ConstraintCheckResult(
+                    **base_kwargs,
+                    matched_entity=ent.name,
+                    matched_property=matched_prop,
+                    actual_value=str(raw_val),
+                    status=EvaluationStatus.MISSING.value,
+                    explanation=f"单位不兼容：实测 `{act_q.unit}` vs 阈值 `{exp_q.unit}`。",
+                )
+            act_u = self._to_unit(act_q, exp_q)
+            exp_u = exp_q.raw_value
+            if cons.operator in {">=", ">"}:
+                margin = act_u - exp_u
+                ok = act_u >= exp_u if cons.operator == ">=" else act_u > exp_u
+            else:
+                margin = exp_u - act_u
+                ok = act_u <= exp_u if cons.operator in {"<=", "within"} else act_u < exp_u
+
+            denom = abs(exp_u) if abs(exp_u) > 1e-9 else 1.0
+            headroom_pct = round((margin / denom) * 100.0, 2)
+            margin_disp = _format_margin(margin, exp_q.unit)
+
+            if not ok:
+                status = EvaluationStatus.BREACH.value
+                expl = (
+                    f"触发红线：`{matched_prop}` 实测 {act_u:g}{exp_q.unit} "
+                    f"违反 {cons.operator} {exp_u:g}{exp_q.unit}（缺口 {margin_disp}）。"
+                )
+            elif headroom_pct < self.warning_headroom_pct:
+                status = EvaluationStatus.WARNING.value
+                expl = (
+                    f"低安全垫预警：`{matched_prop}`={act_u:g}{exp_q.unit} 虽满足 "
+                    f"{cons.operator} {exp_u:g}{exp_q.unit}，"
+                    f"但余量仅 {margin_disp} ({headroom_pct:.1f}%)。"
+                )
+            else:
+                status = EvaluationStatus.PASS.value
+                expl = (
+                    f"合规通过：`{matched_prop}`={act_u:g}{exp_q.unit} 满足 "
+                    f"{cons.operator} {exp_u:g}{exp_q.unit}"
+                    f"（安全垫 {margin_disp}，余量 +{headroom_pct:.1f}%）。"
+                )
+            return ConstraintCheckResult(
+                **base_kwargs,
+                matched_entity=ent.name,
+                matched_property=matched_prop,
+                actual_value=str(raw_val),
+                status=status,
+                margin=round(margin, 4),
+                margin_display=margin_disp,
+                headroom_pct=headroom_pct,
+                explanation=expl,
+            )
+
+        return ConstraintCheckResult(
+            **base_kwargs,
+            matched_entity=ent.name if ent else "",
+            matched_property=matched_prop,
+            actual_value=str(raw_val) if raw_val is not None else "",
+            status=EvaluationStatus.INFO.value,
+            explanation=f"非数值约束 `{cons.expression or cons.name}` 已记录。",
+        )
+
+    @staticmethod
+    def _compatible_units(a: ParsedQuantity, b: ParsedQuantity) -> bool:
+        if a.family == b.family:
+            return True
+        return a.family == "scalar" or b.family == "scalar"
+
+    @staticmethod
+    def _to_unit(q: ParsedQuantity, target: ParsedQuantity) -> float:
+        if q.family == target.family and target.scale > 0:
+            return q.base_value / target.scale
+        return q.raw_value
+
+
+def format_compliance_markdown(report: ComplianceReport) -> str:
+    """Render a ComplianceReport into a clean, exportable Markdown scorecard."""
+    lines = [
+        f"# 本体合规校验与安全垫评估报告：{report.title}",
+        "",
+        f"- **评估范围**：`{report.scope}`",
+        f"- **综合合规得分**：**{report.score:.1f} / 100**（等级：**{report.grade}**）",
+        (
+            f"- **统计汇总**：总约束 {report.counts.get('total', 0)} 条 | "
+            f"可量化评估 {report.counts.get('evaluated', 0)} 条 | "
+            f"通过 {report.counts.get('pass', 0)} | "
+            f"预警 {report.counts.get('warning', 0)} | "
+            f"违约 {report.counts.get('breach', 0)} | "
+            f"缺失实测 {report.counts.get('missing', 0)} | "
+            f"监控项 {report.counts.get('info', 0)}"
+        ),
+        "",
+    ]
+    if report.alerts:
+        lines.extend(["## 红线预警与关注清单", ""])
+        for idx, alert in enumerate(report.alerts, 1):
+            lines.append(
+                f"{idx}. **[{alert['level'].upper()}]** `{alert['entity']}.{alert['property']}` — "
+                f"{alert['message']}"
+            )
+        lines.append("")
+
+    lines.extend(
+        [
+            "## 约束校验明细",
+            "",
+            "| 状态 | 实体 | 属性 | 规则 | 实测值 | 安全垫余量 | 说明 |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+        ]
+    )
+    for c in report.checks:
+        ent = c.matched_entity or c.target_entity or "-"
+        prop = c.matched_property or c.target_property or "-"
+        rule_txt = f"{c.operator} {c.expected_value}".strip()
+        actual = c.actual_value or "-"
+        margin = c.margin_display or "-"
+        lines.append(
+            f"| `{c.status}` | {ent} | {prop} | `{rule_txt}` | "
+            f"{actual} | **{margin}** | {c.explanation} |"
+        )
+    return "\n".join(lines) + "\n"

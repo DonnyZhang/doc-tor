@@ -24,8 +24,7 @@ def test_web_ui_index_served(settings: Settings) -> None:
         assert "doc-tor" in html
         assert "/static/styles.css" in html
         assert "/static/app.js" in html
-        assert "#/ask" in html
-        assert 'id="form-dialog"' in html
+        assert 'id="app"' in html
 
 
 def test_web_ui_static_assets(settings: Settings) -> None:
@@ -34,8 +33,13 @@ def test_web_ui_static_assets(settings: Settings) -> None:
         css_resp = client.get("/static/styles.css")
         assert css_resp.status_code == 200
         assert "text/css" in css_resp.headers.get("content-type", "")
-        assert "--sidebar-w" in css_resp.text
-        assert ".composer" in css_resp.text
+        css = css_resp.text
+        assert "--sidebar-w" in css
+        assert "--color-brand-background" in css
+        assert ".composer" in css
+        assert ".f-drawer" in css
+        assert ".f-datalist" in css
+        assert ".f-toast-host" in css
 
         js_resp = client.get("/static/app.js")
         assert js_resp.status_code == 200
@@ -43,7 +47,7 @@ def test_web_ui_static_assets(settings: Settings) -> None:
         assert "javascript" in content_type or "ecmascript" in content_type
         js = js_resp.text
         assert "zh-CN" in js
-        assert "#/docs" in js
+        assert "/docs/getting-started" in js
         assert "教程" in js
         assert "/api/v1/rag/ask/stream" in js
         assert "/api/v1/rag/ask" in js
@@ -53,7 +57,7 @@ def test_web_ui_static_assets(settings: Settings) -> None:
         assert "/api/v1/documents/tags" in js
         assert "/api/v1/wiki/export" in js
         assert "/api/v1/ontology/links" in js
-        assert "neighbors?depth=2" in js
+        assert "neighbors?depth=" in js
         assert "conversation_id" in js
         assert "grounded" in js
         assert "abstained" in js
@@ -66,6 +70,10 @@ def test_web_ui_static_assets(settings: Settings) -> None:
         assert "/api/v1/documents/runs/recent" in js
         assert "ontology_extract" in js
         assert "处理日志" in js
+        assert "dissect-dialog" in js
+        assert "form-dialog" in js
+        # Enforce zero <table> tags in rendered Vue bundle
+        assert "<table" not in js
 
 
 def test_web_ui_preserves_api_and_docs(settings: Settings) -> None:

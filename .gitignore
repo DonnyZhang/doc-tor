@@ -225,3 +225,6 @@ __marimo__/
 # doc-tor local data
 .doc-tor/
 
+
+# Frontend dependencies
+node_modules/

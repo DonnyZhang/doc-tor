@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -221,6 +221,98 @@ def get_document_processing_logs(
     if not runs and kb.db.get_document(doc_id) is None:
         raise HTTPException(status_code=404, detail="Document not found")
     return {"document_id": doc_id, "runs": runs}
+
+
+@router.post("/dissect")
+def dissect_document_text(payload: TextIngestRequest, request: Request) -> dict[str, Any]:
+    """Ingest raw text and return entities+properties, link states, rules & constraints."""
+    kb = _kb(request)
+    dissection = kb.dissect_text(
+        content=payload.content,
+        title=payload.title,
+        fmt=payload.format,
+        metadata=payload.metadata,
+        compile_wiki=payload.compile_wiki,
+    )
+    return dissection.model_dump(mode="json")
+
+
+@router.get("/{doc_id}/dissection")
+def get_document_dissection(doc_id: str, request: Request) -> dict[str, Any]:
+    """Return stored entities+properties, link states, rules, and constraints for a document."""
+    dissection = _kb(request).get_document_dissection(doc_id)
+    if dissection is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+    return dissection.model_dump(mode="json")
+
+
+@router.get("/{doc_id}/evaluate")
+def evaluate_document_compliance(
+    doc_id: str,
+    request: Request,
+    warning_headroom_pct: float = 10.0,
+) -> dict[str, Any]:
+    """Evaluate dissected constraints against observed entity properties for a document."""
+    report = _kb(request).evaluate_compliance(
+        document_id=doc_id,
+        warning_headroom_pct=warning_headroom_pct,
+    )
+    if report is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+    return report.model_dump(mode="json")
+
+
+@router.post("/linkml")
+def model_text_to_linkml(
+    payload: TextIngestRequest,
+    request: Request,
+    use_llm: bool = Query(default=False, description="Enable optional LLM enrichment"),
+) -> dict[str, Any]:
+    """Ingest arbitrary text and output a LinkML YAML schema + conforming data instances."""
+    built = _kb(request).export_text_linkml(
+        content=payload.content,
+        title=payload.title,
+        fmt=payload.format,
+        metadata=payload.metadata,
+        compile_wiki=payload.compile_wiki,
+        use_llm=use_llm or None,
+    )
+    return built.model_dump(mode="json")
+
+
+@router.get("/{doc_id}/linkml")
+def get_document_linkml(
+    doc_id: str,
+    request: Request,
+    download: str | None = Query(
+        default=None,
+        description="Set 'schema' or 'data' to download raw YAML directly.",
+    ),
+    use_llm: bool = Query(default=False, description="Re-run with optional LLM enrichment"),
+) -> Any:
+    """Export a document's modeled ontology as a LinkML schema + conforming data instances."""
+    from fastapi.responses import Response
+
+    built = _kb(request).export_document_linkml(doc_id, use_llm=use_llm or None)
+    if built is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+    if download == "schema":
+        return Response(
+            content=built.yaml_text,
+            media_type="application/yaml; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{built.schema_name}.linkml.yaml"'
+            },
+        )
+    if download == "data":
+        return Response(
+            content=built.data_yaml_text,
+            media_type="application/yaml; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{built.schema_name}.data.yaml"'
+            },
+        )
+    return built.model_dump(mode="json")
 
 
 @router.patch("/{doc_id}", response_model=Document)
