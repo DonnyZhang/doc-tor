@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { ontologyApi } from "@/api/modules/ontology";
+import { systemApi } from "@/api/modules/system";
 import FluentBadge from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
 import FluentDataList, { type DataListColumn } from "@/components/ui/FluentDataList.vue";
@@ -29,6 +30,7 @@ const revision = ref(0);
 const scopeMode = ref<"all" | "current">("all");
 const fetchLimit = ref(60);
 const loadError = ref<string | null>(null);
+const llmAvailable = ref(false);
 let reqSeq = 0;
 
 const visibleEvents = computed(() => {
@@ -61,11 +63,14 @@ const loadAction = useAsyncAction(async () => {
 });
 
 const rebuildAction = useAsyncAction(async () => {
-  const res = await ontologyApi.rebuildDynamic(false);
+  const res = await ontologyApi.rebuildDynamic(llmAvailable.value);
+  const modeLabel = res.llm_used
+    ? pick("LLM 语义分析", "LLM semantic analysis")
+    : pick("离线启发式", "heuristic fallback");
   toast.success(
     pick(
-      `动态本体已重建至 Rev #${res.ontology_revision}（${res.domains} 业务域 / ${res.object_types} 对象类 / ${res.link_types} 关系类）`,
-      `Rebuilt dynamic ontology to rev #${res.ontology_revision}.`,
+      `动态本体已通过${modeLabel}重建至 Rev #${res.ontology_revision}（${res.domains} 业务域 / ${res.object_types} 对象类 / ${res.link_types} 关系类）`,
+      `Rebuilt dynamic ontology (${modeLabel}) to rev #${res.ontology_revision}.`,
     ),
   );
   await loadAction.run();
@@ -79,11 +84,18 @@ function loadMore() {
 
 watch(
   () => props.open,
-  (isOpen) => {
+  async (isOpen) => {
     if (isOpen) {
       fetchLimit.value = 60;
       if (!props.activeDomain) scopeMode.value = "all";
       loadAction.run();
+      try {
+        const doc = await systemApi.getDoctor(false);
+        const provider = String(doc.providers?.llm_provider ?? "");
+        llmAvailable.value = Boolean(provider) && !provider.includes("Heuristic");
+      } catch {
+        llmAvailable.value = false;
+      }
     }
   },
 );

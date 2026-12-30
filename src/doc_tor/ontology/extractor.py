@@ -46,6 +46,100 @@ _PLACEHOLDER_VALUES = frozenset(
     {"未知", "不详", "无", "暂无", "unknown", "n/a", "na", "none", "null", "tbd"}
 )
 
+_NON_ONTOLOGY_TAGS = frozenset(
+    {
+        "pdf",
+        "md",
+        "markdown",
+        "txt",
+        "html",
+        "docx",
+        "url",
+        "upload",
+        "gdrive",
+        "drive",
+        "drive_sync",
+        "google-drive",
+        "google_drive",
+        "google_drive_rest",
+        "inbox",
+        "imported",
+        "sync",
+        "file",
+        "web",
+        "auto",
+    }
+)
+
+_HEADING_NUM_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"[一二三四五六七八九十百千万]+[、.．]\s*|"
+    r"\d+(?:\.\d+)*\s*[、.)）]?\s*|"
+    r"(?:阶段|步骤|第\s*[一二三四五六七八九十\d]+\s*(?:章|节|阶段|步))\s*[0-9一二三四五六七八九十]*\s*[·:：\-—]?\s*|"
+    r"(?:Stage|Phase|Step|Section|Chapter)\s*\d+\s*[·:：\-—]?\s*|"
+    r"[A-Z]\s*[·.]\s*"
+    r")+",
+    re.IGNORECASE,
+)
+_HEADING_BRACKET_NOTE_RE = re.compile(r"【[^】]{0,40}】|（[^）]{0,40}）|\([^)]{0,40}\)")
+_GENERIC_META_HEADINGS = frozenset(
+    {
+        "概述",
+        "简介",
+        "总结",
+        "摘要",
+        "背景",
+        "目录",
+        "附录",
+        "附表",
+        "参考文献",
+        "备注",
+        "总原则",
+        "核心原则",
+        "原则",
+        "约束与禁止",
+        "禁止事项",
+        "必填项",
+        "速查表",
+        "下游",
+        "说明",
+        "overview",
+        "summary",
+        "introduction",
+        "background",
+        "conclusion",
+        "appendix",
+        "references",
+        "notes",
+    }
+)
+_DYNAMIC_TYPE_NAME_RE = re.compile(r"^[A-Z][A-Za-z0-9]{1,31}$")
+
+
+def _clean_heading_entity_name(raw_heading: str) -> str | None:
+    """Clean a Markdown heading into a concise concept name, or return None if prose/meta."""
+    s = raw_heading.strip().strip("#*`_ ")
+    if not s:
+        return None
+    # Reject explicit pipeline/prose headings before stripping annotations
+    if any(ch in s for ch in ("→", "➔", ";", "；", "=", "。", "？", "?")):
+        return None
+    if re.search(r"[:：]\s*\S{8,}", s):
+        return None
+    s = _HEADING_BRACKET_NOTE_RE.sub("", s).strip()
+    s = _HEADING_NUM_PREFIX_RE.sub("", s).strip(" ·-—:：/\\")
+    if not s or len(s) < 2:
+        return None
+    # Reject if remaining text is still a sentence-like heading or pure meta label
+    if s.lower() in _GENERIC_META_HEADINGS or s in _GENERIC_META_HEADINGS:
+        return None
+    if any(ch in s for ch in (":", "：", "，", ",", "、")) and len(s) > 14:
+        return None
+    has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in s)
+    if (has_cjk and len(s) > 20) or (not has_cjk and len(s) > 48):
+        return None
+    return s
+
 
 def _is_empty_value(value: Any) -> bool:
     return value is None or value == "" or value == [] or value == {}
@@ -200,6 +294,7 @@ class OntologyExtractor:
         llm: LLMProvider,
         batch_max_chars: int = 6000,
         max_batches: int | None = None,
+        allow_dynamic_types: bool = False,
     ) -> None:
         if batch_max_chars < 1:
             raise ValueError("batch_max_chars must be >= 1")
@@ -208,7 +303,10 @@ class OntologyExtractor:
         self.llm = llm
         self.batch_max_chars = batch_max_chars
         self.max_batches = max_batches
+        self.allow_dynamic_types = allow_dynamic_types
         self.last_error: str | None = None
+        self.last_mode: str = "heuristic"
+        self.last_type_hints: dict[str, dict[str, str]] = {}
 
     def extract(
         self,
@@ -218,6 +316,8 @@ class OntologyExtractor:
         event_logger: EventLogger | None = None,
     ) -> ExtractionResult:
         self.last_error = None
+        self.last_mode = "heuristic"
+        self.last_type_hints = {}
         if event_logger is not None:
             event_logger(
                 "ontology_schema",
@@ -262,6 +362,7 @@ class OntologyExtractor:
                     )
             else:
                 if llm_result.entities:
+                    self.last_mode = "llm"
                     if event_logger is not None:
                         self._log_extracted_instances(
                             event_logger,
@@ -270,6 +371,7 @@ class OntologyExtractor:
                         )
                     return llm_result
                 fallback_reason = "llm_returned_empty"
+        self.last_mode = "heuristic_fallback" if fallback_reason else "heuristic"
         result = self._extract_heuristic(
             document,
             chunks,
@@ -277,7 +379,7 @@ class OntologyExtractor:
             include_headings=fallback_reason is None,
         )
         if event_logger is not None:
-            mode = "heuristic_fallback" if fallback_reason else "heuristic"
+            mode = self.last_mode
             self._log_extracted_instances(
                 event_logger,
                 mode=mode,
@@ -383,17 +485,33 @@ class OntologyExtractor:
             batch_header = (
                 f"Batch {batch_idx}/{len(batches)}\n" if len(batches) > 1 else ""
             )
+            dynamic_type_rule = (
+                "If none of the allowed ontology types accurately represents a core real-world "
+                "object in this document (e.g. WorkflowStage, ReviewGate, Deliverable, Metric, "
+                "Policy), you may propose up to 4 concise PascalCase English types and declare "
+                'them in "new_types": [{"name": "WorkflowStage", "display_name": "流程阶段", '
+                '"description": "..."}]. Otherwise reuse the allowed types. '
+                if self.allow_dynamic_types
+                else "Use only the allowed ontology types listed above. "
+            )
             prompt = (
-                "Extract ontology entities, their properties, and directed relations "
-                "from the document below.\n"
+                "Extract canonical real-world ontology entities, their structured properties, "
+                "and directed relations from the document below.\n"
                 f"Allowed ontology schema:\n{schema_json}\n\n"
                 "Return JSON with shape:\n"
-                '{"entities": [{"name": "...", "type": "...", "aliases": [], '
+                '{"new_types": [], '
+                '"entities": [{"name": "...", "type": "...", "aliases": [], '
                 '"properties": {}, "summary": "..."}], '
                 '"links": [{"source": "...", "relation": "...", '
                 '"target": "...", "properties": {}}]}\n'
-                "Rules: Only include properties supported by the text (omit unknown values). "
-                "For AUTHORED_BY, use direction Document -> Person "
+                "Rules:\n"
+                f"- {dynamic_type_rule}\n"
+                "- Entities must be real-world domain objects (concise noun phrases). "
+                "Do NOT emit Markdown heading numbers (e.g. '2.1 ...', '一、...'), full sentences, "
+                "section labels, or transport/file tags (e.g. 'gdrive', 'pdf', 'md', 'upload').\n"
+                "- Only include concise factual properties supported by the text "
+                "(omit unknown values and narrative sentences).\n"
+                "- For AUTHORED_BY, use direction Document -> Person "
                 "(source=document title, target=author name).\n\n"
                 f"Document title: {document.title}\n"
                 f"{batch_header}"
@@ -402,12 +520,29 @@ class OntologyExtractor:
             raw = self.llm.complete_json(
                 prompt,
                 system=(
-                    "You are an ontology knowledge extraction engine. "
-                    "Only extract factual items."
+                    "You are a Palantir Ontology knowledge modeling engine. "
+                    "Extract clean, canonical real-world entities, types, properties, and links. "
+                    "Output valid JSON only."
                 ),
             )
             if not isinstance(raw, dict):
                 continue
+
+            if self.allow_dynamic_types and isinstance(raw.get("new_types"), list):
+                for nt in raw["new_types"]:
+                    if not isinstance(nt, dict):
+                        continue
+                    nt_name = str(nt.get("name", "")).strip()
+                    if (
+                        nt_name
+                        and _DYNAMIC_TYPE_NAME_RE.fullmatch(nt_name)
+                        and len(self.last_type_hints) < 8
+                    ):
+                        self.last_type_hints[nt_name] = {
+                            "display_name": str(nt.get("display_name") or nt_name).strip(),
+                            "description": str(nt.get("description") or "").strip(),
+                        }
+                        type_names.add(nt_name)
 
             batch_first_chunk_id = batch[0].id
             batch_raw_entities = 0
@@ -419,7 +554,7 @@ class OntologyExtractor:
                         continue
                     name = str(item.get("name", "")).strip()
                     etype = str(item.get("type", "Concept")).strip() or "Concept"
-                    if not name:
+                    if not name or normalize_entity_name(name) in _NON_ONTOLOGY_TAGS:
                         continue
                     batch_raw_entities += 1
                     if type_names and etype not in type_names:
@@ -433,7 +568,10 @@ class OntologyExtractor:
                             event_logger(
                                 "ontology_schema",
                                 "warning",
-                                f"Unknown entity type '{etype}' for '{name}' mapped to 'Concept'.",
+                                (
+                                    f"Unknown entity type '{etype}' for '{name}' "
+                                    "mapped to 'Concept'."
+                                ),
                                 {
                                     "entity_name": name,
                                     "original_type": etype,
@@ -759,7 +897,10 @@ class OntologyExtractor:
         if isinstance(tags, list):
             for tag in tags:
                 if isinstance(tag, str) and tag.strip():
-                    ent = register(tag.strip(), "Concept", properties={"source": "frontmatter_tag"})
+                    clean_tag = tag.strip()
+                    if clean_tag.lower() in _NON_ONTOLOGY_TAGS:
+                        continue
+                    ent = register(clean_tag, "Concept", properties={"source": "frontmatter_tag"})
                     if ent:
                         source_counts["tags"] += 1
 
@@ -778,9 +919,15 @@ class OntologyExtractor:
                         heading
                         and not is_page_hdr
                         and normalize_entity_name(heading) != normalize_entity_name(document.title)
-                        and register(heading, "Concept", chunk_id=chunk.id)
                     ):
-                        source_counts["headings"] += 1
+                        clean_heading = _clean_heading_entity_name(heading)
+                        if (
+                            clean_heading
+                            and normalize_entity_name(clean_heading)
+                            != normalize_entity_name(document.title)
+                            and register(clean_heading, "Concept", chunk_id=chunk.id)
+                        ):
+                            source_counts["headings"] += 1
 
             for match in _WIKILINK_RE.finditer(chunk.content):
                 if register(match.group(1), "Concept", chunk_id=chunk.id):

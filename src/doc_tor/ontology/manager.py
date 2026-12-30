@@ -733,6 +733,7 @@ class OntologyManager:
             chunks,
             raw_result.entities,
             raw_result.links,
+            prefer_llm_entities=(self.extractor.last_mode == "llm"),
         )
         existing_entities = self.graph_store.list_entities()
         candidate_vectors = self._load_candidate_vectors() or None

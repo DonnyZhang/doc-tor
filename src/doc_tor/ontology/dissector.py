@@ -25,7 +25,7 @@ from doc_tor.models.ontology import (
     OntologyRule,
     RelationLink,
 )
-from doc_tor.ontology.extractor import merge_properties
+from doc_tor.ontology.extractor import _clean_heading_entity_name, merge_properties
 from doc_tor.storage.graph import normalize_entity_name
 
 logger = logging.getLogger(__name__)
@@ -1947,6 +1947,7 @@ class DocumentOntologyDissector:
         base_links: list[RelationLink],
         *,
         use_llm: bool | None = None,
+        prefer_llm_entities: bool = False,
     ) -> ExtractionResult:
         """Enrich entities/links and extract stateful links, business rules, and constraints."""
         entities_by_norm: dict[str, EntityInstance] = {}
@@ -2177,11 +2178,17 @@ class DocumentOntologyDissector:
                 nonlocal active_entity
                 if active_entity is not None:
                     return active_entity
-                if heading and not _is_document_banner_heading(heading, document.title):
-                    ent = ensure_entity(heading, chunk_id=cid)
-                    if ent is not None:
-                        active_entity = ent
-                        return ent
+                if (
+                    not prefer_llm_entities
+                    and heading
+                    and not _is_document_banner_heading(heading, document.title)
+                ):
+                    clean_h = _clean_heading_entity_name(heading)
+                    if clean_h and not _is_generic_heading(clean_h):
+                        ent = ensure_entity(clean_h, chunk_id=cid)
+                        if ent is not None:
+                            active_entity = ent
+                            return ent
                 subj = get_or_create_primary_subject(cid)
                 if subj is not None:
                     active_entity = subj
@@ -2374,9 +2381,55 @@ class DocumentOntologyDissector:
                     ):
                         target = resolve_property_target(active_heading, chunk.id)
                         if target is not None:
-                            target.properties = merge_properties(
-                                target.properties, {k_raw: v_raw}
+                            has_struct_val = bool(
+                                re.search(
+                                    r"\d+(?:\.\d+)?\s*(?:%|ms|s|小时|分钟|天|元|港元|美元|bps|v\d)?|"
+                                    r"^[vV]\d+\.\d+",
+                                    v_raw,
+                                )
                             )
+                            _non_prop_labels = frozenset(
+                                {
+                                    "禁止",
+                                    "严禁",
+                                    "约束",
+                                    "注意",
+                                    "提示",
+                                    "说明",
+                                    "示例",
+                                    "纠正",
+                                    "不评估",
+                                    "为何在此",
+                                }
+                            )
+                            is_option_or_label = target.entity_type in {
+                                "Concept",
+                                "Document",
+                            } and (
+                                " / " in k_raw
+                                or k_raw in _non_prop_labels
+                                or (prefer_llm_entities and not has_struct_val)
+                            )
+                            is_prose_def = is_option_or_label or (
+                                target.entity_type in {"Concept", "Document"}
+                                and (
+                                    "→" in v_raw
+                                    or "；" in v_raw
+                                    or ";" in v_raw
+                                    or (
+                                        not has_struct_val
+                                        and (
+                                            ("，" in v_raw or "," in v_raw)
+                                            and len(v_raw) > 14
+                                            or len(v_raw) > 32
+                                        )
+                                    )
+                                )
+                            )
+                            if not is_prose_def:
+                                target.properties = merge_properties(
+                                    target.properties, {k_raw: v_raw}
+                                )
 
             # Pass 2: Sentence-level inline properties, stateful links, rules, and constraints
             sentences = [

@@ -280,10 +280,25 @@ export const ontologyApi = {
       params: { ...(domain ? { domain } : {}), limit },
     });
   },
-  rebuildDynamic(useLlm = false): Promise<{ ontology_revision: number; domains: number; object_types: number; link_types: number }> {
+  rebuildDynamic(
+    useLlm = false,
+    reextract = false,
+  ): Promise<{
+    ontology_revision: number;
+    documents_processed?: number;
+    reextracted_docs?: number;
+    domains: number;
+    object_types: number;
+    link_types: number;
+    llm_available?: boolean;
+    llm_used?: boolean;
+    llm_provider?: string;
+    llm_model?: string;
+    llm_error?: string | null;
+  }> {
     return apiRequest("/api/v2/ontologies/rebuild", {
       method: "POST",
-      body: { use_llm: useLlm },
+      body: { use_llm: useLlm, reextract },
     });
   },
   exportDomainLinkML(domainApiName: string): Promise<LinkMLBuildResult> {
