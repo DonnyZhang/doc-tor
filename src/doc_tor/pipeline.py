@@ -105,7 +105,7 @@ class KnowledgeBase:
 
         self.ontology = OntologyManager(
             graph_store=self.graph_store,
-            extractor=OntologyExtractor(self.llm),
+            extractor=OntologyExtractor(self.llm, allow_dynamic_types=True),
         )
         self.ontology_evolution = DynamicOntologyEngine(
             graph_store=self.graph_store,
@@ -394,6 +394,7 @@ class KnowledgeBase:
                 trigger="update" if updated else "ingest",
                 doc_vectors=doc_chunk_vectors,
             )
+            self._apply_dynamic_type_hints()
             if updated:
                 self.ontology_evolution.reconcile_pruned_schemas(trigger="update")
                 evo["ontology_revision"] = self.graph_store.get_ontology_revision()
@@ -772,15 +773,57 @@ class KnowledgeBase:
         self._refresh_constraint_evaluations()
         return merged
 
-    def rebuild_dynamic_ontology(self, *, use_llm: bool = False) -> dict[str, Any]:
+    def _apply_dynamic_type_hints(self) -> None:
+        """Apply LLM-supplied display names/descriptions to newly induced ObjectTypes."""
+        hints = getattr(self.ontology.extractor, "last_type_hints", None) or {}
+        if not hints:
+            return
+        for type_name, meta in hints.items():
+            existing = self.graph_store.get_type(type_name)
+            if existing is None or existing.locked:
+                continue
+            disp = str(meta.get("display_name") or "").strip()
+            desc = str(meta.get("description") or "").strip()
+            updates: dict[str, str] = {}
+            if disp and existing.display_name == existing.name and disp != existing.name:
+                updates["display_name"] = disp
+            if desc and existing.description.startswith("由文档《"):
+                updates["description"] = desc
+            if updates:
+                self.graph_store.upsert_type(existing.model_copy(update=updates))
+
+    def rebuild_dynamic_ontology(
+        self,
+        *,
+        use_llm: bool = False,
+        reextract: bool = False,
+    ) -> dict[str, Any]:
         """Reconcile all dynamic BusinessDomains, ObjectTypes, and LinkTypes from stored docs."""
-        res = self.ontology_evolution.rebuild_from_kb(
-            self.db.list_documents(),
-            use_llm=use_llm,
-        )
+        docs = self.db.list_documents()
+        reextracted_docs = 0
+        if reextract:
+            for doc in docs:
+                chunks = self.db.get_chunks_by_document(doc.id)
+                self.graph_store.remove_document_references(doc.id)
+                self.graph_store.replace_document_rules(doc.id, [])
+                self.graph_store.replace_document_constraints(doc.id, [])
+                extraction = self.ontology.extract_and_store(doc, chunks)
+                self._embed_and_store_entities(extraction.entities)
+                reextracted_docs += 1
+
+        res = self.ontology_evolution.rebuild_from_kb(docs, use_llm=use_llm)
+        if reextract:
+            self._apply_dynamic_type_hints()
         self._embed_and_store_entities(self.graph_store.list_entities())
         self._refresh_constraint_evaluations()
-        return res
+        llm_provider = type(self.llm).__name__
+        llm_model = str(getattr(self.llm, "model", self.settings.llm_model))
+        return {
+            **res,
+            "reextracted_docs": reextracted_docs,
+            "llm_provider": llm_provider,
+            "llm_model": llm_model,
+        }
 
     def reindex_vectors(self, batch_size: int = 64) -> dict[str, Any]:
         """Re-embed all stored chunks and entities in batches and update vector store + kb_meta."""

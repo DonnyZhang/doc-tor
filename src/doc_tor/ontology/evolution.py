@@ -13,6 +13,7 @@ Whenever documents are ingested, updated, or deleted in the knowledge base, this
 from __future__ import annotations
 
 import json
+import logging
 import re
 import unicodedata
 import uuid
@@ -47,6 +48,8 @@ from doc_tor.ontology.linkml import (
 from doc_tor.ontology.resolution import cosine_similarity, fold_cjk_variants
 from doc_tor.ontology.schema import DEFAULT_ONTOLOGY_TYPES
 from doc_tor.storage.graph import OntologyGraphStore, normalize_entity_name
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -321,7 +324,30 @@ _GENERAL_DOMAIN = _DomainProfile(
 )
 
 _DOMAIN_SLUG_RE = re.compile(r"[^a-z0-9_]+")
-_NON_DOMAIN_TAGS = frozenset({"pdf", "md", "markdown", "txt", "html", "docx", "url", "upload"})
+_NON_DOMAIN_TAGS = frozenset(
+    {
+        "pdf",
+        "md",
+        "markdown",
+        "txt",
+        "html",
+        "docx",
+        "url",
+        "upload",
+        "gdrive",
+        "drive",
+        "drive_sync",
+        "google-drive",
+        "google_drive",
+        "google_drive_rest",
+        "inbox",
+        "imported",
+        "sync",
+        "file",
+        "web",
+        "auto",
+    }
+)
 _ASCII_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9\-]{1,30}")
 _CJK_SEQ_RE = re.compile(r"[\u4e00-\u9fff]{2,24}")
 _HEADING_LINE_RE = re.compile(r"^\s*#{1,3}\s+(.+?)\s*$", re.MULTILINE)
@@ -762,7 +788,7 @@ def _extract_cjk_terms(text: str) -> list[str]:
             for zh_stem, _ in _ZH_DOMAIN_STEM_TO_EN:
                 if zh_stem in seq and zh_stem not in _ZH_STOPWORDS:
                     terms.append(zh_stem)
-            if len(cleaned) >= 4:
+            if len(cleaned) > 6:
                 for idx in range(0, len(cleaned) - 1):
                     bg = cleaned[idx : idx + 2]
                     if bg not in _ZH_STOPWORDS:
@@ -1067,6 +1093,8 @@ class DynamicOntologyEngine:
         self.graph_store = graph_store
         self.llm = llm
         self._pending_domain_keywords: dict[str, list[str]] = {}
+        self.last_llm_error: str | None = None
+        self.last_llm_domains_used: bool = False
 
     # -- Hybrid & Unsupervised Semantic Domain Classification --
 
@@ -1398,52 +1426,140 @@ class DynamicOntologyEngine:
             )
         ]
 
+    @staticmethod
+    def _build_domain_llm_excerpt(
+        doc: Document, extraction: ExtractionResult
+    ) -> tuple[str, str, list[str], list[str]]:
+        """Build outline, balanced body excerpt, clean tags, and clean entities for domain LLM."""
+        md = doc.markdown or ""
+        headings = [
+            re.sub(r"\s+", " ", m.group(1)).strip()
+            for m in _HEADING_LINE_RE.finditer(md)
+        ][:16]
+        outline = "\n".join(f"- {h}" for h in headings) if headings else "(none)"
+
+        max_excerpt = 5500
+        if len(md) <= max_excerpt:
+            excerpt = md
+        else:
+            head_len = 2400
+            mid_len = 1550
+            tail_len = 1550
+            mid_start = max(head_len, (len(md) - mid_len) // 2)
+            excerpt = (
+                md[:head_len].rstrip()
+                + "\n\n...[middle excerpt]...\n\n"
+                + md[mid_start : mid_start + mid_len].strip()
+                + "\n\n...[end excerpt]...\n\n"
+                + md[-tail_len:].lstrip()
+            )
+
+        clean_tags = [
+            str(t).strip()
+            for t in ((doc.metadata or {}).get("tags") or [])
+            if isinstance(t, str)
+            and str(t).strip()
+            and str(t).strip().lower() not in _NON_DOMAIN_TAGS
+        ]
+        clean_entities = [
+            f"{e.name}({e.entity_type})"
+            for e in extraction.entities
+            if e.entity_type != "Document"
+            and normalize_entity_name(e.name) not in _NON_DOMAIN_TAGS
+            and len(e.name.strip()) <= 36
+        ][:25]
+        return outline, excerpt, clean_tags, clean_entities
+
     def _classify_domains_with_llm(
         self,
         doc: Document,
         extraction: ExtractionResult,
     ) -> list[tuple[str, str, str, float, str]]:
         assert self.llm is not None
+        self.last_llm_error = None
         existing = self.graph_store.list_domains()
         existing_catalog = [
             {"api_name": d.api_name, "display_name": d.display_name, "description": d.description}
             for d in existing
+            if d.api_name.lower() not in _NON_DOMAIN_TAGS
         ]
-        entity_summary = [
-            f"{e.name}({e.entity_type})" for e in extraction.entities[:25]
-        ]
+        outline, excerpt, clean_tags, entity_summary = self._build_domain_llm_excerpt(
+            doc, extraction
+        )
+        ents_line = ", ".join(entity_summary) if entity_summary else "(none)"
         prompt = (
-            "Classify the following document into 1-2 Palantir-style Business Domains. "
-            "Prefer reusing an existing domain from the catalog if it fits well; otherwise "
-            "propose a concise snake_case api_name and clear display_name.\n\n"
+            "Analyze the document below and classify it into 1-2 real-world Palantir-style "
+            "Business Domains.\n"
+            "Rules:\n"
+            "1. Prefer reusing an existing domain from the catalog only if it is a genuinely "
+            "strong semantic fit; otherwise propose a clean new canonical Business Domain.\n"
+            "2. NEVER name a domain after a storage/transport/format tag (such as gdrive, "
+            "drive, upload, inbox, pdf, md, web).\n"
+            "3. NEVER copy the raw document title, subtitle, version note (e.g. 修订版), or a "
+            "numbered section heading (e.g. 2.1 ..., 一、...) as the domain display_name.\n"
+            "4. Choose a concise, real-world industry/business capability name matching the "
+            "document's primary language (e.g. for a Chinese screenplay workflow spec use "
+            "'剧本创作与影视制作' with api_name 'screenplay_production'; for HSBC interim "
+            "financials use '金融财报与财务披露' with api_name 'financial_reporting').\n"
+            "5. Provide a crisp 1-sentence description and 5-10 real domain keywords "
+            "(no broken substrings, no tags like 'gdrive').\n\n"
             f"Existing domains: {json.dumps(existing_catalog, ensure_ascii=False)}\n"
             f"Document title: {doc.title}\n"
-            f"Extracted entities: {', '.join(entity_summary)}\n"
-            f"Excerpt:\n{doc.markdown[:1800]}\n\n"
+            f"Clean tags: {', '.join(clean_tags) if clean_tags else '(none)'}\n"
+            f"Document outline:\n{outline}\n"
+            f"Representative entities: {ents_line}\n"
+            f"Document excerpt:\n{excerpt}\n\n"
             'Return strict JSON: {"domains": [{"api_name": "snake_case", '
-            '"display_name": "Human Name", "description": "Short summary", "confidence": 0.9}]}'
+            '"display_name": "Real-World Domain Name", "description": "One-sentence scope", '
+            '"keywords": ["kw1", "kw2"], "confidence": 0.9}]}'
         )
         try:
-            raw = self.llm.generate(
+            parsed = self.llm.complete_json(
                 prompt,
-                system_prompt="You are a Palantir Ontology Architect. Output valid JSON only.",
-                temperature=0.1,
+                system=(
+                    "You are a Palantir Ontology Architect specializing in real-world "
+                    "Business Domain taxonomy and semantic modeling. Output valid JSON only."
+                ),
             )
-            match = re.search(r"\{[\s\S]*\}", raw)
-            if not match:
+            if not isinstance(parsed, dict):
+                self.last_llm_error = "llm_returned_non_dict"
                 return []
-            parsed = json.loads(match.group(0))
             out: list[tuple[str, str, str, float, str]] = []
             for item in (parsed.get("domains") or [])[:2]:
                 if not isinstance(item, dict):
                     continue
-                api_name = normalize_domain_api_name(str(item.get("api_name") or ""))
+                raw_api = str(item.get("api_name") or "").strip()
+                api_name = normalize_domain_api_name(raw_api)
+                if not raw_api or api_name.lower() in _NON_DOMAIN_TAGS:
+                    continue
                 display = str(item.get("display_name") or api_name).strip() or api_name
+                if display.lower() in _NON_DOMAIN_TAGS:
+                    continue
                 desc = str(item.get("description") or "").strip()
-                conf = float(item.get("confidence", 0.85))
+                raw_kw = item.get("keywords")
+                if isinstance(raw_kw, list):
+                    clean_kw = [
+                        str(k).strip()
+                        for k in raw_kw
+                        if isinstance(k, str)
+                        and len(str(k).strip()) >= 2
+                        and str(k).strip().lower() not in _NON_DOMAIN_TAGS
+                    ][:12]
+                    if clean_kw:
+                        self._pending_domain_keywords[api_name] = clean_kw
+                conf = float(item.get("confidence", 0.88))
                 out.append((api_name, display, desc, max(0.1, min(conf, 1.0)), "auto_llm"))
+            if out:
+                self.last_llm_domains_used = True
             return out
-        except Exception:
+        except Exception as exc:
+            self.last_llm_error = f"{type(exc).__name__}: {exc}"
+            logger.warning(
+                "LLM domain classification failed for %s (%s): %s; falling back to heuristic.",
+                doc.id,
+                type(exc).__name__,
+                exc,
+            )
             return []
 
     # -- Dynamic Evolution on Document Ingest / Update / Delete --
@@ -1538,11 +1654,20 @@ class DynamicOntologyEngine:
             doc_tags = [
                 str(t).strip()
                 for t in ((doc.metadata or {}).get("tags") or [])
-                if isinstance(t, str) and str(t).strip()
+                if isinstance(t, str)
+                and str(t).strip()
+                and str(t).strip().lower() not in _NON_DOMAIN_TAGS
             ]
-            initial_kw = _merge_unique(_merge_unique(seed_kw, clustered_kw), doc_tags)
+            if assigned_by == "auto_llm" and clustered_kw:
+                initial_kw = _merge_unique(clustered_kw, doc_tags)
+            else:
+                initial_kw = _merge_unique(_merge_unique(seed_kw, clustered_kw), doc_tags)
             if existing_dom is None:
-                kw_cap = 12 if assigned_by == "auto_cluster" and not doc_tags else 24
+                kw_cap = (
+                    12
+                    if assigned_by in {"auto_cluster", "auto_llm"} and not doc_tags
+                    else 24
+                )
                 dom = BusinessDomain(
                     api_name=api_name,
                     display_name=display_name,
@@ -1575,17 +1700,45 @@ class DynamicOntologyEngine:
                 added_otypes = [t for t in new_otypes if t not in existing_dom.object_types]
                 added_ltypes = [t for t in new_ltypes if t not in existing_dom.link_types]
                 new_doc_added = doc.id not in existing_dom.source_doc_ids
+                cleaned_existing_kw = [
+                    k for k in existing_dom.keywords if k.lower() not in _NON_DOMAIN_TAGS
+                ]
                 merged_kw = (
                     existing_dom.keywords
                     if existing_dom.locked
-                    else _merge_unique(
-                        _merge_unique(existing_dom.keywords, clustered_kw), doc_tags
-                    )[:24]
+                    else (
+                        _merge_unique(clustered_kw, doc_tags)[:24]
+                        if (assigned_by == "auto_llm" and trigger == "rebuild" and clustered_kw)
+                        else _merge_unique(
+                            _merge_unique(cleaned_existing_kw, clustered_kw), doc_tags
+                        )[:24]
+                    )
                 )
                 added_kw = [k for k in merged_kw if k not in existing_dom.keywords]
-                changed = bool(new_doc_added or added_otypes or added_ltypes or added_kw)
+                removed_kw = [k for k in existing_dom.keywords if k not in merged_kw]
+                new_display = existing_dom.display_name
+                new_desc = existing_dom.description
+                if not existing_dom.locked and assigned_by == "auto_llm" and trigger == "rebuild":
+                    if display_name and display_name != api_name:
+                        new_display = display_name
+                    if description:
+                        new_desc = description
+                meta_changed = (
+                    new_display != existing_dom.display_name
+                    or new_desc != existing_dom.description
+                )
+                changed = bool(
+                    new_doc_added
+                    or added_otypes
+                    or added_ltypes
+                    or added_kw
+                    or removed_kw
+                    or meta_changed
+                )
                 updated_dom = existing_dom.model_copy(
                     update={
+                        "display_name": new_display,
+                        "description": new_desc,
                         "source_doc_ids": new_docs,
                         "object_types": new_otypes,
                         "link_types": new_ltypes,
@@ -2765,6 +2918,9 @@ class DynamicOntologyEngine:
         all_rules = self.graph_store.list_rules()
         all_constraints = self.graph_store.list_constraints()
 
+        llm_available = _has_real_llm(self.llm)
+        llm_used_any = False
+        llm_errors: list[str] = []
         evolved_docs = 0
         for doc in documents:
             doc_entities = [e for e in all_entities if doc.id in e.source_doc_ids]
@@ -2787,7 +2943,13 @@ class DynamicOntologyEngine:
                 rules=doc_rules,
                 constraints=doc_constraints,
             )
+            self.last_llm_domains_used = False
+            self.last_llm_error = None
             self.evolve_for_document(doc, extraction, trigger="rebuild", use_llm=use_llm)
+            if self.last_llm_domains_used:
+                llm_used_any = True
+            if self.last_llm_error:
+                llm_errors.append(self.last_llm_error)
             evolved_docs += 1
 
         # Also materialize any link types for manually added links not tied to a doc
@@ -2826,6 +2988,7 @@ class DynamicOntologyEngine:
 
         self.reconcile_pruned_schemas(trigger="rebuild", bump_revision=False)
 
+        first_error = llm_errors[0] if llm_errors else None
         rev = self.graph_store.bump_ontology_revision()
         self.graph_store.record_evolution_event(
             OntologyEvolutionEvent(
@@ -2838,13 +3001,17 @@ class DynamicOntologyEngine:
                     f"全库动态本体重建完成：扫描 {evolved_docs} 份文档，"
                     f"{len(self.graph_store.list_domains())} 个业务域，"
                     f"{len(self.graph_store.list_types())} 个对象类型，"
-                    f"{len(self.graph_store.list_link_types())} 个关系类型。"
+                    f"{len(self.graph_store.list_link_types())} 个关系类型"
+                    f"（{'LLM 语义分析' if llm_used_any else '离线启发式'}）。"
                 ),
                 diff={
                     "documents": evolved_docs,
                     "domains": len(self.graph_store.list_domains()),
                     "object_types": len(self.graph_store.list_types()),
                     "link_types": len(self.graph_store.list_link_types()),
+                    "llm_available": llm_available,
+                    "llm_used": llm_used_any,
+                    "llm_error": first_error,
                 },
             )
         )
@@ -2854,6 +3021,9 @@ class DynamicOntologyEngine:
             "domains": len(self.graph_store.list_domains()),
             "object_types": len(self.graph_store.list_types()),
             "link_types": len(self.graph_store.list_link_types()),
+            "llm_available": llm_available,
+            "llm_used": llm_used_any,
+            "llm_error": first_error,
         }
 
     # -- Helpers --

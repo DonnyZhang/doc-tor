@@ -94,6 +94,7 @@ class UpdateObjectTypeRequest(BaseModel):
 
 class RebuildOntologyRequest(BaseModel):
     use_llm: bool = False
+    reextract: bool = False
 
 
 class QuickObjectFilterParams(BaseModel):
@@ -141,7 +142,8 @@ def rebuild_dynamic_ontology(
 ) -> dict[str, Any]:
     """Reconcile all BusinessDomains, ObjectTypes, and LinkTypes from stored KB documents."""
     use_llm = payload.use_llm if payload else False
-    return _kb(request).rebuild_dynamic_ontology(use_llm=use_llm)
+    reextract = payload.reextract if payload else False
+    return _kb(request).rebuild_dynamic_ontology(use_llm=use_llm, reextract=reextract)
 
 
 # ---------------------------------------------------------------------------

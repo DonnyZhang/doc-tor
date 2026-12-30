@@ -2,24 +2,19 @@
 title: Architecture
 type: concept
 created_at: '2026-12-24T16:38:35.132902+00:00'
-updated_at: '2026-12-30T13:45:28.671411+00:00'
-revision: 22
+updated_at: '2026-12-30T14:42:23.389312+00:00'
+revision: 23
 body_hash: 1badf12cd6009355
 updated_by: manual
 origin: manual
 sources:
 - path: pyproject.toml
-  content_hash: 545bf0e431f3b9df4937f07ea15f1a1ef5bc6beb15e4ff7a67748f6074f39c90
+  content_hash: b0244d79e6eb89becd4d87265e3b07b3cb2d52205317c38a6506615c9eeb81b4
 - path: src/doc_tor/pipeline.py
-  content_hash: a24efaec15e9c5c775f57e46e2307602f270829809cdd9e545a2e0659375a8ff
+  content_hash: 831a6485304fcdbbf0953c48b6e23c16da5702e0cf8409943b44c4b654168f59
 - path: src/doc_tor/wiki/linter.py
   content_hash: 6a2182b965153054343ebfbfa7a8b07e3dcc4670b6bae0518d90e5aaab3b827d
 changelog:
-- rev: 3
-  at: '2026-12-24T17:19:58.026413+00:00'
-  by: doc-tor
-  note: Add pluggable reranker, LLM/embedding presets, and Quartz 5 Pages workflow
-  body_hash: 928fd60772d6a869
 - rev: 4
   at: '2026-12-25T01:58:26.167700+00:00'
   by: doc-tor
@@ -129,6 +124,11 @@ changelog:
   by: manual
   note: 'v0.5.0: Google Sign-In, first-time Google Drive storage onboarding, and Google
     Drive REST API v3 persistent upload storage'
+  body_hash: 1badf12cd6009355
+- rev: 23
+  at: '2026-12-30T14:42:23.389312+00:00'
+  by: manual
+  note: sync v0.5.1 LLM domain induction, dynamic types, and extraction hygiene
   body_hash: 1badf12cd6009355
 ---
 

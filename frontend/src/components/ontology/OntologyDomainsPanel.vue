@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, ref, useId } from "vue";
+import { computed, onMounted, ref, useId } from "vue";
 import { ontologyApi } from "@/api/modules/ontology";
+import { systemApi } from "@/api/modules/system";
 import FluentBadge from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
 import FluentDataList, { type DataListColumn } from "@/components/ui/FluentDataList.vue";
@@ -30,6 +31,25 @@ const uid = useId();
 const searchQuery = ref("");
 const lockingDomain = ref("");
 const rebuildUseLlm = ref(false);
+const rebuildReextract = ref(false);
+const llmAvailable = ref<boolean | null>(null);
+const llmLabel = ref("");
+
+onMounted(async () => {
+  try {
+    const doc = await systemApi.getDoctor(false);
+    const provider = String(doc.providers?.llm_provider ?? "");
+    const model = String(doc.providers?.llm_model ?? "");
+    const available = Boolean(provider) && !provider.includes("Heuristic");
+    llmAvailable.value = available;
+    llmLabel.value = available ? (model || provider) : "";
+    if (available) {
+      rebuildUseLlm.value = true;
+    }
+  } catch {
+    llmAvailable.value = null;
+  }
+});
 
 /* ---------- Edit / Rename Domain Drawer ---------- */
 const editDrawerOpen = ref(false);
@@ -114,13 +134,32 @@ const mergeDomainAction = useAsyncAction(async () => {
 
 /* ---------- Re-cluster / Rebuild Domains ---------- */
 const rebuildAction = useAsyncAction(async () => {
-  const res = await ontologyApi.rebuildDynamic(rebuildUseLlm.value);
-  toast.success(
-    pick(
-      `已完成动态业务域聚类重建（Rev #${res.ontology_revision}：${res.domains} 业务域 / ${res.object_types} 对象类 / ${res.link_types} 关系类）`,
-      `Rebuilt domains to Rev #${res.ontology_revision} (${res.domains} domains, ${res.object_types} ObjectTypes).`,
-    ),
-  );
+  const res = await ontologyApi.rebuildDynamic(rebuildUseLlm.value, rebuildReextract.value);
+  if (rebuildUseLlm.value && res.llm_available === false) {
+    toast.warning(
+      pick(
+        `未配置外部 LLM，已回退离线启发式重建（Rev #${res.ontology_revision}：${res.domains} 业务域 / ${res.object_types} 对象类）`,
+        `No external LLM configured; rebuilt with heuristic fallback (Rev #${res.ontology_revision}).`,
+      ),
+    );
+  } else if (res.llm_error) {
+    toast.warning(
+      pick(
+        `LLM 归纳出现异常（${res.llm_error}），已部分回退启发式重建（Rev #${res.ontology_revision}）`,
+        `LLM classification issue (${res.llm_error}); completed Rev #${res.ontology_revision}.`,
+      ),
+    );
+  } else {
+    const modeLabel = res.llm_used
+      ? pick("LLM 语义分析", "LLM semantic analysis")
+      : pick("启发式", "heuristic");
+    toast.success(
+      pick(
+        `已通过${modeLabel}重建（Rev #${res.ontology_revision}：${res.domains} 业务域 / ${res.object_types} 对象类 / ${res.link_types} 关系类）`,
+        `Rebuilt via ${modeLabel} to Rev #${res.ontology_revision} (${res.domains} domains, ${res.object_types} ObjectTypes).`,
+      ),
+    );
+  }
   emit("refresh");
 });
 
@@ -183,9 +222,19 @@ const columns = computed<DataListColumn[]>(() => [
       </search>
 
       <div class="f-gov-actions">
+        <FluentBadge v-if="llmAvailable === true" tone="success">
+          LLM: {{ llmLabel }}
+        </FluentBadge>
+        <FluentBadge v-else-if="llmAvailable === false" tone="warning">
+          {{ pick("离线启发式（未配置 LLM）", "Offline heuristic (no LLM)") }}
+        </FluentBadge>
         <label class="f-check-inline" :for="`${uid}-llm`">
           <input :id="`${uid}-llm`" v-model="rebuildUseLlm" type="checkbox" name="use_llm" />
           <span>{{ pick("LLM 语义聚类", "Use LLM") }}</span>
+        </label>
+        <label class="f-check-inline" :for="`${uid}-reextract`">
+          <input :id="`${uid}-reextract`" v-model="rebuildReextract" type="checkbox" name="reextract" />
+          <span>{{ pick("重新抽取实体", "Re-extract") }}</span>
         </label>
         <FluentButton
           type="button"
