@@ -200,7 +200,7 @@ def drive_env(tmp_path: Path):
 
 def test_user_drive_storage_onboarding_upload_download_rename_trash_and_sync(drive_env) -> None:
     client, mock_drive = drive_env
-    headers = {"X-Google-Drive-Token": mock_drive.expected_token}
+    headers = {"X-DocTor-Drive-Token": mock_drive.expected_token}
 
     # 1. Missing token -> 401
     r_unauth = client.get("/api/v1/drive/storage/about")
@@ -239,8 +239,8 @@ def test_user_drive_storage_onboarding_upload_download_rename_trash_and_sync(dri
     # 4. Upload file -> stored directly in user's Google Drive folder via API + ingested
     drive_headers = {
         **headers,
-        "X-Google-Drive-Folder-Id": folder_id,
-        "X-Google-Drive-Folder-Name": "doc-tor-storage",
+        "X-DocTor-Drive-Folder-Id": folder_id,
+        "X-DocTor-Drive-Folder-Name": "doc-tor-storage",
     }
     md_bytes = (
         b"# Treasury Policy 2026\n\n"

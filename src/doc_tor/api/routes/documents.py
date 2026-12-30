@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import Response
@@ -35,9 +35,22 @@ def _kb(request: Request) -> KnowledgeBase:
 
 
 def _drive_headers(request: Request) -> tuple[str | None, str, str]:
-    token = (request.headers.get("x-google-drive-token") or "").strip() or None
-    folder_id = (request.headers.get("x-google-drive-folder-id") or "").strip()
-    folder_name = (request.headers.get("x-google-drive-folder-name") or "").strip()
+    token = (
+        request.headers.get("x-doctor-drive-token")
+        or request.headers.get("x-google-drive-token")
+        or ""
+    ).strip() or None
+    folder_id = (
+        request.headers.get("x-doctor-drive-folder-id")
+        or request.headers.get("x-google-drive-folder-id")
+        or ""
+    ).strip()
+    raw_name = (
+        request.headers.get("x-doctor-drive-folder-name")
+        or request.headers.get("x-google-drive-folder-name")
+        or ""
+    ).strip()
+    folder_name = unquote(raw_name) if raw_name else ""
     return token, folder_id, folder_name
 
 

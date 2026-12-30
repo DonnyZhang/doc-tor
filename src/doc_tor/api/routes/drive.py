@@ -21,7 +21,11 @@ def _kb(request: Request) -> KnowledgeBase:
 
 
 def _drive_token(request: Request) -> str | None:
-    raw = (request.headers.get("x-google-drive-token") or "").strip()
+    raw = (
+        request.headers.get("x-doctor-drive-token")
+        or request.headers.get("x-google-drive-token")
+        or ""
+    ).strip()
     return raw or None
 
 

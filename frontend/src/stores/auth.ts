@@ -176,15 +176,18 @@ export const useAuthStore = defineStore("auth", () => {
   );
 
   // Register centralized Drive OAuth header provider for all backend API requests
+  // Note: Use X-DocTor-Drive-* (not X-Google-*) because Google Frontend (GFE) on Cloud Run strips X-Google-* headers.
   registerDriveContextProvider(() => {
     const headers: Record<string, string> = {};
     if (driveAccessToken.value && Date.now() < tokenExpiresAt.value) {
-      headers["X-Google-Drive-Token"] = driveAccessToken.value;
+      headers["X-DocTor-Drive-Token"] = driveAccessToken.value;
     }
     if (isDriveStorageActive.value && storageProfile.value?.driveFolderId) {
-      headers["X-Google-Drive-Folder-Id"] = storageProfile.value.driveFolderId;
+      headers["X-DocTor-Drive-Folder-Id"] = storageProfile.value.driveFolderId;
       if (storageProfile.value.driveFolderName) {
-        headers["X-Google-Drive-Folder-Name"] = storageProfile.value.driveFolderName;
+        headers["X-DocTor-Drive-Folder-Name"] = encodeURIComponent(
+          storageProfile.value.driveFolderName,
+        );
       }
     }
     return headers;
