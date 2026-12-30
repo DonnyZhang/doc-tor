@@ -24,6 +24,7 @@ class TextIngestRequest(BaseModel):
     content: str
     format: DocumentFormat = DocumentFormat.MARKDOWN
     metadata: dict[str, Any] = Field(default_factory=dict)
+    tags: list[str] | None = None
     compile_wiki: bool = True
 
 
@@ -31,35 +32,8 @@ class UrlIngestRequest(BaseModel):
     url: str
     title: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+    tags: list[str] | None = None
     compile_wiki: bool = True
-
-
-@router.post("/ingest")
-def ingest_text(payload: TextIngestRequest, request: Request) -> dict[str, Any]:
-    kb = _kb(request)
-    return kb.ingest_text(
-        content=payload.content,
-        title=payload.title,
-        fmt=payload.format,
-        metadata=payload.metadata,
-        compile_wiki=payload.compile_wiki,
-    )
-
-
-@router.post("/ingest-url")
-def ingest_url(payload: UrlIngestRequest, request: Request) -> dict[str, Any]:
-    kb = _kb(request)
-    try:
-        return kb.ingest_url(
-            url=payload.url,
-            title=payload.title,
-            metadata=payload.metadata,
-            compile_wiki=payload.compile_wiki,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except UrlFetchError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 def _normalize_tags(tags: list[str]) -> list[str]:
@@ -75,6 +49,63 @@ def _normalize_tags(tags: list[str]) -> list[str]:
             seen.add(key)
             normalized.append(cleaned)
     return normalized
+
+
+def _merge_ingest_metadata(
+    metadata: dict[str, Any],
+    tags: list[str] | None,
+) -> dict[str, Any]:
+    """Merge optional top-level tags into metadata['tags'], normalized and deduplicated."""
+    merged = dict(metadata)
+    raw_meta_tags = merged.get("tags")
+    combined: list[str] = []
+    has_tags_input = False
+    if isinstance(raw_meta_tags, list):
+        combined.extend(str(t) for t in raw_meta_tags)
+        has_tags_input = True
+    elif isinstance(raw_meta_tags, str):
+        combined.extend(raw_meta_tags.split(","))
+        has_tags_input = True
+    if tags is not None:
+        combined.extend(tags)
+        has_tags_input = True
+    if has_tags_input:
+        normalized = _normalize_tags(combined)
+        if normalized:
+            merged["tags"] = normalized
+        elif "tags" in merged:
+            merged["tags"] = []
+    return merged
+
+
+@router.post("/ingest")
+def ingest_text(payload: TextIngestRequest, request: Request) -> dict[str, Any]:
+    kb = _kb(request)
+    merged_metadata = _merge_ingest_metadata(payload.metadata, payload.tags)
+    return kb.ingest_text(
+        content=payload.content,
+        title=payload.title,
+        fmt=payload.format,
+        metadata=merged_metadata,
+        compile_wiki=payload.compile_wiki,
+    )
+
+
+@router.post("/ingest-url")
+def ingest_url(payload: UrlIngestRequest, request: Request) -> dict[str, Any]:
+    kb = _kb(request)
+    merged_metadata = _merge_ingest_metadata(payload.metadata, payload.tags)
+    try:
+        return kb.ingest_url(
+            url=payload.url,
+            title=payload.title,
+            metadata=merged_metadata,
+            compile_wiki=payload.compile_wiki,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except UrlFetchError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 class UpdateDocumentRequest(BaseModel):
@@ -227,11 +258,12 @@ def get_document_processing_logs(
 def dissect_document_text(payload: TextIngestRequest, request: Request) -> dict[str, Any]:
     """Ingest raw text and return entities+properties, link states, rules & constraints."""
     kb = _kb(request)
+    merged_metadata = _merge_ingest_metadata(payload.metadata, payload.tags)
     dissection = kb.dissect_text(
         content=payload.content,
         title=payload.title,
         fmt=payload.format,
-        metadata=payload.metadata,
+        metadata=merged_metadata,
         compile_wiki=payload.compile_wiki,
     )
     return dissection.model_dump(mode="json")
@@ -269,11 +301,12 @@ def model_text_to_linkml(
     use_llm: bool = Query(default=False, description="Enable optional LLM enrichment"),
 ) -> dict[str, Any]:
     """Ingest arbitrary text and output a LinkML YAML schema + conforming data instances."""
+    merged_metadata = _merge_ingest_metadata(payload.metadata, payload.tags)
     built = _kb(request).export_text_linkml(
         content=payload.content,
         title=payload.title,
         fmt=payload.format,
-        metadata=payload.metadata,
+        metadata=merged_metadata,
         compile_wiki=payload.compile_wiki,
         use_llm=use_llm or None,
     )

@@ -542,16 +542,18 @@ def _coerce_link_change(
     if isinstance(raw, SimulateLinkChange):
         extra = raw.model_extra or {}
         rel = (
-            raw.relation_type
-            or str(extra.get("link_type") or extra.get("relation") or "")
-        ).strip()
+            (raw.relation_type or "").strip()
+            or str(extra.get("link_type") or extra.get("relation") or "").strip()
+        )
         src = (
-            raw.source
-            or str(extra.get("source_entity_id") or "")
-            or default_source
-            or ""
-        ).strip()
-        tgt = (raw.target or str(extra.get("target_entity_id") or "")).strip()
+            (raw.source or "").strip()
+            or str(extra.get("source_entity_id") or "").strip()
+            or (default_source or "").strip()
+        )
+        tgt = (
+            (raw.target or "").strip()
+            or str(extra.get("target_entity_id") or "").strip()
+        )
         return raw.model_copy(
             update={
                 "source": src or None,
@@ -564,10 +566,15 @@ def _coerce_link_change(
         rel = str(
             raw.get("relation_type") or raw.get("link_type") or raw.get("relation") or ""
         ).strip()
-        src = str(
-            raw.get("source") or raw.get("source_entity_id") or default_source or ""
-        ).strip()
-        tgt = str(raw.get("target") or raw.get("target_entity_id") or "").strip()
+        src = (
+            str(raw.get("source") or "").strip()
+            or str(raw.get("source_entity_id") or "").strip()
+            or (default_source or "").strip()
+        )
+        tgt = (
+            str(raw.get("target") or "").strip()
+            or str(raw.get("target_entity_id") or "").strip()
+        )
         return SimulateLinkChange(
             source=src or None,
             relation_type=rel.upper(),
@@ -969,12 +976,17 @@ def execute_simulate_change(
     prohibited_link_violations: list[dict[str, Any]] = []
     seen_prohibited: set[tuple[str, str, str]] = set()
 
-    for raw_add in req.add_links:
+    for idx, raw_add in enumerate(req.add_links):
         add_spec = _coerce_link_change(
             raw_add, sim_target.name if sim_target is not None else req.entity
         )
-        if not add_spec.source or not add_spec.target:
-            continue
+        if not add_spec.source:
+            raise ValueError(
+                f"add_links[{idx}] requires a source entity "
+                "(provide 'source' on the link or top-level 'entity')."
+            )
+        if not add_spec.target:
+            raise ValueError(f"add_links[{idx}] requires a non-empty 'target' entity.")
         rel_upper = (add_spec.relation_type or "RELATED_TO").upper()
         src_ent = _resolve_snapshot_entity(add_spec.source, simulated_entities)
         tgt_ent = _resolve_snapshot_entity(add_spec.target, simulated_entities)
@@ -1130,12 +1142,17 @@ def execute_simulate_change(
     broken_required_links: list[dict[str, Any]] = []
     seen_broken: set[tuple[str, str, str]] = set()
 
-    for raw_rem in req.remove_links:
+    for idx, raw_rem in enumerate(req.remove_links):
         rem_spec = _coerce_link_change(
             raw_rem, sim_target.name if sim_target is not None else req.entity
         )
-        if not rem_spec.source or not rem_spec.target:
-            continue
+        if not rem_spec.source:
+            raise ValueError(
+                f"remove_links[{idx}] requires a source entity "
+                "(provide 'source' on the link or top-level 'entity')."
+            )
+        if not rem_spec.target:
+            raise ValueError(f"remove_links[{idx}] requires a non-empty 'target' entity.")
         rel_upper = (rem_spec.relation_type or "").upper()
         src_ent = _resolve_snapshot_entity(rem_spec.source, simulated_entities)
         tgt_ent = _resolve_snapshot_entity(rem_spec.target, simulated_entities)

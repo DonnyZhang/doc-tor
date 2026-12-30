@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from "vue";
+import { ref, useId, watch } from "vue";
 import { documentsApi } from "@/api/modules/documents";
 import FluentButton from "@/components/ui/FluentButton.vue";
 import FluentDrawer from "@/components/ui/FluentDrawer.vue";
@@ -7,7 +7,7 @@ import { useAsyncAction } from "@/composables/useAsyncAction";
 import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
 import type { DocumentItem } from "@/types/api";
-import { parseTagsCsv } from "@/utils/format";
+import { getDocTags, parseTagsCsv } from "@/utils/format";
 
 const props = defineProps<{
   open: boolean;
@@ -22,6 +22,10 @@ const emit = defineEmits<{
 const { pick } = useI18n();
 const toast = useToast();
 
+const uid = useId();
+const drawerId = `edit-doc-dialog-${uid}`;
+const formId = `f-edit-doc-form-${uid}`;
+
 const title = ref("");
 const tagsInput = ref("");
 
@@ -30,9 +34,10 @@ watch(
   ([isOpen, doc]) => {
     if (isOpen && doc) {
       title.value = doc.title;
-      tagsInput.value = (doc.tags ?? []).join(", ");
+      tagsInput.value = getDocTags(doc).join(", ");
     }
   },
+  { immediate: true },
 );
 
 const saveAction = useAsyncAction(async () => {
@@ -49,20 +54,20 @@ const saveAction = useAsyncAction(async () => {
 
 <template>
   <FluentDrawer
-    drawer-id="form-dialog"
+    :drawer-id="drawerId"
     :open="open"
     size="sm"
     :title="pick('编辑文档', 'Edit Document')"
     @update:open="emit('update:open', $event)"
   >
-    <form id="f-edit-doc-form" class="f-form-stack" @submit.prevent="saveAction.run()">
+    <form :id="formId" class="f-form-stack" @submit.prevent="saveAction.run()">
       <label class="f-field">
         <span class="f-label">{{ pick("文档标题", "Title") }}</span>
-        <input v-model="title" type="text" class="f-input" required />
+        <input v-model="title" name="title" type="text" class="f-input" required />
       </label>
       <label class="f-field">
         <span class="f-label">{{ pick("标签（逗号分隔）", "Tags (comma-separated)") }}</span>
-        <input v-model="tagsInput" type="text" class="f-input" />
+        <input v-model="tagsInput" name="tags" type="text" class="f-input" />
       </label>
     </form>
 
@@ -70,7 +75,7 @@ const saveAction = useAsyncAction(async () => {
       <FluentButton @click="emit('update:open', false)">{{ pick("取消", "Cancel") }}</FluentButton>
       <FluentButton
         type="submit"
-        form="f-edit-doc-form"
+        :form="formId"
         appearance="primary"
         :loading="saveAction.loading.value"
       >

@@ -40,6 +40,96 @@ function getAuthHeaders(): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
+function formatErrorDetail(detail: unknown): string | null {
+  if (detail === null || detail === undefined) return null;
+  if (typeof detail === "string") {
+    const trimmed = detail.trim();
+    return trimmed || null;
+  }
+  if (Array.isArray(detail)) {
+    const parts = detail
+      .map((item) => {
+        if (item && typeof item === "object") {
+          const rec = item as Record<string, unknown>;
+          const msg = typeof rec.msg === "string" ? rec.msg.trim() : "";
+          if (msg) {
+            const loc = Array.isArray(rec.loc)
+              ? rec.loc
+                  .slice(1)
+                  .map((segment) => String(segment))
+                  .filter(Boolean)
+                  .join(".")
+              : "";
+            return loc ? `${loc}: ${msg}` : msg;
+          }
+          try {
+            return JSON.stringify(item);
+          } catch {
+            return String(item);
+          }
+        }
+        return String(item);
+      })
+      .filter(Boolean);
+    return parts.length ? parts.join("; ") : null;
+  }
+  if (typeof detail === "object") {
+    try {
+      return JSON.stringify(detail);
+    } catch {
+      return String(detail);
+    }
+  }
+  return String(detail);
+}
+
+async function extractErrorMessage(res: Response): Promise<string> {
+  const fallback = `HTTP ${res.status}`;
+  const contentType = res.headers.get("content-type") ?? "";
+  if (contentType.includes("application/json")) {
+    try {
+      const errJson = (await res.json()) as { detail?: unknown; message?: unknown };
+      const formatted =
+        formatErrorDetail(errJson?.detail) ?? formatErrorDetail(errJson?.message);
+      if (formatted) return formatted;
+    } catch {
+      // Fallback to status string
+    }
+    return fallback;
+  }
+
+  try {
+    const text = (await res.text()).trim();
+    if (!text) return fallback;
+    try {
+      const errJson = JSON.parse(text) as { detail?: unknown; message?: unknown };
+      const formatted =
+        formatErrorDetail(errJson?.detail) ?? formatErrorDetail(errJson?.message);
+      if (formatted) return formatted;
+    } catch {
+      if (!text.startsWith("<")) return text.slice(0, 300);
+    }
+  } catch {
+    // Fallback to status string
+  }
+  return fallback;
+}
+
+function parseContentDispositionFilename(header: string | null): string | null {
+  if (!header) return null;
+  const utf8Match = header.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim().replace(/^"|"$/g, ""));
+    } catch {
+      return utf8Match[1].trim().replace(/^"|"$/g, "");
+    }
+  }
+  const plainMatch = header.match(/filename\s*=\s*(?:"([^"]+)"|([^;\s]+))/i);
+  const raw = plainMatch?.[1] ?? plainMatch?.[2];
+  return raw ? raw.trim() : null;
+}
+
 export async function apiRequest<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const url = buildUrl(path, options.params);
   const headers: Record<string, string> = {
@@ -63,14 +153,7 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
   });
 
   if (!res.ok) {
-    let detail = `HTTP ${res.status}`;
-    try {
-      const errJson = (await res.json()) as { detail?: unknown };
-      if (errJson?.detail) detail = String(errJson.detail);
-    } catch {
-      // Fallback to status string
-    }
-    throw new ApiError(detail, res.status);
+    throw new ApiError(await extractErrorMessage(res), res.status);
   }
 
   if (res.status === 204) return undefined as T;
@@ -79,6 +162,40 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
     return (await res.json()) as T;
   }
   return (await res.text()) as T;
+}
+
+export async function apiDownloadBlob(
+  path: string,
+  fallbackFilename: string,
+  params?: RequestOptions["params"],
+): Promise<void> {
+  const url = buildUrl(path, params);
+  const res = await fetch(url, {
+    method: "GET",
+    headers: {
+      ...getAuthHeaders(),
+    },
+  });
+
+  if (!res.ok) {
+    throw new ApiError(await extractErrorMessage(res), res.status);
+  }
+
+  const filename =
+    parseContentDispositionFilename(res.headers.get("content-disposition")) || fallbackFilename;
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = objectUrl;
+  anchor.download = filename;
+  anchor.style.display = "none";
+  document.body.appendChild(anchor);
+  try {
+    anchor.click();
+  } finally {
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  }
 }
 
 export interface SseEvent {
@@ -103,7 +220,10 @@ export async function apiStreamSse(
     signal,
   });
 
-  if (!res.ok || !res.body) {
+  if (!res.ok) {
+    throw new ApiError(await extractErrorMessage(res), res.status);
+  }
+  if (!res.body) {
     throw new ApiError(`HTTP ${res.status}`, res.status);
   }
 

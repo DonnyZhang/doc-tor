@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import { ontologyApi, type ObjectQueryPayload } from "@/api/modules/ontology";
+import { ontologyApi } from "@/api/modules/ontology";
+import OntologyPipelineSubpanel from "@/components/ontology/OntologyPipelineSubpanel.vue";
 import FluentBadge from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
 import FluentDataList, { type DataListColumn } from "@/components/ui/FluentDataList.vue";
@@ -13,14 +14,12 @@ import type {
   EntityDuplicateCandidate,
   EntityDuplicatesResponse,
   LinkTypeView,
-  ObjectSetPipelineResponse,
-  ObjectSetStep,
   ObjectTypeView,
   OntologyObjectRecord,
   SimulateChangeResponse,
   SimulateLinkChange,
-  WhereFilterNode,
 } from "@/types/api";
+import { formatPropertyValue } from "@/utils/format";
 
 const props = defineProps<{
   activeDomain: string;
@@ -30,7 +29,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: "select-object", obj: OntologyObjectRecord): void;
-  (e: "merged"): void;
+  (e: "merged", payload: { sourceId: string; targetId: string }): void;
 }>();
 
 const { pick } = useI18n();
@@ -41,75 +40,155 @@ const mode = ref<"simulate" | "pipeline" | "duplicates">("simulate");
 
 /* ---------- 1. Kinetic What-If Guardrail Simulation ---------- */
 const simEntity = ref("");
+const simObjectType = ref("");
 const simPropsInput = ref("");
 const simAddLinksInput = ref("");
 const simRemoveLinksInput = ref("");
+const simValidationWarnings = ref<string[]>([]);
 const simResult = ref<SimulateChangeResponse | null>(null);
 
-function parseSimProperties(raw: string): Record<string, unknown> {
+function parseSimProperties(raw: string): { props: Record<string, unknown>; errors: string[] } {
   const out: Record<string, unknown> = {};
-  const chunks = raw.split(/\r?\n|[,，;；](?=\s*[^=,，;；\n]+?=)/);
+  const errors: string[] = [];
+  if (!raw.trim()) return { props: out, errors };
+
+  // Split by newlines or commas/semicolons that precede a key=value or key:value token
+  const chunks = raw.split(/(?:\r?\n)+|[,，;；]+(?=\s*[^=:,，;；\r\n]+?\s*[=:])/);
   for (const chunk of chunks) {
     const trimmed = chunk.trim();
     if (!trimmed) continue;
     const eqIdx = trimmed.indexOf("=");
-    const sepIdx = eqIdx >= 0 ? eqIdx : trimmed.indexOf(":");
-    if (sepIdx <= 0) continue;
+    const colonIdx = trimmed.indexOf(":");
+    let sepIdx = -1;
+    if (eqIdx > 0 && colonIdx > 0) {
+      sepIdx = Math.min(eqIdx, colonIdx);
+    } else if (eqIdx > 0) {
+      sepIdx = eqIdx;
+    } else if (colonIdx > 0) {
+      sepIdx = colonIdx;
+    }
+    if (sepIdx <= 0) {
+      errors.push(
+        pick(
+          `属性格式无效「${trimmed}」，请使用 key=value 或 key:value`,
+          `Invalid property entry '${trimmed}'. Use key=value or key:value.`,
+        ),
+      );
+      continue;
+    }
     const key = trimmed.slice(0, sepIdx).trim();
     const val = trimmed.slice(sepIdx + 1).trim();
-    if (key) out[key] = val;
+    if (!key || !val) {
+      errors.push(
+        pick(
+          `属性键值不完整「${trimmed}」`,
+          `Incomplete key/value pair '${trimmed}'.`,
+        ),
+      );
+      continue;
+    }
+    out[key] = val;
   }
-  return out;
+  return { props: out, errors };
 }
 
-function parseSimLinks(raw: string): SimulateLinkChange[] {
+function parseSimLinks(
+  raw: string,
+  defaultSource: string,
+): { links: SimulateLinkChange[]; errors: string[] } {
   const out: SimulateLinkChange[] = [];
+  const errors: string[] = [];
+  if (!raw.trim()) return { links: out, errors };
+
   for (const token of raw.split(/[\r\n,，;；]+/)) {
     const cleaned = token.trim();
     if (!cleaned) continue;
-    const arrowParts = cleaned.split("->").map((p) => p.trim());
-    if (arrowParts.length === 2 && !cleaned.includes(":")) {
-      if (arrowParts[0] && arrowParts[1]) {
-        out.push({ relation_type: arrowParts[0].toUpperCase(), target: arrowParts[1] });
-      }
+
+    if (!cleaned.includes(":")) {
+      errors.push(
+        pick(
+          `关系边格式无效「${cleaned}」，请使用 REL:Target 或 Source:REL:Target`,
+          `Invalid link format '${cleaned}'. Use REL:Target or Source:REL:Target.`,
+        ),
+      );
       continue;
     }
-    const parts = cleaned.split(":").map((p) => p.trim()).filter(Boolean);
-    if (parts.length === 2 && parts[0] && parts[1]) {
-      out.push({ relation_type: parts[0].toUpperCase(), target: parts[1] });
-    } else if (parts.length >= 3 && parts[0] && parts[1]) {
-      out.push({
-        source: parts[0],
-        relation_type: parts[1].toUpperCase(),
-        target: parts.slice(2).join(":"),
-      });
+
+    const parts = cleaned.split(":").map((p) => p.trim());
+    if (parts.length === 2) {
+      const [rel, tgt] = parts;
+      if (!rel || !tgt) {
+        errors.push(
+          pick(`关系边定义不完整「${cleaned}」`, `Incomplete link specification '${cleaned}'.`),
+        );
+        continue;
+      }
+      if (!defaultSource) {
+        errors.push(
+          pick(
+            `关系边「${cleaned}」缺少源实体：请填写「目标实体」或使用 Source:REL:Target 格式`,
+            `Link '${cleaned}' is missing a source: enter Target Entity or use Source:REL:Target.`,
+          ),
+        );
+        continue;
+      }
+      out.push({ source: defaultSource, relation_type: rel.toUpperCase(), target: tgt });
+    } else if (parts.length >= 3) {
+      const src = parts[0];
+      const rel = parts[1];
+      const tgt = parts.slice(2).join(":").trim();
+      if (!src || !rel || !tgt) {
+        errors.push(
+          pick(`关系边定义不完整「${cleaned}」`, `Incomplete link specification '${cleaned}'.`),
+        );
+        continue;
+      }
+      out.push({ source: src, relation_type: rel.toUpperCase(), target: tgt });
     }
   }
-  return out;
+  return { links: out, errors };
 }
 
 const runSimAction = useAsyncAction(async () => {
-  const setProps = parseSimProperties(simPropsInput.value);
-  const addLinks = parseSimLinks(simAddLinksInput.value);
-  const removeLinks = parseSimLinks(simRemoveLinksInput.value);
-  if (!simEntity.value.trim() && !Object.keys(setProps).length && !addLinks.length && !removeLinks.length) {
-    toast.warning(pick("请输入目标实体或假设变更条件", "Enter a target entity or hypothetical change"));
+  const targetEnt = simEntity.value.trim();
+  const parsedProps = parseSimProperties(simPropsInput.value);
+  const parsedAdd = parseSimLinks(simAddLinksInput.value, targetEnt);
+  const parsedRm = parseSimLinks(simRemoveLinksInput.value, targetEnt);
+
+  const allErrors = [...parsedProps.errors, ...parsedAdd.errors, ...parsedRm.errors];
+  simValidationWarnings.value = allErrors;
+  if (allErrors.length) {
+    toast.warning(allErrors[0]);
     return;
   }
+
+  if (
+    !targetEnt &&
+    !Object.keys(parsedProps.props).length &&
+    !parsedAdd.links.length &&
+    !parsedRm.links.length
+  ) {
+    toast.warning(pick("请输入目标实体或假设变更条件", "Enter a target entity or hypothetical change."));
+    return;
+  }
+
   simResult.value = await ontologyApi.simulateChange({
-    entity: simEntity.value.trim() || undefined,
+    entity: targetEnt || undefined,
+    object_type: simObjectType.value || undefined,
     domain: props.activeDomain || undefined,
-    set_properties: setProps,
-    add_links: addLinks,
-    remove_links: removeLinks,
+    set_properties: parsedProps.props,
+    add_links: parsedAdd.links,
+    remove_links: parsedRm.links,
   });
 });
 
 function resetSimulation() {
   simEntity.value = "";
+  simObjectType.value = "";
   simPropsInput.value = "";
   simAddLinksInput.value = "";
   simRemoveLinksInput.value = "";
+  simValidationWarnings.value = [];
   simResult.value = null;
 }
 
@@ -123,9 +202,9 @@ function verdictTone(verdict: string): "success" | "warning" | "danger" | "neutr
 
 function verdictText(verdict: string): string {
   const v = (verdict || "allow").toLowerCase();
-  if (v === "block") return pick("阻断 · block", "BLOCK");
-  if (v === "warn") return pick("告警 · warn", "WARN");
-  return pick("放行 · allow", "ALLOW");
+  if (v === "block") return pick("阻断 · BLOCK", "BLOCK");
+  if (v === "warn") return pick("告警 · WARN", "WARN");
+  return pick("放行 · ALLOW", "ALLOW");
 }
 
 const simBaseScore = computed(
@@ -138,27 +217,29 @@ const simAfterScore = computed(
 interface SimFindingRow {
   id: string;
   categoryLabel: string;
-  categoryTone: "danger" | "warning" | "info" | "brand";
+  categoryTone: "danger" | "warning" | "info" | "brand" | "neutral";
   subBadge?: string;
   title: string;
   detail: string;
   evidence: string;
 }
 
-const simFindings = computed<SimFindingRow[]>(() => {
+const newlyBreachedIds = computed(() => {
+  const ids = new Set<string>();
+  for (const c of simResult.value?.newly_breached_constraints ?? []) {
+    if (c.constraint_id) ids.add(c.constraint_id);
+  }
+  return ids;
+});
+
+const simTriggeredFindings = computed<SimFindingRow[]>(() => {
   const res = simResult.value;
   if (!res) return [];
   const rows: SimFindingRow[] = [];
-  const newlyIds = new Set(
-    (res.newly_breached_constraints || []).map((c) => c.constraint_id).filter(Boolean),
-  );
-  const breaches = res.all_breached_constraints?.length
-    ? res.all_breached_constraints
-    : res.newly_breached_constraints || [];
   const seenConstraintIds = new Set<string>();
 
-  breaches.forEach((c, idx) => {
-    const cid = c.constraint_id || `breach-${idx}`;
+  (res.newly_breached_constraints ?? []).forEach((c, idx) => {
+    const cid = c.constraint_id || `new-breach-${idx}`;
     seenConstraintIds.add(cid);
     const ent = c.matched_entity || c.target_entity || "-";
     const prop = c.matched_property || c.target_property || "-";
@@ -167,17 +248,17 @@ const simFindings = computed<SimFindingRow[]>(() => {
       ? ` · ${pick("基线", "Baseline")}: ${c.baseline_actual_value}`
       : "";
     rows.push({
-      id: `c-${cid}`,
-      categoryLabel: pick("约束违约", "Constraint Breach"),
+      id: `nc-${cid}`,
+      categoryLabel: pick("新增约束违约", "New Breach"),
       categoryTone: isHard ? "danger" : "warning",
-      subBadge: newlyIds.has(c.constraint_id) ? "NEW" : (c.severity || "hard").toUpperCase(),
+      subBadge: "NEW · " + (c.severity || "hard").toUpperCase(),
       title: `${ent}.${prop} ${c.operator} ${c.expected_value ?? ""}`,
       detail: `${pick("推演值", "Simulated")}: ${c.actual_value ?? "-"}${basePart}`,
       evidence: c.evidence_excerpt || c.explanation || "-",
     });
   });
 
-  (res.prohibited_link_violations || []).forEach((v, idx) => {
+  (res.prohibited_link_violations ?? []).forEach((v, idx) => {
     rows.push({
       id: `pl-${idx}`,
       categoryLabel: pick("禁连违规", "Prohibited Link"),
@@ -189,7 +270,7 @@ const simFindings = computed<SimFindingRow[]>(() => {
     });
   });
 
-  (res.broken_required_links || []).forEach((b, idx) => {
+  (res.broken_required_links ?? []).forEach((b, idx) => {
     rows.push({
       id: `br-${idx}`,
       categoryLabel: pick("必连断链", "Broken Required"),
@@ -201,19 +282,39 @@ const simFindings = computed<SimFindingRow[]>(() => {
     });
   });
 
-  (res.triggered_rules || []).forEach((r, idx) => {
+  (res.triggered_rules ?? []).forEach((r, idx) => {
     rows.push({
       id: `tr-${r.rule_id || idx}`,
       categoryLabel: pick("规则触发", "Triggered Rule"),
       categoryTone: "warning",
       subBadge: (r.rule_type || r.modality || "IF_THEN").toUpperCase(),
       title: r.name,
-      detail: `IF ${r.condition} → ${r.action} (${r.matched_property}=${String(r.simulated_value)})`,
+      detail: `IF ${r.condition} → ${r.action} (${r.matched_property}=${formatPropertyValue(r.simulated_value)})`,
       evidence: r.evidence_excerpt || "-",
     });
   });
 
-  (res.soft_warnings || []).forEach((w, idx) => {
+  (res.degraded_margins ?? []).forEach((dm, idx) => {
+    const rec = dm as Record<string, unknown>;
+    const ent = String(rec.entity ?? "-");
+    const prop = String(rec.property ?? "-");
+    const op = String(rec.operator ?? "");
+    const exp = String(rec.expected_value ?? "");
+    const bVal = formatPropertyValue(rec.baseline_value);
+    const sVal = formatPropertyValue(rec.simulated_value);
+    const delta = rec.margin_delta !== undefined && rec.margin_delta !== null ? String(rec.margin_delta) : "";
+    rows.push({
+      id: `dm-${String(rec.constraint_id ?? idx)}`,
+      categoryLabel: pick("裕度退化", "Degraded Margin"),
+      categoryTone: "warning",
+      subBadge: delta ? `Δ ${delta}` : undefined,
+      title: `${ent}.${prop} ${op} ${exp}`.trim(),
+      detail: `${pick("基线", "Baseline")}: ${bVal} → ${pick("推演", "Simulated")}: ${sVal}`,
+      evidence: String(rec.constraint_name ?? "-"),
+    });
+  });
+
+  (res.soft_warnings ?? []).forEach((w, idx) => {
     const wid = w.constraint_id || `warn-${idx}`;
     if (seenConstraintIds.has(wid)) return;
     const ent = w.matched_entity || w.target_entity || "-";
@@ -231,76 +332,36 @@ const simFindings = computed<SimFindingRow[]>(() => {
   return rows;
 });
 
+const preExistingBreaches = computed<SimFindingRow[]>(() => {
+  const res = simResult.value;
+  if (!res?.all_breached_constraints?.length) return [];
+  return res.all_breached_constraints
+    .filter((c) => !c.constraint_id || !newlyBreachedIds.value.has(c.constraint_id))
+    .map((c, idx) => {
+      const ent = c.matched_entity || c.target_entity || "-";
+      const prop = c.matched_property || c.target_property || "-";
+      return {
+        id: `pre-${c.constraint_id || idx}`,
+        categoryLabel: pick("基线已有违约", "Pre-existing"),
+        categoryTone: "neutral" as const,
+        subBadge: (c.severity || "hard").toUpperCase(),
+        title: `${ent}.${prop} ${c.operator} ${c.expected_value ?? ""}`,
+        detail: `${pick("当前值", "Current")}: ${c.actual_value ?? "-"}`,
+        evidence: c.evidence_excerpt || c.explanation || "-",
+      };
+    });
+});
+
 const simColumns = computed<DataListColumn[]>(() => [
-  { key: "category", label: pick("护栏类型", "Guardrail"), width: "170px", nowrap: true },
+  { key: "category", label: pick("护栏类型", "Guardrail"), width: "175px", nowrap: true },
   { key: "detail", label: pick("触发项与推演对比", "Triggered Rule / Breach"), width: "minmax(250px, 1.8fr)" },
   { key: "evidence", label: pick("制度依据", "Provenance"), width: "minmax(180px, 1.2fr)" },
 ]);
 
-/* ---------- 2. Chained ObjectSet Algebraic Pipeline ---------- */
-const pipeBaseType = ref("");
-const pipeWhereField = ref("");
-const pipeWhereOp = ref("gte");
-const pipeWhereVal = ref("");
-const pipeKeyword = ref("");
-const pipeLinkType = ref("");
-const pipeLinkStatus = ref("");
-const pipeDirection = ref<"both" | "outgoing" | "incoming">("both");
-const pipeDepth = ref(1);
-const pipeResult = ref<ObjectSetPipelineResponse | null>(null);
-
-const runPipelineAction = useAsyncAction(async () => {
-  let where: WhereFilterNode | undefined;
-  if (pipeWhereField.value.trim()) {
-    const op = pipeWhereOp.value;
-    const rawVal = pipeWhereVal.value.trim();
-    where = {
-      field: pipeWhereField.value.trim(),
-      op,
-      value:
-        op === "exists"
-          ? rawVal.toLowerCase() !== "false"
-          : op === "in"
-            ? rawVal.split(",").map((s) => s.trim()).filter(Boolean)
-            : rawVal,
-    };
-  }
-  const base: ObjectQueryPayload = {
-    domain: props.activeDomain || undefined,
-    object_types: pipeBaseType.value ? [pipeBaseType.value] : undefined,
-    query: pipeKeyword.value.trim() || undefined,
-    where: where ?? null,
-  };
-  const step: ObjectSetStep = {
-    op: "search_around",
-    link_types: pipeLinkType.value ? [pipeLinkType.value] : [],
-    statuses: pipeLinkStatus.value ? [pipeLinkStatus.value] : [],
-    direction: pipeDirection.value,
-    depth: pipeDepth.value,
-  };
-  pipeResult.value = await ontologyApi.queryObjectSet({
-    base,
-    steps: [step],
-    include: ["facts"],
-    page_size: 50,
-  });
-});
-
-const pipeColumns = computed<DataListColumn[]>(() => [
-  { key: "name", label: pick("触达实体与跳数", "Reached Object"), width: "minmax(220px, 1.7fr)" },
-  { key: "type", label: pick("类型与业务域", "Type & Domains"), width: "minmax(150px, 1fr)" },
-  { key: "props", label: pick("属性预览", "Properties"), width: "minmax(190px, 1.3fr)" },
-]);
-
-function previewProps(propsMap: Record<string, unknown>): Array<[string, string]> {
-  return Object.entries(propsMap || {})
-    .slice(0, 3)
-    .map(([k, v]) => [k, String(v)]);
-}
-
 /* ---------- 3. Duplicate Entity Discovery & Merge Governance ---------- */
 const dupMinScore = ref(0.78);
 const duplicatesRes = ref<EntityDuplicatesResponse | null>(null);
+const inFlightEntityIds = ref<Set<string>>(new Set());
 const mergingPairKey = ref("");
 
 const loadDuplicatesAction = useAsyncAction(async () => {
@@ -313,31 +374,83 @@ watch(mode, (nextMode) => {
   }
 });
 
+function isPairLocked(item: EntityDuplicateCandidate): boolean {
+  return inFlightEntityIds.value.has(item.source_id) || inFlightEntityIds.value.has(item.target_id);
+}
+
+function swapDuplicateDirection(item: EntityDuplicateCandidate) {
+  const prevSrcId = item.source_id;
+  const prevSrcName = item.source_name;
+  const prevSrcType = item.source_type;
+  item.source_id = item.target_id;
+  item.source_name = item.target_name;
+  item.source_type = item.target_type;
+  item.target_id = prevSrcId;
+  item.target_name = prevSrcName;
+  item.target_type = prevSrcType;
+}
+
+function inspectCandidateEntity(id: string, name: string, entityType: string) {
+  const found = ontologyStore.entities.find((e) => e.id === id);
+  emit("select-object", {
+    rid: `ri.doc-tor.object.${found?.entity_type || entityType}.${id}`,
+    id,
+    object_type: found?.entity_type || entityType,
+    name: found?.name || name,
+    domains: [],
+    aliases: found?.aliases ?? [],
+    summary: found?.summary ?? "",
+    properties: found?.properties ?? {},
+    source_doc_ids: found?.source_doc_ids ?? found?.source_document_ids ?? [],
+    provenance: [],
+  });
+}
+
 async function handleMerge(item: EntityDuplicateCandidate) {
-  const key = `${item.source_id}:${item.target_id}`;
-  mergingPairKey.value = key;
+  if (isPairLocked(item)) return;
+  const ok = window.confirm(
+    pick(
+      `确认永久合并实体「${item.source_name}」→「${item.target_name}」？源实体将被删除并重连全部关系与事实。`,
+      `Permanently merge '${item.source_name}' into '${item.target_name}'? The source entity will be deleted and all links/facts rewired.`,
+    ),
+  );
+  if (!ok) return;
+
+  const pairKey = `${item.source_id}:${item.target_id}`;
+  mergingPairKey.value = pairKey;
+  const nextLocked = new Set(inFlightEntityIds.value);
+  nextLocked.add(item.source_id);
+  nextLocked.add(item.target_id);
+  inFlightEntityIds.value = nextLocked;
+
   try {
     await ontologyApi.mergeEntities(item.source_id, item.target_id);
     toast.success(
       pick(
         `已合并「${item.source_name}」→「${item.target_name}」`,
-        `Merged '${item.source_name}' into '${item.target_name}'`,
+        `Merged '${item.source_name}' into '${item.target_name}'.`,
       ),
     );
-    await Promise.all([ontologyStore.fetchAll(), loadDuplicatesAction.run()]);
-    emit("merged");
+    emit("merged", { sourceId: item.source_id, targetId: item.target_id });
+    await loadDuplicatesAction.run();
   } catch (err) {
     toast.error(err instanceof Error ? err.message : String(err));
   } finally {
-    mergingPairKey.value = "";
+    const cleaned = new Set(inFlightEntityIds.value);
+    cleaned.delete(item.source_id);
+    cleaned.delete(item.target_id);
+    inFlightEntityIds.value = cleaned;
+    if (mergingPairKey.value === pairKey) {
+      mergingPairKey.value = "";
+    }
   }
 }
 
 const dupColumns = computed<DataListColumn[]>(() => [
-  { key: "pair", label: pick("源实体 → 目标实体", "Source → Target"), width: "minmax(240px, 1.9fr)" },
-  { key: "recommended", label: pick("推荐类型", "Recommended Type"), width: "130px", nowrap: true },
-  { key: "reason", label: pick("相似度与原因", "Similarity & Reason"), width: "minmax(190px, 1.3fr)" },
-  { key: "actions", label: pick("操作", "Action"), width: "86px", align: "right", nowrap: true },
+  { key: "pair", label: pick("源实体（将被合并）→ 目标实体（保留）", "Source → Target"), width: "minmax(250px, 1.9fr)" },
+  { key: "recommended", label: pick("推荐类型", "Recommended Type"), width: "120px", nowrap: true },
+  { key: "reason", label: pick("相似度与原因", "Similarity & Reason"), width: "minmax(180px, 1.2fr)" },
+  { key: "actions", label: pick("操作", "Actions"), width: "150px", align: "right", nowrap: true },
 ]);
 </script>
 
@@ -391,28 +504,36 @@ const dupColumns = computed<DataListColumn[]>(() => [
             />
           </div>
 
-          <div class="f-field f-field-grow">
-            <label for="sim-props-in" class="f-label">
-              {{ pick("属性假设 (key=value，每行或逗号分隔)", "Hypothetical Properties (key=value)") }}
-            </label>
-            <input
-              id="sim-props-in"
-              v-model="simPropsInput"
-              name="set_properties"
-              type="text"
-              class="f-input"
-              autocorrect="off"
-              autocapitalize="none"
-              spellcheck="false"
-              :placeholder="pick('如 支付延迟=240ms', 'e.g. 支付延迟=240ms')"
-            />
+          <div class="f-field f-field-sm-wide">
+            <label for="sim-type-sel" class="f-label">{{ pick("对象类型（可选）", "ObjectType (opt)") }}</label>
+            <select id="sim-type-sel" v-model="simObjectType" name="object_type" class="f-select">
+              <option value="">{{ pick("自动识别", "Auto") }}</option>
+              <option v-for="ot in objectTypes" :key="ot.name" :value="ot.name">{{ ot.name }}</option>
+            </select>
           </div>
+        </div>
+
+        <div class="f-field">
+          <label for="sim-props-in" class="f-label">
+            {{ pick("属性假设 (key=value 或 key:value，支持多行或逗号分隔)", "Hypothetical Properties (key=value or key:value, multi-line or comma-separated)") }}
+          </label>
+          <textarea
+            id="sim-props-in"
+            v-model="simPropsInput"
+            name="set_properties"
+            rows="3"
+            class="f-textarea"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            :placeholder="pick('如：\n支付延迟=240ms\ncet1_ratio: 11.5%', 'e.g.\npayment_latency=240ms\ncet1_ratio: 11.5%')"
+          />
         </div>
 
         <div class="f-query-row">
           <div class="f-field">
             <label for="sim-add-links-in" class="f-label">
-              {{ pick("新增关系边 (REL:Target)", "Add Links (REL:Target)") }}
+              {{ pick("新增关系边 (REL:Target 或 Source:REL:Target)", "Add Links (REL:Target or Source:REL:Target)") }}
             </label>
             <input
               id="sim-add-links-in"
@@ -429,7 +550,7 @@ const dupColumns = computed<DataListColumn[]>(() => [
 
           <div class="f-field">
             <label for="sim-rm-links-in" class="f-label">
-              {{ pick("移除关系边 (REL:Target)", "Remove Links (REL:Target)") }}
+              {{ pick("移除关系边 (REL:Target 或 Source:REL:Target)", "Remove Links (REL:Target or Source:REL:Target)") }}
             </label>
             <input
               id="sim-rm-links-in"
@@ -453,9 +574,25 @@ const dupColumns = computed<DataListColumn[]>(() => [
             </FluentButton>
           </div>
         </div>
+
+        <div v-if="simValidationWarnings.length" class="f-warn-box" role="alert">
+          <div v-for="(msg, i) in simValidationWarnings" :key="i" class="f-warn-line">• {{ msg }}</div>
+        </div>
       </form>
 
       <template v-if="simResult">
+        <div v-if="simResult.entity?.hypothetical" class="f-warn-box" role="alert">
+          <FluentBadge tone="warning">{{ pick("虚拟实体警告", "Hypothetical Entity") }}</FluentBadge>
+          <span>
+            {{
+              pick(
+                `知识库中未匹配到实体「${simResult.entity.name || simEntity}」，本次按虚拟新实体推演，请核对实体名称拼写。`,
+                `Entity '${simResult.entity.name || simEntity}' was not found in the KB; simulated as a hypothetical entity. Verify spelling.`,
+              )
+            }}
+          </span>
+        </div>
+
         <div class="f-verdict-strip" role="status" aria-live="polite">
           <div class="f-verdict-main">
             <FluentBadge :tone="verdictTone(simResult.verdict)">
@@ -471,7 +608,7 @@ const dupColumns = computed<DataListColumn[]>(() => [
           <span class="f-sub">{{ simResult.summary }}</span>
         </div>
 
-        <FluentDataList :items="simFindings" :columns="simColumns">
+        <FluentDataList :items="simTriggeredFindings" :columns="simColumns">
           <template #cell-category="{ item }">
             <div class="f-chip-row">
               <FluentBadge :tone="item.categoryTone">{{ item.categoryLabel }}</FluentBadge>
@@ -487,197 +624,48 @@ const dupColumns = computed<DataListColumn[]>(() => [
           </template>
           <template #empty>
             <FluentEmptyState
-              :title="pick('所有护栏校验通过', 'All ontology guardrails passed')"
-              :description="pick('未触发量化红线违约、禁连/必连边违规或条件告警规则。', 'No constraint breaches, link violations, or conditional rules triggered.')"
+              :title="pick('本次假设变更未触发任何新护栏违规', 'No new guardrails triggered by this change')"
+              :description="pick('未产生新增红线违约、禁连/必连违规、裕度退化或条件规则告警。', 'No newly breached constraints, link violations, degraded margins, or conditional rules triggered.')"
             />
           </template>
         </FluentDataList>
+
+        <section v-if="preExistingBreaches.length" class="f-preexisting-sec">
+          <div class="f-preexisting-head">
+            <FluentBadge tone="neutral">
+              {{ pick(`知识库基线已有违约 (${preExistingBreaches.length})`, `Pre-existing KB Breaches (${preExistingBreaches.length})`) }}
+            </FluentBadge>
+            <span class="f-sub">
+              {{ pick("以下违约在推演前已存在于知识库基线中，并非本次假设变更导致。", "Already breached in the KB baseline prior to this hypothetical change.") }}
+            </span>
+          </div>
+          <FluentDataList :items="preExistingBreaches" :columns="simColumns" dense>
+            <template #cell-category="{ item }">
+              <div class="f-chip-row">
+                <FluentBadge tone="neutral">{{ item.categoryLabel }}</FluentBadge>
+                <FluentBadge v-if="item.subBadge" tone="neutral">{{ item.subBadge }}</FluentBadge>
+              </div>
+            </template>
+            <template #cell-detail="{ item }">
+              <div class="f-title">{{ item.title }}</div>
+              <div class="f-sub">{{ item.detail }}</div>
+            </template>
+            <template #cell-evidence="{ item }">
+              <div class="f-sub">{{ item.evidence }}</div>
+            </template>
+          </FluentDataList>
+        </section>
       </template>
     </template>
 
-    <!-- Mode 2: Chained ObjectSet Pipeline -->
-    <template v-else-if="mode === 'pipeline'">
-      <search>
-        <form class="f-tonal-form" @submit.prevent="runPipelineAction.run()">
-          <div class="f-step-label">{{ pick("Step 1 · 初始过滤 (Base ObjectSet)", "Step 1 · Base Filter") }}</div>
-          <div class="f-query-row">
-            <div class="f-field">
-              <label for="pipe-base-type" class="f-label">{{ pick("对象类型", "ObjectType") }}</label>
-              <select id="pipe-base-type" v-model="pipeBaseType" name="base_object_type" class="f-select">
-                <option value="">{{ pick("全部类型", "All Types") }}</option>
-                <option v-for="ot in objectTypes" :key="ot.name" :value="ot.name">
-                  {{ ot.name }} ({{ ot.instance_count }})
-                </option>
-              </select>
-            </div>
-
-            <div class="f-field">
-              <label for="pipe-where-field" class="f-label">{{ pick("属性字段 (Where)", "Where Field") }}</label>
-              <input
-                id="pipe-where-field"
-                v-model="pipeWhereField"
-                name="where_field"
-                type="text"
-                class="f-input"
-                autocorrect="off"
-                autocapitalize="none"
-                spellcheck="false"
-                placeholder="cet1_ratio"
-              />
-            </div>
-
-            <div class="f-field f-field-sm">
-              <label for="pipe-where-op" class="f-label">{{ pick("运算符", "Op") }}</label>
-              <select id="pipe-where-op" v-model="pipeWhereOp" name="where_op" class="f-select">
-                <option value="gte">&gt;=</option>
-                <option value="lte">&lt;=</option>
-                <option value="gt">&gt;</option>
-                <option value="lt">&lt;</option>
-                <option value="eq">=</option>
-                <option value="neq">!=</option>
-                <option value="contains">contains</option>
-                <option value="in">in</option>
-                <option value="exists">exists</option>
-              </select>
-            </div>
-
-            <div class="f-field">
-              <label for="pipe-where-val" class="f-label">{{ pick("目标值", "Value") }}</label>
-              <input
-                id="pipe-where-val"
-                v-model="pipeWhereVal"
-                name="where_val"
-                type="text"
-                class="f-input"
-                autocorrect="off"
-                autocapitalize="none"
-                spellcheck="false"
-                placeholder="15"
-              />
-            </div>
-
-            <div class="f-field">
-              <label for="pipe-keyword-in" class="f-label">{{ pick("关键词 (可选)", "Keyword") }}</label>
-              <input
-                id="pipe-keyword-in"
-                v-model="pipeKeyword"
-                name="base_query"
-                type="search"
-                class="f-input"
-                autocorrect="off"
-                autocapitalize="none"
-                spellcheck="false"
-                :placeholder="pick('名称或属性...', 'Name or property...')"
-              />
-            </div>
-          </div>
-
-          <div class="f-step-label">{{ pick("Step 2 · 关系穿透 (SearchAround)", "Step 2 · SearchAround") }}</div>
-          <div class="f-query-row">
-            <div class="f-field">
-              <label for="pipe-link-type" class="f-label">{{ pick("关系类型 (LinkType)", "LinkType") }}</label>
-              <select id="pipe-link-type" v-model="pipeLinkType" name="link_type" class="f-select">
-                <option value="">{{ pick("全部关系类型", "All LinkTypes") }}</option>
-                <option v-for="lt in linkTypes" :key="lt.api_name" :value="lt.api_name">
-                  {{ lt.api_name }} ({{ lt.link_count }})
-                </option>
-              </select>
-            </div>
-
-            <div class="f-field">
-              <label for="pipe-status-sel" class="f-label">{{ pick("边状态", "Link Status") }}</label>
-              <select id="pipe-status-sel" v-model="pipeLinkStatus" name="link_status" class="f-select">
-                <option value="">{{ pick("全部状态", "All Statuses") }}</option>
-                <option value="required">required</option>
-                <option value="conditional">conditional</option>
-                <option value="prohibited">prohibited</option>
-                <option value="active">active</option>
-                <option value="deprecated">deprecated</option>
-                <option value="planned">planned</option>
-              </select>
-            </div>
-
-            <div class="f-field f-field-sm">
-              <label for="pipe-dir-sel" class="f-label">{{ pick("方向", "Direction") }}</label>
-              <select id="pipe-dir-sel" v-model="pipeDirection" name="direction" class="f-select">
-                <option value="both">{{ pick("双向", "Both") }}</option>
-                <option value="outgoing">{{ pick("出边", "Outgoing") }}</option>
-                <option value="incoming">{{ pick("入边", "Incoming") }}</option>
-              </select>
-            </div>
-
-            <div class="f-field f-field-sm">
-              <label for="pipe-depth-sel" class="f-label">{{ pick("跳数", "Depth") }}</label>
-              <select id="pipe-depth-sel" v-model.number="pipeDepth" name="depth" class="f-select">
-                <option :value="1">1</option>
-                <option :value="2">2</option>
-                <option :value="3">3</option>
-                <option :value="4">4</option>
-              </select>
-            </div>
-
-            <div class="f-form-btns">
-              <FluentButton type="submit" appearance="primary" :loading="runPipelineAction.loading.value">
-                {{ pick("运行管道", "Run Pipeline") }}
-              </FluentButton>
-            </div>
-          </div>
-        </form>
-      </search>
-
-      <template v-if="pipeResult">
-        <div class="f-trace-strip" role="status" aria-live="polite">
-          <span>
-            {{ pick("管道输出对象", "Pipeline Output") }}:
-            <strong class="f-num">{{ pipeResult.total_count }}</strong>
-          </span>
-          <FluentBadge
-            v-for="tr in pipeResult.step_trace"
-            :key="tr.step"
-            :tone="tr.step === 0 ? 'neutral' : 'info'"
-          >
-            Step {{ tr.step }} · {{ tr.op }} ({{ tr.input_count }} → {{ tr.output_count }})
-          </FluentBadge>
-        </div>
-
-        <FluentDataList
-          :items="pipeResult.data"
-          :columns="pipeColumns"
-          clickable
-          @select="(item) => emit('select-object', item)"
-        >
-          <template #cell-name="{ item }">
-            <div class="f-chip-row">
-              <span class="f-title">{{ item.name }}</span>
-              <FluentBadge v-if="item.hop_distance !== undefined" tone="info">
-                H{{ item.hop_distance }}
-              </FluentBadge>
-            </div>
-            <div class="f-sub">{{ item.summary || item.rid }}</div>
-          </template>
-          <template #cell-type="{ item }">
-            <div class="f-chip-row">
-              <FluentBadge tone="brand">{{ item.object_type }}</FluentBadge>
-              <FluentBadge v-for="d in item.domains.slice(0, 2)" :key="d" tone="neutral">{{ d }}</FluentBadge>
-            </div>
-          </template>
-          <template #cell-props="{ item }">
-            <div class="f-chip-row">
-              <code v-for="[k, v] in previewProps(item.properties)" :key="k" class="f-prop-kv">
-                {{ k }}={{ v }}
-              </code>
-              <span v-if="!Object.keys(item.properties || {}).length" class="f-sub">-</span>
-            </div>
-          </template>
-          <template #empty>
-            <FluentEmptyState
-              :title="pick('管道未触达任何目标实体', 'No objects reached by pipeline')"
-              :description="pick('调整初始过滤条件或关系穿透类型后重试。', 'Adjust Step 1 filter or Step 2 LinkType and run again.')"
-            />
-          </template>
-        </FluentDataList>
-      </template>
-    </template>
+    <!-- Mode 2: Composable Chained ObjectSet Pipeline -->
+    <OntologyPipelineSubpanel
+      v-else-if="mode === 'pipeline'"
+      :active-domain="activeDomain"
+      :object-types="objectTypes"
+      :link-types="linkTypes"
+      @select-object="emit('select-object', $event)"
+    />
 
     <!-- Mode 3: Entity Duplicate Discovery & Merge Governance -->
     <template v-else>
@@ -712,10 +700,22 @@ const dupColumns = computed<DataListColumn[]>(() => [
       >
         <template #cell-pair="{ item }">
           <div class="f-chip-row">
-            <strong>{{ item.source_name }}</strong>
+            <button
+              type="button"
+              class="f-ent-link"
+              @click="inspectCandidateEntity(item.source_id, item.source_name, item.source_type)"
+            >
+              {{ item.source_name }}
+            </button>
             <FluentBadge tone="neutral">{{ item.source_type }}</FluentBadge>
             <span>→</span>
-            <strong>{{ item.target_name }}</strong>
+            <button
+              type="button"
+              class="f-ent-link"
+              @click="inspectCandidateEntity(item.target_id, item.target_name, item.target_type)"
+            >
+              {{ item.target_name }}
+            </button>
             <FluentBadge tone="info">{{ item.target_type }}</FluentBadge>
           </div>
         </template>
@@ -731,15 +731,28 @@ const dupColumns = computed<DataListColumn[]>(() => [
           </div>
         </template>
         <template #cell-actions="{ item }">
-          <FluentButton
-            type="button"
-            size="sm"
-            appearance="primary"
-            :loading="mergingPairKey === `${item.source_id}:${item.target_id}`"
-            @click.stop="handleMerge(item)"
-          >
-            {{ pick("合并", "Merge") }}
-          </FluentButton>
+          <div class="f-row-actions">
+            <FluentButton
+              type="button"
+              size="sm"
+              appearance="subtle"
+              :disabled="isPairLocked(item)"
+              :title="pick('互换源与目标方向', 'Swap source and target')"
+              @click.stop="swapDuplicateDirection(item)"
+            >
+              ⇄ {{ pick("互换", "Swap") }}
+            </FluentButton>
+            <FluentButton
+              type="button"
+              size="sm"
+              appearance="primary"
+              :loading="mergingPairKey === `${item.source_id}:${item.target_id}`"
+              :disabled="isPairLocked(item)"
+              @click.stop="handleMerge(item)"
+            >
+              {{ pick("合并", "Merge") }}
+            </FluentButton>
+          </div>
         </template>
         <template #empty>
           <FluentEmptyState
@@ -773,7 +786,8 @@ const dupColumns = computed<DataListColumn[]>(() => [
 
 .f-seg-group,
 .f-dup-filter,
-.f-form-btns {
+.f-form-btns,
+.f-row-actions {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -789,12 +803,6 @@ const dupColumns = computed<DataListColumn[]>(() => [
   background: var(--color-neutral-background-2);
 }
 
-.f-step-label {
-  font-size: var(--font-size-200);
-  font-weight: var(--font-weight-semibold);
-  color: var(--color-brand-foreground-1);
-}
-
 .f-query-row {
   display: flex;
   align-items: flex-end;
@@ -807,16 +815,18 @@ const dupColumns = computed<DataListColumn[]>(() => [
   flex-direction: column;
   gap: 4px;
   min-inline-size: 140px;
-  flex: 1 1 165px;
+  flex: 1 1 180px;
 }
 
-.f-field-grow {
-  flex: 2 1 240px;
+.f-field-sm-wide {
+  flex: 0 1 190px;
+  min-inline-size: 150px;
 }
 
-.f-field-sm {
-  flex: 0 0 105px;
-  min-inline-size: 96px;
+.f-label {
+  font-size: var(--font-size-200);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-neutral-foreground-2);
 }
 
 .f-select-inline {
@@ -824,8 +834,22 @@ const dupColumns = computed<DataListColumn[]>(() => [
   min-inline-size: 90px;
 }
 
-.f-verdict-strip,
-.f-trace-strip {
+.f-warn-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: var(--space-s) var(--space-m);
+  border-radius: var(--radius-medium);
+  background: var(--color-status-warning-bg);
+  color: var(--color-neutral-foreground-1);
+  font-size: var(--font-size-200);
+}
+
+.f-warn-line {
+  line-height: 1.45;
+}
+
+.f-verdict-strip {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -834,12 +858,6 @@ const dupColumns = computed<DataListColumn[]>(() => [
   padding: var(--space-s) var(--space-m);
   border-radius: var(--radius-large);
   background: var(--color-neutral-background-2);
-}
-
-.f-trace-strip {
-  justify-content: flex-start;
-  font-size: var(--font-size-200);
-  color: var(--color-neutral-foreground-2);
 }
 
 .f-verdict-main {
@@ -852,6 +870,32 @@ const dupColumns = computed<DataListColumn[]>(() => [
 .f-score-pair {
   font-size: var(--font-size-300);
   color: var(--color-neutral-foreground-1);
+}
+
+.f-preexisting-sec {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  margin-top: var(--space-xs);
+}
+
+.f-preexisting-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.f-ent-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-brand-foreground-1);
+  font: inherit;
+  font-weight: var(--font-weight-semibold);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .f-chip-row {
@@ -872,13 +916,5 @@ const dupColumns = computed<DataListColumn[]>(() => [
 
 .f-num {
   font-variant-numeric: tabular-nums;
-}
-
-.f-prop-kv {
-  font-size: 12px;
-  padding: 1px 6px;
-  border-radius: var(--radius-small);
-  background: var(--color-neutral-background-3);
-  color: var(--color-neutral-foreground-2);
 }
 </style>

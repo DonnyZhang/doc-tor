@@ -12,7 +12,9 @@ import type {
   EntityNeighborsResponse,
   EntityTimelinePoint,
   EntityTimelineResponse,
+  RelationLink,
 } from "@/types/api";
+import { formatPropertyValue } from "@/utils/format";
 
 const props = defineProps<{
   open: boolean;
@@ -20,6 +22,7 @@ const props = defineProps<{
   neighbors: EntityNeighborsResponse | null;
   loadingNeighbors: boolean;
   entityMap: Map<string, EntityInstance>;
+  refreshKey?: number;
 }>();
 
 const emit = defineEmits<{
@@ -27,39 +30,105 @@ const emit = defineEmits<{
   (e: "edit"): void;
   (e: "delete", entity: EntityInstance): void;
   (e: "delete-link", linkId: string): void;
+  (e: "select-entity", entityId: string): void;
 }>();
 
 const { pick } = useI18n();
 
 const timeline = ref<EntityTimelineResponse | null>(null);
+const timelineLoading = ref(false);
+const timelineError = ref<string | null>(null);
+const selectedPropertyKey = ref("");
+const availablePropertyKeys = ref<string[]>([]);
+let timelineSeq = 0;
+
+function extractSeriesKeys(tl: EntityTimelineResponse): string[] {
+  const keys = new Set<string>();
+  for (const k of Object.keys(tl.series ?? {})) keys.add(k);
+  for (const k of Object.keys(tl.properties ?? {})) keys.add(k);
+  for (const tr of tl.trajectories ?? []) {
+    if (tr.property_key) keys.add(tr.property_key);
+  }
+  return Array.from(keys).sort((a, b) => a.localeCompare(b));
+}
+
+async function fetchTimeline(entityId: string, propertyKey?: string) {
+  const seq = ++timelineSeq;
+  timelineLoading.value = true;
+  timelineError.value = null;
+  try {
+    const resp = await ontologyApi.getObjectTimeline(entityId, propertyKey || undefined);
+    if (seq !== timelineSeq || props.entity?.id !== entityId) return;
+    timeline.value = resp;
+    if (!propertyKey) {
+      availablePropertyKeys.value = extractSeriesKeys(resp);
+    }
+  } catch (err) {
+    if (seq !== timelineSeq || props.entity?.id !== entityId) return;
+    timeline.value = null;
+    timelineError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    if (seq === timelineSeq) {
+      timelineLoading.value = false;
+    }
+  }
+}
 
 watch(
   () => [props.open, props.entity?.id] as const,
-  async ([isOpen, entityId]) => {
-    if (!isOpen || !entityId) {
+  ([isOpen, entityId], oldVal) => {
+    const prevId = oldVal?.[1];
+    if (entityId !== prevId) {
+      selectedPropertyKey.value = "";
+      availablePropertyKeys.value = [];
       timeline.value = null;
+      timelineError.value = null;
+    }
+    if (!isOpen || !entityId) {
+      timelineLoading.value = false;
       return;
     }
-    timeline.value = null;
-    try {
-      const resp = await ontologyApi.getObjectTimeline(entityId);
-      if (props.entity?.id === entityId) {
-        timeline.value = resp;
-      }
-    } catch {
-      if (props.entity?.id === entityId) {
-        timeline.value = null;
-      }
-    }
+    fetchTimeline(entityId, selectedPropertyKey.value || undefined);
   },
   { immediate: true },
 );
+
+watch(selectedPropertyKey, (key) => {
+  if (props.open && props.entity?.id) {
+    fetchTimeline(props.entity.id, key || undefined);
+  }
+});
+
+watch(
+  () => props.refreshKey,
+  (val, oldVal) => {
+    if (val && val !== oldVal && props.open && props.entity?.id) {
+      fetchTimeline(props.entity.id, selectedPropertyKey.value || undefined);
+    }
+  },
+);
+
+const aliases = computed(() => (props.entity?.aliases ?? []).filter(Boolean));
+
+const provenanceDocs = computed<Array<{ id: string; label: string }>>(() => {
+  const seen = new Map<string, string>();
+  for (const p of timeline.value?.entity?.provenance ?? []) {
+    if (p.document_id) seen.set(p.document_id, p.title || p.document_id);
+  }
+  const ids = props.entity?.source_doc_ids ?? props.entity?.source_document_ids ?? [];
+  for (const docId of ids) {
+    if (docId && !seen.has(docId)) {
+      seen.set(docId, docId);
+    }
+  }
+  return Array.from(seen.entries()).map(([id, label]) => ({ id, label }));
+});
 
 const propRows = computed(() =>
   Object.entries(props.entity?.properties ?? {}).map(([k, v]) => ({
     id: k,
     key: k,
-    value: String(v ?? "-"),
+    value: formatPropertyValue(v),
   })),
 );
 
@@ -100,8 +169,8 @@ const timelineRows = computed(() => {
     for (const pt of points || []) {
       const period = pt.effective_period || pt.period || pt.as_of || "latest";
       const valStr =
-        pt.value !== undefined && pt.value !== null && String(pt.value) !== ""
-          ? String(pt.value)
+        pt.value !== undefined && pt.value !== null && pt.value !== ""
+          ? formatPropertyValue(pt.value)
           : pt.num_value !== undefined && pt.num_value !== null
             ? `${pt.num_value}${pt.unit || ""}`
             : "-";
@@ -133,6 +202,47 @@ const timelineRows = computed(() => {
   return rows;
 });
 
+interface NeighborLinkRow extends RelationLink {
+  isDirect: boolean;
+}
+
+const neighborLinkRows = computed<NeighborLinkRow[]>(() => {
+  const curId = props.entity?.id;
+  const raw = props.neighbors?.links ?? [];
+  return raw
+    .map((lk) => ({
+      ...lk,
+      isDirect: Boolean(
+        curId && (lk.source_entity_id === curId || lk.target_entity_id === curId),
+      ),
+    }))
+    .sort((a, b) => Number(b.isDirect) - Number(a.isDirect));
+});
+
+function linkStatusTone(status?: string): "success" | "warning" | "danger" | "info" | "brand" | "neutral" {
+  const s = (status || "active").toLowerCase();
+  if (s === "prohibited") return "danger";
+  if (s === "conditional") return "warning";
+  if (s === "required") return "brand";
+  if (s === "active") return "success";
+  if (s === "planned") return "info";
+  return "neutral";
+}
+
+function confirmDeleteLink(link: NeighborLinkRow) {
+  const srcName = props.entityMap.get(link.source_entity_id)?.name || link.source_entity_id;
+  const tgtName = props.entityMap.get(link.target_entity_id)?.name || link.target_entity_id;
+  const ok = window.confirm(
+    pick(
+      `确认移除关系「${srcName} -[${link.relation_type}]-> ${tgtName}」？`,
+      `Remove link '${srcName} -[${link.relation_type}]-> ${tgtName}'?`,
+    ),
+  );
+  if (ok) {
+    emit("delete-link", link.id);
+  }
+}
+
 const propColumns = computed<DataListColumn[]>(() => [
   { key: "key", label: pick("属性", "Property"), width: "180px" },
   { key: "value", label: pick("值", "Value"), width: "minmax(160px, 1fr)", align: "right" },
@@ -146,7 +256,7 @@ const timelineColumns = computed<DataListColumn[]>(() => [
 ]);
 
 const neighborColumns = computed<DataListColumn[]>(() => [
-  { key: "edge", label: pick("关联关系", "Relation"), width: "minmax(220px, 1.8fr)" },
+  { key: "edge", label: pick("关联关系与状态", "Relation & Status"), width: "minmax(240px, 1.9fr)" },
   { key: "actions", label: pick("操作", "Action"), width: "76px", align: "right", nowrap: true },
 ]);
 </script>
@@ -160,25 +270,78 @@ const neighborColumns = computed<DataListColumn[]>(() => [
     @update:open="emit('update:open', $event)"
   >
     <template #header-actions>
-      <FluentButton v-if="entity" size="sm" appearance="subtle" @click="emit('edit')">
+      <FluentButton v-if="entity" type="button" size="sm" appearance="subtle" @click="emit('edit')">
         {{ pick("编辑", "Edit") }}
       </FluentButton>
-      <FluentButton v-if="entity" size="sm" appearance="danger" @click="emit('delete', entity)">
+      <FluentButton v-if="entity" type="button" size="sm" appearance="danger" @click="emit('delete', entity)">
         {{ pick("删除", "Delete") }}
       </FluentButton>
     </template>
 
     <div v-if="entity" class="f-detail-stack">
-      <p class="f-detail-summary">{{ entity.summary || pick("暂无摘要", "No summary") }}</p>
+      <div class="f-detail-intro">
+        <p class="f-detail-summary">{{ entity.summary || pick("暂无摘要", "No summary") }}</p>
 
-      <section v-if="timelineRows.length" class="f-detail-sec">
+        <div v-if="aliases.length" class="f-meta-row">
+          <span class="f-meta-label">{{ pick("别名", "Aliases") }}:</span>
+          <FluentBadge v-for="al in aliases" :key="al" tone="neutral">{{ al }}</FluentBadge>
+        </div>
+
+        <div v-if="provenanceDocs.length" class="f-meta-row">
+          <span class="f-meta-label">{{ pick("来源文档", "Provenance") }}:</span>
+          <FluentBadge
+            v-for="doc in provenanceDocs"
+            :key="doc.id"
+            tone="info"
+            :title="doc.id"
+          >
+            {{ doc.label }}
+          </FluentBadge>
+        </div>
+      </div>
+
+      <section v-if="timelineLoading || timelineError || timelineRows.length || availablePropertyKeys.length" class="f-detail-sec">
         <div class="f-detail-head-row">
           <h3 class="f-detail-heading">{{ pick("多期属性轨迹", "Property Timeline") }}</h3>
-          <div v-if="timeline?.periods?.length" class="f-period-badges">
-            <FluentBadge v-for="p in timeline.periods" :key="p" tone="info">{{ p }}</FluentBadge>
+          <div class="f-tl-tools">
+            <select
+              v-if="availablePropertyKeys.length"
+              v-model="selectedPropertyKey"
+              class="f-select f-tl-select"
+              :aria-label="pick('按属性筛选多期轨迹', 'Filter timeline by property')"
+            >
+              <option value="">{{ pick("全部属性", "All properties") }}</option>
+              <option v-for="pk in availablePropertyKeys" :key="pk" :value="pk">{{ pk }}</option>
+            </select>
+            <div v-if="timeline?.periods?.length" class="f-period-badges">
+              <FluentBadge v-for="p in timeline.periods" :key="p" tone="info">{{ p }}</FluentBadge>
+            </div>
           </div>
         </div>
-        <FluentDataList :items="timelineRows" :columns="timelineColumns" dense>
+
+        <FluentEmptyState
+          v-if="timelineError"
+          :title="pick('属性轨迹加载失败', 'Failed to load property timeline')"
+          :description="timelineError"
+        >
+          <template #action>
+            <FluentButton
+              type="button"
+              size="sm"
+              appearance="primary"
+              @click="fetchTimeline(entity.id, selectedPropertyKey || undefined)"
+            >
+              {{ pick("重试", "Retry") }}
+            </FluentButton>
+          </template>
+        </FluentEmptyState>
+
+        <FluentEmptyState
+          v-else-if="timelineLoading && !timelineRows.length"
+          :title="pick('正在加载多期属性轨迹...', 'Loading property timeline...')"
+        />
+
+        <FluentDataList v-else :items="timelineRows" :columns="timelineColumns" dense>
           <template #cell-period="{ item }">
             <FluentBadge :tone="item.period === 'latest' ? 'neutral' : 'info'">
               {{ item.period }}
@@ -195,6 +358,9 @@ const neighborColumns = computed<DataListColumn[]>(() => [
               {{ item.deltaText }}
             </FluentBadge>
             <span v-else class="f-muted">-</span>
+          </template>
+          <template #empty>
+            <FluentEmptyState :title="pick('该属性暂无历史记录', 'No timeline records for this property')" />
           </template>
         </FluentDataList>
       </section>
@@ -213,14 +379,39 @@ const neighborColumns = computed<DataListColumn[]>(() => [
 
       <section class="f-detail-sec">
         <h3 class="f-detail-heading">{{ pick("邻接关系", "Connected Links") }}</h3>
-        <FluentDataList :items="neighbors?.links || []" :columns="neighborColumns" dense>
+        <FluentDataList :items="neighborLinkRows" :columns="neighborColumns" dense>
           <template #cell-edge="{ item }">
-            <strong>{{ entityMap.get(item.source_entity_id)?.name || item.source_entity_id }}</strong>
-            <code class="f-rel-code">{{ item.relation_type }}</code>
-            <strong>{{ entityMap.get(item.target_entity_id)?.name || item.target_entity_id }}</strong>
+            <div class="f-edge-row">
+              <FluentBadge :tone="item.isDirect ? 'brand' : 'neutral'">
+                {{ item.isDirect ? pick("直接", "Direct") : pick("2跳", "2-hop") }}
+              </FluentBadge>
+              <button
+                v-if="item.source_entity_id !== entity.id"
+                type="button"
+                class="f-ent-link"
+                @click="emit('select-entity', item.source_entity_id)"
+              >
+                {{ entityMap.get(item.source_entity_id)?.name || item.source_entity_id }}
+              </button>
+              <strong v-else>{{ entityMap.get(item.source_entity_id)?.name || item.source_entity_id }}</strong>
+              <code class="f-rel-code">{{ item.relation_type }}</code>
+              <button
+                v-if="item.target_entity_id !== entity.id"
+                type="button"
+                class="f-ent-link"
+                @click="emit('select-entity', item.target_entity_id)"
+              >
+                {{ entityMap.get(item.target_entity_id)?.name || item.target_entity_id }}
+              </button>
+              <strong v-else>{{ entityMap.get(item.target_entity_id)?.name || item.target_entity_id }}</strong>
+              <FluentBadge :tone="linkStatusTone(item.status)" :strike="item.status === 'deprecated'">
+                {{ item.status || "active" }}
+              </FluentBadge>
+            </div>
+            <div v-if="item.condition" class="f-edge-cond">IF: {{ item.condition }}</div>
           </template>
           <template #cell-actions="{ item }">
-            <FluentButton size="sm" appearance="subtle" @click="emit('delete-link', item.id)">
+            <FluentButton type="button" size="sm" appearance="subtle" @click="confirmDeleteLink(item)">
               {{ pick("移除", "Remove") }}
             </FluentButton>
           </template>
@@ -242,11 +433,30 @@ const neighborColumns = computed<DataListColumn[]>(() => [
   gap: var(--space-xl);
 }
 
+.f-detail-intro {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-s);
+}
+
 .f-detail-summary {
   margin: 0;
   font-size: var(--font-size-300);
   color: var(--color-neutral-foreground-2);
   line-height: 1.55;
+}
+
+.f-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.f-meta-label {
+  font-size: var(--font-size-200);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-neutral-foreground-3);
 }
 
 .f-detail-sec {
@@ -261,6 +471,21 @@ const neighborColumns = computed<DataListColumn[]>(() => [
   justify-content: space-between;
   gap: var(--space-s);
   flex-wrap: wrap;
+}
+
+.f-tl-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.f-tl-select {
+  width: auto;
+  min-inline-size: 130px;
+  min-block-size: 28px;
+  padding-block: 3px;
+  font-size: var(--font-size-200);
 }
 
 .f-period-badges {
@@ -290,7 +515,36 @@ const neighborColumns = computed<DataListColumn[]>(() => [
   word-break: break-word;
 }
 
+.f-edge-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.f-edge-cond {
+  margin-top: 3px;
+  font-size: var(--font-size-200);
+  color: var(--color-status-warning-fg);
+}
+
+.f-ent-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-brand-foreground-1);
+  font: inherit;
+  font-weight: var(--font-weight-semibold);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.f-ent-link:hover {
+  color: var(--color-brand-background-hover);
+}
+
 .f-rel-code {
-  margin-inline: 6px;
+  margin-inline: 2px;
 }
 </style>

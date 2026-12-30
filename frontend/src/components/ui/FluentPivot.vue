@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { computed, ref } from "vue";
+import { useI18n } from "@/composables/useI18n";
 
 export interface PivotTab {
   id: string;
@@ -17,6 +18,8 @@ const emit = defineEmits<{
   (e: "update:modelValue", id: string): void;
 }>();
 
+const { pick } = useI18n();
+const effectiveAriaLabel = computed(() => props.ariaLabel || pick("选项卡", "Tabs"));
 const tabRefs = ref<HTMLButtonElement[]>([]);
 
 function select(id: string) {
@@ -42,7 +45,7 @@ function onKeydown(e: KeyboardEvent, idx: number) {
 </script>
 
 <template>
-  <div class="f-pivot" role="tablist" :aria-label="ariaLabel || 'Tabs'">
+  <div class="f-pivot" role="tablist" :aria-label="effectiveAriaLabel">
     <button
       v-for="(tab, idx) in tabs"
       :key="tab.id"
@@ -111,9 +114,8 @@ function onKeydown(e: KeyboardEvent, idx: number) {
   position: absolute;
   inset-inline: 10px;
   inset-block-end: 0;
-  height: 3px;
+  border-block-end: 3px solid var(--color-brand-stroke-1);
   border-radius: 3px 3px 0 0;
-  background: var(--color-brand-stroke-1);
 }
 
 .f-pivot-count {

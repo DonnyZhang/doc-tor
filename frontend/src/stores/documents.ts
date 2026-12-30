@@ -2,6 +2,7 @@ import { defineStore } from "pinia";
 import { ref } from "vue";
 import { documentsApi } from "@/api/modules/documents";
 import type { DocumentItem, DocumentTagCount } from "@/types/api";
+import { getDocTags } from "@/utils/format";
 
 export const useDocumentsStore = defineStore("documents", () => {
   const items = ref<DocumentItem[]>([]);
@@ -12,7 +13,10 @@ export const useDocumentsStore = defineStore("documents", () => {
       documentsApi.list().catch(() => []),
       documentsApi.listTags().catch(() => []),
     ]);
-    items.value = docs;
+    items.value = docs.map((doc) => ({
+      ...doc,
+      tags: getDocTags(doc),
+    }));
     tags.value = tagList;
   }
 

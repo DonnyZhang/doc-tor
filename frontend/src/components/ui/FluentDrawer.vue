@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from "vue";
+import { onBeforeUnmount, onMounted, ref, watch } from "vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
+import { useI18n } from "@/composables/useI18n";
 
 export type DrawerSize = "sm" | "md" | "lg";
 
@@ -24,6 +25,7 @@ const emit = defineEmits<{
   (e: "close"): void;
 }>();
 
+const { pick, t } = useI18n();
 const dialogRef = ref<HTMLDialogElement | null>(null);
 const closeBtnRef = ref<HTMLButtonElement | null>(null);
 
@@ -81,22 +83,42 @@ function onBackdropClick(e: MouseEvent) {
   }
 }
 
+async function syncDialogOpen(isOpen: boolean) {
+  const dlg = dialogRef.value;
+  if (!dlg) return;
+  if (isOpen) {
+    dlg.removeAttribute("data-closing");
+    if (!dlg.open) {
+      dlg.showModal();
+    }
+    queueMicrotask(() => {
+      if (!props.open || !dlg.open) return;
+      const autoTarget = dlg.querySelector<HTMLElement>("[autofocus]");
+      if (autoTarget) {
+        autoTarget.focus({ preventScroll: true });
+        return;
+      }
+      const active = document.activeElement;
+      if (active && dlg.contains(active) && active !== dlg && active !== closeBtnRef.value) {
+        if (active.closest(".f-drawer-body")) return;
+      }
+      closeBtnRef.value?.focus({ preventScroll: true });
+    });
+  } else if (dlg.open) {
+    await closeNativeDialog(dlg);
+  }
+}
+
+onMounted(() => {
+  if (props.open) {
+    void syncDialogOpen(true);
+  }
+});
+
 watch(
   () => props.open,
-  async (isOpen) => {
-    const dlg = dialogRef.value;
-    if (!dlg) return;
-    if (isOpen) {
-      dlg.removeAttribute("data-closing");
-      if (!dlg.open) {
-        dlg.showModal();
-      }
-      queueMicrotask(() => {
-        closeBtnRef.value?.focus({ preventScroll: true });
-      });
-    } else if (dlg.open) {
-      await closeNativeDialog(dlg);
-    }
+  (isOpen) => {
+    void syncDialogOpen(isOpen);
   },
   { flush: "post" },
 );
@@ -129,7 +151,7 @@ onBeforeUnmount(() => {
             ref="closeBtnRef"
             type="button"
             class="f-drawer-close"
-            aria-label="关闭抽屉"
+            :aria-label="pick('关闭抽屉', 'Close drawer')"
             @click="requestClose"
           >
             <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8">
@@ -145,7 +167,7 @@ onBeforeUnmount(() => {
 
       <footer v-if="$slots.footer" class="f-drawer-footer">
         <slot name="footer">
-          <FluentButton @click="requestClose">关闭</FluentButton>
+          <FluentButton @click="requestClose">{{ t("close") }}</FluentButton>
         </slot>
       </footer>
     </div>
@@ -174,6 +196,10 @@ onBeforeUnmount(() => {
   transition-duration: var(--duration-gentle);
   transition-timing-function: var(--curve-decelerate);
   transition-behavior: allow-discrete;
+}
+
+.f-drawer:modal {
+  overscroll-behavior: contain;
 }
 
 .f-drawer.size-sm {
@@ -217,6 +243,8 @@ onBeforeUnmount(() => {
 }
 
 .f-drawer::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
   background-color: transparent;
   backdrop-filter: blur(0px);
   transition-property: background-color, backdrop-filter, display, overlay;
@@ -258,6 +286,7 @@ onBeforeUnmount(() => {
 
 .f-drawer-heading {
   min-width: 0;
+  flex: 1 1 180px;
 }
 
 .f-drawer-title {
@@ -280,6 +309,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: var(--space-s);
   flex-shrink: 0;
+  flex-wrap: wrap;
 }
 
 .f-drawer-close {
@@ -330,6 +360,19 @@ onBeforeUnmount(() => {
   .f-drawer-body,
   .f-drawer-footer {
     padding-inline: var(--space-l);
+  }
+
+  .f-drawer-header {
+    flex-wrap: wrap;
+    gap: var(--space-s);
+  }
+
+  .f-drawer-header-actions {
+    flex-wrap: wrap;
+    flex-shrink: 1;
+    max-width: 100%;
+    justify-content: flex-end;
+    margin-inline-start: auto;
   }
 }
 </style>

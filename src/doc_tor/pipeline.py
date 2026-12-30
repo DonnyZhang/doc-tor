@@ -1411,6 +1411,7 @@ class KnowledgeBase:
         self,
         document_id: str | None = None,
         *,
+        domain: str | None = None,
         warning_headroom_pct: float = 10.0,
     ) -> ComplianceReport | None:
         """Evaluate dissected constraints against entity properties with safety margins & alerts."""
@@ -1436,6 +1437,63 @@ class KnowledgeBase:
                 entities=doc_entities or all_entities,
                 constraints=constraints,
                 links=doc_links,
+            )
+
+        clean_domain = domain.strip() if domain and domain.strip() else None
+        if clean_domain is not None:
+            want_dom = clean_domain.lower()
+            doc_to_domains, _, _ = self.ontology_query._build_domain_maps()
+            constraints = [
+                c
+                for c in self.graph_store.list_constraints()
+                if any(
+                    d.lower() == want_dom
+                    for d in doc_to_domains.get(c.document_id, ["general"])
+                )
+            ]
+            domain_entities = [
+                e
+                for e in all_entities
+                if any(
+                    d.lower() == want_dom
+                    for d in self.ontology_query._entity_domains(e, doc_to_domains)
+                )
+            ]
+            ent_by_id = {e.id: e for e in all_entities}
+            domain_links = [
+                lk
+                for lk in all_links
+                if any(
+                    d.lower() == want_dom
+                    for d in self.ontology_query._link_to_record(
+                        lk, ent_by_id, doc_to_domains
+                    )["domains"]
+                )
+                or (
+                    lk.source_doc_id
+                    and any(
+                        d.lower() == want_dom
+                        for d in doc_to_domains.get(lk.source_doc_id, [])
+                    )
+                )
+            ]
+            dom_obj = self.graph_store.get_domain(clean_domain)
+            if dom_obj is None:
+                dom_obj = next(
+                    (
+                        d
+                        for d in self.graph_store.list_domains()
+                        if d.api_name.lower() == want_dom
+                    ),
+                    None,
+                )
+            dom_title = dom_obj.display_name if dom_obj is not None else clean_domain
+            return evaluator.evaluate(
+                scope=f"domain:{clean_domain}",
+                title=f"Domain: {dom_title}",
+                entities=domain_entities or all_entities,
+                constraints=constraints,
+                links=domain_links,
             )
 
         constraints = self.graph_store.list_constraints()

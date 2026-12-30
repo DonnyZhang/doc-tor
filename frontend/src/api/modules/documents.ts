@@ -5,6 +5,7 @@ import type {
   DocumentItem,
   DocumentLogsResponse,
   DocumentTagCount,
+  IngestDocumentResult,
   LinkMLBuildResult,
   ProcessingRunSummary,
 } from "@/types/api";
@@ -44,25 +45,37 @@ export const documentsApi = {
       method: "DELETE",
     });
   },
-  uploadFile(file: File, tags: string[]): Promise<DocumentItem> {
+  uploadFile(file: File, tags: string[]): Promise<IngestDocumentResult> {
     const fd = new FormData();
     fd.append("file", file);
     if (tags.length) fd.append("tags", tags.join(","));
-    return apiRequest<DocumentItem>("/api/v1/documents/upload", {
+    return apiRequest<IngestDocumentResult>("/api/v1/documents/upload", {
       method: "POST",
       body: fd,
     });
   },
-  ingestUrl(payload: IngestUrlPayload): Promise<DocumentItem> {
-    return apiRequest<DocumentItem>("/api/v1/documents/ingest-url", {
+  ingestUrl(payload: IngestUrlPayload): Promise<IngestDocumentResult> {
+    const body: Record<string, unknown> = {
+      url: payload.url,
+      title: payload.title,
+      metadata: payload.tags?.length ? { tags: payload.tags } : {},
+      ...(payload.tags?.length ? { tags: payload.tags } : {}),
+    };
+    return apiRequest<IngestDocumentResult>("/api/v1/documents/ingest-url", {
       method: "POST",
-      body: payload as unknown as Record<string, unknown>,
+      body,
     });
   },
-  ingestText(payload: IngestTextPayload): Promise<DocumentItem> {
-    return apiRequest<DocumentItem>("/api/v1/documents/ingest", {
+  ingestText(payload: IngestTextPayload): Promise<IngestDocumentResult> {
+    const body: Record<string, unknown> = {
+      title: payload.title,
+      content: payload.content,
+      metadata: payload.tags?.length ? { tags: payload.tags } : {},
+      ...(payload.tags?.length ? { tags: payload.tags } : {}),
+    };
+    return apiRequest<IngestDocumentResult>("/api/v1/documents/ingest", {
       method: "POST",
-      body: payload as unknown as Record<string, unknown>,
+      body,
     });
   },
   getLogs(docId: string): Promise<DocumentLogsResponse> {

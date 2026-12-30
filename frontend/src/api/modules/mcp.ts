@@ -79,7 +79,7 @@ export const mcpApi = {
     const [init, toolsRes, resourcesRes] = await Promise.all([
       rpc<McpInitializeResult>("initialize", {
         protocolVersion: "2025-03-26",
-        clientInfo: { name: "doc-tor-web", version: "0.4.1" },
+        clientInfo: { name: "doc-tor-web", version: "0.4.2" },
       }),
       rpc<{ tools: McpToolDefinition[] }>("tools/list"),
       rpc<{ resources: McpResourceDefinition[] }>("resources/list"),

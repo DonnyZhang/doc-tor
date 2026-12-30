@@ -40,7 +40,11 @@ const curlSnippet = computed(() => buildCurlSnippet(origin.value));
 
 const tabs = computed<PivotTab[]>(() => [
   { id: "connect", label: pick("接入配置", "Client Config") },
-  { id: "catalog", label: pick("Tools & Resources", "Tools & Resources"), count: toolRows.value.length },
+  {
+    id: "catalog",
+    label: pick("Tools & Resources", "Tools & Resources"),
+    count: toolRows.value.length + resourceRows.value.length,
+  },
   { id: "examples", label: pick("调用示例", "Call Examples"), count: MCP_CALL_EXAMPLES.length },
 ]);
 
@@ -64,7 +68,7 @@ const toolRows = computed(() => {
       const schemaKeys = Object.keys(tool.inputSchema?.properties || {}).join(", ");
       return {
         name: tool.name,
-        params: doc?.params || schemaKeys || "-",
+        params: schemaKeys || doc?.params || "-",
         desc: doc ? pick(doc.descZh, doc.descEn) : tool.description,
       };
     });
@@ -76,13 +80,24 @@ const toolRows = computed(() => {
   }));
 });
 
-const resourceRows = computed(() =>
-  MCP_RESOURCES_CATALOG.map((item) => ({
+const resourceRows = computed(() => {
+  const byUri = new Map(MCP_RESOURCES_CATALOG.map((item) => [item.uri, item]));
+  if (liveInfo.value?.resources.length) {
+    return liveInfo.value.resources.map((res) => {
+      const doc = byUri.get(res.uri);
+      return {
+        uri: res.uri,
+        mimeType: res.mimeType || doc?.mimeType || "application/json",
+        desc: doc ? pick(doc.descZh, doc.descEn) : res.description || res.name || "-",
+      };
+    });
+  }
+  return MCP_RESOURCES_CATALOG.map((item) => ({
     uri: item.uri,
     mimeType: item.mimeType,
     desc: pick(item.descZh, item.descEn),
-  })),
-);
+  }));
+});
 
 const pingAction = useAsyncAction(async () => {
   const info = await mcpApi.inspect();
@@ -126,8 +141,14 @@ async function runExample(ex: McpExampleDoc) {
         <FluentBadge :tone="liveInfo ? 'success' : 'brand'">
           {{
             liveInfo
-              ? pick(`已连通 · ${liveInfo.tools.length} Tools`, `Online · ${liveInfo.tools.length} tools`)
-              : "JSON-RPC 2.0"
+              ? pick(
+                  `已连通 · ${liveInfo.tools.length} Tools / ${liveInfo.resources.length} Resources`,
+                  `Online · ${liveInfo.tools.length} tools / ${liveInfo.resources.length} resources`,
+                )
+              : pick(
+                  `JSON-RPC 2.0 · ${toolRows.length} Tools / ${resourceRows.length} Resources`,
+                  `JSON-RPC 2.0 · ${toolRows.length} tools / ${resourceRows.length} resources`,
+                )
           }}
         </FluentBadge>
       </div>
@@ -214,21 +235,10 @@ async function runExample(ex: McpExampleDoc) {
         <div class="f-code-head">
           <h2 class="f-section-h2">{{ pick(ex.titleZh, ex.titleEn) }}</h2>
           <div class="f-code-actions">
-            <FluentButton
-              type="button"
-              size="sm"
-              appearance="subtle"
-              @click="copyText(buildJsonRpcPayload(ex.toolName, ex.args))"
-            >
+            <FluentButton type="button" size="sm" appearance="subtle" @click="copyText(buildJsonRpcPayload(ex.toolName, ex.args))">
               {{ pick("复制 JSON", "Copy JSON") }}
             </FluentButton>
-            <FluentButton
-              type="button"
-              size="sm"
-              appearance="primary"
-              :loading="runningExampleId === ex.id"
-              @click="runExample(ex)"
-            >
+            <FluentButton type="button" size="sm" appearance="primary" :loading="runningExampleId === ex.id" @click="runExample(ex)">
               {{ pick("实时运行", "Run Live") }}
             </FluentButton>
           </div>
@@ -254,7 +264,7 @@ async function runExample(ex: McpExampleDoc) {
 .f-code-section { display: flex; flex-direction: column; gap: var(--space-xs); }
 .f-code-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-s); flex-wrap: wrap; }
 .f-section-h2 { margin: 0; font-size: var(--font-size-400); font-weight: var(--font-weight-semibold); }
-.f-params-text { font-size: var(--font-size-200); color: var(--color-neutral-foreground-3); font-family: var(--font-mono); }
+.f-params-text { font-size: var(--font-size-200); color: var(--color-neutral-foreground-3); font-family: var(--font-family-mono); }
 .f-code-pre {
   margin: 0; padding: var(--space-m) var(--space-l); border-radius: var(--radius-xlarge);
   background: var(--color-neutral-background-2); font-size: var(--font-size-200);

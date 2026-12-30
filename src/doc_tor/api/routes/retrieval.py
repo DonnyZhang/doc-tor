@@ -145,8 +145,17 @@ def ask(payload: AskRequest, request: Request) -> RAGResponse:
         rerank=payload.rerank,
         history=history,
     )
+    saved_wiki_slug: str | None = None
     if payload.save_to_wiki:
-        kb.wiki.save_rag_note(response, title=payload.note_title)
+        note = kb.wiki.save_rag_note(response, title=payload.note_title)
+        saved_wiki_slug = note.slug
+    if saved_wiki_slug is not None or payload.conversation_id is not None:
+        response = response.model_copy(
+            update={
+                "saved_wiki_slug": saved_wiki_slug,
+                "conversation_id": payload.conversation_id,
+            }
+        )
     if payload.conversation_id is not None:
         _persist_assistant_message(kb, payload.conversation_id, response)
     return response
@@ -179,10 +188,26 @@ def ask_stream(payload: AskRequest, request: Request) -> StreamingResponse:
                 event_data = item["data"]
                 if event_name == "done":
                     final_response = RAGResponse.model_validate(event_data)
+                    saved_wiki_slug: str | None = None
                     if payload.save_to_wiki:
-                        kb.wiki.save_rag_note(final_response, title=payload.note_title)
+                        note = kb.wiki.save_rag_note(final_response, title=payload.note_title)
+                        saved_wiki_slug = note.slug
+                    final_response = final_response.model_copy(
+                        update={
+                            "saved_wiki_slug": saved_wiki_slug,
+                            "conversation_id": payload.conversation_id,
+                        }
+                    )
                     if payload.conversation_id is not None:
                         _persist_assistant_message(kb, payload.conversation_id, final_response)
+                    if isinstance(event_data, dict):
+                        event_data = {
+                            **event_data,
+                            "saved_wiki_slug": saved_wiki_slug,
+                            "conversation_id": payload.conversation_id,
+                        }
+                    else:
+                        event_data = final_response.model_dump(mode="json")
                 yield _format_sse(event_name, event_data)
         except Exception as exc:
             yield _format_sse("error", {"detail": str(exc)})

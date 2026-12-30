@@ -1624,7 +1624,8 @@ class OntologyGraphStore:
                 f"""
                 SELECT * FROM entity_property_facts
                 {where_sql}
-                ORDER BY effective_period ASC, as_of ASC, created_at ASC, confidence ASC
+                ORDER BY CASE WHEN effective_period = '' THEN 1 ELSE 0 END ASC,
+                         effective_period ASC, as_of ASC, created_at ASC, confidence ASC
                 """,
                 tuple(params),
             ).fetchall()

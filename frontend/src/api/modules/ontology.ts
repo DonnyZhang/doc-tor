@@ -20,6 +20,8 @@ import type {
   OntologySummaryV2,
   OntologyType,
   PagedOntologyResponse,
+  PathQueryPayload,
+  PathQueryResponse,
   RelationLink,
   RuleQueryRecord,
   SearchAroundResponse,
@@ -42,6 +44,7 @@ export interface CreateLinkPayload {
   target_entity_id: string;
   status?: string;
   condition?: string;
+  evidence_excerpt?: string;
 }
 
 export interface ObjectQueryPayload {
@@ -91,6 +94,8 @@ export interface LinkQueryPayload {
   aggregations?: AggregationSpec[];
   page_size?: number;
   offset?: number;
+  page_token?: string | null;
+  strict_revision?: boolean;
 }
 
 export interface SearchAroundPayload {
@@ -147,8 +152,10 @@ export const ontologyApi = {
       method: "DELETE",
     });
   },
-  evaluateGlobal(): Promise<ComplianceReport> {
-    return apiRequest<ComplianceReport>("/api/v1/ontology/evaluate");
+  evaluateGlobal(domain?: string): Promise<ComplianceReport> {
+    return apiRequest<ComplianceReport>("/api/v1/ontology/evaluate", {
+      params: domain ? { domain } : undefined,
+    });
   },
   diffDocuments(baseDocId: string, targetDocId: string): Promise<OntologyDiffReport> {
     return apiRequest<OntologyDiffReport>("/api/v1/ontology/diff", {
@@ -188,6 +195,12 @@ export const ontologyApi = {
   listObjectTypesV2(domain?: string): Promise<{ ontology_revision: number; data: ObjectTypeView[] }> {
     return apiRequest<{ ontology_revision: number; data: ObjectTypeView[] }>("/api/v2/ontologies/objectTypes", {
       params: domain ? { domain } : undefined,
+    });
+  },
+  updateObjectType(apiName: string, payload: Record<string, unknown>): Promise<ObjectTypeView> {
+    return apiRequest<ObjectTypeView>(`/api/v2/ontologies/objectTypes/${encodeURIComponent(apiName)}`, {
+      method: "PATCH",
+      body: payload,
     });
   },
   listLinkTypesV2(domain?: string): Promise<{ ontology_revision: number; data: LinkTypeView[] }> {
@@ -240,6 +253,12 @@ export const ontologyApi = {
   },
   searchAround(payload: SearchAroundPayload): Promise<SearchAroundResponse> {
     return apiRequest<SearchAroundResponse>("/api/v2/ontologies/objects/searchAround", {
+      method: "POST",
+      body: payload as unknown as Record<string, unknown>,
+    });
+  },
+  queryPaths(payload: PathQueryPayload): Promise<PathQueryResponse> {
+    return apiRequest<PathQueryResponse>("/api/v2/ontologies/paths/query", {
       method: "POST",
       body: payload as unknown as Record<string, unknown>,
     });

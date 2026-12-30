@@ -1,5 +1,6 @@
 <script setup lang="ts" generic="T extends Record<string, any>">
 import { computed } from "vue";
+import { useI18n } from "@/composables/useI18n";
 
 export interface DataListColumn {
   key: string;
@@ -24,13 +25,17 @@ const props = withDefaults(
     clickable: false,
     hideHeader: false,
     dense: false,
-    ariaLabel: "Data list",
+    ariaLabel: undefined,
   },
 );
 
 const emit = defineEmits<{
   (e: "select", item: T): void;
 }>();
+
+const { pick } = useI18n();
+
+const effectiveAriaLabel = computed(() => props.ariaLabel || pick("数据列表", "Data list"));
 
 const gridTemplate = computed(() =>
   props.columns.map((c) => c.width || "minmax(0, 1fr)").join(" "),
@@ -45,6 +50,13 @@ function getKey(item: T, index: number): string | number {
 function onRowClick(item: T) {
   if (props.clickable) emit("select", item);
 }
+
+function onRowKeydown(e: KeyboardEvent, item: T) {
+  if (!props.clickable) return;
+  if (e.target !== e.currentTarget) return;
+  e.preventDefault();
+  emit("select", item);
+}
 </script>
 
 <template>
@@ -53,7 +65,7 @@ function onRowClick(item: T) {
       class="f-datalist"
       :class="{ 'is-dense': dense }"
       role="list"
-      :aria-label="ariaLabel"
+      :aria-label="effectiveAriaLabel"
     >
       <div
         v-if="!hideHeader && items.length > 0"
@@ -81,8 +93,8 @@ function onRowClick(item: T) {
           :style="{ gridTemplateColumns: gridTemplate }"
           :tabindex="clickable ? 0 : undefined"
           @click="onRowClick(item)"
-          @keydown.enter.prevent="onRowClick(item)"
-          @keydown.space.prevent="onRowClick(item)"
+          @keydown.enter="onRowKeydown($event, item)"
+          @keydown.space="onRowKeydown($event, item)"
         >
           <div
             v-for="col in columns"
@@ -112,10 +124,13 @@ function onRowClick(item: T) {
 .f-datalist-container {
   container-type: inline-size;
   width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
 }
 
 .f-datalist {
   background: transparent;
+  min-width: 0;
 }
 
 .f-datalist-head {
@@ -157,9 +172,16 @@ function onRowClick(item: T) {
 
 .f-datalist-cell {
   min-width: 0;
+  max-width: 100%;
   font-size: var(--font-size-300);
   color: var(--color-neutral-foreground-1);
   overflow-wrap: anywhere;
+}
+
+.f-datalist-cell > *,
+.f-datalist-val :deep(> *) {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .f-datalist-val {
@@ -199,6 +221,8 @@ function onRowClick(item: T) {
     align-items: stretch;
     gap: 10px;
     padding: 14px 4px;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .f-datalist-cell {
@@ -207,10 +231,21 @@ function onRowClick(item: T) {
     align-items: stretch;
     gap: 3px;
     text-align: left;
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
   }
 
   .f-datalist-cell.is-nowrap {
     white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .f-datalist-cell > *,
+  .f-datalist-val :deep(> *) {
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
   }
 
   .f-datalist-cell::before {
@@ -227,6 +262,9 @@ function onRowClick(item: T) {
     align-items: flex-start;
     gap: 4px;
     width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
     text-align: left;
   }
 

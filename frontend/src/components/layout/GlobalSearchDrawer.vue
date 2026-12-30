@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
-import { useRouter } from "vue-router";
-import FluentBadge from "@/components/ui/FluentBadge.vue";
+import { type RouteLocationRaw, useRouter } from "vue-router";
+import FluentBadge, { type BadgeTone } from "@/components/ui/FluentBadge.vue";
 import FluentDataList, { type DataListColumn } from "@/components/ui/FluentDataList.vue";
 import FluentDrawer from "@/components/ui/FluentDrawer.vue";
 import FluentEmptyState from "@/components/ui/FluentEmptyState.vue";
@@ -9,6 +9,7 @@ import { useI18n } from "@/composables/useI18n";
 import { useDocumentsStore } from "@/stores/documents";
 import { useOntologyStore } from "@/stores/ontology";
 import { useWikiStore } from "@/stores/wiki";
+import { getDocTags } from "@/utils/format";
 
 defineProps<{
   open: boolean;
@@ -26,52 +27,123 @@ const ontologyStore = useOntologyStore();
 
 const query = ref("");
 
+type SearchKind = "domain" | "document" | "wiki" | "entity";
+
 interface SearchResultRow {
   id: string;
   title: string;
   subtitle: string;
-  kind: "document" | "wiki" | "entity";
-  route: string;
+  kind: SearchKind;
+  to: RouteLocationRaw;
+}
+
+function kindLabel(kind: SearchKind): string {
+  switch (kind) {
+    case "document":
+      return pick("文档", "Document");
+    case "wiki":
+      return pick("笔记", "Note");
+    case "entity":
+      return pick("实体", "Entity");
+    case "domain":
+      return pick("业务域", "Domain");
+  }
+}
+
+function kindTone(kind: SearchKind): BadgeTone {
+  switch (kind) {
+    case "document":
+      return "brand";
+    case "wiki":
+      return "info";
+    case "domain":
+      return "success";
+    default:
+      return "neutral";
+  }
 }
 
 const results = computed<SearchResultRow[]>(() => {
   const q = query.value.trim().toLowerCase();
-  const rows: SearchResultRow[] = [];
+  const domainRows: SearchResultRow[] = [];
+  const docRows: SearchResultRow[] = [];
+  const wikiRows: SearchResultRow[] = [];
+  const entityRows: SearchResultRow[] = [];
 
-  for (const d of docsStore.items) {
-    if (!q || d.title.toLowerCase().includes(q) || d.format.toLowerCase().includes(q)) {
-      rows.push({
-        id: `doc:${d.id}`,
-        title: d.title,
-        subtitle: d.format,
-        kind: "document",
-        route: "/documents",
+  for (const dom of ontologyStore.domains) {
+    const matches =
+      !q ||
+      dom.display_name.toLowerCase().includes(q) ||
+      dom.api_name.toLowerCase().includes(q) ||
+      dom.description.toLowerCase().includes(q) ||
+      dom.keywords.some((kw) => kw.toLowerCase().includes(q));
+    if (matches) {
+      domainRows.push({
+        id: `dom:${dom.api_name}`,
+        title: dom.display_name || dom.api_name,
+        subtitle: `${dom.api_name} · ${dom.object_count} ${pick("实体", "objects")}`,
+        kind: "domain",
+        to: { path: "/ontology", query: { domain: dom.api_name } },
       });
     }
   }
+
+  for (const d of docsStore.items) {
+    const tags = getDocTags(d);
+    const matches =
+      !q ||
+      d.title.toLowerCase().includes(q) ||
+      d.format.toLowerCase().includes(q) ||
+      tags.some((tag) => tag.toLowerCase().includes(q));
+    if (matches) {
+      docRows.push({
+        id: `doc:${d.id}`,
+        title: d.title,
+        subtitle: tags.length ? `${d.format} · ${tags.join(", ")}` : d.format,
+        kind: "document",
+        to: { path: "/documents", query: { doc: d.id } },
+      });
+    }
+  }
+
   for (const p of wikiStore.pages) {
     if (!q || p.title.toLowerCase().includes(q) || p.slug.toLowerCase().includes(q)) {
-      rows.push({
+      wikiRows.push({
         id: `wiki:${p.slug}`,
         title: p.title,
         subtitle: p.slug,
         kind: "wiki",
-        route: "/wiki",
+        to: { path: "/wiki", query: { slug: p.slug } },
       });
     }
   }
-  for (const e of ontologyStore.entities.slice(0, 60)) {
-    if (!q || e.name.toLowerCase().includes(q) || e.entity_type.toLowerCase().includes(q)) {
-      rows.push({
+
+  for (const e of ontologyStore.entities) {
+    const matches =
+      !q ||
+      e.name.toLowerCase().includes(q) ||
+      e.entity_type.toLowerCase().includes(q) ||
+      (e.aliases ?? []).some((alias) => alias.toLowerCase().includes(q));
+    if (matches) {
+      entityRows.push({
         id: `ent:${e.id}`,
         title: e.name,
         subtitle: e.entity_type,
         kind: "entity",
-        route: "/ontology",
+        to: { path: "/ontology", query: { entity: e.id } },
       });
     }
   }
-  return rows.slice(0, 30);
+
+  if (!q) {
+    return [
+      ...domainRows.slice(0, 8),
+      ...docRows.slice(0, 8),
+      ...wikiRows.slice(0, 8),
+      ...entityRows.slice(0, 8),
+    ].slice(0, 30);
+  }
+  return [...domainRows, ...docRows, ...wikiRows, ...entityRows].slice(0, 30);
 });
 
 const columns = computed<DataListColumn[]>(() => [
@@ -81,7 +153,7 @@ const columns = computed<DataListColumn[]>(() => [
 
 function onPick(row: SearchResultRow) {
   emit("update:open", false);
-  router.push(row.route);
+  router.push(row.to);
 }
 </script>
 
@@ -98,7 +170,9 @@ function onPick(row: SearchResultRow) {
         v-model="query"
         type="search"
         class="f-input"
-        :placeholder="pick('输入关键词筛选...', 'Type to filter...')"
+        autofocus
+        :aria-label="pick('全局搜索关键词', 'Global search query')"
+        :placeholder="pick('输入关键词筛选文档、笔记、实体或业务域...', 'Filter docs, notes, entities, or domains...')"
       />
 
       <FluentDataList
@@ -114,8 +188,8 @@ function onPick(row: SearchResultRow) {
           <div class="f-sr-sub">{{ item.subtitle }}</div>
         </template>
         <template #cell-kind="{ item }">
-          <FluentBadge :tone="item.kind === 'document' ? 'brand' : item.kind === 'wiki' ? 'info' : 'neutral'">
-            {{ item.kind }}
+          <FluentBadge :tone="kindTone(item.kind)">
+            {{ kindLabel(item.kind) }}
           </FluentBadge>
         </template>
         <template #empty>

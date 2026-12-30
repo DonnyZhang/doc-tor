@@ -15,6 +15,8 @@ from doc_tor.models.document import Chunk, Document
 from doc_tor.models.ontology import (
     EntityInstance,
     ExtractionResult,
+    LinkStatus,
+    LinkTypeDefinition,
     OntologyConstraint,
     OntologyEvolutionEvent,
     OntologyRule,
@@ -120,7 +122,9 @@ class OntologyManager:
         return seeded
 
     def register_type(self, ontology_type: OntologyType) -> OntologyType:
-        return self.graph_store.upsert_type(ontology_type)
+        saved = self.graph_store.upsert_type(ontology_type)
+        self.graph_store.bump_ontology_revision()
+        return saved
 
     def get_type(self, name: str) -> OntologyType | None:
         return self.graph_store.get_type(name)
@@ -215,7 +219,21 @@ class OntologyManager:
             if fact.source_doc_id == "manual":
                 manual_fact_ids_by_norm.setdefault(fact.normalized_key, []).append(fact.id)
             else:
-                latest_doc_fact_by_norm[fact.normalized_key] = fact
+                prev_doc_fact = latest_doc_fact_by_norm.get(fact.normalized_key)
+                if prev_doc_fact is None or (
+                    bool(fact.effective_period),
+                    fact.effective_period,
+                    fact.as_of,
+                    fact.created_at.isoformat(),
+                    fact.confidence,
+                ) >= (
+                    bool(prev_doc_fact.effective_period),
+                    prev_doc_fact.effective_period,
+                    prev_doc_fact.as_of,
+                    prev_doc_fact.created_at.isoformat(),
+                    prev_doc_fact.confidence,
+                ):
+                    latest_doc_fact_by_norm[fact.normalized_key] = fact
 
         passed_norms: set[str] = set()
         facts_to_record: list[PropertyFact] = []
@@ -274,6 +292,8 @@ class OntologyManager:
         source_chunk_ids: list[str] | None = None,
     ) -> EntityInstance:
         clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("Entity name must not be empty")
         entity = EntityInstance(
             id=str(uuid.uuid4()),
             name=clean_name,
@@ -288,6 +308,7 @@ class OntologyManager:
         persisted = self.graph_store.upsert_entity(entity)
         if properties:
             self._sync_manual_property_facts(persisted.id, dict(properties))
+        self.graph_store.bump_ontology_revision()
         return persisted
 
     def upsert_entity(self, entity: EntityInstance) -> EntityInstance:
@@ -318,12 +339,17 @@ class OntologyManager:
             properties=properties,
             summary=summary,
         )
-        if updated is not None and properties is not None:
-            self._sync_manual_property_facts(updated.id, dict(properties))
+        if updated is not None:
+            if properties is not None:
+                self._sync_manual_property_facts(updated.id, dict(properties))
+            self.graph_store.bump_ontology_revision()
         return updated
 
     def delete_entity(self, entity_id: str) -> bool:
-        return self.graph_store.delete_entity(entity_id)
+        deleted = self.graph_store.delete_entity(entity_id)
+        if deleted:
+            self.graph_store.bump_ontology_revision()
+        return deleted
 
     def find_entity_by_name(
         self, name: str, entity_type: str | None = None
@@ -561,6 +587,76 @@ class OntologyManager:
         )
         return self.graph_store.upsert_entity(normalized_candidate), None
 
+    def _ensure_link_type_for_link(self, link: RelationLink) -> None:
+        """Upsert LinkTypeDefinition for manually created links so v2 linkTypes stays fresh."""
+        rel_name = link.relation_type.strip().upper() or "RELATES_TO"
+        src = self.graph_store.get_entity(link.source_entity_id)
+        tgt = self.graph_store.get_entity(link.target_entity_id)
+        src_types = [src.entity_type] if src is not None and src.entity_type else []
+        tgt_types = [tgt.entity_type] if tgt is not None and tgt.entity_type else []
+        clean_status = (
+            (link.status or LinkStatus.ACTIVE.value).strip().lower() or LinkStatus.ACTIVE.value
+        )
+
+        domain_names: list[str] = []
+        seen_doms: set[str] = set()
+        for ent in (src, tgt):
+            if ent is None:
+                continue
+            for doc_id in ent.source_doc_ids:
+                for dlink in self.graph_store.get_document_domains(doc_id):
+                    if dlink.domain_api_name not in seen_doms:
+                        seen_doms.add(dlink.domain_api_name)
+                        domain_names.append(dlink.domain_api_name)
+            if not ent.source_doc_ids:
+                prop_dom = ent.properties.get("domain")
+                if isinstance(prop_dom, str) and prop_dom.strip():
+                    d_clean = prop_dom.strip().lower()
+                    if d_clean not in seen_doms:
+                        seen_doms.add(d_clean)
+                        domain_names.append(d_clean)
+
+        existing = self.graph_store.get_link_type(rel_name)
+        if existing is None:
+            self.graph_store.upsert_link_type(
+                LinkTypeDefinition(
+                    api_name=rel_name,
+                    display_name=rel_name.replace("_", " ").title(),
+                    description=f"Manually registered relation type {rel_name}.",
+                    source_object_types=sorted(set(src_types)),
+                    target_object_types=sorted(set(tgt_types)),
+                    cardinality="MANY_TO_MANY",
+                    allowed_statuses=[clean_status],
+                    domain_api_names=sorted(domain_names),
+                    source_doc_ids=[],
+                    locked=False,
+                    version=1,
+                )
+            )
+            return
+
+        new_src = sorted(merge_unique_strings(existing.source_object_types, src_types))
+        new_tgt = sorted(merge_unique_strings(existing.target_object_types, tgt_types))
+        new_statuses = sorted(merge_unique_strings(existing.allowed_statuses, [clean_status]))
+        new_domains = sorted(merge_unique_strings(existing.domain_api_names, domain_names))
+        if (
+            new_src != existing.source_object_types
+            or new_tgt != existing.target_object_types
+            or new_statuses != existing.allowed_statuses
+            or new_domains != existing.domain_api_names
+        ):
+            self.graph_store.upsert_link_type(
+                existing.model_copy(
+                    update={
+                        "source_object_types": new_src,
+                        "target_object_types": new_tgt,
+                        "allowed_statuses": new_statuses,
+                        "domain_api_names": new_domains,
+                        "version": existing.version + 1,
+                    }
+                )
+            )
+
     def add_link(
         self,
         source_entity_id: str,
@@ -569,20 +665,37 @@ class OntologyManager:
         properties: dict[str, Any] | None = None,
         weight: float = 1.0,
         evidence_chunk_id: str | None = None,
+        status: str = LinkStatus.ACTIVE.value,
+        condition: str = "",
+        evidence_excerpt: str = "",
     ) -> RelationLink:
+        if source_entity_id == target_entity_id:
+            raise ValueError("Source and target entity IDs must be different.")
+        clean_status = (
+            (status or LinkStatus.ACTIVE.value).strip().lower() or LinkStatus.ACTIVE.value
+        )
         link = RelationLink(
             id=str(uuid.uuid4()),
             source_entity_id=source_entity_id,
             relation_type=relation_type.strip().upper() or "RELATES_TO",
             target_entity_id=target_entity_id,
+            status=clean_status,
+            condition=condition.strip(),
+            evidence_excerpt=evidence_excerpt.strip(),
             properties=dict(properties or {}),
             weight=weight,
             evidence_chunk_id=evidence_chunk_id,
         )
-        return self.graph_store.add_link(link)
+        saved = self.graph_store.add_link(link)
+        self._ensure_link_type_for_link(saved)
+        self.graph_store.bump_ontology_revision()
+        return saved
 
     def delete_link(self, link_id: str) -> bool:
-        return self.graph_store.delete_link(link_id)
+        deleted = self.graph_store.delete_link(link_id)
+        if deleted:
+            self.graph_store.bump_ontology_revision()
+        return deleted
 
     def list_links(self, entity_id: str | None = None) -> list[RelationLink]:
         return self.graph_store.list_links(entity_id=entity_id)

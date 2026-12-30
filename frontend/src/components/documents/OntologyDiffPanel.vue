@@ -24,9 +24,31 @@ const report = ref<OntologyDiffReport | null>(null);
 watch(
   () => props.documents,
   (docs) => {
-    if (docs.length >= 2 && !baseDocId.value && !targetDocId.value) {
-      baseDocId.value = docs[docs.length - 1].id;
-      targetDocId.value = docs[0].id;
+    const validIds = new Set(docs.map((d) => d.id));
+    if (baseDocId.value && !validIds.has(baseDocId.value)) {
+      baseDocId.value = "";
+    }
+    if (targetDocId.value && !validIds.has(targetDocId.value)) {
+      targetDocId.value = "";
+    }
+    if (docs.length >= 2) {
+      if (!targetDocId.value) {
+        targetDocId.value = docs.find((d) => d.id !== baseDocId.value)?.id ?? docs[0].id;
+      }
+      if (!baseDocId.value) {
+        baseDocId.value =
+          [...docs].reverse().find((d) => d.id !== targetDocId.value)?.id ??
+          docs[docs.length - 1].id;
+      }
+    } else {
+      report.value = null;
+    }
+    if (
+      report.value &&
+      (!validIds.has(report.value.base_document_id) ||
+        !validIds.has(report.value.target_document_id))
+    ) {
+      report.value = null;
     }
   },
   { immediate: true },
@@ -77,6 +99,12 @@ const linkColumns = computed<DataListColumn[]>(() => [
   { key: "status", label: pick("状态变更", "Status"), width: "160px", align: "right", nowrap: true },
 ]);
 
+const ruleColumns = computed<DataListColumn[]>(() => [
+  { key: "change", label: pick("类型", "Type"), width: "96px", nowrap: true },
+  { key: "rule", label: pick("业务规则与内容", "Rule & Summary"), width: "minmax(220px, 2fr)" },
+  { key: "modality", label: pick("模态", "Modality"), width: "110px", align: "right", nowrap: true },
+]);
+
 const constraintColumns = computed<DataListColumn[]>(() => [
   { key: "change", label: pick("类型", "Type"), width: "96px", nowrap: true },
   { key: "target", label: pick("约束指标", "Constraint"), width: "minmax(180px, 1.5fr)" },
@@ -87,6 +115,11 @@ function changeTone(t: string): BadgeTone {
   if (t === "added") return "success";
   if (t === "removed") return "danger";
   if (t === "status_changed" || t === "modified") return "warning";
+  return "brand";
+}
+
+function ruleModalityTone(modality?: string): BadgeTone {
+  if (modality === "must_not" || modality === "FORBIDDEN") return "danger";
   return "brand";
 }
 
@@ -222,15 +255,60 @@ function deltaToneClass(d: PropertyDelta): string {
               <FluentBadge :tone="changeTone(item.change_type)">{{ item.change_type }}</FluentBadge>
             </template>
             <template #cell-relation="{ item }">
-              <strong>{{ item.source }}</strong>
-              <code class="f-rel-code">{{ item.relation_type }}</code>
-              <strong>{{ item.target }}</strong>
+              <div>
+                <strong>{{ item.source }}</strong>
+                <code class="f-rel-code">{{ item.relation_type }}</code>
+                <strong>{{ item.target }}</strong>
+              </div>
+              <div
+                v-if="(item.base_condition || item.target_condition) && item.base_condition !== item.target_condition"
+                class="f-cell-secondary"
+              >
+                {{ pick("条件", "Condition") }}: {{ item.base_condition || pick("无", "none") }} → {{ item.target_condition || pick("无", "none") }}
+              </div>
+              <div v-else-if="item.target_condition || item.base_condition" class="f-cell-secondary">
+                IF ({{ item.target_condition || item.base_condition }})
+              </div>
             </template>
             <template #cell-status="{ item }">
               <span v-if="item.change_type === 'status_changed'" class="f-num">
                 {{ item.base_status }} → <strong>{{ item.target_status }}</strong>
               </span>
               <FluentBadge v-else tone="neutral">{{ item.target_status || item.base_status || "active" }}</FluentBadge>
+            </template>
+          </FluentDataList>
+        </section>
+
+        <section v-if="report.rule_changes?.length" class="f-diff-section">
+          <h3 class="f-section-title">
+            {{ pick("业务规则变更", "Rule Changes") }} ({{ report.rule_changes.length }})
+          </h3>
+          <FluentDataList
+            :items="report.rule_changes"
+            :columns="ruleColumns"
+            :row-key="(r, i) => `${r.change_type}-${r.name}-${i}`"
+            :aria-label="pick('业务规则变更列表', 'Rule changes data list')"
+            dense
+          >
+            <template #cell-change="{ item }">
+              <FluentBadge :tone="changeTone(item.change_type)">{{ item.change_type }}</FluentBadge>
+            </template>
+            <template #cell-rule="{ item }">
+              <div class="f-cell-primary">{{ item.name }}</div>
+              <div class="f-cell-secondary">
+                <template v-if="item.base_summary && item.target_summary && item.base_summary !== item.target_summary">
+                  {{ item.base_summary }} → {{ item.target_summary }}
+                </template>
+                <template v-else>
+                  {{ item.target_summary || item.base_summary || "-" }}
+                </template>
+              </div>
+            </template>
+            <template #cell-modality="{ item }">
+              <FluentBadge v-if="item.modality" :tone="ruleModalityTone(item.modality)">
+                {{ item.modality }}
+              </FluentBadge>
+              <span v-else class="f-cell-secondary">{{ item.rule_type || "-" }}</span>
             </template>
           </FluentDataList>
         </section>

@@ -2,6 +2,7 @@
 import { computed, ref, watch } from "vue";
 import { documentsApi } from "@/api/modules/documents";
 import FluentBadge, { type BadgeTone } from "@/components/ui/FluentBadge.vue";
+import FluentButton from "@/components/ui/FluentButton.vue";
 import FluentDataList, { type DataListColumn } from "@/components/ui/FluentDataList.vue";
 import FluentDrawer from "@/components/ui/FluentDrawer.vue";
 import FluentEmptyState from "@/components/ui/FluentEmptyState.vue";
@@ -41,6 +42,7 @@ watch(
     if (isOpen) {
       filterMode.value = "all";
       runs.value = [];
+      loadAction.error.value = null;
       loadAction.run();
     }
   },
@@ -68,6 +70,11 @@ function levelTone(level: string): BadgeTone {
   if (level === "error") return "danger";
   if (level === "warning") return "warning";
   return "info";
+}
+
+function logDurationMs(item: ProcessingLogEntry): number | null {
+  const raw = item.details?.duration_ms ?? item.duration_ms;
+  return typeof raw === "number" ? raw : null;
 }
 </script>
 
@@ -110,7 +117,7 @@ function levelTone(level: string): BadgeTone {
       <FluentDataList
         :items="activeLogs"
         :columns="columns"
-        :row-key="(e, i) => e.id || `${e.stage}-${i}`"
+        :row-key="(e, i) => e.id ?? `${e.stage}-${i}`"
         dense
       >
         <template #cell-stage="{ item }">
@@ -126,10 +133,22 @@ function levelTone(level: string): BadgeTone {
           </code>
         </template>
         <template #cell-duration="{ item }">
-          <span class="f-num">{{ formatDurationMs(item.duration_ms) }}</span>
+          <span class="f-num">{{ formatDurationMs(logDurationMs(item)) }}</span>
         </template>
         <template #empty>
           <FluentEmptyState
+            v-if="loadAction.error.value"
+            :title="pick('加载处理日志失败', 'Failed to load processing logs')"
+            :description="loadAction.error.value"
+          >
+            <template #action>
+              <FluentButton appearance="primary" @click="loadAction.run()">
+                {{ pick("重试", "Retry") }}
+              </FluentButton>
+            </template>
+          </FluentEmptyState>
+          <FluentEmptyState
+            v-else
             :title="loadAction.loading.value ? pick('加载处理日志...', 'Loading logs...') : pick('暂无处理日志', 'No processing logs')"
           />
         </template>

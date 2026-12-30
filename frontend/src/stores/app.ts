@@ -23,10 +23,18 @@ export const useAppStore = defineStore("app", () => {
     applyTheme(theme.value === "dark" ? "light" : "dark");
   }
 
+  function applyLang(next: LangCode) {
+    document.documentElement.lang = next;
+    document.title =
+      next === "en"
+        ? "doc-tor · Local Document Knowledge Base & Ontology Workbench"
+        : "doc-tor · 本地文档知识库与本体工作台";
+  }
+
   function setLang(next: LangCode) {
     lang.value = next;
     localStorage.setItem("doc-tor-lang", next);
-    document.documentElement.lang = next;
+    applyLang(next);
   }
 
   function toggleLang() {
@@ -35,7 +43,7 @@ export const useAppStore = defineStore("app", () => {
 
   async function refreshSystem() {
     const [h, p] = await Promise.all([
-      systemApi.getHealth().catch(() => ({ status: "error", version: "0.1.0" })),
+      systemApi.getHealth().catch(() => ({ status: "error", version: "0.4.2" })),
       systemApi.getPresets().catch(() => null),
     ]);
     health.value = h;
@@ -44,7 +52,7 @@ export const useAppStore = defineStore("app", () => {
 
   // Initialize DOM attributes on boot
   applyTheme(theme.value);
-  document.documentElement.lang = lang.value;
+  applyLang(lang.value);
 
   return {
     lang,

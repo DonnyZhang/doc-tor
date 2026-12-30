@@ -10,6 +10,7 @@ import { formatDateTime, formatDurationMs } from "@/utils/format";
 
 defineProps<{
   runs: readonly ProcessingRunSummary[];
+  loading?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -25,18 +26,40 @@ const columns = computed<DataListColumn[]>(() => [
   { key: "started", label: pick("时间", "Time"), width: "145px", nowrap: true },
   { key: "actions", label: pick("明细", "Detail"), width: "86px", align: "right", nowrap: true },
 ]);
+
+function runTitle(run: ProcessingRunSummary): string {
+  const summaryTitle = typeof run.summary?.title === "string" ? run.summary.title.trim() : "";
+  return summaryTitle || run.document_title || run.source_label || run.id || run.run_id || "-";
+}
+
+function runSubtitle(run: ProcessingRunSummary): string {
+  const parts: string[] = [];
+  const src = run.source_label || run.source || run.document_id;
+  if (src) parts.push(src);
+  if (run.trigger) parts.push(run.trigger);
+  const count = run.log_count ?? run.event_count;
+  if (typeof count === "number") {
+    parts.push(pick(`${count} 条日志`, `${count} events`));
+  }
+  return parts.join(" · ") || "-";
+}
+
+function runDurationMs(run: ProcessingRunSummary): number | null {
+  const raw = run.summary?.duration_ms ?? run.duration_ms;
+  return typeof raw === "number" ? raw : null;
+}
 </script>
 
 <template>
   <FluentDataList
     :items="runs"
     :columns="columns"
-    row-key="run_id"
+    :row-key="(r, i) => r.id || r.run_id || i"
     :aria-label="pick('处理运行日志列表', 'Recent processing runs')"
   >
     <template #cell-doc="{ item }">
-      <div class="f-run-title">{{ item.document_title || item.run_id }}</div>
-      <div class="f-run-sub f-truncate">{{ item.source || item.document_id || "-" }}</div>
+      <div class="f-run-title">{{ runTitle(item) }}</div>
+      <div class="f-run-sub f-truncate">{{ runSubtitle(item) }}</div>
     </template>
     <template #cell-status="{ item }">
       <FluentBadge :tone="item.status === 'completed' ? 'success' : item.status === 'failed' ? 'danger' : 'warning'">
@@ -44,7 +67,7 @@ const columns = computed<DataListColumn[]>(() => [
       </FluentBadge>
     </template>
     <template #cell-duration="{ item }">
-      <span class="f-num">{{ formatDurationMs(item.duration_ms) }}</span>
+      <span class="f-num">{{ formatDurationMs(runDurationMs(item)) }}</span>
     </template>
     <template #cell-started="{ item }">
       <span class="f-num f-run-sub">{{ formatDateTime(item.started_at) }}</span>
@@ -55,7 +78,9 @@ const columns = computed<DataListColumn[]>(() => [
       </FluentButton>
     </template>
     <template #empty>
-      <FluentEmptyState :title="pick('暂无处理流水线记录', 'No processing runs yet')" />
+      <FluentEmptyState
+        :title="loading ? pick('加载处理记录...', 'Loading processing runs...') : pick('暂无处理流水线记录', 'No processing runs yet')"
+      />
     </template>
   </FluentDataList>
 </template>

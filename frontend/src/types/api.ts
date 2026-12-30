@@ -14,14 +14,32 @@ export interface HealthResponse {
 export interface DocumentItem {
   id: string;
   title: string;
-  source_path: string;
+  source_path?: string | null;
   format: string;
-  tags: string[];
+  content_hash?: string;
+  tags?: string[];
   chunk_count?: number;
   created_at: string;
   updated_at?: string;
   markdown?: string;
   metadata?: Record<string, unknown>;
+}
+
+export interface IngestDocumentResult {
+  document_id: string;
+  title: string;
+  format: string;
+  chunks: number;
+  entities: number;
+  links: number;
+  rules: number;
+  constraints: number;
+  domains: string[];
+  ontology_revision: number;
+  wiki_pages: string[];
+  deduplicated: boolean;
+  updated: boolean;
+  run_id?: string | null;
 }
 
 export interface DocumentTagCount {
@@ -30,7 +48,9 @@ export interface DocumentTagCount {
 }
 
 export interface ProcessingLogEntry {
-  id?: string;
+  id?: number | string;
+  run_id?: string;
+  document_id?: string | null;
   stage: string;
   level: "info" | "warning" | "error" | string;
   message: string;
@@ -40,18 +60,24 @@ export interface ProcessingLogEntry {
 }
 
 export interface ProcessingRunSummary {
-  run_id: string;
+  id: string;
   document_id?: string | null;
+  source_label?: string;
+  trigger?: string;
+  status: string;
+  summary?: Record<string, unknown>;
+  log_count?: number;
+  started_at?: string;
+  finished_at?: string | null;
+  logs?: ProcessingLogEntry[];
+  // Optional legacy compat fields
+  run_id?: string;
   document_title?: string;
   source?: string;
-  status: string;
-  started_at?: string;
-  finished_at?: string;
   duration_ms?: number | null;
   event_count?: number;
   error_count?: number;
   warning_count?: number;
-  logs?: ProcessingLogEntry[];
 }
 
 export interface DocumentLogsResponse {
@@ -63,18 +89,27 @@ export interface EntityInstance {
   id: string;
   name: string;
   entity_type: string;
+  canonical_key?: string;
+  scope?: string;
   aliases?: string[];
   summary?: string;
   properties: Record<string, unknown>;
+  source_doc_ids?: string[];
+  source_chunk_ids?: string[];
   source_document_ids?: string[];
+  created_at?: string;
+  updated_at?: string;
 }
 
 export type LinkStatus =
   | "active"
-  | "conditional"
-  | "deprecated"
   | "required"
+  | "conditional"
   | "prohibited"
+  | "deprecated"
+  | "planned"
+  | "inactive"
+  | "unknown"
   | "pending"
   | string;
 
@@ -86,14 +121,38 @@ export interface RelationLink {
   status?: LinkStatus;
   condition?: string;
   evidence_excerpt?: string;
+  properties?: Record<string, unknown>;
   weight?: number;
+  source_doc_id?: string;
   source_document_id?: string;
+  evidence_chunk_id?: string | null;
+  created_at?: string;
+}
+
+export interface DissectionLink {
+  id: string;
+  source_id?: string;
+  source?: string;
+  target_id?: string;
+  target?: string;
+  source_entity_id?: string;
+  target_entity_id?: string;
+  relation_type: string;
+  status?: LinkStatus;
+  condition?: string;
+  evidence_excerpt?: string;
+  properties?: Record<string, unknown>;
+  weight?: number;
+  source_doc_id?: string;
 }
 
 export interface OntologyPropertySpec {
   name: string;
   type?: string;
+  value_type?: string;
   description?: string;
+  required?: boolean;
+  unit?: string;
 }
 
 export interface OntologyType {
@@ -114,10 +173,15 @@ export interface OntologyRule {
   name: string;
   rule_type: string;
   modality: string;
+  status?: string;
   condition?: string;
   action: string;
+  subject_entities?: string[];
   subject_entity?: string;
+  evidence_chunk_id?: string | null;
   evidence_excerpt?: string;
+  confidence?: number;
+  created_at?: string;
 }
 
 export interface OntologyConstraint {
@@ -130,18 +194,23 @@ export interface OntologyConstraint {
   operator: string;
   value: string;
   severity: string;
+  status?: string;
   expression?: string;
+  evidence_chunk_id?: string | null;
   evidence_excerpt?: string;
+  confidence?: number;
+  created_at?: string;
 }
 
 export interface DocumentDissection {
   document_id: string;
   title: string;
+  format?: string;
   entities: EntityInstance[];
-  links: RelationLink[];
+  links: DissectionLink[];
   rules: OntologyRule[];
   constraints: OntologyConstraint[];
-  summary?: Record<string, number>;
+  summary?: Record<string, unknown>;
 }
 
 export interface ComplianceAlert {
@@ -270,8 +339,12 @@ export interface SearchHit {
   document_id: string;
   document_title?: string;
   heading?: string;
+  heading_path?: string[];
+  matched_entities?: string[];
+  location?: Record<string, unknown> | null;
   content: string;
   score: number;
+  scores_by_channel?: Record<string, number>;
   channel?: string;
   channels?: string[];
 }
@@ -284,26 +357,32 @@ export interface RagCitation {
   heading?: string;
   excerpt?: string;
   score?: number;
+  location?: Record<string, unknown> | null;
 }
 
 export interface RagAnswer {
-  query: string;
+  question?: string;
+  query?: string;
   answer: string;
   citations: RagCitation[];
+  hits?: SearchHit[];
+  related_entities?: EntityInstance[];
   grounded?: boolean;
   abstained?: boolean;
   invalid_citations?: number[];
-  conversation_id?: string;
-  saved_wiki_slug?: string;
+  conversation_id?: string | null;
+  saved_wiki_slug?: string | null;
   error?: string | null;
   streaming?: boolean;
 }
 
 export interface ConversationMessage {
   id?: string;
-  role: "user" | "assistant" | string;
+  conversation_id?: string;
+  role: "user" | "assistant" | "system" | string;
   content: string;
   citations?: RagCitation[];
+  meta?: Record<string, unknown>;
   created_at?: string;
 }
 
@@ -323,22 +402,33 @@ export interface WikiPageSummary {
   slug: string;
   title: string;
   page_type: string;
-  revision?: number;
+  body?: string;
+  frontmatter?: Record<string, unknown>;
+  links?: string[];
   updated_at?: string;
+  // Optional legacy compat fields
+  content?: string;
+  revision?: number;
   sources?: string[];
   tags?: string[];
 }
 
 export interface WikiPageDetail extends WikiPageSummary {
-  content: string;
+  body: string;
+  content?: string;
   frontmatter?: Record<string, unknown>;
+  links?: string[];
 }
 
 export interface WikiLintIssue {
-  slug: string;
   severity: "error" | "warning" | string;
+  rule_id?: string;
   category: string;
+  code?: string;
+  page_slug: string;
   message: string;
+  suggestion?: string;
+  slug?: string;
 }
 
 export interface DoctorCheck {
@@ -347,19 +437,99 @@ export interface DoctorCheck {
   detail: string;
 }
 
+export interface DoctorNetworkProbe {
+  url: string;
+  ok: boolean;
+  status?: number;
+  error?: string;
+}
+
+export interface DoctorEmbeddingFingerprint {
+  status: "ok" | "empty" | "mismatch" | string;
+  stored?: {
+    provider?: string | null;
+    model?: string | null;
+    dim?: number | null;
+    dims?: number[];
+  };
+  current?: {
+    provider?: string | null;
+    model?: string | null;
+    dim?: number | null;
+  };
+  reason?: string | null;
+  // Optional legacy compat fields
+  model?: string;
+  dim?: number;
+  stored_dim?: number;
+  chunk_count?: number;
+  vector_count?: number;
+  detail?: string;
+}
+
 export interface DoctorReport {
+  data_dir?: string;
+  db_path?: string;
+  wiki_dir?: string;
+  counts?: {
+    documents: number;
+    chunks: number;
+    entities: number;
+    links: number;
+    wiki_pages: number;
+  };
+  wiki_lint?: {
+    errors: number;
+    warnings: number;
+    total: number;
+  };
+  embedding?: DoctorEmbeddingFingerprint;
+  optional_extras?: Record<string, boolean>;
+  providers?: {
+    llm_provider?: string;
+    llm_preset?: string | null;
+    llm_model?: string;
+    embedding_provider?: string;
+    embedding_model?: string;
+    reranker_provider?: string;
+    jina_api_key_set?: boolean;
+    [key: string]: unknown;
+  };
+  network?: Record<string, DoctorNetworkProbe>;
+  // Optional legacy compat fields
   status?: string;
   checks?: DoctorCheck[];
-  embedding?: {
-    status?: string;
-    model?: string;
-    dim?: number;
-    stored_dim?: number;
-    chunk_count?: number;
-    vector_count?: number;
-    detail?: string;
-  };
   config?: Record<string, unknown>;
+}
+
+export interface ReindexResponse {
+  documents: number;
+  chunks: number;
+  embedding_provider: string;
+  embedding_model: string;
+  embedding_dim: number | null;
+  // Optional legacy compat fields
+  indexed?: number;
+  status?: string;
+}
+
+export interface ProviderPreset {
+  name: string;
+  display_name: string;
+  base_url: string;
+  default_llm_model: string;
+  default_embedding_model: string | null;
+  requires_api_key: boolean;
+  free_tier_note: string;
+  env_key_hint: string;
+}
+
+export interface RerankerPreset {
+  display_name: string;
+  base_url: string;
+  default_model: string;
+  env_key_hint: string;
+  free_tier_note: string;
 }
 
 export interface PresetInfo {
@@ -373,6 +543,9 @@ export interface PresetInfo {
 }
 
 export interface PresetsResponse {
+  llm: ProviderPreset[];
+  reranker: Record<string, RerankerPreset>;
+  // Optional legacy compat fields
   active?: Record<string, unknown>;
   presets?: PresetInfo[];
 }
@@ -555,7 +728,43 @@ export interface SearchAroundResponse {
     status: string;
     to_id: string;
     to_name: string;
+    edge_direction?: "outgoing" | "incoming" | string;
+    source_id?: string;
+    target_id?: string;
   }>;
+}
+
+export interface PathQueryPayload {
+  source: string;
+  target: string;
+  link_types?: string[];
+  statuses?: string[];
+  max_depth?: number;
+  directed?: boolean;
+  max_paths?: number;
+}
+
+export interface PathStepRecord {
+  from_id: string;
+  from_name: string;
+  to_id: string;
+  to_name: string;
+  links: OntologyLinkRecord[];
+}
+
+export interface PathRecord {
+  hop_count: number;
+  nodes: OntologyObjectRecord[];
+  steps: PathStepRecord[];
+}
+
+export interface PathQueryResponse {
+  ontology_revision: number;
+  found: boolean;
+  source: OntologyObjectRecord | string | null;
+  target: OntologyObjectRecord | string | null;
+  path_count?: number;
+  paths: PathRecord[];
 }
 
 export interface OntologySummaryV2 {

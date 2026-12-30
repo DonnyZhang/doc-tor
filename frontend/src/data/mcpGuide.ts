@@ -107,7 +107,7 @@ export const MCP_TOOLS_CATALOG: McpToolDoc[] = [
   },
   {
     name: "drive_scan_pending",
-    params: "watch_id, auto_process",
+    params: "watch_id, status, limit",
     descZh: "扫描 Google Drive 同步目录，自动识别新发现、云端已更新或云端已移除的文档",
     descEn: "Scan watched Google Drive folders to discover new, modified, or removed documents",
   },
@@ -188,7 +188,7 @@ export const MCP_CALL_EXAMPLES: McpExampleDoc[] = [
     titleZh: "5. 扫描 Google Drive 待处理新文档",
     titleEn: "5. Scan Google Drive Pending Documents",
     toolName: "drive_scan_pending",
-    args: { auto_process: false },
+    args: { status: "pending", limit: 20 },
   },
 ];
 

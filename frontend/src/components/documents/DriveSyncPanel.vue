@@ -38,14 +38,16 @@ const allVisibleActionableSelected = computed(
 );
 
 const selectedActionableIds = computed(() => {
-  const valid = new Set(driveStore.items.map((it) => it.id));
+  const valid = new Set(visibleActionableItems.value.map((it) => it.id));
   return selectedIds.value.filter((id) => valid.has(id));
 });
+
+const visiblePendingTotal = computed(() => driveStore.counts.pending_total);
 
 const canStartAutoProcess = computed(
   () =>
     !driveStore.isJobRunning &&
-    (selectedActionableIds.value.length > 0 || driveStore.pendingCount > 0),
+    (selectedActionableIds.value.length > 0 || visiblePendingTotal.value > 0),
 );
 
 const processButtonLabel = computed(() => {
@@ -55,10 +57,10 @@ const processButtonLabel = computed(() => {
       `Auto-Process Selected (${selectedActionableIds.value.length})`,
     );
   }
-  if (driveStore.pendingCount > 0) {
+  if (visiblePendingTotal.value > 0) {
     return pick(
-      `启动自动处理 (${driveStore.pendingCount})`,
-      `Auto-Process Pending (${driveStore.pendingCount})`,
+      `启动自动处理 (${visiblePendingTotal.value})`,
+      `Auto-Process Pending (${visiblePendingTotal.value})`,
     );
   }
   return pick("启动自动处理", "Start Auto-Processing");
@@ -148,7 +150,7 @@ function toggleSelectAllActionable(checked: boolean) {
   }
 }
 
-async function handleScan() {
+const scanAction = useAsyncAction(async () => {
   if (!driveStore.watches.length) {
     configDrawerOpen.value = true;
     return;
@@ -164,27 +166,63 @@ async function handleScan() {
       `Scanned ${res.total_discovered} files (${res.pending_new} new, ${res.pending_updated} updated, ${res.missing_remote} removed)`,
     ),
   );
-}
+});
 
-async function handleStartProcess() {
+const startProcessAction = useAsyncAction(async () => {
   const ids = selectedActionableIds.value.length ? [...selectedActionableIds.value] : undefined;
   selectedIds.value = [];
   await driveStore.startProcessing({
     itemIds: ids,
     retryFailed: Boolean(ids?.length),
   });
-}
+});
 
-async function handleRetryFailed() {
+const retryFailedAction = useAsyncAction(async () => {
   selectedIds.value = [];
   await driveStore.startProcessing({ retryFailed: true });
-}
+});
 
-async function processSingle(item: DriveSyncItem) {
+const processSingleAction = useAsyncAction(async (item: DriveSyncItem) => {
   await driveStore.startProcessing({
     itemIds: [item.id],
     retryFailed: item.sync_status === "failed",
   });
+});
+
+const cancelJobAction = useAsyncAction(async () => {
+  await driveStore.cancelActiveJob();
+});
+
+const refreshViewAction = useAsyncAction(async () => {
+  await Promise.all([driveStore.fetchStatus(), driveStore.fetchItems()]);
+});
+
+const refreshAllAction = useAsyncAction(async () => {
+  await driveStore.refreshAll();
+});
+
+const fetchItemsAction = useAsyncAction(async () => {
+  await driveStore.fetchItems();
+});
+
+function handleScan() {
+  return scanAction.run();
+}
+
+function handleStartProcess() {
+  return startProcessAction.run();
+}
+
+function handleRetryFailed() {
+  return retryFailedAction.run();
+}
+
+function processSingle(item: DriveSyncItem) {
+  return processSingleAction.run(item);
+}
+
+function handleCancelJob() {
+  return cancelJobAction.run();
 }
 
 const ignoreAction = useAsyncAction(async (item: DriveSyncItem) => {
@@ -219,8 +257,7 @@ watch(
   () => [driveStore.activeWatchId, driveStore.statusFilter],
   () => {
     selectedIds.value = [];
-    driveStore.fetchStatus();
-    driveStore.fetchItems();
+    refreshViewAction.run();
   },
 );
 
@@ -230,17 +267,20 @@ watch(
   () => {
     if (searchDebounce) clearTimeout(searchDebounce);
     searchDebounce = setTimeout(() => {
-      driveStore.fetchItems();
+      fetchItemsAction.run();
     }, 180);
   },
 );
 
 onMounted(() => {
-  driveStore.refreshAll();
+  refreshAllAction.run();
 });
 
 onBeforeUnmount(() => {
   if (searchDebounce) clearTimeout(searchDebounce);
+  if (!driveStore.isJobRunning) {
+    driveStore.stopPolling();
+  }
 });
 </script>
 
@@ -356,7 +396,8 @@ onBeforeUnmount(() => {
             type="button"
             size="sm"
             appearance="secondary"
-            @click="driveStore.cancelActiveJob()"
+            :loading="cancelJobAction.loading.value"
+            @click="handleCancelJob"
           >
             {{ pick("停止", "Stop") }}
           </FluentButton>

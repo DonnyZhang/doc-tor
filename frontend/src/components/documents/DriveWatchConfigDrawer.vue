@@ -115,8 +115,8 @@ const saveWatchAction = useAsyncAction(async () => {
     toast.error(pick("请填写 Google Drive 目录链接、Folder ID 或同步路径", "Folder URL, ID, or path is required"));
     return;
   }
-  const payload = {
-    name: form.name.trim(),
+  const trimmedName = form.name.trim();
+  const basePayload = {
     folder_ref: refVal,
     provider: form.provider,
     auto_process_mode: form.auto_process_mode,
@@ -130,10 +130,21 @@ const saveWatchAction = useAsyncAction(async () => {
   };
 
   const saved = editingId.value
-    ? await driveApi.updateWatch(editingId.value, payload)
-    : await driveApi.createWatch(payload);
+    ? await driveApi.updateWatch(
+        editingId.value,
+        trimmedName ? { ...basePayload, name: trimmedName } : basePayload,
+      )
+    : await driveApi.createWatch({ ...basePayload, name: trimmedName });
 
   const scanRes = await driveStore.scanNow(saved.id);
+  if (scanRes.errors?.length) {
+    editingId.value = saved.id;
+    form.name = saved.name;
+    await driveStore.fetchWatches();
+    toast.error(scanRes.errors.map((e) => `${e.watch_name}: ${e.error}`).join("; "));
+    emit("saved");
+    return;
+  }
   toast.success(
     pick(
       `已保存「${saved.name}」并完成扫描：新发现 ${scanRes.pending_new} 篇，云端更新 ${scanRes.pending_updated} 篇`,
