@@ -9,6 +9,7 @@ import { useI18n } from "@/composables/useI18n";
 import { useAppStore } from "@/stores/app";
 import { useConversationsStore } from "@/stores/conversations";
 import { useDocumentsStore } from "@/stores/documents";
+import { useDriveStore } from "@/stores/drive";
 import { useOntologyStore } from "@/stores/ontology";
 import { useWikiStore } from "@/stores/wiki";
 
@@ -18,6 +19,7 @@ const { pick, t } = useI18n();
 
 const appStore = useAppStore();
 const docsStore = useDocumentsStore();
+const driveStore = useDriveStore();
 const ontologyStore = useOntologyStore();
 const wikiStore = useWikiStore();
 const convStore = useConversationsStore();
@@ -28,7 +30,13 @@ const mobileNavOpen = ref(false);
 
 const navPrimary = computed(() => [
   { id: "ontology", to: "/ontology", label: t("nav_ontology"), count: ontologyStore.entities.length },
-  { id: "documents", to: "/documents", label: t("nav_documents"), count: docsStore.items.length },
+  {
+    id: "documents",
+    to: driveStore.pendingCount > 0 ? "/documents?tab=drive" : "/documents",
+    label: t("nav_documents"),
+    count: docsStore.items.length,
+    pendingCount: driveStore.pendingCount,
+  },
   { id: "ask", to: "/ask", label: t("nav_ask"), count: undefined as number | undefined },
   { id: "wiki", to: "/wiki", label: t("nav_wiki"), count: wikiStore.pages.length },
 ]);
@@ -68,6 +76,7 @@ async function refreshWorkspace() {
   await Promise.all([
     appStore.refreshSystem(),
     docsStore.fetchAll(),
+    driveStore.fetchStatus(),
     ontologyStore.fetchAll(),
     wikiStore.fetchAll(),
     convStore.fetchAll(),
@@ -191,7 +200,16 @@ onBeforeUnmount(() => {
               </svg>
               <span class="f-nav-label">{{ item.label }}</span>
             </span>
-            <span v-if="item.count !== undefined" class="f-nav-count">{{ item.count }}</span>
+            <span class="f-nav-counts">
+              <span
+                v-if="item.pendingCount && item.pendingCount > 0"
+                class="f-nav-pending"
+                :title="pick(`Google Drive 待处理新文档 ${item.pendingCount} 篇`, `${item.pendingCount} pending Drive docs`)"
+              >
+                +{{ item.pendingCount }}
+              </span>
+              <span v-if="item.count !== undefined" class="f-nav-count">{{ item.count }}</span>
+            </span>
           </a>
         </nav>
 
@@ -423,6 +441,22 @@ onBeforeUnmount(() => {
 
 .f-nav-item.is-active svg {
   color: var(--color-brand-foreground-1);
+}
+
+.f-nav-counts {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.f-nav-pending {
+  padding: 1px 6px;
+  border-radius: var(--radius-circular);
+  background: var(--color-status-warning-bg);
+  color: var(--color-status-warning-fg);
+  font-size: 11px;
+  font-weight: var(--font-weight-semibold);
+  font-variant-numeric: tabular-nums;
 }
 
 .f-nav-count {

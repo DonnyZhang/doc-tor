@@ -188,9 +188,9 @@ def test_migrate_v7_to_v8_backfills_link_source_doc_and_matches_fresh_schema(
         migrated_db.initialize()
         fresh_db.initialize()
 
-        assert SCHEMA_VERSION == 8
-        assert migrated_db.schema_version() == 8
-        assert fresh_db.schema_version() == 8
+        assert SCHEMA_VERSION == 9
+        assert migrated_db.schema_version() == SCHEMA_VERSION
+        assert fresh_db.schema_version() == SCHEMA_VERSION
 
         for target_db in (migrated_db, fresh_db):
             tables = {

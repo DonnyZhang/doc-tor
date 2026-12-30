@@ -19,6 +19,7 @@ from doc_tor.api.routes import (
     code,
     conversations,
     documents,
+    drive,
     ontologies_v2,
     ontology,
     retrieval,
@@ -39,6 +40,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         kb = KnowledgeBase(resolved_settings)
         kb.initialize()
+        kb.drive.start_background_scheduler()
         application.state.kb = kb
         application.state.mcp = OntologyMCPServer(kb)
         if not hasattr(application.state, "mcp_sessions"):
@@ -46,6 +48,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
+            kb.drive.stop_background_scheduler()
             kb.close()
 
     application = FastAPI(
@@ -223,6 +226,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     application.include_router(ontologies_v2.router, prefix="/api/v2")
     application.include_router(documents.router, prefix="/api/v1")
+    application.include_router(drive.router, prefix="/api/v1")
     application.include_router(retrieval.router, prefix="/api/v1")
     application.include_router(ontology.router, prefix="/api/v1")
     application.include_router(wiki.router, prefix="/api/v1")

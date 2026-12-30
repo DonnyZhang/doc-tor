@@ -42,3 +42,5 @@ updated_at: '2026-12-24T16:38:35.144406+00:00'
 - **[2026-12-29 16:13:59 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — v0.2.1: fix conditional trigger constraint extraction, mobile DataList vertical stack, clean UI headers, add MCP Agent integration guide
 
 - **[2026-12-29 18:37:37 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — v0.3.0: dynamic multi-period ontology facts, unsupervised domain clustering, hybrid SQL query, ObjectSet pipeline, Kinetic What-If simulation & MCP Streamable HTTP
+
+- **[2026-12-30 00:12:26 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — v0.4.0: Google Drive watched folder discovery, 6-state sync inbox, automated batch & background ontology processing

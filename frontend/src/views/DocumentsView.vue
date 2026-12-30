@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
+import { useRoute } from "vue-router";
 import { documentsApi } from "@/api/modules/documents";
 import DocumentDissectDrawer from "@/components/documents/DocumentDissectDrawer.vue";
 import DocumentEditDrawer from "@/components/documents/DocumentEditDrawer.vue";
 import DocumentIngestDrawer from "@/components/documents/DocumentIngestDrawer.vue";
 import DocumentLogsDrawer from "@/components/documents/DocumentLogsDrawer.vue";
 import DocumentRunsList from "@/components/documents/DocumentRunsList.vue";
+import DriveSyncPanel from "@/components/documents/DriveSyncPanel.vue";
 import OntologyDiffPanel from "@/components/documents/OntologyDiffPanel.vue";
 import FluentBadge from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
@@ -16,18 +18,23 @@ import { useAsyncAction } from "@/composables/useAsyncAction";
 import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
 import { useDocumentsStore } from "@/stores/documents";
+import { useDriveStore } from "@/stores/drive";
 import { useOntologyStore } from "@/stores/ontology";
 import { useWikiStore } from "@/stores/wiki";
 import type { DocumentItem, ProcessingRunSummary } from "@/types/api";
 import { formatDateTime } from "@/utils/format";
 
+const route = useRoute();
 const { pick } = useI18n();
 const toast = useToast();
 const docsStore = useDocumentsStore();
+const driveStore = useDriveStore();
 const ontologyStore = useOntologyStore();
 const wikiStore = useWikiStore();
 
-const activeTab = ref("list");
+const VALID_TABS = new Set(["list", "drive", "diff", "runs"]);
+const initTab = typeof route.query.tab === "string" && VALID_TABS.has(route.query.tab) ? route.query.tab : "list";
+const activeTab = ref(initTab);
 const filterQuery = ref("");
 const selectedTag = ref("");
 const recentRuns = ref<ProcessingRunSummary[]>([]);
@@ -42,6 +49,7 @@ const logsTarget = ref<{ docId?: string; runId?: string; title: string }>({ titl
 
 const tabs = computed<PivotTab[]>(() => [
   { id: "list", label: pick("文档列表", "Documents"), count: docsStore.items.length },
+  { id: "drive", label: pick("Drive 同步", "Drive Sync"), count: driveStore.pendingCount || undefined },
   { id: "diff", label: pick("跨期对比", "Cross-Period Diff") },
   { id: "runs", label: pick("处理日志", "Processing Logs"), count: recentRuns.value.length || undefined },
 ]);
@@ -79,10 +87,15 @@ const deleteDocAction = useAsyncAction(async (doc: DocumentItem) => {
 });
 
 async function refreshAll() {
-  await Promise.all([docsStore.fetchAll(), ontologyStore.fetchAll(), wikiStore.fetchAll()]);
+  await Promise.all([
+    docsStore.fetchAll(),
+    driveStore.fetchStatus(),
+    ontologyStore.fetchAll(),
+    wikiStore.fetchAll(),
+  ]);
 }
 
-function openDissect(doc: DocumentItem) {
+function openDissect(doc: { id: string; title: string }) {
   dissectTarget.value = { id: doc.id, title: doc.title };
   dissectOpen.value = true;
 }
@@ -94,6 +107,15 @@ function openEdit(doc: DocumentItem) {
 
 function openDocLogs(doc: DocumentItem) {
   logsTarget.value = { docId: doc.id, title: `${doc.title} · ${pick("处理日志", "Logs")}` };
+  logsOpen.value = true;
+}
+
+function openDriveLogs(target: { docId?: string; runId?: string; title: string }) {
+  logsTarget.value = {
+    docId: target.docId,
+    runId: target.runId,
+    title: `${target.title} · ${pick("处理日志", "Logs")}`,
+  };
   logsOpen.value = true;
 }
 
@@ -109,8 +131,16 @@ watch(activeTab, (tab) => {
   if (tab === "runs") loadRunsAction.run();
 });
 
+watch(
+  () => route.query.tab,
+  (qTab) => {
+    if (typeof qTab === "string" && VALID_TABS.has(qTab)) activeTab.value = qTab;
+  },
+);
+
 onMounted(() => {
   if (!docsStore.items.length) docsStore.fetchAll();
+  driveStore.fetchStatus();
 });
 </script>
 
@@ -119,9 +149,21 @@ onMounted(() => {
     <div class="f-page-head">
       <div>
         <h1 class="f-page-title">{{ pick("文档源", "Sources") }}</h1>
-        <p class="f-page-subtitle">{{ docsStore.items.length }} {{ pick("篇", "docs") }}</p>
+        <p class="f-page-subtitle">
+          {{ docsStore.items.length }} {{ pick("篇已入库", "ingested") }}
+          <template v-if="driveStore.pendingCount > 0">
+            · {{ driveStore.pendingCount }} {{ pick("篇云端新文档待处理", "pending on Drive") }}
+          </template>
+        </p>
       </div>
       <div class="f-page-actions">
+        <FluentButton v-if="activeTab !== 'drive'" appearance="secondary" @click="activeTab = 'drive'">
+          {{
+            driveStore.pendingCount > 0
+              ? pick(`Drive 待处理 (${driveStore.pendingCount})`, `Drive Pending (${driveStore.pendingCount})`)
+              : pick("Drive 同步", "Drive Sync")
+          }}
+        </FluentButton>
         <FluentButton appearance="primary" @click="ingestOpen = true">
           + {{ pick("添加文档", "Add Document") }}
         </FluentButton>
@@ -207,6 +249,10 @@ onMounted(() => {
       </FluentDataList>
     </section>
 
+    <section v-else-if="activeTab === 'drive'" class="f-docs-section">
+      <DriveSyncPanel @dissect="openDissect" @logs="openDriveLogs" />
+    </section>
+
     <section v-else-if="activeTab === 'diff'" class="f-docs-section">
       <OntologyDiffPanel :documents="docsStore.items" />
     </section>
@@ -232,44 +278,11 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.f-docs-view,
-.f-docs-section {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-l);
-}
-
-.f-docs-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-m);
-  flex-wrap: wrap;
-}
-
-.f-docs-search {
-  max-width: 340px;
-}
-
-.f-doc-title {
-  font-weight: var(--font-weight-semibold);
-}
-
-.f-doc-path,
-.f-muted {
-  font-size: var(--font-size-200);
-  color: var(--color-neutral-foreground-3);
-}
-
-.f-tag-list {
-  display: flex;
-  gap: 4px;
-  flex-wrap: wrap;
-}
-
-.f-row-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-}
+.f-docs-view, .f-docs-section { display: flex; flex-direction: column; gap: var(--space-l); }
+.f-docs-toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-m); flex-wrap: wrap; }
+.f-docs-search { max-width: 340px; }
+.f-doc-title { font-weight: var(--font-weight-semibold); }
+.f-doc-path, .f-muted { font-size: var(--font-size-200); color: var(--color-neutral-foreground-3); }
+.f-tag-list { display: flex; gap: 4px; flex-wrap: wrap; }
+.f-row-actions { display: inline-flex; align-items: center; gap: 2px; }
 </style>

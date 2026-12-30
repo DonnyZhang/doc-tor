@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from doc_tor.models.document import Chunk, ChunkMetadata, Document, DocumentFormat
+from doc_tor.models.drive import DriveSyncItem, DriveSyncJob, DriveWatchConfig
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS documents (
@@ -343,10 +344,104 @@ CREATE INDEX IF NOT EXISTS idx_processing_logs_run
     ON processing_logs(run_id, id ASC);
 CREATE INDEX IF NOT EXISTS idx_processing_logs_doc
     ON processing_logs(document_id, id ASC);
+
+CREATE TABLE IF NOT EXISTS drive_watch_configs (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    folder_ref TEXT NOT NULL,
+    resolved_folder_id TEXT NOT NULL DEFAULT '',
+    folder_url TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT 'auto',
+    include_subfolders INTEGER NOT NULL DEFAULT 1,
+    allowed_extensions_json TEXT NOT NULL DEFAULT '[]',
+    default_domain TEXT NOT NULL DEFAULT '',
+    default_tags_json TEXT NOT NULL DEFAULT '[]',
+    auto_process_mode TEXT NOT NULL DEFAULT 'manual_confirm',
+    poll_interval_seconds INTEGER NOT NULL DEFAULT 300,
+    compile_wiki INTEGER NOT NULL DEFAULT 1,
+    retract_on_remote_delete INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_scanned_at TEXT,
+    last_synced_at TEXT,
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS drive_sync_items (
+    id TEXT PRIMARY KEY,
+    watch_id TEXT NOT NULL,
+    remote_file_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    mime_type TEXT NOT NULL DEFAULT '',
+    detected_format TEXT NOT NULL DEFAULT '',
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    remote_checksum TEXT NOT NULL DEFAULT '',
+    remote_modified_at TEXT NOT NULL DEFAULT '',
+    remote_version TEXT NOT NULL DEFAULT '',
+    web_view_link TEXT NOT NULL DEFAULT '',
+    is_google_workspace_doc INTEGER NOT NULL DEFAULT 0,
+    export_mime_type TEXT NOT NULL DEFAULT '',
+    export_extension TEXT NOT NULL DEFAULT '',
+    subfolder_tags_json TEXT NOT NULL DEFAULT '[]',
+    sync_status TEXT NOT NULL DEFAULT 'pending_new',
+    current_stage TEXT NOT NULL DEFAULT '',
+    document_id TEXT,
+    last_run_id TEXT,
+    last_processed_checksum TEXT NOT NULL DEFAULT '',
+    last_processed_modified_at TEXT NOT NULL DEFAULT '',
+    last_processed_at TEXT,
+    extracted_summary_json TEXT NOT NULL DEFAULT '{}',
+    last_error TEXT NOT NULL DEFAULT '',
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    discovered_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(watch_id, remote_file_id),
+    FOREIGN KEY (watch_id) REFERENCES drive_watch_configs(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_drive_items_watch_status
+    ON drive_sync_items(watch_id, sync_status);
+CREATE INDEX IF NOT EXISTS idx_drive_items_status_updated
+    ON drive_sync_items(sync_status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_drive_items_document_id
+    ON drive_sync_items(document_id);
+
+CREATE TABLE IF NOT EXISTS drive_sync_jobs (
+    id TEXT PRIMARY KEY,
+    watch_id TEXT,
+    trigger TEXT NOT NULL DEFAULT 'manual',
+    status TEXT NOT NULL DEFAULT 'running',
+    total_items INTEGER NOT NULL DEFAULT 0,
+    completed_items INTEGER NOT NULL DEFAULT 0,
+    failed_items INTEGER NOT NULL DEFAULT 0,
+    skipped_items INTEGER NOT NULL DEFAULT 0,
+    current_item_id TEXT NOT NULL DEFAULT '',
+    current_item_name TEXT NOT NULL DEFAULT '',
+    current_stage TEXT NOT NULL DEFAULT '',
+    ontology_revision_before INTEGER NOT NULL DEFAULT 0,
+    ontology_revision_after INTEGER NOT NULL DEFAULT 0,
+    item_results_json TEXT NOT NULL DEFAULT '[]',
+    error TEXT NOT NULL DEFAULT '',
+    started_at TEXT NOT NULL,
+    finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_drive_jobs_started_at
+    ON drive_sync_jobs(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_drive_jobs_status
+    ON drive_sync_jobs(status);
 """
 
 
 def _parse_dt(value: str) -> datetime:
+    return datetime.fromisoformat(value)
+
+
+def _parse_optional_dt(value: str | None) -> datetime | None:
+    if not value:
+        return None
     return datetime.fromisoformat(value)
 
 
@@ -379,7 +474,90 @@ def _row_to_chunk(row: sqlite3.Row) -> Chunk:
     )
 
 
-SCHEMA_VERSION = 8
+def _row_to_drive_watch(row: sqlite3.Row) -> DriveWatchConfig:
+    return DriveWatchConfig(
+        id=str(row["id"]),
+        name=str(row["name"]),
+        folder_ref=str(row["folder_ref"]),
+        resolved_folder_id=str(row["resolved_folder_id"]),
+        folder_url=str(row["folder_url"]),
+        provider=str(row["provider"]),
+        include_subfolders=bool(row["include_subfolders"]),
+        allowed_extensions=list(json.loads(row["allowed_extensions_json"])),
+        default_domain=str(row["default_domain"]),
+        default_tags=list(json.loads(row["default_tags_json"])),
+        auto_process_mode=str(row["auto_process_mode"]),
+        poll_interval_seconds=int(row["poll_interval_seconds"]),
+        compile_wiki=bool(row["compile_wiki"]),
+        retract_on_remote_delete=bool(row["retract_on_remote_delete"]),
+        enabled=bool(row["enabled"]),
+        last_scanned_at=_parse_optional_dt(row["last_scanned_at"]),
+        last_synced_at=_parse_optional_dt(row["last_synced_at"]),
+        last_error=str(row["last_error"]),
+        created_at=_parse_dt(str(row["created_at"])),
+        updated_at=_parse_dt(str(row["updated_at"])),
+    )
+
+
+def _row_to_drive_sync_item(row: sqlite3.Row) -> DriveSyncItem:
+    keys = row.keys()
+    watch_name = str(row["watch_name"]) if "watch_name" in keys and row["watch_name"] else ""
+    return DriveSyncItem(
+        id=str(row["id"]),
+        watch_id=str(row["watch_id"]),
+        watch_name=watch_name,
+        remote_file_id=str(row["remote_file_id"]),
+        name=str(row["name"]),
+        rel_path=str(row["rel_path"]),
+        mime_type=str(row["mime_type"]),
+        detected_format=str(row["detected_format"]),
+        size_bytes=int(row["size_bytes"]),
+        remote_checksum=str(row["remote_checksum"]),
+        remote_modified_at=str(row["remote_modified_at"]),
+        remote_version=str(row["remote_version"]),
+        web_view_link=str(row["web_view_link"]),
+        is_google_workspace_doc=bool(row["is_google_workspace_doc"]),
+        export_mime_type=str(row["export_mime_type"]),
+        export_extension=str(row["export_extension"]),
+        subfolder_tags=list(json.loads(row["subfolder_tags_json"])),
+        sync_status=str(row["sync_status"]),
+        current_stage=str(row["current_stage"]),
+        document_id=str(row["document_id"]) if row["document_id"] is not None else None,
+        last_run_id=str(row["last_run_id"]) if row["last_run_id"] is not None else None,
+        last_processed_checksum=str(row["last_processed_checksum"]),
+        last_processed_modified_at=str(row["last_processed_modified_at"]),
+        last_processed_at=_parse_optional_dt(row["last_processed_at"]),
+        extracted_summary=dict(json.loads(row["extracted_summary_json"])),
+        last_error=str(row["last_error"]),
+        retry_count=int(row["retry_count"]),
+        discovered_at=_parse_dt(str(row["discovered_at"])),
+        updated_at=_parse_dt(str(row["updated_at"])),
+    )
+
+
+def _row_to_drive_sync_job(row: sqlite3.Row) -> DriveSyncJob:
+    return DriveSyncJob(
+        id=str(row["id"]),
+        watch_id=str(row["watch_id"]) if row["watch_id"] is not None else None,
+        trigger=str(row["trigger"]),
+        status=str(row["status"]),
+        total_items=int(row["total_items"]),
+        completed_items=int(row["completed_items"]),
+        failed_items=int(row["failed_items"]),
+        skipped_items=int(row["skipped_items"]),
+        current_item_id=str(row["current_item_id"]),
+        current_item_name=str(row["current_item_name"]),
+        current_stage=str(row["current_stage"]),
+        ontology_revision_before=int(row["ontology_revision_before"]),
+        ontology_revision_after=int(row["ontology_revision_after"]),
+        item_results=list(json.loads(row["item_results_json"])),
+        error=str(row["error"]),
+        started_at=_parse_dt(str(row["started_at"])),
+        finished_at=_parse_optional_dt(row["finished_at"]),
+    )
+
+
+SCHEMA_VERSION = 9
 
 
 class Database:
@@ -874,6 +1052,125 @@ class Database:
                 ON constraint_evaluations(ontology_revision)
             """
         )
+        self.conn.execute("PRAGMA user_version = 8;")
+
+    def _migrate_to_v9(self) -> None:
+        """Migrate databases below v9 to add Google Drive watch, sync item, and job tables."""
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS drive_watch_configs (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                folder_ref TEXT NOT NULL,
+                resolved_folder_id TEXT NOT NULL DEFAULT '',
+                folder_url TEXT NOT NULL DEFAULT '',
+                provider TEXT NOT NULL DEFAULT 'auto',
+                include_subfolders INTEGER NOT NULL DEFAULT 1,
+                allowed_extensions_json TEXT NOT NULL DEFAULT '[]',
+                default_domain TEXT NOT NULL DEFAULT '',
+                default_tags_json TEXT NOT NULL DEFAULT '[]',
+                auto_process_mode TEXT NOT NULL DEFAULT 'manual_confirm',
+                poll_interval_seconds INTEGER NOT NULL DEFAULT 300,
+                compile_wiki INTEGER NOT NULL DEFAULT 1,
+                retract_on_remote_delete INTEGER NOT NULL DEFAULT 0,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_scanned_at TEXT,
+                last_synced_at TEXT,
+                last_error TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS drive_sync_items (
+                id TEXT PRIMARY KEY,
+                watch_id TEXT NOT NULL,
+                remote_file_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                rel_path TEXT NOT NULL,
+                mime_type TEXT NOT NULL DEFAULT '',
+                detected_format TEXT NOT NULL DEFAULT '',
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                remote_checksum TEXT NOT NULL DEFAULT '',
+                remote_modified_at TEXT NOT NULL DEFAULT '',
+                remote_version TEXT NOT NULL DEFAULT '',
+                web_view_link TEXT NOT NULL DEFAULT '',
+                is_google_workspace_doc INTEGER NOT NULL DEFAULT 0,
+                export_mime_type TEXT NOT NULL DEFAULT '',
+                export_extension TEXT NOT NULL DEFAULT '',
+                subfolder_tags_json TEXT NOT NULL DEFAULT '[]',
+                sync_status TEXT NOT NULL DEFAULT 'pending_new',
+                current_stage TEXT NOT NULL DEFAULT '',
+                document_id TEXT,
+                last_run_id TEXT,
+                last_processed_checksum TEXT NOT NULL DEFAULT '',
+                last_processed_modified_at TEXT NOT NULL DEFAULT '',
+                last_processed_at TEXT,
+                extracted_summary_json TEXT NOT NULL DEFAULT '{}',
+                last_error TEXT NOT NULL DEFAULT '',
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                discovered_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(watch_id, remote_file_id),
+                FOREIGN KEY (watch_id) REFERENCES drive_watch_configs(id) ON DELETE CASCADE
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_drive_items_watch_status
+                ON drive_sync_items(watch_id, sync_status)
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_drive_items_status_updated
+                ON drive_sync_items(sync_status, updated_at DESC)
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_drive_items_document_id
+                ON drive_sync_items(document_id)
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS drive_sync_jobs (
+                id TEXT PRIMARY KEY,
+                watch_id TEXT,
+                trigger TEXT NOT NULL DEFAULT 'manual',
+                status TEXT NOT NULL DEFAULT 'running',
+                total_items INTEGER NOT NULL DEFAULT 0,
+                completed_items INTEGER NOT NULL DEFAULT 0,
+                failed_items INTEGER NOT NULL DEFAULT 0,
+                skipped_items INTEGER NOT NULL DEFAULT 0,
+                current_item_id TEXT NOT NULL DEFAULT '',
+                current_item_name TEXT NOT NULL DEFAULT '',
+                current_stage TEXT NOT NULL DEFAULT '',
+                ontology_revision_before INTEGER NOT NULL DEFAULT 0,
+                ontology_revision_after INTEGER NOT NULL DEFAULT 0,
+                item_results_json TEXT NOT NULL DEFAULT '[]',
+                error TEXT NOT NULL DEFAULT '',
+                started_at TEXT NOT NULL,
+                finished_at TEXT
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_drive_jobs_started_at
+                ON drive_sync_jobs(started_at DESC)
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_drive_jobs_status
+                ON drive_sync_jobs(status)
+            """
+        )
         self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
     def initialize(self) -> None:
@@ -925,6 +1222,21 @@ class Database:
                     }
                     if "entity_property_facts" not in tables or "source_doc_id" not in link_cols:
                         self._migrate_to_v8()
+                if current_version < 9:
+                    self._migrate_to_v9()
+                elif current_version == 9:
+                    tables = {
+                        str(r["name"])
+                        for r in self.conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type IN ('table', 'virtual')"
+                        ).fetchall()
+                    }
+                    if (
+                        "drive_watch_configs" not in tables
+                        or "drive_sync_items" not in tables
+                        or "drive_sync_jobs" not in tables
+                    ):
+                        self._migrate_to_v9()
                 elif current_version < SCHEMA_VERSION:
                     self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
@@ -1509,3 +1821,381 @@ class Database:
             if detail is not None:
                 details.append(detail)
         return details
+
+    # -- Google Drive Folder Sync --
+
+    def upsert_drive_watch(self, config: DriveWatchConfig) -> DriveWatchConfig:
+        with self._lock, self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO drive_watch_configs (
+                    id, name, folder_ref, resolved_folder_id, folder_url, provider,
+                    include_subfolders, allowed_extensions_json, default_domain,
+                    default_tags_json, auto_process_mode, poll_interval_seconds,
+                    compile_wiki, retract_on_remote_delete, enabled,
+                    last_scanned_at, last_synced_at, last_error, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    name=excluded.name,
+                    folder_ref=excluded.folder_ref,
+                    resolved_folder_id=excluded.resolved_folder_id,
+                    folder_url=excluded.folder_url,
+                    provider=excluded.provider,
+                    include_subfolders=excluded.include_subfolders,
+                    allowed_extensions_json=excluded.allowed_extensions_json,
+                    default_domain=excluded.default_domain,
+                    default_tags_json=excluded.default_tags_json,
+                    auto_process_mode=excluded.auto_process_mode,
+                    poll_interval_seconds=excluded.poll_interval_seconds,
+                    compile_wiki=excluded.compile_wiki,
+                    retract_on_remote_delete=excluded.retract_on_remote_delete,
+                    enabled=excluded.enabled,
+                    last_scanned_at=excluded.last_scanned_at,
+                    last_synced_at=excluded.last_synced_at,
+                    last_error=excluded.last_error,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    config.id,
+                    config.name,
+                    config.folder_ref,
+                    config.resolved_folder_id,
+                    config.folder_url,
+                    config.provider,
+                    int(config.include_subfolders),
+                    json.dumps(config.allowed_extensions, ensure_ascii=False),
+                    config.default_domain,
+                    json.dumps(config.default_tags, ensure_ascii=False),
+                    config.auto_process_mode,
+                    config.poll_interval_seconds,
+                    int(config.compile_wiki),
+                    int(config.retract_on_remote_delete),
+                    int(config.enabled),
+                    config.last_scanned_at.isoformat() if config.last_scanned_at else None,
+                    config.last_synced_at.isoformat() if config.last_synced_at else None,
+                    config.last_error,
+                    config.created_at.isoformat(),
+                    config.updated_at.isoformat(),
+                ),
+            )
+        return self.get_drive_watch(config.id) or config
+
+    def get_drive_watch(self, watch_id: str) -> DriveWatchConfig | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM drive_watch_configs WHERE id = ?", (watch_id,)
+            ).fetchone()
+        return _row_to_drive_watch(row) if row else None
+
+    def list_drive_watches(self, enabled_only: bool = False) -> list[DriveWatchConfig]:
+        where_sql = "WHERE enabled = 1" if enabled_only else ""
+        with self._lock:
+            rows = self.conn.execute(
+                f"SELECT * FROM drive_watch_configs {where_sql} ORDER BY created_at ASC, name ASC"
+            ).fetchall()
+        return [_row_to_drive_watch(r) for r in rows]
+
+    def delete_drive_watch(self, watch_id: str) -> bool:
+        with self._lock, self.conn:
+            cur = self.conn.execute("DELETE FROM drive_watch_configs WHERE id = ?", (watch_id,))
+        return cur.rowcount > 0
+
+    def upsert_drive_sync_item(self, item: DriveSyncItem) -> DriveSyncItem:
+        with self._lock, self.conn:
+            existing = self.conn.execute(
+                """
+                SELECT id FROM drive_sync_items
+                WHERE watch_id = ? AND remote_file_id = ?
+                """,
+                (item.watch_id, item.remote_file_id),
+            ).fetchone()
+            effective_id = str(existing["id"]) if existing is not None else item.id
+            self.conn.execute(
+                """
+                INSERT INTO drive_sync_items (
+                    id, watch_id, remote_file_id, name, rel_path, mime_type,
+                    detected_format, size_bytes, remote_checksum, remote_modified_at,
+                    remote_version, web_view_link, is_google_workspace_doc,
+                    export_mime_type, export_extension, subfolder_tags_json,
+                    sync_status, current_stage, document_id, last_run_id,
+                    last_processed_checksum, last_processed_modified_at,
+                    last_processed_at, extracted_summary_json, last_error,
+                    retry_count, discovered_at, updated_at
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                )
+                ON CONFLICT(id) DO UPDATE SET
+                    watch_id=excluded.watch_id,
+                    remote_file_id=excluded.remote_file_id,
+                    name=excluded.name,
+                    rel_path=excluded.rel_path,
+                    mime_type=excluded.mime_type,
+                    detected_format=excluded.detected_format,
+                    size_bytes=excluded.size_bytes,
+                    remote_checksum=excluded.remote_checksum,
+                    remote_modified_at=excluded.remote_modified_at,
+                    remote_version=excluded.remote_version,
+                    web_view_link=excluded.web_view_link,
+                    is_google_workspace_doc=excluded.is_google_workspace_doc,
+                    export_mime_type=excluded.export_mime_type,
+                    export_extension=excluded.export_extension,
+                    subfolder_tags_json=excluded.subfolder_tags_json,
+                    sync_status=excluded.sync_status,
+                    current_stage=excluded.current_stage,
+                    document_id=excluded.document_id,
+                    last_run_id=excluded.last_run_id,
+                    last_processed_checksum=excluded.last_processed_checksum,
+                    last_processed_modified_at=excluded.last_processed_modified_at,
+                    last_processed_at=excluded.last_processed_at,
+                    extracted_summary_json=excluded.extracted_summary_json,
+                    last_error=excluded.last_error,
+                    retry_count=excluded.retry_count,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    effective_id,
+                    item.watch_id,
+                    item.remote_file_id,
+                    item.name,
+                    item.rel_path,
+                    item.mime_type,
+                    item.detected_format,
+                    item.size_bytes,
+                    item.remote_checksum,
+                    item.remote_modified_at,
+                    item.remote_version,
+                    item.web_view_link,
+                    int(item.is_google_workspace_doc),
+                    item.export_mime_type,
+                    item.export_extension,
+                    json.dumps(item.subfolder_tags, ensure_ascii=False),
+                    item.sync_status,
+                    item.current_stage,
+                    item.document_id,
+                    item.last_run_id,
+                    item.last_processed_checksum,
+                    item.last_processed_modified_at,
+                    item.last_processed_at.isoformat() if item.last_processed_at else None,
+                    json.dumps(item.extracted_summary, ensure_ascii=False, default=str),
+                    item.last_error,
+                    item.retry_count,
+                    item.discovered_at.isoformat(),
+                    item.updated_at.isoformat(),
+                ),
+            )
+        return self.get_drive_sync_item(effective_id) or item.model_copy(
+            update={"id": effective_id}
+        )
+
+    def get_drive_sync_item(self, item_id: str) -> DriveSyncItem | None:
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT i.*, COALESCE(w.name, '') AS watch_name
+                FROM drive_sync_items i
+                LEFT JOIN drive_watch_configs w ON w.id = i.watch_id
+                WHERE i.id = ?
+                """,
+                (item_id,),
+            ).fetchone()
+        return _row_to_drive_sync_item(row) if row else None
+
+    def get_drive_sync_item_by_remote(
+        self, watch_id: str, remote_file_id: str
+    ) -> DriveSyncItem | None:
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT i.*, COALESCE(w.name, '') AS watch_name
+                FROM drive_sync_items i
+                LEFT JOIN drive_watch_configs w ON w.id = i.watch_id
+                WHERE i.watch_id = ? AND i.remote_file_id = ?
+                """,
+                (watch_id, remote_file_id),
+            ).fetchone()
+        return _row_to_drive_sync_item(row) if row else None
+
+    def list_drive_sync_items(
+        self,
+        *,
+        watch_id: str | None = None,
+        statuses: list[str] | None = None,
+        query: str | None = None,
+        limit: int = 500,
+    ) -> list[DriveSyncItem]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if watch_id is not None and watch_id.strip():
+            clauses.append("i.watch_id = ?")
+            params.append(watch_id.strip())
+        cleaned_statuses = [s.strip() for s in (statuses or []) if s and s.strip()]
+        if cleaned_statuses:
+            placeholders = ",".join("?" for _ in cleaned_statuses)
+            clauses.append(f"i.sync_status IN ({placeholders})")
+            params.extend(cleaned_statuses)
+        if query is not None and query.strip():
+            like_val = f"%{query.strip().lower()}%"
+            clauses.append(
+                "("
+                "LOWER(i.name) LIKE ? OR LOWER(i.rel_path) LIKE ? OR "
+                "LOWER(i.mime_type) LIKE ? OR LOWER(i.subfolder_tags_json) LIKE ? OR "
+                "LOWER(COALESCE(w.name, '')) LIKE ? OR LOWER(i.last_error) LIKE ?"
+                ")"
+            )
+            params.extend([like_val] * 6)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        with self._lock:
+            rows = self.conn.execute(
+                f"""
+                SELECT i.*, COALESCE(w.name, '') AS watch_name
+                FROM drive_sync_items i
+                LEFT JOIN drive_watch_configs w ON w.id = i.watch_id
+                {where_sql}
+                ORDER BY
+                    CASE i.sync_status
+                        WHEN 'processing' THEN 0
+                        WHEN 'queued' THEN 1
+                        WHEN 'pending_updated' THEN 2
+                        WHEN 'pending_new' THEN 3
+                        WHEN 'failed' THEN 4
+                        WHEN 'processed' THEN 5
+                        WHEN 'missing_remote' THEN 6
+                        WHEN 'ignored' THEN 7
+                        ELSE 8
+                    END ASC,
+                    i.updated_at DESC,
+                    i.rel_path ASC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+        return [_row_to_drive_sync_item(r) for r in rows]
+
+    def count_drive_sync_items_by_status(
+        self, watch_id: str | None = None
+    ) -> dict[str, int]:
+        params: list[Any] = []
+        where_sql = ""
+        if watch_id is not None and watch_id.strip():
+            where_sql = "WHERE watch_id = ?"
+            params.append(watch_id.strip())
+        with self._lock:
+            rows = self.conn.execute(
+                f"""
+                SELECT sync_status, COUNT(*) AS cnt
+                FROM drive_sync_items
+                {where_sql}
+                GROUP BY sync_status
+                """,
+                tuple(params),
+            ).fetchall()
+        return {str(r["sync_status"]): int(r["cnt"]) for r in rows}
+
+    def detach_deleted_document_from_drive_items(self, doc_id: str) -> int:
+        now = datetime.now(UTC).isoformat()
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                """
+                UPDATE drive_sync_items
+                SET sync_status = 'pending_new',
+                    current_stage = '',
+                    document_id = NULL,
+                    last_processed_checksum = '',
+                    last_processed_modified_at = '',
+                    last_processed_at = NULL,
+                    extracted_summary_json = '{}',
+                    updated_at = ?
+                WHERE document_id = ?
+                """,
+                (now, doc_id),
+            )
+        return int(cur.rowcount)
+
+    def upsert_drive_sync_job(self, job: DriveSyncJob) -> DriveSyncJob:
+        with self._lock, self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO drive_sync_jobs (
+                    id, watch_id, trigger, status, total_items, completed_items,
+                    failed_items, skipped_items, current_item_id, current_item_name,
+                    current_stage, ontology_revision_before, ontology_revision_after,
+                    item_results_json, error, started_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    watch_id=excluded.watch_id,
+                    trigger=excluded.trigger,
+                    status=excluded.status,
+                    total_items=excluded.total_items,
+                    completed_items=excluded.completed_items,
+                    failed_items=excluded.failed_items,
+                    skipped_items=excluded.skipped_items,
+                    current_item_id=excluded.current_item_id,
+                    current_item_name=excluded.current_item_name,
+                    current_stage=excluded.current_stage,
+                    ontology_revision_before=excluded.ontology_revision_before,
+                    ontology_revision_after=excluded.ontology_revision_after,
+                    item_results_json=excluded.item_results_json,
+                    error=excluded.error,
+                    started_at=excluded.started_at,
+                    finished_at=excluded.finished_at
+                """,
+                (
+                    job.id,
+                    job.watch_id,
+                    job.trigger,
+                    job.status,
+                    job.total_items,
+                    job.completed_items,
+                    job.failed_items,
+                    job.skipped_items,
+                    job.current_item_id,
+                    job.current_item_name,
+                    job.current_stage,
+                    job.ontology_revision_before,
+                    job.ontology_revision_after,
+                    json.dumps(job.item_results, ensure_ascii=False, default=str),
+                    job.error,
+                    job.started_at.isoformat(),
+                    job.finished_at.isoformat() if job.finished_at else None,
+                ),
+            )
+        return self.get_drive_sync_job(job.id) or job
+
+    def get_drive_sync_job(self, job_id: str) -> DriveSyncJob | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM drive_sync_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+        return _row_to_drive_sync_job(row) if row else None
+
+    def list_drive_sync_jobs(
+        self,
+        *,
+        watch_id: str | None = None,
+        status: str | None = None,
+        limit: int = 30,
+    ) -> list[DriveSyncJob]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if watch_id is not None and watch_id.strip():
+            clauses.append("watch_id = ?")
+            params.append(watch_id.strip())
+        if status is not None and status.strip():
+            clauses.append("status = ?")
+            params.append(status.strip())
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        with self._lock:
+            rows = self.conn.execute(
+                f"""
+                SELECT * FROM drive_sync_jobs
+                {where_sql}
+                ORDER BY started_at DESC, rowid DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+        return [_row_to_drive_sync_job(r) for r in rows]
+

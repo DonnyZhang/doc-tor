@@ -763,3 +763,172 @@ export interface EntityDuplicatesResponse {
   total_count: number;
   data: EntityDuplicateCandidate[];
 }
+
+/* ---------- Wave 4 (v0.4.0): Google Drive Watched Folder Discovery & Automated Processing ---------- */
+
+export type DriveProviderKind = "auto" | "drive_api" | "gdrive_cli" | "local_mirror";
+export type DriveAutoProcessMode = "manual_confirm" | "auto_on_scan" | "scheduled_background";
+export type DriveItemStatus =
+  | "pending_new"
+  | "pending_updated"
+  | "queued"
+  | "processing"
+  | "processed"
+  | "failed"
+  | "ignored"
+  | "missing_remote";
+
+export interface DriveExtractedSummary {
+  chunks?: number;
+  entities?: number;
+  links?: number;
+  rules?: number;
+  constraints?: number;
+  domains?: string[];
+  ontology_revision?: number;
+  updated?: boolean;
+  deduplicated?: boolean;
+}
+
+export interface DriveWatchConfig {
+  id: string;
+  name: string;
+  folder_ref: string;
+  resolved_folder_id: string;
+  folder_url: string;
+  provider: DriveProviderKind | string;
+  include_subfolders: boolean;
+  allowed_extensions: string[];
+  default_domain: string;
+  default_tags: string[];
+  auto_process_mode: DriveAutoProcessMode | string;
+  poll_interval_seconds: number;
+  compile_wiki: boolean;
+  retract_on_remote_delete: boolean;
+  enabled: boolean;
+  last_scanned_at: string | null;
+  last_synced_at: string | null;
+  last_error: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DriveSyncItem {
+  id: string;
+  watch_id: string;
+  watch_name: string;
+  remote_file_id: string;
+  name: string;
+  rel_path: string;
+  mime_type: string;
+  detected_format: string;
+  size_bytes: number;
+  remote_checksum: string;
+  remote_modified_at: string;
+  remote_version: string;
+  web_view_link: string;
+  is_google_workspace_doc: boolean;
+  export_mime_type: string;
+  export_extension: string;
+  subfolder_tags: string[];
+  sync_status: DriveItemStatus | string;
+  current_stage: string;
+  document_id: string | null;
+  last_run_id: string | null;
+  last_processed_checksum: string;
+  last_processed_modified_at: string;
+  last_processed_at: string | null;
+  extracted_summary: DriveExtractedSummary;
+  last_error: string;
+  retry_count: number;
+  discovered_at: string;
+  updated_at: string;
+}
+
+export interface DriveSyncJob {
+  id: string;
+  watch_id: string | null;
+  trigger: string;
+  status: "running" | "completed" | "partial_failed" | "failed" | "cancelled" | string;
+  total_items: number;
+  completed_items: number;
+  failed_items: number;
+  skipped_items: number;
+  current_item_id: string;
+  current_item_name: string;
+  current_stage: string;
+  ontology_revision_before: number;
+  ontology_revision_after: number;
+  item_results: Array<Record<string, unknown>>;
+  error: string;
+  started_at: string;
+  finished_at: string | null;
+}
+
+export interface DriveStatusCounts {
+  pending_new: number;
+  pending_updated: number;
+  pending_total: number;
+  queued: number;
+  processing: number;
+  processed: number;
+  failed: number;
+  ignored: number;
+  missing_remote: number;
+  total: number;
+}
+
+export interface DriveStatusResponse {
+  watches_count: number;
+  enabled_watches_count: number;
+  counts: DriveStatusCounts;
+  active_job: DriveSyncJob | null;
+  recent_job: DriveSyncJob | null;
+  scheduler_running: boolean;
+  ontology_revision: number;
+}
+
+export interface DriveConnectionTestResult {
+  ok: boolean;
+  provider: string;
+  resolved_folder_id: string;
+  folder_name: string;
+  folder_url: string;
+  sample_file_count: number;
+  sample_files?: string[];
+  message: string;
+}
+
+export interface DriveScanResponse {
+  scanned_watches: number;
+  total_discovered: number;
+  pending_new: number;
+  pending_updated: number;
+  unchanged: number;
+  missing_remote: number;
+  errors: Array<{ watch_id: string; watch_name: string; error: string }>;
+  auto_job: DriveSyncJob | null;
+  status_counts: DriveStatusCounts;
+}
+
+export interface DriveItemsResponse {
+  counts: DriveStatusCounts;
+  data: DriveSyncItem[];
+}
+
+export interface CreateDriveWatchPayload {
+  name?: string;
+  folder_ref: string;
+  provider?: string;
+  include_subfolders?: boolean;
+  allowed_extensions?: string[];
+  default_domain?: string;
+  default_tags?: string[];
+  auto_process_mode?: string;
+  poll_interval_seconds?: number;
+  compile_wiki?: boolean;
+  retract_on_remote_delete?: boolean;
+  enabled?: boolean;
+}
+
+export type UpdateDriveWatchPayload = Partial<CreateDriveWatchPayload>;

@@ -1,0 +1,149 @@
+import { apiRequest } from "@/api/client";
+import type {
+  CreateDriveWatchPayload,
+  DriveConnectionTestResult,
+  DriveItemsResponse,
+  DriveScanResponse,
+  DriveStatusResponse,
+  DriveSyncItem,
+  DriveSyncJob,
+  DriveWatchConfig,
+  UpdateDriveWatchPayload,
+} from "@/types/api";
+
+export const driveApi = {
+  getStatus(watchId?: string | null): Promise<DriveStatusResponse> {
+    return apiRequest<DriveStatusResponse>("/api/v1/drive/status", {
+      params: { watch_id: watchId || undefined },
+    });
+  },
+
+  testConnection(folderRef: string, provider = "auto"): Promise<DriveConnectionTestResult> {
+    return apiRequest<DriveConnectionTestResult>("/api/v1/drive/test-connection", {
+      method: "POST",
+      body: { folder_ref: folderRef, provider },
+    });
+  },
+
+  async listWatches(enabledOnly = false): Promise<DriveWatchConfig[]> {
+    const res = await apiRequest<{ data: DriveWatchConfig[] }>("/api/v1/drive/watches", {
+      params: { enabled_only: enabledOnly || undefined },
+    });
+    return res.data ?? [];
+  },
+
+  createWatch(payload: CreateDriveWatchPayload): Promise<DriveWatchConfig> {
+    return apiRequest<DriveWatchConfig>("/api/v1/drive/watches", {
+      method: "POST",
+      body: payload as unknown as Record<string, unknown>,
+    });
+  },
+
+  updateWatch(watchId: string, payload: UpdateDriveWatchPayload): Promise<DriveWatchConfig> {
+    return apiRequest<DriveWatchConfig>(`/api/v1/drive/watches/${encodeURIComponent(watchId)}`, {
+      method: "PATCH",
+      body: payload as unknown as Record<string, unknown>,
+    });
+  },
+
+  deleteWatch(watchId: string, retractDocuments = false): Promise<{ deleted: boolean }> {
+    return apiRequest<{ deleted: boolean }>(`/api/v1/drive/watches/${encodeURIComponent(watchId)}`, {
+      method: "DELETE",
+      params: { retract_documents: retractDocuments || undefined },
+    });
+  },
+
+  uploadToWatch(watchId: string, file: File, relSubdir = ""): Promise<Record<string, unknown>> {
+    const fd = new FormData();
+    fd.append("file", file);
+    if (relSubdir.trim()) fd.append("rel_subdir", relSubdir.trim());
+    return apiRequest<Record<string, unknown>>(
+      `/api/v1/drive/watches/${encodeURIComponent(watchId)}/upload`,
+      { method: "POST", body: fd },
+    );
+  },
+
+  scan(options?: { watch_id?: string | null; auto_process?: boolean | null }): Promise<DriveScanResponse> {
+    return apiRequest<DriveScanResponse>("/api/v1/drive/scan", {
+      method: "POST",
+      body: {
+        watch_id: options?.watch_id || null,
+        auto_process: options?.auto_process ?? null,
+      },
+    });
+  },
+
+  listItems(params?: {
+    watch_id?: string | null;
+    status?: string | null;
+    q?: string | null;
+    limit?: number;
+  }): Promise<DriveItemsResponse> {
+    return apiRequest<DriveItemsResponse>("/api/v1/drive/items", {
+      params: {
+        watch_id: params?.watch_id || undefined,
+        status: params?.status && params.status !== "all" ? params.status : undefined,
+        q: params?.q?.trim() || undefined,
+        limit: params?.limit ?? 500,
+      },
+    });
+  },
+
+  ignoreItem(itemId: string): Promise<DriveSyncItem> {
+    return apiRequest<DriveSyncItem>(`/api/v1/drive/items/${encodeURIComponent(itemId)}/ignore`, {
+      method: "POST",
+    });
+  },
+
+  unignoreItem(itemId: string): Promise<DriveSyncItem> {
+    return apiRequest<DriveSyncItem>(`/api/v1/drive/items/${encodeURIComponent(itemId)}/unignore`, {
+      method: "POST",
+    });
+  },
+
+  retractItem(itemId: string, removeRecord = true): Promise<Record<string, unknown>> {
+    return apiRequest<Record<string, unknown>>(
+      `/api/v1/drive/items/${encodeURIComponent(itemId)}/retract`,
+      {
+        method: "POST",
+        params: { remove_record: removeRecord },
+      },
+    );
+  },
+
+  startProcessing(options?: {
+    watch_id?: string | null;
+    item_ids?: string[] | null;
+    include_updated?: boolean;
+    retry_failed?: boolean;
+    wait?: boolean;
+  }): Promise<DriveSyncJob> {
+    return apiRequest<DriveSyncJob>("/api/v1/drive/process", {
+      method: "POST",
+      body: {
+        watch_id: options?.watch_id || null,
+        item_ids: options?.item_ids && options.item_ids.length ? options.item_ids : null,
+        include_updated: options?.include_updated ?? true,
+        retry_failed: options?.retry_failed ?? false,
+        wait: options?.wait ?? false,
+      },
+    });
+  },
+
+  async listJobs(watchId?: string | null, limit = 20): Promise<DriveSyncJob[]> {
+    const res = await apiRequest<{ data: DriveSyncJob[] }>("/api/v1/drive/jobs", {
+      params: { watch_id: watchId || undefined, limit },
+    });
+    return res.data ?? [];
+  },
+
+  getJob(jobId: string): Promise<DriveSyncJob> {
+    return apiRequest<DriveSyncJob>(`/api/v1/drive/jobs/${encodeURIComponent(jobId)}`);
+  },
+
+  cancelJob(jobId: string): Promise<DriveSyncJob> {
+    return apiRequest<DriveSyncJob>(`/api/v1/drive/jobs/${encodeURIComponent(jobId)}/cancel`, {
+      method: "POST",
+    });
+  },
+};

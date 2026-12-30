@@ -331,6 +331,57 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 },
             },
         },
+        {
+            "name": "drive_list_watches",
+            "description": (
+                "List configured Google Drive watched sync directories together with global "
+                "pending_new / pending_updated / processed / failed counts and active job state."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "enabled_only": {"type": "boolean", "default": False},
+                },
+            },
+        },
+        {
+            "name": "drive_scan_pending",
+            "description": (
+                "Scan configured Google Drive watched folder(s) to discover newly synced or "
+                "modified documents that have not been processed yet."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "watch_id": {"type": "string"},
+                    "status": {
+                        "type": "string",
+                        "default": "pending",
+                        "description": (
+                            "Filter returned items: pending, pending_new, pending_updated, all."
+                        ),
+                    },
+                    "limit": {"type": "integer", "default": 100},
+                },
+            },
+        },
+        {
+            "name": "drive_process_pending",
+            "description": (
+                "Trigger automated download, ingestion, and dynamic ontology extraction for "
+                "unprocessed (pending_new / pending_updated) or selected Google Drive documents."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "watch_id": {"type": "string"},
+                    "item_ids": {"type": "array", "items": {"type": "string"}},
+                    "include_updated": {"type": "boolean", "default": True},
+                    "retry_failed": {"type": "boolean", "default": False},
+                    "wait": {"type": "boolean", "default": True},
+                },
+            },
+        },
     ]
 
 
@@ -353,6 +404,12 @@ def _resource_definitions() -> list[dict[str, Any]]:
             "name": "Knowledge Base LinkML Schema",
             "description": "Standards-compliant LinkML YAML compiled from the dynamic ontology.",
             "mimeType": "application/yaml",
+        },
+        {
+            "uri": "drive://inbox",
+            "name": "Google Drive Sync Inbox",
+            "description": "Configured Google Drive sync folders and pending unprocessed docs.",
+            "mimeType": "application/json",
         },
     ]
 
@@ -512,6 +569,49 @@ class OntologyMCPServer:
                     "merged_entity": merged.model_dump(mode="json"),
                 }
             raise ValueError(f"Unsupported action '{action}'. Expected 'suggest' or 'merge'.")
+        if name == "drive_list_watches":
+            enabled_only = bool(args.get("enabled_only", False))
+            watches = self.kb.drive.list_watches(enabled_only=enabled_only)
+            return {
+                "status": self.kb.drive.get_status(),
+                "watches": [w.model_dump(mode="json") for w in watches],
+            }
+        if name == "drive_scan_pending":
+            watch_id = str(args.get("watch_id") or "").strip() or None
+            status_filter = str(args.get("status") or "pending").strip()
+            limit = int(args.get("limit", 100))
+            scan_summary = self.kb.drive.scan(
+                watch_id=watch_id,
+                trigger="mcp",
+                auto_process=False,
+            )
+            items = self.kb.drive.list_items(
+                watch_id=watch_id,
+                status=status_filter,
+                limit=limit,
+            )
+            return {
+                "scan": scan_summary,
+                "total_items": len(items),
+                "items": [it.model_dump(mode="json") for it in items],
+            }
+        if name == "drive_process_pending":
+            watch_id = str(args.get("watch_id") or "").strip() or None
+            raw_ids = args.get("item_ids")
+            item_ids = (
+                [str(x) for x in raw_ids if str(x).strip()]
+                if isinstance(raw_ids, list)
+                else None
+            )
+            job = self.kb.drive.start_processing(
+                watch_id=watch_id,
+                item_ids=item_ids,
+                include_updated=bool(args.get("include_updated", True)),
+                retry_failed=bool(args.get("retry_failed", False)),
+                trigger="mcp",
+                wait=bool(args.get("wait", True)),
+            )
+            return job.model_dump(mode="json")
         raise ValueError(f"Unknown MCP tool: {name}")
 
     def _read_resource(self, uri: str) -> dict[str, Any]:
@@ -531,6 +631,17 @@ class OntologyMCPServer:
                     {"uri": uri, "mimeType": "application/yaml", "text": built.yaml_text}
                 ]
             }
+        if uri == "drive://inbox":
+            inbox = {
+                "status": self.kb.drive.get_status(),
+                "watches": [w.model_dump(mode="json") for w in self.kb.drive.list_watches()],
+                "pending_items": [
+                    it.model_dump(mode="json")
+                    for it in self.kb.drive.list_items(status="pending", limit=200)
+                ],
+            }
+            text = json.dumps(inbox, ensure_ascii=False, indent=2)
+            return {"contents": [{"uri": uri, "mimeType": "application/json", "text": text}]}
         raise ValueError(f"Unknown MCP resource URI: {uri}")
 
     @staticmethod
