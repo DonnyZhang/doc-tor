@@ -4,14 +4,22 @@ from __future__ import annotations
 
 import hmac
 import json
+import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 
 from doc_tor import __version__
@@ -233,8 +241,48 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(conversations.router, prefix="/api/v1")
     application.include_router(code.router, prefix="/api/v1")
 
+    @application.get("/share", include_in_schema=False)
+    def web_share_target(
+        url: str = "",
+        text: str = "",
+        title: str = "",
+    ) -> RedirectResponse:
+        """Accept Android PWA Web Share Target intents and route to Documents view."""
+        raw_url = url.strip()
+        raw_text = text.strip()
+        raw_title = title.strip()
+        params: dict[str, str] = {}
+        if raw_url:
+            params["share_url"] = raw_url
+        elif raw_text:
+            m = re.search(r"https?://[^\s\"'<>]+", raw_text)
+            if m:
+                params["share_url"] = m.group(0)
+            else:
+                params["share_text"] = raw_text[:1500]
+        if raw_title:
+            params["share_title"] = raw_title[:200]
+        qs = urlencode(params)
+        target = f"/#/documents?{qs}" if qs else "/#/documents"
+        return RedirectResponse(url=target, status_code=302)
+
     if WEB_DIR.is_dir():
         application.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+
+        @application.get("/manifest.webmanifest", include_in_schema=False)
+        def web_manifest() -> FileResponse:
+            return FileResponse(
+                WEB_DIR / "manifest.webmanifest",
+                media_type="application/manifest+json",
+            )
+
+        @application.get("/sw.js", include_in_schema=False)
+        def web_service_worker() -> FileResponse:
+            return FileResponse(
+                WEB_DIR / "sw.js",
+                media_type="application/javascript",
+                headers={"Service-Worker-Allowed": "/"},
+            )
 
         @application.get("/", include_in_schema=False)
         def web_index() -> FileResponse:

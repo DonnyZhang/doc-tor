@@ -16,6 +16,7 @@ import FluentEmptyState from "@/components/ui/FluentEmptyState.vue";
 import FluentPivot, { type PivotTab } from "@/components/ui/FluentPivot.vue";
 import { useAsyncAction } from "@/composables/useAsyncAction";
 import { useI18n } from "@/composables/useI18n";
+import { useShareIngest } from "@/composables/useShareIngest";
 import { useToast } from "@/composables/useToast";
 import { useAuthStore } from "@/stores/auth";
 import { useDocumentsStore } from "@/stores/documents";
@@ -25,10 +26,8 @@ import { useWikiStore } from "@/stores/wiki";
 import type { DocumentItem, ProcessingRunSummary } from "@/types/api";
 import { formatDateTime, getDocTags } from "@/utils/format";
 
-const route = useRoute();
-const router = useRouter();
-const { pick } = useI18n();
-const toast = useToast();
+const route = useRoute(); const router = useRouter();
+const { pick } = useI18n(); const toast = useToast();
 const authStore = useAuthStore();
 const docsStore = useDocumentsStore();
 const driveStore = useDriveStore();
@@ -163,10 +162,11 @@ watch(
 
 watch(() => route.query.doc, (qDoc) => { if (qDoc) openDocFromRouteQuery(qDoc); });
 
+const { consumeShareQuery } = useShareIngest(refreshAll);
+watch(() => [route.query.share_url, route.query.share_text], () => { consumeShareQuery(); });
 onMounted(() => {
   if (!docsStore.items.length) docsStore.fetchAll();
-  driveStore.fetchStatus();
-  if (route.query.doc) openDocFromRouteQuery(route.query.doc);
+  driveStore.fetchStatus(); if (route.query.doc) openDocFromRouteQuery(route.query.doc); consumeShareQuery();
 });
 </script>
 

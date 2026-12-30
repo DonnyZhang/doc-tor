@@ -2,7 +2,7 @@
 
 from doc_tor.config import Settings
 
-__version__ = "0.5.1"
+__version__ = "0.5.2"
 
 __all__ = ["KnowledgeBase", "Settings", "__version__"]
 
