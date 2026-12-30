@@ -34,7 +34,7 @@ void setPersistence(auth, browserLocalPersistence).catch(() => {
 });
 
 export function buildGoogleDriveProvider(
-  scopeMode: DriveScopeMode = "drive.file",
+  scopeMode: DriveScopeMode = "drive",
   forceConsent = false,
 ): GoogleAuthProvider {
   const provider = new GoogleAuthProvider();

@@ -107,7 +107,7 @@ function defaultProfile(u: AuthUserSummary): UserDriveStorageProfile {
     driveFolderName: "",
     driveFolderUrl: "",
     driveAutoSync: true,
-    driveScopeMode: "drive.file",
+    driveScopeMode: "drive",
   };
 }
 
@@ -128,7 +128,7 @@ function parseProfileData(
     driveFolderName: typeof raw.driveFolderName === "string" ? raw.driveFolderName : "",
     driveFolderUrl: typeof raw.driveFolderUrl === "string" ? raw.driveFolderUrl : "",
     driveAutoSync: raw.driveAutoSync === undefined ? true : Boolean(raw.driveAutoSync),
-    driveScopeMode: raw.driveScopeMode === "drive" ? "drive" : "drive.file",
+    driveScopeMode: raw.driveScopeMode === "drive.file" ? "drive.file" : "drive",
   };
 }
 
@@ -147,7 +147,7 @@ export const useAuthStore = defineStore("auth", () => {
   const storageProfile = ref<UserDriveStorageProfile | null>(null);
   const driveAccessToken = ref<string | null>(null);
   const tokenExpiresAt = ref(0);
-  const driveScopeMode = ref<DriveScopeMode>("drive.file");
+  const driveScopeMode = ref<DriveScopeMode>("drive");
   const driveAbout = ref<DriveStorageAboutResponse | null>(null);
   const onboardingOpen = ref(false);
   const accountDrawerOpen = ref(false);
@@ -359,7 +359,7 @@ export const useAuthStore = defineStore("auth", () => {
   }
 
   async function signInWithGoogle(
-    scopeMode: DriveScopeMode = "drive.file",
+    scopeMode: DriveScopeMode = "drive",
     forceConsent = false,
   ): Promise<boolean> {
     if (redirect127ToLocalhostIfNeeded()) {
@@ -410,11 +410,11 @@ export const useAuthStore = defineStore("auth", () => {
     }
   }
 
-  async function reconnectDrive(scopeMode?: DriveScopeMode): Promise<boolean> {
+  async function reconnectDrive(scopeMode: DriveScopeMode = "drive"): Promise<boolean> {
     if (redirect127ToLocalhostIfNeeded()) {
       return false;
     }
-    const targetScope: DriveScopeMode = scopeMode ?? storageProfile.value?.driveScopeMode ?? driveScopeMode.value;
+    const targetScope: DriveScopeMode = scopeMode;
     authError.value = null;
     popupFallbackUrl.value = null;
     authBusy.value = true;
