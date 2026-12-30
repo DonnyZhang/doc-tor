@@ -43,7 +43,7 @@ export const useAppStore = defineStore("app", () => {
 
   async function refreshSystem() {
     const [h, p] = await Promise.all([
-      systemApi.getHealth().catch(() => ({ status: "error", version: "0.4.2" })),
+      systemApi.getHealth().catch(() => ({ status: "error", version: "0.5.0" })),
       systemApi.getPresets().catch(() => null),
     ]);
     health.value = h;

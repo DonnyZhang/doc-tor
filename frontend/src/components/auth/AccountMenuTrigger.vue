@@ -1,0 +1,220 @@
+<script setup lang="ts">
+import { computed } from "vue";
+import FluentButton from "@/components/ui/FluentButton.vue";
+import { useI18n } from "@/composables/useI18n";
+import { useToast } from "@/composables/useToast";
+import { useAuthStore } from "@/stores/auth";
+
+const { pick } = useI18n();
+const toast = useToast();
+const authStore = useAuthStore();
+
+const initials = computed(() => {
+  const name = authStore.user?.displayName?.trim() || "G";
+  return name.slice(0, 1).toUpperCase();
+});
+
+const storageDotClass = computed(() => {
+  if (authStore.isDriveStorageReady) return "is-ready";
+  if (authStore.isDriveStorageBound) return "is-warn";
+  return "is-idle";
+});
+
+const storageTooltip = computed(() => {
+  if (!authStore.isSignedIn) {
+    return pick("使用 Google 账号登录并绑定 Google Drive 存储", "Sign in with Google to use Google Drive storage");
+  }
+  if (authStore.isDriveStorageReady) {
+    return pick(
+      `Google Drive 已连接：${authStore.storageProfile?.driveFolderName || "doc-tor-storage"}`,
+      `Google Drive ready: ${authStore.storageProfile?.driveFolderName || "doc-tor-storage"}`,
+    );
+  }
+  if (authStore.isDriveStorageBound) {
+    return pick("Google Drive 已绑定，点击重新授权访问令牌", "Drive folder bound; click to reconnect Drive token");
+  }
+  return pick("尚未配置 Google Drive 存储目录", "Google Drive storage not configured yet");
+});
+
+async function handleSignIn() {
+  const ok = await authStore.signInWithGoogle("drive.file");
+  if (ok) {
+    toast.success(
+      pick(
+        `已登录：${authStore.user?.displayName || authStore.user?.email || "Google"}`,
+        `Signed in as ${authStore.user?.displayName || authStore.user?.email || "Google"}`,
+      ),
+    );
+  } else if (authStore.popupFallbackUrl) {
+    authStore.accountDrawerOpen = true;
+    toast.warning(
+      pick("弹窗被拦截，请在新标签页打开以完成 Google 登录", "Sign-in popup blocked — open in a new tab."),
+    );
+  } else if (authStore.authError) {
+    toast.error(authStore.authError);
+  }
+}
+</script>
+
+<template>
+  <div class="f-auth-trigger-wrap">
+    <span v-if="!authStore.authReady" class="f-auth-skeleton" aria-hidden="true" />
+
+    <FluentButton
+      v-else-if="!authStore.isSignedIn"
+      appearance="secondary"
+      size="sm"
+      :loading="authStore.authBusy"
+      :title="storageTooltip"
+      @click="handleSignIn"
+    >
+      <svg class="f-google-icon" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true">
+        <path
+          fill="#4285F4"
+          d="M23.49 12.27c0-.79-.07-1.54-.2-2.27H12v4.51h6.47a5.54 5.54 0 0 1-2.4 3.63v3h3.88c2.27-2.09 3.54-5.17 3.54-8.87Z"
+        />
+        <path
+          fill="#34A853"
+          d="M12 24c3.24 0 5.95-1.08 7.94-2.91l-3.88-3c-1.08.72-2.45 1.16-4.06 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.09A12 12 0 0 0 12 24Z"
+        />
+        <path
+          fill="#FBBC05"
+          d="M5.28 14.29A7.2 7.2 0 0 1 4.9 12c0-.79.14-1.56.38-2.29V6.62H1.29A12 12 0 0 0 0 12c0 1.94.46 3.77 1.29 5.38l3.99-3.09Z"
+        />
+        <path
+          fill="#EA4335"
+          d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0A12 12 0 0 0 1.29 6.62l3.99 3.09c.95-2.85 3.6-4.96 6.72-4.96Z"
+        />
+      </svg>
+      <span class="f-auth-btn-label">{{ pick("Google 登录", "Sign in") }}</span>
+    </FluentButton>
+
+    <button
+      v-else
+      type="button"
+      class="f-account-pill"
+      :title="storageTooltip"
+      :aria-label="pick('账号与 Google Drive 存储设置', 'Account and Google Drive storage settings')"
+      @click="authStore.accountDrawerOpen = true"
+    >
+      <img
+        v-if="authStore.user?.photoURL"
+        :src="authStore.user.photoURL"
+        :alt="authStore.user.displayName"
+        class="f-account-avatar"
+        referrerpolicy="no-referrer"
+      />
+      <span v-else class="f-account-avatar f-account-initials" aria-hidden="true">{{ initials }}</span>
+      <span class="f-account-status-dot" :class="storageDotClass" aria-hidden="true" />
+      <span class="f-account-name f-truncate">
+        {{ authStore.isDriveStorageBound ? authStore.storageProfile?.driveFolderName : authStore.user?.displayName }}
+      </span>
+    </button>
+  </div>
+</template>
+
+<style scoped>
+.f-auth-trigger-wrap {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.f-auth-skeleton {
+  display: inline-block;
+  width: 30px;
+  height: 28px;
+  border-radius: var(--radius-circular);
+  background: var(--color-neutral-background-3);
+}
+
+.f-google-icon {
+  flex-shrink: 0;
+}
+
+.f-account-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  max-width: 156px;
+  padding: 2px 10px 2px 3px;
+  border-radius: var(--radius-circular);
+  border: 1px solid var(--color-neutral-stroke-2);
+  background: var(--color-neutral-background-1);
+  color: var(--color-neutral-foreground-1);
+  font-family: inherit;
+  font-size: var(--font-size-200);
+  font-weight: var(--font-weight-medium);
+  cursor: pointer;
+  transition: background-color var(--duration-fast) var(--curve-easy-ease),
+    border-color var(--duration-fast) var(--curve-easy-ease);
+}
+
+.f-account-pill:hover {
+  background: var(--color-neutral-background-3);
+  border-color: var(--color-neutral-stroke-1);
+}
+
+.f-account-pill:focus-visible {
+  outline: 2px solid var(--color-brand-stroke-1);
+  outline-offset: 2px;
+}
+
+.f-account-avatar {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+
+.f-account-initials {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--color-brand-background);
+  color: var(--color-brand-foreground-on-brand);
+  font-size: 11px;
+  font-weight: var(--font-weight-semibold);
+}
+
+.f-account-status-dot {
+  position: absolute;
+  left: 19px;
+  bottom: 2px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1.5px solid var(--color-neutral-background-1);
+}
+
+.f-account-status-dot.is-ready {
+  background: var(--color-status-success-fg);
+}
+
+.f-account-status-dot.is-warn {
+  background: var(--color-status-warning-fg);
+}
+
+.f-account-status-dot.is-idle {
+  background: var(--color-neutral-foreground-3);
+}
+
+.f-account-name {
+  min-width: 0;
+}
+
+@media (max-width: 640px) {
+  .f-auth-btn-label,
+  .f-account-name {
+    display: none;
+  }
+
+  .f-account-pill {
+    padding: 2px;
+    max-width: 30px;
+  }
+}
+</style>

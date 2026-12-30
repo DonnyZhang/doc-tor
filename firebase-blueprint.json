@@ -1,21 +1,29 @@
 {
   "entities": {
     "UserProfile": {
-      "title": "User Profile",
-      "description": "Minimal PII-free profile for a signed-in doc-tor workspace owner.",
+      "title": "User Profile & Google Drive Storage Binding",
+      "description": "Authenticated Google user profile and persistent Google Drive storage folder preferences (no OAuth tokens stored).",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "maxLength": 128 },
         "displayName": { "type": "string", "maxLength": 100 },
         "photoURL": { "type": "string", "maxLength": 2048 },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
+        "driveStorageConfigured": { "type": "boolean" },
+        "driveStorageEnabled": { "type": "boolean" },
+        "driveOnboardingSkipped": { "type": "boolean" },
+        "driveFolderId": { "type": "string", "maxLength": 200 },
+        "driveFolderName": { "type": "string", "maxLength": 200 },
+        "driveFolderUrl": { "type": "string", "maxLength": 2048 },
+        "driveAutoSync": { "type": "boolean" },
+        "driveScopeMode": { "type": "string", "enum": ["drive.file", "drive"] },
+        "createdAt": { "type": "timestamp" },
+        "updatedAt": { "type": "timestamp" }
       },
       "required": ["uid", "displayName", "createdAt", "updatedAt"]
     },
     "DocumentRecord": {
-      "title": "Document",
-      "description": "User-owned uploaded or pasted document indexed client-side for hybrid search.",
+      "title": "Document Record",
+      "description": "Legacy owner-scoped document record preserved on doc-tor-db.",
       "type": "object",
       "properties": {
         "ownerId": { "type": "string", "maxLength": 128 },
@@ -25,97 +33,20 @@
         "contentHash": { "type": "string", "maxLength": 128 },
         "tags": { "type": "array", "maxItems": 20 },
         "chunkCount": { "type": "integer", "minimum": 0, "maximum": 500 },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
+        "createdAt": { "type": "timestamp" },
+        "updatedAt": { "type": "timestamp" }
       },
       "required": ["ownerId", "title", "format", "content", "contentHash", "tags", "chunkCount", "createdAt", "updatedAt"]
-    },
-    "EntityRecord": {
-      "title": "Ontology Entity",
-      "description": "Typed ontology entity extracted from documents or created manually.",
-      "type": "object",
-      "properties": {
-        "ownerId": { "type": "string", "maxLength": 128 },
-        "name": { "type": "string", "maxLength": 160 },
-        "entityType": { "type": "string", "enum": ["Person", "Organization", "Technology", "Concept", "Document", "Event"] },
-        "aliases": { "type": "array", "maxItems": 20 },
-        "summary": { "type": "string", "maxLength": 2000 },
-        "properties": { "type": "object", "maxProperties": 20 },
-        "sourceDocIds": { "type": "array", "maxItems": 100 },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["ownerId", "name", "entityType", "aliases", "summary", "properties", "sourceDocIds", "createdAt", "updatedAt"]
-    },
-    "LinkRecord": {
-      "title": "Ontology Link",
-      "description": "Directed typed relation between two ontology entities.",
-      "type": "object",
-      "properties": {
-        "ownerId": { "type": "string", "maxLength": 128 },
-        "sourceEntityId": { "type": "string", "maxLength": 128 },
-        "relationType": { "type": "string", "maxLength": 64 },
-        "targetEntityId": { "type": "string", "maxLength": 128 },
-        "weight": { "type": "number", "minimum": 0, "maximum": 10 },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["ownerId", "sourceEntityId", "relationType", "targetEntityId", "weight", "createdAt", "updatedAt"]
-    },
-    "WikiPageRecord": {
-      "title": "Wiki Page",
-      "description": "Compiled or manually authored Markdown note with revision tracking.",
-      "type": "object",
-      "properties": {
-        "ownerId": { "type": "string", "maxLength": 128 },
-        "slug": { "type": "string", "maxLength": 200 },
-        "title": { "type": "string", "maxLength": 240 },
-        "pageType": { "type": "string", "enum": ["source", "entity", "concept", "note"] },
-        "body": { "type": "string", "maxLength": 120000 },
-        "revision": { "type": "integer", "minimum": 1, "maximum": 10000 },
-        "sourceHash": { "type": "string", "maxLength": 128 },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["ownerId", "slug", "title", "pageType", "body", "revision", "sourceHash", "createdAt", "updatedAt"]
-    },
-    "ConversationRecord": {
-      "title": "Conversation",
-      "description": "Multi-turn Q&A conversation thread.",
-      "type": "object",
-      "properties": {
-        "ownerId": { "type": "string", "maxLength": 128 },
-        "title": { "type": "string", "maxLength": 200 },
-        "messages": { "type": "array", "maxItems": 100 },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["ownerId", "title", "messages", "createdAt", "updatedAt"]
-    },
-    "ProcessingRunRecord": {
-      "title": "Processing Run",
-      "description": "Immutable audit log for document ingestion and ontology extraction stages.",
-      "type": "object",
-      "properties": {
-        "ownerId": { "type": "string", "maxLength": 128 },
-        "documentId": { "type": "string", "maxLength": 128 },
-        "sourceLabel": { "type": "string", "maxLength": 240 },
-        "status": { "type": "string", "enum": ["completed", "failed"] },
-        "durationMs": { "type": "integer", "minimum": 0, "maximum": 600000 },
-        "summary": { "type": "string", "maxLength": 1000 },
-        "logs": { "type": "array", "maxItems": 50 },
-        "createdAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["ownerId", "documentId", "sourceLabel", "status", "durationMs", "summary", "logs", "createdAt"]
     }
   },
   "firestore": {
-    "/users/{userId}": { "schema": "UserProfile", "description": "PII-free user profile." },
-    "/documents/{docId}": { "schema": "DocumentRecord", "description": "User documents." },
-    "/entities/{entityId}": { "schema": "EntityRecord", "description": "Ontology entities." },
-    "/links/{linkId}": { "schema": "LinkRecord", "description": "Ontology relation links." },
-    "/wikiPages/{pageId}": { "schema": "WikiPageRecord", "description": "Compiled and manual Wiki pages." },
-    "/conversations/{convId}": { "schema": "ConversationRecord", "description": "Multi-turn Q&A conversations." },
-    "/processingRuns/{runId}": { "schema": "ProcessingRunRecord", "description": "Immutable ingestion and extraction audit logs." }
+    "/users/{userId}": {
+      "schema": "UserProfile",
+      "description": "Owner-only user profile and persistent Google Drive storage binding."
+    },
+    "/documents/{docId}": {
+      "schema": "DocumentRecord",
+      "description": "Owner-only document records."
+    }
   }
 }

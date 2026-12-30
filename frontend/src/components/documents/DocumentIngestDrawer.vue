@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, ref, useId, watch } from "vue";
 import { documentsApi } from "@/api/modules/documents";
+import FluentBadge from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
 import FluentDrawer from "@/components/ui/FluentDrawer.vue";
 import FluentPivot, { type PivotTab } from "@/components/ui/FluentPivot.vue";
 import { useAsyncAction } from "@/composables/useAsyncAction";
 import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
+import { useAuthStore } from "@/stores/auth";
 import { parseTagsCsv } from "@/utils/format";
 
 const props = defineProps<{
@@ -20,6 +22,7 @@ const emit = defineEmits<{
 
 const { pick } = useI18n();
 const toast = useToast();
+const authStore = useAuthStore();
 
 const uid = useId();
 const drawerId = `ingest-dialog-${uid}`;
@@ -32,12 +35,18 @@ const url = ref("");
 const title = ref("");
 const text = ref("");
 const tagsInput = ref("");
+const saveToDrive = ref(true);
 
 const tabs = computed<PivotTab[]>(() => [
   { id: "file", label: pick("上传文件", "Upload File") },
   { id: "url", label: pick("网页 URL", "Web URL") },
   { id: "text", label: pick("文本内容", "Paste Text") },
 ]);
+
+const supportsDriveStorage = computed(() => mode.value === "file" || mode.value === "text");
+const willUploadToDrive = computed(
+  () => supportsDriveStorage.value && authStore.isDriveStorageActive && saveToDrive.value,
+);
 
 function clearFileInput() {
   selectedFile.value = null;
@@ -62,20 +71,61 @@ function onFileChange(e: Event) {
 watch(
   () => props.open,
   (isOpen) => {
-    if (!isOpen && !submitAction.loading.value) {
+    if (isOpen) {
+      saveToDrive.value = authStore.isDriveStorageActive;
+    } else if (!submitAction.loading.value) {
       clearFileInput();
     }
   },
 );
 
+const reconnectDriveAction = useAsyncAction(async () => {
+  const ok = await authStore.reconnectDrive();
+  if (ok) {
+    toast.success(pick("Google Drive 授权已续期，可直接上传", "Google Drive reconnected."));
+  } else if (authStore.authError) {
+    toast.error(authStore.authError);
+  }
+});
+
+const signInAction = useAsyncAction(async () => {
+  const ok = await authStore.signInWithGoogle("drive.file");
+  if (ok) {
+    toast.success(pick("已登录 Google 账号", "Signed in with Google."));
+    saveToDrive.value = authStore.isDriveStorageActive;
+  } else if (authStore.authError) {
+    toast.error(authStore.authError);
+  }
+});
+
 const submitAction = useAsyncAction(async () => {
   const tags = parseTagsCsv(tagsInput.value);
+  let useDrive = willUploadToDrive.value;
+
+  if (useDrive && !authStore.hasValidDriveToken) {
+    const ok = await authStore.reconnectDrive();
+    if (!ok) {
+      toast.warning(
+        pick(
+          "请先重新授权 Google Drive 访问令牌后再上传至您的云盘",
+          "Please reconnect Google Drive before uploading to Drive.",
+        ),
+      );
+      return;
+    }
+    useDrive = authStore.isDriveStorageReady;
+  }
+
+  let storedInDrive = false;
   if (mode.value === "file") {
     if (!selectedFile.value) {
       toast.warning(pick("请先选择要上传的文件", "Please choose a file first."));
       return;
     }
-    await documentsApi.uploadFile(selectedFile.value, tags);
+    const res = await documentsApi.uploadFile(selectedFile.value, tags, {
+      saveToDrive: useDrive,
+    });
+    storedInDrive = Boolean(res.drive_file);
   } else if (mode.value === "url") {
     if (!url.value.trim()) {
       toast.warning(pick("请输入有效的网页地址", "Please enter a valid URL."));
@@ -91,13 +141,23 @@ const submitAction = useAsyncAction(async () => {
       toast.warning(pick("请填写标题和正文内容", "Title and content are required."));
       return;
     }
-    await documentsApi.ingestText({
+    const res = await documentsApi.ingestText({
       title: title.value.trim(),
       content: text.value,
       tags,
+      saveToDrive: useDrive,
     });
+    storedInDrive = Boolean(res.drive_file);
   }
-  toast.success(pick("文档已成功摄取并完成剖析", "Document ingested successfully."));
+
+  toast.success(
+    storedInDrive
+      ? pick(
+          `文档已存入 Google Drive「${authStore.storageProfile?.driveFolderName}」并完成剖析`,
+          `Saved to Google Drive '${authStore.storageProfile?.driveFolderName}' and dissected.`,
+        )
+      : pick("文档已成功摄取并完成剖析", "Document ingested successfully."),
+  );
   resetForm();
   emit("update:open", false);
   emit("ingested");
@@ -114,6 +174,71 @@ const submitAction = useAsyncAction(async () => {
   >
     <div class="f-form-stack">
       <FluentPivot v-model="mode" :tabs="tabs" :aria-label="pick('导入方式', 'Ingest mode')" />
+
+      <!-- Google Drive Persistent Storage Target Strip -->
+      <div v-if="supportsDriveStorage" class="f-drive-dest">
+        <template v-if="authStore.isDriveStorageActive">
+          <div class="f-drive-dest-head">
+            <span class="f-drive-dest-label">
+              {{ pick("存储位置", "Storage") }}:
+              <strong>Google Drive · {{ authStore.storageProfile?.driveFolderName }}</strong>
+            </span>
+            <FluentBadge :tone="authStore.hasValidDriveToken ? 'success' : 'warning'">
+              {{ authStore.hasValidDriveToken ? pick("Drive API 就绪", "API Ready") : pick("需重新授权", "Reconnect") }}
+            </FluentBadge>
+          </div>
+          <label class="f-drive-check">
+            <input v-model="saveToDrive" type="checkbox" name="save_to_drive" />
+            <span>{{ pick("通过 Google Drive API 持久保存原件", "Store original file in Google Drive via API") }}</span>
+          </label>
+          <FluentButton
+            v-if="saveToDrive && !authStore.hasValidDriveToken"
+            type="button"
+            size="sm"
+            appearance="secondary"
+            :loading="reconnectDriveAction.loading.value"
+            @click="reconnectDriveAction.run()"
+          >
+            {{ pick("一键重新授权 Google Drive", "Reconnect Google Drive") }}
+          </FluentButton>
+        </template>
+
+        <template v-else-if="authStore.isSignedIn">
+          <div class="f-drive-dest-head">
+            <span class="f-drive-dest-label">
+              {{ pick("尚未绑定 Google Drive 存储目录", "Google Drive storage not configured") }}
+            </span>
+            <FluentButton
+              type="button"
+              size="sm"
+              appearance="secondary"
+              @click="
+                emit('update:open', false);
+                authStore.openOnboarding();
+              "
+            >
+              {{ pick("立即绑定", "Set Up") }}
+            </FluentButton>
+          </div>
+        </template>
+
+        <template v-else>
+          <div class="f-drive-dest-head">
+            <span class="f-drive-dest-label">
+              {{ pick("登录 Google 账号后可将上传数据持久存至 Google Drive", "Sign in with Google to save uploads to your Drive") }}
+            </span>
+            <FluentButton
+              type="button"
+              size="sm"
+              appearance="subtle"
+              :loading="signInAction.loading.value"
+              @click="signInAction.run()"
+            >
+              {{ pick("Google 登录", "Sign in") }}
+            </FluentButton>
+          </div>
+        </template>
+      </div>
 
       <form :id="formId" class="f-form-stack" @submit.prevent="submitAction.run()">
         <label v-if="mode === 'file'" class="f-field">
@@ -165,8 +290,51 @@ const submitAction = useAsyncAction(async () => {
         appearance="primary"
         :loading="submitAction.loading.value"
       >
-        {{ pick("开始摄取", "Ingest") }}
+        {{
+          willUploadToDrive
+            ? pick("存入 Google Drive 并摄取", "Save to Drive & Ingest")
+            : pick("开始摄取", "Ingest")
+        }}
       </FluentButton>
     </template>
   </FluentDrawer>
 </template>
+
+<style scoped>
+.f-drive-dest {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-medium);
+  border: 1px solid var(--color-neutral-stroke-2);
+  background: var(--color-neutral-background-2);
+  font-size: var(--font-size-200);
+}
+
+.f-drive-dest-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.f-drive-dest-label {
+  color: var(--color-neutral-foreground-2);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.f-drive-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--color-neutral-foreground-2);
+  cursor: pointer;
+}
+
+.f-drive-check input {
+  accent-color: var(--color-brand-background);
+}
+</style>

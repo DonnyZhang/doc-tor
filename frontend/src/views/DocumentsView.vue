@@ -17,6 +17,7 @@ import FluentPivot, { type PivotTab } from "@/components/ui/FluentPivot.vue";
 import { useAsyncAction } from "@/composables/useAsyncAction";
 import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
+import { useAuthStore } from "@/stores/auth";
 import { useDocumentsStore } from "@/stores/documents";
 import { useDriveStore } from "@/stores/drive";
 import { useOntologyStore } from "@/stores/ontology";
@@ -28,6 +29,7 @@ const route = useRoute();
 const router = useRouter();
 const { pick } = useI18n();
 const toast = useToast();
+const authStore = useAuthStore();
 const docsStore = useDocumentsStore();
 const driveStore = useDriveStore();
 const ontologyStore = useOntologyStore();
@@ -85,8 +87,10 @@ const loadRunsAction = useAsyncAction(async () => {
 
 const deleteDocAction = useAsyncAction(async (doc: DocumentItem) => {
   if (!window.confirm(pick(`确认删除文档「${doc.title}」？`, `Delete '${doc.title}'?`))) return;
-  await documentsApi.remove(doc.id);
-  toast.success(pick(`已删除「${doc.title}」`, `Deleted '${doc.title}'`));
+  const trashDrive = Boolean(doc.metadata?.drive_file_id) && authStore.hasValidDriveToken
+    && window.confirm(pick("是否同时将该文件移至 Google Drive 回收站？", "Also move original file to Google Drive Trash?"));
+  const res = await documentsApi.remove(doc.id, trashDrive);
+  toast.success(res?.drive_trashed ? pick(`已删除「${doc.title}」并移至 Drive 回收站`, `Deleted '${doc.title}' & trashed in Drive.`) : pick(`已删除「${doc.title}」`, `Deleted '${doc.title}'`));
   await refreshAll();
 });
 
@@ -222,7 +226,7 @@ onMounted(() => {
 
       <FluentDataList :items="filteredDocs" :columns="docColumns" :aria-label="pick('文档数据列表', 'Documents data list')">
         <template #cell-title="{ item }">
-          <div class="f-doc-title">{{ item.title }}</div>
+          <div class="f-doc-title">{{ item.title }} <FluentBadge v-if="item.metadata?.drive_file_id" tone="success" shape="rounded">Drive</FluentBadge></div>
           <div class="f-doc-path f-truncate" :title="item.source_path || item.id">{{ item.source_path || item.id }}</div>
         </template>
         <template #cell-format="{ item }">

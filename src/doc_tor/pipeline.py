@@ -624,6 +624,7 @@ class KnowledgeBase:
         fmt: DocumentFormat = DocumentFormat.MARKDOWN,
         compile_wiki: bool = True,
         metadata: dict[str, Any] | None = None,
+        source_path: str | None = None,
     ) -> dict[str, Any]:
         collector = ProcessingLogCollector(
             self.db,
@@ -635,6 +636,8 @@ class KnowledgeBase:
             parsed = self.parser.parse_text(
                 content=content, title=title, fmt=fmt, metadata=metadata
             )
+            if source_path:
+                parsed.source_path = source_path
         except Exception as exc:
             collector.log(
                 "parse",

@@ -1,7 +1,13 @@
 rules_version = '2';
 
 // Assumed Data Model:
-//   users/{userId}          -> uid (string, immutable, == userId), displayName (string <= 100), photoURL (optional string <= 2048), createdAt (timestamp, immutable), updatedAt (timestamp)
+//   users/{userId}          -> uid (string 1..128, immutable, == userId), displayName (string 1..100),
+//                              photoURL (optional URL/empty <= 2048),
+//                              driveStorageConfigured (optional bool), driveStorageEnabled (optional bool),
+//                              driveOnboardingSkipped (optional bool), driveFolderId (optional string <= 200),
+//                              driveFolderName (optional string <= 200), driveFolderUrl (optional URL/empty <= 2048),
+//                              driveAutoSync (optional bool), driveScopeMode (optional 'drive.file'|'drive'),
+//                              createdAt (timestamp, immutable), updatedAt (timestamp)
 //   documents/{docId}       -> ownerId (string, immutable), title (string 1..240), format (enum), content (string <= 120000), contentHash (string <= 128), tags (list <= 20), chunkCount (int 0..500), createdAt (timestamp, immutable), updatedAt (timestamp)
 //   entities/{entityId}     -> ownerId (string, immutable), name (string 1..160), entityType (enum), aliases (list <= 20), summary (string <= 2000), properties (map <= 20), sourceDocIds (list <= 100), createdAt (timestamp, immutable), updatedAt (timestamp)
 //   links/{linkId}          -> ownerId (string, immutable), sourceEntityId (string 1..128), relationType (string 1..64), targetEntityId (string 1..128), weight (number 0..10), createdAt (timestamp, immutable), updatedAt (timestamp)
@@ -11,9 +17,9 @@ rules_version = '2';
 //
 // Access Matrix:
 //   All collections are strictly private and owner-scoped:
-//   - users/{userId}: get/list/create/update/delete by owner (userId == request.auth.uid)
-//   - documents, entities, links, wikiPages, conversations: get/list/update/delete by resource.data.ownerId == request.auth.uid; create with request.resource.data.ownerId == request.auth.uid
-//   - processingRuns: get/list/delete by owner; create by owner; update denied (immutable audit log)
+//   - users/{userId}: get/list/create/update/delete by owner (userId == request.auth.uid); uid & createdAt immutable; no OAuth tokens stored.
+//   - documents, entities, links, wikiPages, conversations: get/list/update/delete by resource.data.ownerId == request.auth.uid; create with request.resource.data.ownerId == request.auth.uid.
+//   - processingRuns: get/list/delete by owner; create by owner; update denied (immutable audit log).
 //   - All other paths: denied by default.
 
 service cloud.firestore {
@@ -48,10 +54,32 @@ service cloud.firestore {
 
     function isValidUser(data) {
       return hasRequiredFields(['uid', 'displayName', 'createdAt', 'updatedAt'])
-        && hasOnlyAllowedFields(['uid', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
+        && hasOnlyAllowedFields([
+          'uid',
+          'displayName',
+          'photoURL',
+          'driveStorageConfigured',
+          'driveStorageEnabled',
+          'driveOnboardingSkipped',
+          'driveFolderId',
+          'driveFolderName',
+          'driveFolderUrl',
+          'driveAutoSync',
+          'driveScopeMode',
+          'createdAt',
+          'updatedAt'
+        ])
         && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
         && (!('photoURL' in data) || isValidUrlOrEmpty(data.photoURL))
+        && (!('driveStorageConfigured' in data) || data.driveStorageConfigured is bool)
+        && (!('driveStorageEnabled' in data) || data.driveStorageEnabled is bool)
+        && (!('driveOnboardingSkipped' in data) || data.driveOnboardingSkipped is bool)
+        && (!('driveFolderId' in data) || (data.driveFolderId is string && data.driveFolderId.size() <= 200))
+        && (!('driveFolderName' in data) || (data.driveFolderName is string && data.driveFolderName.size() <= 200))
+        && (!('driveFolderUrl' in data) || isValidUrlOrEmpty(data.driveFolderUrl))
+        && (!('driveAutoSync' in data) || data.driveAutoSync is bool)
+        && (!('driveScopeMode' in data) || data.driveScopeMode in ['drive.file', 'drive'])
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }

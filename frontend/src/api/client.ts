@@ -35,9 +35,27 @@ function buildUrl(
   return qs ? `${path}?${qs}` : path;
 }
 
+type ExtraHeaderProvider = () => Record<string, string>;
+
+let driveContextHeaderProvider: ExtraHeaderProvider | null = null;
+
+export function registerDriveContextProvider(provider: ExtraHeaderProvider | null): void {
+  driveContextHeaderProvider = provider;
+}
+
 function getAuthHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {};
   const token = localStorage.getItem("doc-tor-api-token");
-  return token ? { Authorization: `Bearer ${token}` } : {};
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  if (driveContextHeaderProvider) {
+    const extra = driveContextHeaderProvider();
+    for (const [k, v] of Object.entries(extra)) {
+      if (v) headers[k] = v;
+    }
+  }
+  return headers;
 }
 
 function formatErrorDetail(detail: unknown): string | null {

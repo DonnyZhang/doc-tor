@@ -1,0 +1,569 @@
+import {
+  GoogleAuthProvider,
+  onAuthStateChanged,
+  reauthenticateWithPopup,
+  signInWithPopup,
+  signOut,
+  type User,
+} from "firebase/auth";
+import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from "firebase/firestore";
+import { defineStore } from "pinia";
+import { computed, ref } from "vue";
+import { registerDriveContextProvider } from "@/api/client";
+import { driveApi } from "@/api/modules/drive";
+import {
+  auth,
+  buildGoogleDriveProvider,
+  db,
+  type DriveScopeMode,
+  FirestoreOperationType,
+  getStandaloneBrowserUrl,
+  handleFirestoreError,
+  isEmbeddedIframe,
+  redirect127ToLocalhostIfNeeded,
+} from "@/firebase";
+import type {
+  DriveStorageAboutResponse,
+  DriveStorageSetupResponse,
+  DriveStorageSyncResponse,
+  UserDriveStorageProfile,
+} from "@/types/api";
+
+const DRIVE_TOKEN_SESSION_KEY = "doc-tor-gdrive-oauth-session";
+const TOKEN_TTL_MS = 50 * 60 * 1000; // 50 minutes conservative window for Google OAuth access tokens
+
+interface CachedDriveToken {
+  uid: string;
+  token: string;
+  scopeMode: DriveScopeMode;
+  expiresAt: number;
+}
+
+export interface AuthUserSummary {
+  uid: string;
+  displayName: string;
+  email: string;
+  photoURL: string;
+}
+
+function readSessionToken(uid: string): CachedDriveToken | null {
+  try {
+    const raw = sessionStorage.getItem(DRIVE_TOKEN_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedDriveToken>;
+    if (
+      parsed.uid === uid &&
+      typeof parsed.token === "string" &&
+      parsed.token.trim() &&
+      typeof parsed.expiresAt === "number" &&
+      Date.now() < parsed.expiresAt
+    ) {
+      return {
+        uid: parsed.uid,
+        token: parsed.token,
+        scopeMode: parsed.scopeMode === "drive" ? "drive" : "drive.file",
+        expiresAt: parsed.expiresAt,
+      };
+    }
+  } catch {
+    // Ignore storage access errors in restricted browsers
+  }
+  return null;
+}
+
+function writeSessionToken(entry: CachedDriveToken | null): void {
+  try {
+    if (!entry) {
+      sessionStorage.removeItem(DRIVE_TOKEN_SESSION_KEY);
+    } else {
+      sessionStorage.setItem(DRIVE_TOKEN_SESSION_KEY, JSON.stringify(entry));
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+function toUserSummary(fbUser: User): AuthUserSummary {
+  const displayName = (fbUser.displayName || fbUser.email?.split("@")[0] || "Google User")
+    .trim()
+    .slice(0, 100);
+  return {
+    uid: fbUser.uid,
+    displayName: displayName || "Google User",
+    email: fbUser.email || "",
+    photoURL: fbUser.photoURL || "",
+  };
+}
+
+function defaultProfile(u: AuthUserSummary): UserDriveStorageProfile {
+  return {
+    uid: u.uid,
+    displayName: u.displayName,
+    photoURL: u.photoURL || "",
+    driveStorageConfigured: false,
+    driveStorageEnabled: true,
+    driveOnboardingSkipped: false,
+    driveFolderId: "",
+    driveFolderName: "",
+    driveFolderUrl: "",
+    driveAutoSync: true,
+    driveScopeMode: "drive.file",
+  };
+}
+
+function parseProfileData(
+  u: AuthUserSummary,
+  raw: Record<string, unknown> | undefined,
+): UserDriveStorageProfile {
+  const base = defaultProfile(u);
+  if (!raw) return base;
+  return {
+    uid: u.uid,
+    displayName: typeof raw.displayName === "string" && raw.displayName.trim() ? raw.displayName : base.displayName,
+    photoURL: typeof raw.photoURL === "string" ? raw.photoURL : base.photoURL,
+    driveStorageConfigured: Boolean(raw.driveStorageConfigured),
+    driveStorageEnabled: raw.driveStorageEnabled === undefined ? true : Boolean(raw.driveStorageEnabled),
+    driveOnboardingSkipped: Boolean(raw.driveOnboardingSkipped),
+    driveFolderId: typeof raw.driveFolderId === "string" ? raw.driveFolderId : "",
+    driveFolderName: typeof raw.driveFolderName === "string" ? raw.driveFolderName : "",
+    driveFolderUrl: typeof raw.driveFolderUrl === "string" ? raw.driveFolderUrl : "",
+    driveAutoSync: raw.driveAutoSync === undefined ? true : Boolean(raw.driveAutoSync),
+    driveScopeMode: raw.driveScopeMode === "drive" ? "drive" : "drive.file",
+  };
+}
+
+function extractFirebaseAuthErrorCode(err: unknown): string {
+  if (err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string") {
+    return (err as { code: string }).code;
+  }
+  return "";
+}
+
+export const useAuthStore = defineStore("auth", () => {
+  const user = ref<AuthUserSummary | null>(null);
+  const authReady = ref(false);
+  const authBusy = ref(false);
+  const profileLoading = ref(false);
+  const storageProfile = ref<UserDriveStorageProfile | null>(null);
+  const driveAccessToken = ref<string | null>(null);
+  const tokenExpiresAt = ref(0);
+  const driveScopeMode = ref<DriveScopeMode>("drive.file");
+  const driveAbout = ref<DriveStorageAboutResponse | null>(null);
+  const onboardingOpen = ref(false);
+  const accountDrawerOpen = ref(false);
+  const popupFallbackUrl = ref<string | null>(null);
+  const authError = ref<string | null>(null);
+
+  let initialized = false;
+  let unsubscribeAuth: (() => void) | null = null;
+  let userDocExistsInFirestore = false;
+
+  const isSignedIn = computed(() => Boolean(user.value));
+  const hasValidDriveToken = computed(
+    () => Boolean(driveAccessToken.value && Date.now() < tokenExpiresAt.value),
+  );
+  const isDriveStorageBound = computed(
+    () => Boolean(storageProfile.value?.driveStorageConfigured && storageProfile.value?.driveFolderId),
+  );
+  const isDriveStorageActive = computed(
+    () =>
+      isSignedIn.value &&
+      isDriveStorageBound.value &&
+      storageProfile.value?.driveStorageEnabled !== false,
+  );
+  const isDriveStorageReady = computed(
+    () => isDriveStorageActive.value && hasValidDriveToken.value,
+  );
+
+  // Register centralized Drive OAuth header provider for all backend API requests
+  registerDriveContextProvider(() => {
+    const headers: Record<string, string> = {};
+    if (driveAccessToken.value && Date.now() < tokenExpiresAt.value) {
+      headers["X-Google-Drive-Token"] = driveAccessToken.value;
+    }
+    if (isDriveStorageActive.value && storageProfile.value?.driveFolderId) {
+      headers["X-Google-Drive-Folder-Id"] = storageProfile.value.driveFolderId;
+      if (storageProfile.value.driveFolderName) {
+        headers["X-Google-Drive-Folder-Name"] = storageProfile.value.driveFolderName;
+      }
+    }
+    return headers;
+  });
+
+  function setDriveToken(uid: string, token: string | null, scopeMode: DriveScopeMode = "drive.file") {
+    if (!token) {
+      driveAccessToken.value = null;
+      tokenExpiresAt.value = 0;
+      writeSessionToken(null);
+      return;
+    }
+    const expiresAt = Date.now() + TOKEN_TTL_MS;
+    driveAccessToken.value = token;
+    tokenExpiresAt.value = expiresAt;
+    driveScopeMode.value = scopeMode;
+    writeSessionToken({ uid, token, scopeMode, expiresAt });
+  }
+
+  async function loadUserProfile(summary: AuthUserSummary): Promise<UserDriveStorageProfile> {
+    profileLoading.value = true;
+    const path = `users/${summary.uid}`;
+    const refDoc = doc(db, "users", summary.uid);
+    try {
+      const snap = await getDoc(refDoc);
+      if (snap.exists()) {
+        userDocExistsInFirestore = true;
+        const parsed = parseProfileData(summary, snap.data() as Record<string, unknown>);
+        storageProfile.value = parsed;
+        driveScopeMode.value = parsed.driveScopeMode;
+        return parsed;
+      }
+      // First-time sign-in: create owner-only Firestore user profile
+      userDocExistsInFirestore = false;
+      const fresh = defaultProfile(summary);
+      await setDoc(refDoc, {
+        uid: summary.uid,
+        displayName: summary.displayName,
+        photoURL: summary.photoURL || "",
+        driveStorageConfigured: false,
+        driveStorageEnabled: true,
+        driveOnboardingSkipped: false,
+        driveFolderId: "",
+        driveFolderName: "",
+        driveFolderUrl: "",
+        driveAutoSync: true,
+        driveScopeMode: "drive.file",
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      userDocExistsInFirestore = true;
+      storageProfile.value = fresh;
+      return fresh;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.toLowerCase().includes("missing or insufficient permissions")) {
+        handleFirestoreError(err, FirestoreOperationType.GET, path);
+      }
+      // Offline / network fallback keeps profile usable without breaking sign-in
+      const fallback = storageProfile.value ?? defaultProfile(summary);
+      storageProfile.value = fallback;
+      return fallback;
+    } finally {
+      profileLoading.value = false;
+    }
+  }
+
+  async function persistProfilePatch(patch: Partial<UserDriveStorageProfile>): Promise<void> {
+    const u = user.value;
+    if (!u) return;
+    const merged: UserDriveStorageProfile = {
+      ...(storageProfile.value ?? defaultProfile(u)),
+      ...patch,
+      uid: u.uid,
+      displayName: u.displayName,
+      photoURL: u.photoURL || "",
+    };
+    storageProfile.value = merged;
+
+    const path = `users/${u.uid}`;
+    const refDoc = doc(db, "users", u.uid);
+    const payload = {
+      uid: merged.uid,
+      displayName: merged.displayName,
+      photoURL: merged.photoURL || "",
+      driveStorageConfigured: merged.driveStorageConfigured,
+      driveStorageEnabled: merged.driveStorageEnabled,
+      driveOnboardingSkipped: merged.driveOnboardingSkipped,
+      driveFolderId: merged.driveFolderId,
+      driveFolderName: merged.driveFolderName,
+      driveFolderUrl: merged.driveFolderUrl,
+      driveAutoSync: merged.driveAutoSync,
+      driveScopeMode: merged.driveScopeMode,
+      updatedAt: serverTimestamp(),
+    };
+    try {
+      if (userDocExistsInFirestore) {
+        await updateDoc(refDoc, payload);
+      } else {
+        await setDoc(refDoc, { ...payload, createdAt: serverTimestamp() });
+        userDocExistsInFirestore = true;
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.toLowerCase().includes("missing or insufficient permissions")) {
+        handleFirestoreError(err, FirestoreOperationType.WRITE, path);
+      }
+      throw err;
+    }
+  }
+
+  async function fetchDriveAbout(): Promise<DriveStorageAboutResponse | null> {
+    if (!hasValidDriveToken.value) return null;
+    try {
+      const res = await driveApi.getUserStorageAbout();
+      driveAbout.value = res;
+      return res;
+    } catch {
+      return null;
+    }
+  }
+
+  function init(): void {
+    if (initialized) return;
+    initialized = true;
+    unsubscribeAuth = onAuthStateChanged(auth, async (fbUser) => {
+      if (!fbUser) {
+        user.value = null;
+        storageProfile.value = null;
+        driveAbout.value = null;
+        userDocExistsInFirestore = false;
+        setDriveToken("", null);
+        onboardingOpen.value = false;
+        authReady.value = true;
+        return;
+      }
+      const summary = toUserSummary(fbUser);
+      user.value = summary;
+      authError.value = null;
+
+      // Restore ephemeral same-tab Drive OAuth token if still valid
+      if (!hasValidDriveToken.value) {
+        const cached = readSessionToken(summary.uid);
+        if (cached) {
+          driveAccessToken.value = cached.token;
+          tokenExpiresAt.value = cached.expiresAt;
+          driveScopeMode.value = cached.scopeMode;
+        }
+      }
+
+      const profile = await loadUserProfile(summary);
+      authReady.value = true;
+
+      if (hasValidDriveToken.value) {
+        void fetchDriveAbout();
+      }
+
+      // First-time onboarding trigger: guide new Google users to bind Google Drive storage
+      if (!profile.driveStorageConfigured && !profile.driveOnboardingSkipped) {
+        onboardingOpen.value = true;
+      }
+    });
+  }
+
+  function dispose(): void {
+    unsubscribeAuth?.();
+    unsubscribeAuth = null;
+    initialized = false;
+  }
+
+  async function signInWithGoogle(
+    scopeMode: DriveScopeMode = "drive.file",
+    forceConsent = false,
+  ): Promise<boolean> {
+    if (redirect127ToLocalhostIfNeeded()) {
+      return false;
+    }
+    authError.value = null;
+    popupFallbackUrl.value = null;
+
+    if (isEmbeddedIframe()) {
+      popupFallbackUrl.value = getStandaloneBrowserUrl();
+    }
+
+    authBusy.value = true;
+    try {
+      const provider = buildGoogleDriveProvider(scopeMode, forceConsent);
+      const result = await signInWithPopup(auth, provider);
+      const cred = GoogleAuthProvider.credentialFromResult(result);
+      const accessToken = cred?.accessToken || null;
+      const summary = toUserSummary(result.user);
+      user.value = summary;
+      if (accessToken) {
+        setDriveToken(summary.uid, accessToken, scopeMode);
+      }
+      const profile = await loadUserProfile(summary);
+      if (accessToken) {
+        await fetchDriveAbout();
+      }
+      if (!profile.driveStorageConfigured) {
+        onboardingOpen.value = true;
+      } else if (profile.driveScopeMode !== scopeMode && accessToken) {
+        await persistProfilePatch({ driveScopeMode: scopeMode });
+      }
+      return true;
+    } catch (err) {
+      const code = extractFirebaseAuthErrorCode(err);
+      if (
+        code === "auth/popup-blocked" ||
+        code === "auth/popup-closed-by-user" ||
+        code === "auth/cancelled-popup-request" ||
+        code === "auth/unauthorized-domain"
+      ) {
+        popupFallbackUrl.value = getStandaloneBrowserUrl();
+      }
+      authError.value = err instanceof Error ? err.message : String(err);
+      return false;
+    } finally {
+      authBusy.value = false;
+    }
+  }
+
+  async function reconnectDrive(scopeMode?: DriveScopeMode): Promise<boolean> {
+    if (redirect127ToLocalhostIfNeeded()) {
+      return false;
+    }
+    const targetScope: DriveScopeMode = scopeMode ?? storageProfile.value?.driveScopeMode ?? driveScopeMode.value;
+    authError.value = null;
+    popupFallbackUrl.value = null;
+    authBusy.value = true;
+    try {
+      const provider = buildGoogleDriveProvider(targetScope, true);
+      const current = auth.currentUser;
+      const result = current
+        ? await reauthenticateWithPopup(current, provider)
+        : await signInWithPopup(auth, provider);
+      const cred = GoogleAuthProvider.credentialFromResult(result);
+      const accessToken = cred?.accessToken || null;
+      const summary = toUserSummary(result.user);
+      user.value = summary;
+      if (!accessToken) {
+        throw new Error("Google did not return a Drive access token. Please allow Google Drive permission.");
+      }
+      setDriveToken(summary.uid, accessToken, targetScope);
+      if (storageProfile.value && storageProfile.value.driveScopeMode !== targetScope) {
+        await persistProfilePatch({ driveScopeMode: targetScope });
+      }
+      await fetchDriveAbout();
+      return true;
+    } catch (err) {
+      const code = extractFirebaseAuthErrorCode(err);
+      if (
+        code === "auth/popup-blocked" ||
+        code === "auth/popup-closed-by-user" ||
+        code === "auth/cancelled-popup-request" ||
+        code === "auth/unauthorized-domain"
+      ) {
+        popupFallbackUrl.value = getStandaloneBrowserUrl();
+      }
+      authError.value = err instanceof Error ? err.message : String(err);
+      return false;
+    } finally {
+      authBusy.value = false;
+    }
+  }
+
+  async function setupDriveStorage(options: {
+    mode: "create" | "bind";
+    folderName?: string;
+    folderRef?: string;
+  }): Promise<DriveStorageSetupResponse> {
+    if (!hasValidDriveToken.value) {
+      const ok = await reconnectDrive();
+      if (!ok) {
+        throw new Error("请先完成 Google Drive 权限授权后再继续。");
+      }
+    }
+    const res = await driveApi.setupUserStorage({
+      mode: options.mode,
+      folder_name: options.folderName,
+      folder_ref: options.folderRef,
+      auto_process_mode: "manual_confirm",
+    });
+    if (res.about) {
+      driveAbout.value = res.about;
+    }
+    await persistProfilePatch({
+      driveStorageConfigured: true,
+      driveStorageEnabled: true,
+      driveOnboardingSkipped: false,
+      driveFolderId: res.folder_id,
+      driveFolderName: res.folder_name,
+      driveFolderUrl: res.folder_url,
+      driveAutoSync: true,
+      driveScopeMode: driveScopeMode.value,
+    });
+    return res;
+  }
+
+  async function setDriveStorageEnabled(enabled: boolean): Promise<void> {
+    await persistProfilePatch({ driveStorageEnabled: enabled });
+  }
+
+  async function skipOnboarding(): Promise<void> {
+    onboardingOpen.value = false;
+    if (user.value) {
+      try {
+        await persistProfilePatch({ driveOnboardingSkipped: true });
+      } catch {
+        // Keep drawer closed even if offline
+      }
+    }
+  }
+
+  async function syncFromDrive(autoProcess = true): Promise<DriveStorageSyncResponse> {
+    const profile = storageProfile.value;
+    if (!profile?.driveFolderId) {
+      throw new Error("尚未绑定 Google Drive 存储目录。");
+    }
+    if (!hasValidDriveToken.value) {
+      const ok = await reconnectDrive();
+      if (!ok) {
+        throw new Error("请先重新授权 Google Drive 访问令牌。");
+      }
+    }
+    return driveApi.syncUserStorage({
+      folder_id: profile.driveFolderId,
+      folder_name: profile.driveFolderName,
+      folder_url: profile.driveFolderUrl,
+      auto_process: autoProcess,
+      wait: false,
+    });
+  }
+
+  async function signOutUser(): Promise<void> {
+    await signOut(auth);
+    user.value = null;
+    storageProfile.value = null;
+    driveAbout.value = null;
+    setDriveToken("", null);
+    accountDrawerOpen.value = false;
+    onboardingOpen.value = false;
+    popupFallbackUrl.value = null;
+    authError.value = null;
+  }
+
+  function openOnboarding(): void {
+    accountDrawerOpen.value = false;
+    onboardingOpen.value = true;
+  }
+
+  return {
+    user,
+    authReady,
+    authBusy,
+    profileLoading,
+    storageProfile,
+    driveAccessToken,
+    driveScopeMode,
+    driveAbout,
+    onboardingOpen,
+    accountDrawerOpen,
+    popupFallbackUrl,
+    authError,
+    isSignedIn,
+    hasValidDriveToken,
+    isDriveStorageBound,
+    isDriveStorageActive,
+    isDriveStorageReady,
+    init,
+    dispose,
+    signInWithGoogle,
+    reconnectDrive,
+    setupDriveStorage,
+    setDriveStorageEnabled,
+    skipOnboarding,
+    syncFromDrive,
+    fetchDriveAbout,
+    signOutUser,
+    openOnboarding,
+  };
+});

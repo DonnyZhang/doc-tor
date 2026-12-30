@@ -12,6 +12,8 @@ import FluentPivot, { type PivotTab } from "@/components/ui/FluentPivot.vue";
 import { useAsyncAction } from "@/composables/useAsyncAction";
 import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
+import { useAuthStore } from "@/stores/auth";
+import { useDocumentsStore } from "@/stores/documents";
 import type {
   ComplianceReport,
   DissectionLink,
@@ -33,6 +35,38 @@ const emit = defineEmits<{
 
 const { pick, t } = useI18n();
 const toast = useToast();
+const authStore = useAuthStore();
+const docsStore = useDocumentsStore();
+
+const currentDocMeta = computed(() => {
+  if (!props.documentId) return null;
+  const found = docsStore.items.find((d) => d.id === props.documentId);
+  return (found?.metadata as Record<string, unknown> | undefined) ?? null;
+});
+const driveFileId = computed(() =>
+  typeof currentDocMeta.value?.drive_file_id === "string" ? currentDocMeta.value.drive_file_id : "",
+);
+const driveWebLink = computed(() =>
+  typeof currentDocMeta.value?.drive_web_view_link === "string"
+    ? currentDocMeta.value.drive_web_view_link
+    : "",
+);
+
+const downloadDriveAction = useAsyncAction(async () => {
+  if (!props.documentId || !driveFileId.value) return;
+  if (!authStore.hasValidDriveToken) {
+    const ok = await authStore.reconnectDrive();
+    if (!ok) {
+      toast.warning(pick("请先授权 Google Drive 后再下载原件", "Reconnect Google Drive to download."));
+      return;
+    }
+  }
+  const fallback =
+    (typeof currentDocMeta.value?.drive_rel_path === "string" && currentDocMeta.value.drive_rel_path) ||
+    `${props.documentTitle || "document"}.bin`;
+  await documentsApi.downloadFromDrive(props.documentId, fallback);
+  toast.success(pick("已从 Google Drive 下载原件", "Downloaded original file from Google Drive."));
+});
 
 const activeTab = ref("compliance");
 const dissection = ref<DocumentDissection | null>(null);
@@ -187,6 +221,24 @@ async function copyJson() {
     @update:open="emit('update:open', $event)"
   >
     <template #header-actions>
+      <FluentButton
+        v-if="driveFileId"
+        size="sm"
+        appearance="secondary"
+        :loading="downloadDriveAction.loading.value"
+        @click="downloadDriveAction.run()"
+      >
+        {{ pick("下载 Drive 原件", "Download from Drive") }}
+      </FluentButton>
+      <a
+        v-if="driveWebLink"
+        :href="driveWebLink"
+        target="_blank"
+        rel="noopener noreferrer"
+        class="f-btn f-btn--subtle f-btn--sm"
+      >
+        {{ pick("Drive 查看 ↗", "Open Drive ↗") }}
+      </a>
       <FluentButton v-if="dissection" size="sm" appearance="subtle" @click="copyJson">
         {{ pick("复制 JSON", "Copy JSON") }}
       </FluentButton>

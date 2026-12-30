@@ -2,24 +2,19 @@
 title: Architecture
 type: concept
 created_at: '2026-12-24T16:38:35.132902+00:00'
-updated_at: '2026-12-30T07:28:09.942163+00:00'
-revision: 21
+updated_at: '2026-12-30T13:45:28.671411+00:00'
+revision: 22
 body_hash: 1badf12cd6009355
 updated_by: manual
 origin: manual
 sources:
 - path: pyproject.toml
-  content_hash: 02d1cb3c0b23bb27c9c3fbb96c893f0ff9bce7a7a655374906bb2c847a0f6255
+  content_hash: 545bf0e431f3b9df4937f07ea15f1a1ef5bc6beb15e4ff7a67748f6074f39c90
 - path: src/doc_tor/pipeline.py
-  content_hash: c16bf65c26f53f090e6190023c8c57f5cd26fd02fd07c13af84600f87c6ee012
+  content_hash: a24efaec15e9c5c775f57e46e2307602f270829809cdd9e545a2e0659375a8ff
 - path: src/doc_tor/wiki/linter.py
   content_hash: 6a2182b965153054343ebfbfa7a8b07e3dcc4670b6bae0518d90e5aaab3b827d
 changelog:
-- rev: 2
-  at: '2026-12-24T17:15:25.916175+00:00'
-  by: doc-tor
-  note: Add MarkItDown extra and Jina Reader URL ingestion
-  body_hash: 928fd60772d6a869
 - rev: 3
   at: '2026-12-24T17:19:58.026413+00:00'
   by: doc-tor
@@ -128,6 +123,12 @@ changelog:
   by: manual
   note: 'v0.4.2: full web UI user-operation E2E audit fixes across Ask, Documents,
     Wiki, Doctor, Docs, Ontology, and mobile'
+  body_hash: 1badf12cd6009355
+- rev: 22
+  at: '2026-12-30T13:45:28.671411+00:00'
+  by: manual
+  note: 'v0.5.0: Google Sign-In, first-time Google Drive storage onboarding, and Google
+    Drive REST API v3 persistent upload storage'
   body_hash: 1badf12cd6009355
 ---
 

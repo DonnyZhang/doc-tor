@@ -1,12 +1,16 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
+import AccountMenuTrigger from "@/components/auth/AccountMenuTrigger.vue";
+import AccountStorageDrawer from "@/components/auth/AccountStorageDrawer.vue";
+import DriveOnboardingDrawer from "@/components/auth/DriveOnboardingDrawer.vue";
 import DocumentIngestDrawer from "@/components/documents/DocumentIngestDrawer.vue";
 import GlobalSearchDrawer from "@/components/layout/GlobalSearchDrawer.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
 import FluentToastHost from "@/components/ui/FluentToastHost.vue";
 import { useI18n } from "@/composables/useI18n";
 import { useAppStore } from "@/stores/app";
+import { useAuthStore } from "@/stores/auth";
 import { useConversationsStore } from "@/stores/conversations";
 import { useDocumentsStore } from "@/stores/documents";
 import { useDriveStore } from "@/stores/drive";
@@ -18,6 +22,7 @@ const router = useRouter();
 const { pick, t } = useI18n();
 
 const appStore = useAppStore();
+const authStore = useAuthStore();
 const docsStore = useDocumentsStore();
 const driveStore = useDriveStore();
 const ontologyStore = useOntologyStore();
@@ -124,6 +129,7 @@ onMounted(() => {
     syncMobileViewport();
     mobileMediaQuery.addEventListener("change", syncMobileViewport);
   }
+  authStore.init();
   refreshWorkspace();
   window.addEventListener("keydown", onGlobalKeydown);
 });
@@ -198,6 +204,7 @@ onBeforeUnmount(() => {
         >
           {{ appStore.lang === "zh-CN" ? "中" : "EN" }}
         </FluentButton>
+        <AccountMenuTrigger />
       </div>
     </header>
 
@@ -310,6 +317,8 @@ onBeforeUnmount(() => {
 
     <DocumentIngestDrawer v-model:open="ingestOpen" @ingested="refreshWorkspace" />
     <GlobalSearchDrawer v-model:open="searchOpen" />
+    <DriveOnboardingDrawer @configured="refreshWorkspace" />
+    <AccountStorageDrawer @synced="refreshWorkspace" />
     <FluentToastHost />
   </div>
 </template>

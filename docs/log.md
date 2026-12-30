@@ -48,3 +48,5 @@ updated_at: '2026-12-24T16:38:35.144406+00:00'
 - **[2026-12-30 02:17:03 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — v0.4.1: fix gdrive CLI Google Workspace export flags and self-heal legacy entity_links columns
 
 - **[2026-12-30 07:28:09 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — v0.4.2: full web UI user-operation E2E audit fixes across Ask, Documents, Wiki, Doctor, Docs, Ontology, and mobile
+
+- **[2026-12-30 13:45:28 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — v0.5.0: Google Sign-In, first-time Google Drive storage onboarding, and Google Drive REST API v3 persistent upload storage

@@ -2,21 +2,64 @@
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from doc_tor.ingestion.url_loader import UrlFetchError
 from doc_tor.models.document import Document, DocumentFormat
 from doc_tor.pipeline import KnowledgeBase
+from doc_tor.storage.gdrive import DriveSyncError
 
 router = APIRouter(prefix="/documents", tags=["documents"])
+
+_FORMAT_EXTENSIONS: dict[str, str] = {
+    "markdown": ".md",
+    "text": ".txt",
+    "html": ".html",
+    "json": ".json",
+    "csv": ".csv",
+    "yaml": ".yaml",
+    "python": ".py",
+}
 
 
 def _kb(request: Request) -> KnowledgeBase:
     return request.app.state.kb
+
+
+def _drive_headers(request: Request) -> tuple[str | None, str, str]:
+    token = (request.headers.get("x-google-drive-token") or "").strip() or None
+    folder_id = (request.headers.get("x-google-drive-folder-id") or "").strip()
+    folder_name = (request.headers.get("x-google-drive-folder-name") or "").strip()
+    return token, folder_id, folder_name
+
+
+def _map_drive_http_error(exc: DriveSyncError) -> HTTPException:
+    msg = str(exc)
+    if "HTTP 401" in msg:
+        return HTTPException(status_code=401, detail=msg)
+    if "HTTP 403" in msg:
+        return HTTPException(status_code=403, detail=msg)
+    if "HTTP 404" in msg:
+        return HTTPException(status_code=404, detail=msg)
+    return HTTPException(status_code=502, detail=msg)
+
+
+def _safe_text_filename(title: str, fmt: DocumentFormat) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n]+', "_", (title or "").strip()).strip(" ._")
+    if not cleaned:
+        cleaned = "document"
+    ext = _FORMAT_EXTENSIONS.get(fmt.value, ".md")
+    if not cleaned.lower().endswith(ext):
+        cleaned = f"{cleaned[:120]}{ext}"
+    return cleaned
 
 
 class TextIngestRequest(BaseModel):
@@ -26,6 +69,9 @@ class TextIngestRequest(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
     tags: list[str] | None = None
     compile_wiki: bool = True
+    save_to_drive: bool | None = None
+    drive_folder_id: str | None = None
+    drive_folder_name: str | None = None
 
 
 class UrlIngestRequest(BaseModel):
@@ -79,10 +125,78 @@ def _merge_ingest_metadata(
 
 
 @router.post("/ingest")
-def ingest_text(payload: TextIngestRequest, request: Request) -> dict[str, Any]:
+async def ingest_text(payload: TextIngestRequest, request: Request) -> dict[str, Any]:
     kb = _kb(request)
     merged_metadata = _merge_ingest_metadata(payload.metadata, payload.tags)
-    return kb.ingest_text(
+    hdr_token, hdr_folder_id, hdr_folder_name = _drive_headers(request)
+    target_folder_id = (payload.drive_folder_id or hdr_folder_id or "").strip()
+    target_folder_name = (payload.drive_folder_name or hdr_folder_name or "").strip()
+    should_save_drive = (
+        payload.save_to_drive
+        if payload.save_to_drive is not None
+        else bool(hdr_token and target_folder_id)
+    )
+
+    if should_save_drive:
+        if not hdr_token or not target_folder_id:
+            raise HTTPException(
+                status_code=401,
+                detail=(
+                    "Google Drive storage is enabled but missing OAuth token or folder ID "
+                    "(请先重新授权 Google Drive 后再保存文档)."
+                ),
+            )
+        filename = _safe_text_filename(payload.title, payload.format)
+        data_bytes = payload.content.encode("utf-8")
+        try:
+            remote, watch = await run_in_threadpool(
+                kb.drive.upload_user_file,
+                access_token=hdr_token,
+                folder_id=target_folder_id,
+                folder_name=target_folder_name,
+                filename=filename,
+                data=data_bytes,
+            )
+        except DriveSyncError as exc:
+            raise _map_drive_http_error(exc) from exc
+
+        merged_metadata.update(
+            {
+                "storage_backend": "google_drive_api",
+                "drive_file_id": remote.remote_file_id,
+                "drive_folder_id": target_folder_id,
+                "drive_folder_name": watch.name,
+                "drive_watch_id": watch.id,
+                "drive_rel_path": remote.rel_path,
+                "drive_web_view_link": remote.web_view_link,
+                "drive_checksum": remote.checksum,
+                "drive_mime_type": remote.mime_type,
+            }
+        )
+        source_path = f"gdrive://{watch.id}/{remote.remote_file_id}"
+        res = await run_in_threadpool(
+            kb.ingest_text,
+            content=payload.content,
+            title=payload.title,
+            fmt=payload.format,
+            source_path=source_path,
+            metadata=merged_metadata,
+            compile_wiki=payload.compile_wiki,
+        )
+        doc_id = str(res.get("document_id") or "")
+        if doc_id:
+            await run_in_threadpool(
+                kb.drive.mark_uploaded_item_processed,
+                watch,
+                remote,
+                document_id=doc_id,
+                ingest_res=res,
+            )
+        res["drive_file"] = remote.model_dump(mode="json")
+        return res
+
+    return await run_in_threadpool(
+        kb.ingest_text,
         content=payload.content,
         title=payload.title,
         fmt=payload.format,
@@ -120,6 +234,9 @@ async def upload_document(
     file: UploadFile = File(...),  # noqa: B008
     compile_wiki: bool = Form(True),
     tags: str = Form(""),
+    save_to_drive: bool | None = Form(None),
+    drive_folder_id: str = Form(""),
+    drive_folder_name: str = Form(""),
 ) -> dict[str, Any]:
     kb = _kb(request)
     max_bytes = kb.settings.max_upload_bytes
@@ -141,17 +258,82 @@ async def upload_document(
     data = b"".join(chunks)
     filename = file.filename or "uploaded.txt"
     parsed_tags = _normalize_tags(tags.split(",")) if tags else []
-    extra_metadata = {"tags": parsed_tags} if parsed_tags else None
+    extra_metadata: dict[str, Any] = {"tags": parsed_tags} if parsed_tags else {}
+
+    hdr_token, hdr_folder_id, hdr_folder_name = _drive_headers(request)
+    target_folder_id = (drive_folder_id or hdr_folder_id or "").strip()
+    target_folder_name = (drive_folder_name or hdr_folder_name or "").strip()
+    should_save_drive = (
+        save_to_drive
+        if save_to_drive is not None
+        else bool(hdr_token and target_folder_id)
+    )
+
+    remote_file = None
+    bound_watch = None
+    source_path: str | None = None
+
+    if should_save_drive:
+        if not hdr_token or not target_folder_id:
+            raise HTTPException(
+                status_code=401,
+                detail=(
+                    "Google Drive storage is enabled but missing OAuth token or folder ID "
+                    "(请先重新授权 Google Drive 后再上传文件)."
+                ),
+            )
+        try:
+            remote_file, bound_watch = await run_in_threadpool(
+                kb.drive.upload_user_file,
+                access_token=hdr_token,
+                folder_id=target_folder_id,
+                folder_name=target_folder_name,
+                filename=filename,
+                data=data,
+            )
+        except DriveSyncError as exc:
+            raise _map_drive_http_error(exc) from exc
+
+        extra_metadata.update(
+            {
+                "storage_backend": "google_drive_api",
+                "drive_file_id": remote_file.remote_file_id,
+                "drive_folder_id": target_folder_id,
+                "drive_folder_name": bound_watch.name,
+                "drive_watch_id": bound_watch.id,
+                "drive_rel_path": remote_file.rel_path,
+                "drive_web_view_link": remote_file.web_view_link,
+                "drive_checksum": remote_file.checksum,
+                "drive_mime_type": remote_file.mime_type,
+            }
+        )
+        source_path = f"gdrive://{bound_watch.id}/{remote_file.remote_file_id}"
+
     try:
-        return await run_in_threadpool(
+        res = await run_in_threadpool(
             kb.ingest_bytes,
             data=data,
             filename=filename,
             compile_wiki=compile_wiki,
-            metadata=extra_metadata,
+            metadata=extra_metadata or None,
+            source_path=source_path,
         )
     except ImportError as exc:
         raise HTTPException(status_code=501, detail=str(exc)) from exc
+
+    if remote_file is not None and bound_watch is not None:
+        doc_id = str(res.get("document_id") or "")
+        if doc_id:
+            await run_in_threadpool(
+                kb.drive.mark_uploaded_item_processed,
+                bound_watch,
+                remote_file,
+                document_id=doc_id,
+                ingest_res=res,
+            )
+        res["drive_file"] = remote_file.model_dump(mode="json")
+
+    return res
 
 
 @router.get("", response_model=list[Document])
@@ -324,8 +506,6 @@ def get_document_linkml(
     use_llm: bool = Query(default=False, description="Re-run with optional LLM enrichment"),
 ) -> Any:
     """Export a document's modeled ontology as a LinkML schema + conforming data instances."""
-    from fastapi.responses import Response
-
     built = _kb(request).export_document_linkml(doc_id, use_llm=use_llm or None)
     if built is None:
         raise HTTPException(status_code=404, detail="Document not found")
@@ -348,8 +528,48 @@ def get_document_linkml(
     return built.model_dump(mode="json")
 
 
+@router.get("/{doc_id}/drive-download")
+async def download_document_from_drive(doc_id: str, request: Request) -> Response:
+    """Download the original stored document directly from Google Drive REST API v3."""
+    kb = _kb(request)
+    doc = kb.db.get_document(doc_id)
+    if doc is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+    drive_file_id = str(doc.metadata.get("drive_file_id") or "").strip()
+    if not drive_file_id:
+        raise HTTPException(
+            status_code=404,
+            detail="Document is not backed by Google Drive storage.",
+        )
+    token, _, _ = _drive_headers(request)
+    if not token:
+        raise HTTPException(
+            status_code=401,
+            detail=(
+                "Google Drive OAuth token required to download from Google Drive "
+                "(请先授权 Google Drive 后再下载原件)."
+            ),
+        )
+    try:
+        data, filename, mime_type = await run_in_threadpool(
+            kb.drive.download_user_storage_file,
+            access_token=token,
+            file_id=drive_file_id,
+        )
+    except DriveSyncError as exc:
+        raise _map_drive_http_error(exc) from exc
+    encoded = quote(filename)
+    return Response(
+        content=data,
+        media_type=mime_type,
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{encoded}",
+        },
+    )
+
+
 @router.patch("/{doc_id}", response_model=Document)
-def update_document(
+async def update_document(
     doc_id: str,
     payload: UpdateDocumentRequest,
     request: Request,
@@ -373,6 +593,32 @@ def update_document(
     if cleaned_title == "":
         raise HTTPException(status_code=400, detail="Document title cannot be empty.")
 
+    drive_file_id = str(existing.metadata.get("drive_file_id") or "").strip()
+    token, _, _ = _drive_headers(request)
+    if cleaned_title and cleaned_title != existing.title and drive_file_id and token:
+        prev_rel = str(existing.metadata.get("drive_rel_path") or "")
+        orig_ext = Path(prev_rel).suffix if prev_rel else ""
+        target_name = (
+            cleaned_title
+            if (not orig_ext or cleaned_title.lower().endswith(orig_ext.lower()))
+            else f"{cleaned_title}{orig_ext}"
+        )
+        try:
+            renamed = await run_in_threadpool(
+                kb.drive.rename_user_storage_file,
+                access_token=token,
+                file_id=drive_file_id,
+                new_name=target_name,
+            )
+            if merged_meta is None:
+                merged_meta = dict(existing.metadata)
+            merged_meta["drive_rel_path"] = renamed.get("name") or target_name
+            if renamed.get("web_view_link"):
+                merged_meta["drive_web_view_link"] = renamed["web_view_link"]
+        except DriveSyncError:
+            # Keep local metadata update resilient if Drive rename token expired
+            pass
+
     updated = kb.db.update_document_metadata(
         doc_id,
         title=cleaned_title,
@@ -384,8 +630,44 @@ def update_document(
 
 
 @router.delete("/{doc_id}")
-def delete_document(doc_id: str, request: Request) -> dict[str, Any]:
-    deleted = _kb(request).delete_document(doc_id)
+async def delete_document(
+    doc_id: str,
+    request: Request,
+    delete_from_drive: bool = Query(default=False),
+) -> dict[str, Any]:
+    kb = _kb(request)
+    existing = kb.db.get_document(doc_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+
+    drive_trashed = False
+    drive_file_id = str(existing.metadata.get("drive_file_id") or "").strip()
+    if delete_from_drive and drive_file_id:
+        token, _, _ = _drive_headers(request)
+        if not token:
+            raise HTTPException(
+                status_code=401,
+                detail=(
+                    "Google Drive OAuth token required to move file to Google Drive Trash "
+                    "(请先授权 Google Drive 后再删除云端文件)."
+                ),
+            )
+        try:
+            await run_in_threadpool(
+                kb.drive.trash_user_storage_file,
+                access_token=token,
+                file_id=drive_file_id,
+                permanent=False,
+            )
+            drive_trashed = True
+        except DriveSyncError as exc:
+            raise _map_drive_http_error(exc) from exc
+
+    deleted = await run_in_threadpool(kb.delete_document, doc_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Document not found")
-    return {"deleted": True, "document_id": doc_id}
+    return {
+        "deleted": True,
+        "document_id": doc_id,
+        "drive_trashed": drive_trashed,
+    }
