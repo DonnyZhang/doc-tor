@@ -274,6 +274,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return FileResponse(
                 WEB_DIR / "manifest.webmanifest",
                 media_type="application/manifest+json",
+                headers={"Cache-Control": "no-cache"},
             )
 
         @application.get("/sw.js", include_in_schema=False)
@@ -281,12 +282,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return FileResponse(
                 WEB_DIR / "sw.js",
                 media_type="application/javascript",
-                headers={"Service-Worker-Allowed": "/"},
+                headers={"Service-Worker-Allowed": "/", "Cache-Control": "no-cache"},
             )
 
         @application.get("/", include_in_schema=False)
         def web_index() -> FileResponse:
-            return FileResponse(WEB_DIR / "index.html")
+            return FileResponse(
+                WEB_DIR / "index.html",
+                headers={"Cache-Control": "no-cache"},
+            )
 
     return application
 
