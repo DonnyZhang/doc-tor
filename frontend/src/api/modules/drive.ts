@@ -1,8 +1,12 @@
 import { apiDownloadBlob, apiRequest } from "@/api/client";
 import type {
+  AgentManifestResponse,
+  AgentProtocolResponse,
+  AgentProtocolSyncResponse,
   CreateDriveWatchPayload,
   DriveConnectionTestResult,
   DriveItemsResponse,
+  DriveLinkMLImportResponse,
   DriveScanResponse,
   DriveStatusResponse,
   DriveStorageAboutResponse,
@@ -200,6 +204,45 @@ export const driveApi = {
   cancelJob(jobId: string): Promise<DriveSyncJob> {
     return apiRequest<DriveSyncJob>(`/api/v1/drive/jobs/${encodeURIComponent(jobId)}/cancel`, {
       method: "POST",
+    });
+  },
+
+  getAgentManifest(options?: {
+    folder_id?: string | null;
+    watch_id?: string | null;
+  }): Promise<AgentManifestResponse> {
+    return apiRequest<AgentManifestResponse>("/api/v1/drive/manifest", {
+      params: {
+        folder_id: options?.folder_id || undefined,
+        watch_id: options?.watch_id || undefined,
+      },
+    });
+  },
+
+  getAgentProtocol(): Promise<AgentProtocolResponse> {
+    return apiRequest<AgentProtocolResponse>("/api/v1/drive/protocol");
+  },
+
+  syncAgentProtocol(payload?: {
+    folder_id?: string;
+    folder_name?: string;
+    watch_id?: string;
+  }): Promise<AgentProtocolSyncResponse> {
+    return apiRequest<AgentProtocolSyncResponse>("/api/v1/drive/protocol/sync", {
+      method: "POST",
+      body: (payload ?? {}) as Record<string, unknown>,
+    });
+  },
+
+  importDriveLinkML(payload?: {
+    folder_id?: string;
+    watch_id?: string;
+    doc_ids?: string[];
+    force_reimport?: boolean;
+  }): Promise<DriveLinkMLImportResponse> {
+    return apiRequest<DriveLinkMLImportResponse>("/api/v1/drive/import-linkml", {
+      method: "POST",
+      body: (payload ?? {}) as Record<string, unknown>,
     });
   },
 };

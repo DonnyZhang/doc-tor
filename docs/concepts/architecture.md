@@ -2,8 +2,8 @@
 title: Architecture
 type: concept
 created_at: '2026-12-24T16:38:35.132902+00:00'
-updated_at: '2026-12-30T18:58:32.546291+00:00'
-revision: 25
+updated_at: '2026-12-30T21:32:18.846992+00:00'
+revision: 26
 body_hash: 1badf12cd6009355
 updated_by: manual
 origin: manual
@@ -11,16 +11,10 @@ sources:
 - path: pyproject.toml
   content_hash: 03f52b3128f8c91d29c592fccf717ee7e0df7aef6c63ed69b4f7cccadaa719db
 - path: src/doc_tor/pipeline.py
-  content_hash: 260664f8677ecfff4acc8855cec116bf0cedd01f2ea329433ed0b7aaa6d4b4cd
+  content_hash: a0016cdc6d2ebf384d35a688f6062d76462482d940a79842797799029f509dd0
 - path: src/doc_tor/wiki/linter.py
   content_hash: 6a2182b965153054343ebfbfa7a8b07e3dcc4670b6bae0518d90e5aaab3b827d
 changelog:
-- rev: 6
-  at: '2026-12-25T05:06:42.395719+00:00'
-  by: doc-tor
-  note: Add per-document processing logs (schema v4) with ontology element and instance
-    extraction tracing
-  body_hash: 928fd60772d6a869
 - rev: 7
   at: '2026-12-25T05:07:08.848353+00:00'
   by: doc-tor
@@ -129,6 +123,12 @@ changelog:
   at: '2026-12-30T18:58:32.546291+00:00'
   by: manual
   note: Wrap KnowledgeBase LLM in RequestScopedLLM for per-request BYOK header override
+  body_hash: 1badf12cd6009355
+- rev: 26
+  at: '2026-12-30T21:32:18.846992+00:00'
+  by: manual
+  note: Add offline Agent Drive manifest queue, deferred ontology ingest, and LinkML
+    paired-package importer
   body_hash: 1badf12cd6009355
 ---
 

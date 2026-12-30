@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
+from doc_tor.drive.protocol import (
+    AGENT_PROTOCOL_FILENAME,
+    render_agent_protocol_markdown,
+)
 from doc_tor.pipeline import KnowledgeBase
 from doc_tor.storage.gdrive import DriveSyncError
 
@@ -29,6 +33,24 @@ def _drive_token(request: Request) -> str | None:
     return raw or None
 
 
+def _drive_folder_id(request: Request) -> str | None:
+    raw = (
+        request.headers.get("x-doctor-drive-folder-id")
+        or request.headers.get("x-google-drive-folder-id")
+        or ""
+    ).strip()
+    return raw or None
+
+
+def _drive_folder_name(request: Request) -> str:
+    raw = (
+        request.headers.get("x-doctor-drive-folder-name")
+        or request.headers.get("x-google-drive-folder-name")
+        or ""
+    ).strip()
+    return unquote(raw) if raw else ""
+
+
 def _require_drive_token(request: Request) -> str:
     tok = _drive_token(request)
     if not tok:
@@ -44,7 +66,7 @@ def _require_drive_token(request: Request) -> str:
 
 def _map_drive_error(exc: DriveSyncError) -> HTTPException:
     msg = str(exc)
-    if "HTTP 401" in msg:
+    if "HTTP 401" in msg or "Missing Google Drive OAuth" in msg:
         return HTTPException(status_code=401, detail=msg)
     if "HTTP 403" in msg:
         return HTTPException(status_code=403, detail=msg)
@@ -114,6 +136,19 @@ class DriveStorageSyncRequest(BaseModel):
     folder_url: str = ""
     auto_process: bool = True
     wait: bool = False
+
+
+class SyncProtocolRequest(BaseModel):
+    folder_id: str | None = None
+    folder_name: str | None = None
+    watch_id: str | None = None
+
+
+class DriveImportLinkMLRequest(BaseModel):
+    folder_id: str | None = None
+    watch_id: str | None = None
+    doc_ids: list[str] | None = None
+    force_reimport: bool = False
 
 
 @router.get("/storage/about")
@@ -461,3 +496,89 @@ def cancel_drive_job(job_id: str, request: Request) -> dict[str, Any]:
     if job is None:
         raise HTTPException(status_code=404, detail=f"Drive sync job '{job_id}' not found")
     return job.model_dump(mode="json")
+
+
+@router.get("/protocol")
+def get_agent_protocol(
+    request: Request,
+    folder_name: str = Query(default=""),
+) -> dict[str, Any]:
+    """Return the standalone offline-agent LinkML modeling protocol Markdown."""
+    resolved_name = (folder_name or "").strip() or _drive_folder_name(request)
+    return {
+        "filename": AGENT_PROTOCOL_FILENAME,
+        "content": render_agent_protocol_markdown(folder_name=resolved_name),
+    }
+
+
+@router.get("/manifest")
+async def get_agent_manifest(
+    request: Request,
+    folder_id: str | None = Query(default=None),
+    watch_id: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """Read the flat-root ``manifest.json`` offline-agent handoff queue."""
+    effective_folder_id = (folder_id or "").strip() or _drive_folder_id(request)
+    try:
+        return await run_in_threadpool(
+            _kb(request).drive.get_agent_manifest,
+            access_token=_drive_token(request),
+            folder_id=effective_folder_id,
+            folder_name=_drive_folder_name(request),
+            watch_id=watch_id,
+        )
+    except ValueError as exc:
+        status = 404 if "not found" in str(exc).lower() else 400
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
+    except DriveSyncError as exc:
+        raise _map_drive_error(exc) from exc
+
+
+@router.post("/protocol/sync")
+async def sync_agent_protocol(
+    request: Request,
+    payload: SyncProtocolRequest | None = None,
+) -> dict[str, Any]:
+    """Write or refresh ``AGENT_PROTOCOL.md`` in the flat Drive root."""
+    body = payload or SyncProtocolRequest()
+    effective_folder_id = (body.folder_id or "").strip() or _drive_folder_id(request)
+    effective_folder_name = (body.folder_name or "").strip() or _drive_folder_name(request)
+    try:
+        return await run_in_threadpool(
+            _kb(request).drive.sync_agent_protocol,
+            access_token=_drive_token(request),
+            folder_id=effective_folder_id,
+            folder_name=effective_folder_name,
+            watch_id=body.watch_id,
+        )
+    except ValueError as exc:
+        status = 404 if "not found" in str(exc).lower() else 400
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
+    except DriveSyncError as exc:
+        raise _map_drive_error(exc) from exc
+
+
+@router.post("/import-linkml")
+async def import_drive_linkml_results(
+    request: Request,
+    payload: DriveImportLinkMLRequest | None = None,
+) -> dict[str, Any]:
+    """Scan ``manifest.json`` for completed offline-agent LinkML outputs and import them."""
+    body = payload or DriveImportLinkMLRequest()
+    effective_folder_id = (body.folder_id or "").strip() or _drive_folder_id(request)
+    try:
+        return await run_in_threadpool(
+            _kb(request).drive.import_agent_linkml_results,
+            access_token=_drive_token(request),
+            folder_id=effective_folder_id,
+            folder_name=_drive_folder_name(request),
+            watch_id=body.watch_id,
+            doc_ids=body.doc_ids,
+            force_reimport=body.force_reimport,
+        )
+    except ValueError as exc:
+        status = 404 if "not found" in str(exc).lower() else 400
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
+    except DriveSyncError as exc:
+        raise _map_drive_error(exc) from exc
+

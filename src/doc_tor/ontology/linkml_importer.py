@@ -1,0 +1,2123 @@
+"""LinkML paired-package importer (`schema.linkml.yaml` + `data.yaml`).
+
+Validates and idempotently merges external offline Agent LinkML outputs — as well as
+doc-tor's own ``LinkMLSchemaBuilder`` exports — into ``OntologyGraphStore``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import unicodedata
+import uuid
+from datetime import date, datetime
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, Field
+
+from doc_tor.models.document import Document, DocumentFormat
+from doc_tor.models.ontology import (
+    BusinessDomain,
+    DocumentDomainLink,
+    EntityInstance,
+    LinkStatus,
+    LinkTypeDefinition,
+    OntologyConstraint,
+    OntologyEvolutionEvent,
+    OntologyRule,
+    OntologyType,
+    PropertyFact,
+    PropertySpec,
+    RelationLink,
+)
+from doc_tor.ontology.linkml import validate_linkml_schema
+from doc_tor.storage.graph import (
+    OntologyGraphStore,
+    normalize_entity_name,
+    normalize_property_key,
+)
+
+FORBIDDEN_DOMAIN_NAMES: frozenset[str] = frozenset(
+    {
+        "gdrive",
+        "drive",
+        "drive_sync",
+        "google_drive",
+        "google-drive",
+        "google_drive_rest",
+        "x_post",
+        "x-post",
+        "x_article",
+        "x-article",
+        "shared",
+        "inbox",
+        "imported",
+        "sync",
+        "file",
+        "web",
+        "markdown",
+        "text",
+        "auto",
+        "general",
+        "document",
+        "unknown",
+        "pdf",
+        "md",
+        "txt",
+        "html",
+        "docx",
+        "url",
+        "upload",
+    }
+)
+
+_HELPER_CLASS_NAMES: frozenset[str] = frozenset(
+    {
+        "Dataset",
+        "KnowledgeGraph",
+        "DocumentContainer",
+        "DocumentOntologyModel",
+        "OntologyEntity",
+        "StatefulRelation",
+        "StatefulLink",
+        "OntologyRule",
+        "OntologyConstraint",
+        "NamedEntity",
+    }
+)
+
+_ENTITY_META_SLOTS: frozenset[str] = frozenset(
+    {
+        "id",
+        "type",
+        "entity_type",
+        "class",
+        "name",
+        "aliases",
+        "summary",
+        "source_document_id",
+        "source_doc_id",
+        "source_doc_ids",
+        "properties",
+        "property_facts",
+        "canonical_key",
+        "scope",
+        "created_at",
+        "updated_at",
+        "domain",
+        "domains",
+    }
+)
+
+_RANGE_TO_VALUE_TYPE: dict[str, str] = {
+    "string": "string",
+    "integer": "integer",
+    "float": "float",
+    "double": "float",
+    "decimal": "float",
+    "boolean": "boolean",
+    "date": "date",
+    "datetime": "datetime",
+    "date_or_datetime": "datetime",
+    "time": "time",
+    "uri": "string",
+    "uriorcurie": "string",
+    "curie": "string",
+    "ncname": "string",
+    "objectidentifier": "string",
+    "nodeidentifier": "string",
+}
+
+_VALID_LINK_STATUSES: frozenset[str] = frozenset(s.value for s in LinkStatus)
+
+_VALID_RULE_MODALITIES: frozenset[str] = frozenset(
+    {"must", "must_not", "should", "may", "if_then", "state_transition"}
+)
+_MODALITY_SYNONYMS: dict[str, str] = {
+    "must not": "must_not",
+    "must-not": "must_not",
+    "mustnot": "must_not",
+    "shall_not": "must_not",
+    "shall not": "must_not",
+    "forbidden": "must_not",
+    "prohibited": "must_not",
+    "shall": "must",
+    "required": "must",
+    "if-then": "if_then",
+    "if then": "if_then",
+    "state-transition": "state_transition",
+    "state transition": "state_transition",
+}
+
+_VALID_RULE_STATUSES: frozenset[str] = frozenset(
+    {"active", "conditional", "deprecated", "draft", "planned"}
+)
+
+_VALID_CONSTRAINT_OPERATORS: frozenset[str] = frozenset(
+    {
+        "<=",
+        ">=",
+        "<",
+        ">",
+        "==",
+        "between",
+        "within",
+        "unique",
+        "required",
+        "in",
+        "forbidden",
+    }
+)
+_OPERATOR_SYNONYMS: dict[str, str] = {
+    "=": "==",
+    "eq": "==",
+    "equals": "==",
+    "lte": "<=",
+    "le": "<=",
+    "max": "<=",
+    "gte": ">=",
+    "ge": ">=",
+    "min": ">=",
+    "lt": "<",
+    "gt": ">",
+    "prohibited": "forbidden",
+    "not_in": "forbidden",
+    "not in": "forbidden",
+}
+
+_VALID_CONSTRAINT_SEVERITIES: frozenset[str] = frozenset({"hard", "soft", "warning"})
+_SEVERITY_SYNONYMS: dict[str, str] = {
+    "critical": "hard",
+    "error": "hard",
+    "mandatory": "hard",
+    "info": "warning",
+    "warn": "warning",
+    "advisory": "soft",
+}
+
+
+class LinkMLImportError(ValueError):
+    """Raised when a LinkML paired package fails YAML parsing or schema validation."""
+
+
+class LinkMLImportResult(BaseModel):
+    """Structured summary returned after importing a LinkML schema + data package."""
+
+    document_id: str
+    schema_id: str
+    schema_name: str
+    domains: list[str] = Field(default_factory=list)
+    domains_created: int = 0
+    object_types_upserted: int = 0
+    link_types_upserted: int = 0
+    entities_upserted: int = 0
+    entities_merged: int = 0
+    property_facts_recorded: int = 0
+    links_upserted: int = 0
+    rules_upserted: int = 0
+    constraints_upserted: int = 0
+    ontology_revision: int = 0
+    validation_warnings: list[str] = Field(default_factory=list)
+    event_ids: list[str] = Field(default_factory=list)
+
+
+def _sanitize_yaml_value(val: Any) -> Any:
+    """Convert YAML-native types (e.g., date/datetime) into JSON-serializable primitives."""
+    if isinstance(val, (datetime, date)):
+        return val.isoformat()
+    if isinstance(val, dict):
+        return {str(k): _sanitize_yaml_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_sanitize_yaml_value(v) for v in val]
+    if isinstance(val, (str, int, float, bool)) or val is None:
+        return val
+    return str(val)
+
+
+def _is_non_empty_value(val: Any) -> bool:
+    if val is None:
+        return False
+    if isinstance(val, bool):
+        return True
+    if isinstance(val, (int, float)):
+        return True
+    if isinstance(val, str):
+        return bool(val.strip())
+    if isinstance(val, (list, dict, tuple, set)):
+        return len(val) > 0
+    return True
+
+
+def _is_scalar_value(val: Any) -> bool:
+    if isinstance(val, bool):
+        return True
+    if isinstance(val, (int, float)):
+        return True
+    if isinstance(val, str):
+        return bool(val.strip())
+    return False
+
+
+def _to_optional_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str) and val.strip():
+        try:
+            return float(val.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _clamp_confidence(val: Any, default: float = 0.85) -> float:
+    parsed = _to_optional_float(val)
+    if parsed is None:
+        return default
+    return max(0.0, min(1.0, parsed))
+
+
+def _merge_unique(existing: list[str], additions: list[str]) -> list[str]:
+    seen = set(existing)
+    merged = list(existing)
+    for item in additions:
+        if item and item not in seen:
+            seen.add(item)
+            merged.append(item)
+    return merged
+
+
+def _merge_aliases(existing: list[str], additions: list[str], canonical_name: str) -> list[str]:
+    canon_norm = normalize_entity_name(canonical_name)
+    seen_norms: set[str] = {canon_norm} if canon_norm else set()
+    merged: list[str] = []
+    for raw in [*existing, *additions]:
+        cleaned = unicodedata.normalize("NFKC", str(raw or "")).strip()
+        if not cleaned:
+            continue
+        norm = normalize_entity_name(cleaned)
+        if norm and norm not in seen_norms:
+            seen_norms.add(norm)
+            merged.append(cleaned)
+    return merged
+
+
+def _dedup_warnings(warnings: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for w in warnings:
+        if w and w not in seen:
+            seen.add(w)
+            out.append(w)
+    return out
+
+
+def _normalize_domain_slug(raw: str) -> str:
+    norm = unicodedata.normalize("NFKC", str(raw or "")).strip().lower()
+    return re.sub(r"[^a-z0-9]+", "_", norm).strip("_")
+
+
+def _is_forbidden_domain(raw: str, slug: str) -> bool:
+    raw_low = unicodedata.normalize("NFKC", str(raw or "")).strip().lower()
+    return (not slug) or (raw_low in FORBIDDEN_DOMAIN_NAMES) or (slug in FORBIDDEN_DOMAIN_NAMES)
+
+
+def _normalize_relation_type(raw: Any) -> str:
+    text = unicodedata.normalize("NFKC", str(raw or "")).strip()
+    if not text:
+        return "RELATES_TO"
+    if text.isascii():
+        slug = re.sub(r"[^A-Za-z0-9]+", "_", text).strip("_").upper()
+        return slug or "RELATES_TO"
+    slug = re.sub(r"[\s\-]+", "_", text).strip("_").upper()
+    return slug or "RELATES_TO"
+
+
+def _normalize_snake_label(raw: Any, default: str) -> str:
+    text = unicodedata.normalize("NFKC", str(raw or "")).strip().lower()
+    if not text:
+        return default
+    slug = re.sub(r"[^a-z0-9]+", "_", text).strip("_")
+    return slug or default
+
+
+def _normalize_link_status(raw: Any) -> tuple[str, str | None]:
+    text = unicodedata.normalize("NFKC", str(raw or "")).strip().lower()
+    if not text:
+        return LinkStatus.ACTIVE.value, None
+    if text in _VALID_LINK_STATUSES:
+        return text, None
+    return (
+        LinkStatus.ACTIVE.value,
+        f"Unknown LinkStatus {raw!r} normalized to '{LinkStatus.ACTIVE.value}'.",
+    )
+
+
+def _normalize_rule_modality(raw: Any) -> tuple[str, str | None]:
+    text = unicodedata.normalize("NFKC", str(raw or "")).strip().lower()
+    if not text:
+        return "must", None
+    if text in _VALID_RULE_MODALITIES:
+        return text, None
+    if text in _MODALITY_SYNONYMS:
+        mapped = _MODALITY_SYNONYMS[text]
+        return mapped, f"Rule modality {raw!r} normalized to '{mapped}'."
+    return "must", f"Unknown rule modality {raw!r} normalized to 'must'."
+
+
+def _normalize_rule_status(raw: Any) -> tuple[str, str | None]:
+    text = unicodedata.normalize("NFKC", str(raw or "")).strip().lower()
+    if not text:
+        return "active", None
+    if text in _VALID_RULE_STATUSES:
+        return text, None
+    return "active", f"Unknown status {raw!r} normalized to 'active'."
+
+
+def _normalize_constraint_operator(raw: Any) -> tuple[str, str | None]:
+    text = unicodedata.normalize("NFKC", str(raw or "")).strip().lower()
+    if not text:
+        return "", None
+    if text in _VALID_CONSTRAINT_OPERATORS:
+        return text, None
+    if text in _OPERATOR_SYNONYMS:
+        mapped = _OPERATOR_SYNONYMS[text]
+        return mapped, f"Constraint operator {raw!r} normalized to '{mapped}'."
+    return "", f"Unknown constraint operator {raw!r} normalized to ''."
+
+
+def _normalize_constraint_severity(raw: Any) -> tuple[str, str | None]:
+    text = unicodedata.normalize("NFKC", str(raw or "")).strip().lower()
+    if not text:
+        return "hard", None
+    if text in _VALID_CONSTRAINT_SEVERITIES:
+        return text, None
+    if text in _SEVERITY_SYNONYMS:
+        mapped = _SEVERITY_SYNONYMS[text]
+        return mapped, f"Constraint severity {raw!r} normalized to '{mapped}'."
+    return "hard", f"Unknown constraint severity {raw!r} normalized to 'hard'."
+
+
+def _extract_unit_from_defs(slot_def: dict[str, Any], usage_def: dict[str, Any]) -> str:
+    for container in (usage_def, slot_def):
+        ann = container.get("annotations")
+        if isinstance(ann, dict):
+            for key in ("unit", "display_unit"):
+                val = ann.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+        unit_obj = container.get("unit")
+        if isinstance(unit_obj, str) and unit_obj.strip():
+            return unit_obj.strip()
+        if isinstance(unit_obj, dict):
+            for key in ("ucum_code", "symbol", "abbreviation", "descriptive_name"):
+                val = unit_obj.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    return ""
+
+
+def _extract_enum_values(enum_def: Any) -> list[str]:
+    if not isinstance(enum_def, dict):
+        return []
+    pv = enum_def.get("permissible_values")
+    if isinstance(pv, dict):
+        return [str(k).strip() for k in pv if str(k).strip()]
+    if isinstance(pv, list):
+        return [str(v).strip() for v in pv if str(v).strip()]
+    return []
+
+
+def _parse_domain_entries(raw: Any) -> list[dict[str, Any]]:
+    """Coerce flexible domain declarations (list/dict/str) into normalized dicts."""
+    if raw is None:
+        return []
+    entries: list[dict[str, Any]] = []
+    if isinstance(raw, str):
+        for part in re.split(r"[,;]+", raw):
+            cleaned = part.strip()
+            if cleaned:
+                entries.append({"raw_name": cleaned})
+    elif isinstance(raw, dict):
+        if "api_name" in raw or "name" in raw:
+            entries.append(
+                {
+                    "raw_name": str(raw.get("api_name") or raw.get("name") or "").strip(),
+                    "display_name": str(raw.get("display_name") or "").strip(),
+                    "description": str(raw.get("description") or "").strip(),
+                    "keywords": raw.get("keywords") or [],
+                    "confidence": raw.get("confidence"),
+                }
+            )
+        else:
+            for k, v in raw.items():
+                if isinstance(v, dict):
+                    entries.append(
+                        {
+                            "raw_name": str(v.get("api_name") or k).strip(),
+                            "display_name": str(v.get("display_name") or "").strip(),
+                            "description": str(v.get("description") or "").strip(),
+                            "keywords": v.get("keywords") or [],
+                            "confidence": v.get("confidence"),
+                        }
+                    )
+                else:
+                    entries.append({"raw_name": str(k).strip(), "display_name": str(v or "")})
+    elif isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, str):
+                cleaned = item.strip()
+                if cleaned:
+                    entries.append({"raw_name": cleaned})
+            elif isinstance(item, dict):
+                raw_name = str(item.get("api_name") or item.get("name") or "").strip()
+                if raw_name:
+                    entries.append(
+                        {
+                            "raw_name": raw_name,
+                            "display_name": str(item.get("display_name") or "").strip(),
+                            "description": str(item.get("description") or "").strip(),
+                            "keywords": item.get("keywords") or [],
+                            "confidence": item.get("confidence"),
+                        }
+                    )
+    return entries
+
+
+def _extract_entity_type(ent: dict[str, Any]) -> str:
+    for key in ("entity_type", "type", "class"):
+        val = ent.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return "Concept"
+
+
+def _extract_string_list(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        return [cleaned] if cleaned else []
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x or "").strip()]
+    return []
+
+
+class LinkMLImporter:
+    """Validate and idempotently merge paired LinkML YAML packages into OntologyGraphStore."""
+
+    def __init__(self, graph_store: OntologyGraphStore) -> None:
+        self.graph_store = graph_store
+
+    def parse_yaml_pair(
+        self, schema_yaml: str, data_yaml: str
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Parse paired LinkML schema & data YAML strings into Python dicts."""
+        if not isinstance(schema_yaml, str) or not schema_yaml.strip():
+            raise LinkMLImportError("Schema YAML is empty.")
+        if not isinstance(data_yaml, str) or not data_yaml.strip():
+            raise LinkMLImportError("Data YAML is empty.")
+
+        try:
+            schema_obj = yaml.safe_load(schema_yaml)
+        except yaml.YAMLError as exc:
+            raise LinkMLImportError(f"Invalid schema YAML: {exc}") from exc
+
+        try:
+            data_obj = yaml.safe_load(data_yaml)
+        except yaml.YAMLError as exc:
+            raise LinkMLImportError(f"Invalid data YAML: {exc}") from exc
+
+        if not isinstance(schema_obj, dict) or not schema_obj:
+            raise LinkMLImportError("Schema YAML must parse to a non-empty YAML mapping.")
+        if not isinstance(data_obj, dict):
+            raise LinkMLImportError("Data YAML must parse to a YAML mapping.")
+
+        return schema_obj, data_obj
+
+    def validate_package(
+        self, schema_dict: dict[str, Any], data_dict: dict[str, Any]
+    ) -> list[str]:
+        """Validate schema structural invariants (fatal) and collect non-fatal warnings."""
+        if not isinstance(schema_dict, dict) or not schema_dict:
+            raise LinkMLImportError("Schema definition must be a non-empty mapping.")
+        if not isinstance(data_dict, dict):
+            raise LinkMLImportError("Data payload must be a mapping.")
+
+        issues = validate_linkml_schema(schema_dict)
+        errors = [issue for issue in issues if issue.severity == "error"]
+        if errors:
+            details = "; ".join(f"{e.path}: {e.message}" for e in errors)
+            raise LinkMLImportError(f"LinkML schema validation failed: {details}")
+
+        warnings: list[str] = []
+        for issue in issues:
+            if issue.severity != "error":
+                warnings.append(f"schema:{issue.path}: {issue.message}")
+
+        # Validate domain candidates for forbidden names
+        _, _, domain_warnings = self._collect_domain_candidates(schema_dict, data_dict)
+        warnings.extend(domain_warnings)
+
+        # Build candidate entity keys from data_dict + existing graph store for link checks
+        known_entity_keys: set[str] = set()
+        raw_entities = data_dict.get("entities")
+        if raw_entities is not None and not isinstance(raw_entities, list):
+            warnings.append("data.entities is not a list; entity import will be skipped.")
+            raw_entities = []
+        for idx, ent in enumerate(raw_entities or []):
+            if not isinstance(ent, dict):
+                warnings.append(f"data.entities[{idx}] is not a mapping and will be skipped.")
+                continue
+            name = str(ent.get("name") or "").strip()
+            if not name:
+                warnings.append(f"data.entities[{idx}] is missing a non-empty 'name'.")
+                continue
+            known_entity_keys.add(name)
+            known_entity_keys.add(normalize_entity_name(name))
+            raw_id = str(ent.get("id") or "").strip()
+            if raw_id:
+                known_entity_keys.add(raw_id)
+                known_entity_keys.add(raw_id.lower())
+            for alias in _extract_string_list(ent.get("aliases")):
+                known_entity_keys.add(alias)
+                known_entity_keys.add(normalize_entity_name(alias))
+
+        for existing_ent in self.graph_store.list_entities():
+            known_entity_keys.add(existing_ent.id)
+            known_entity_keys.add(existing_ent.name)
+            known_entity_keys.add(normalize_entity_name(existing_ent.name))
+            for alias in existing_ent.aliases:
+                known_entity_keys.add(alias)
+                known_entity_keys.add(normalize_entity_name(alias))
+
+        # Validate stateful_links / links
+        raw_links = data_dict.get("stateful_links")
+        if raw_links is None or (
+            isinstance(raw_links, list) and not raw_links and data_dict.get("links")
+        ):
+            raw_links = data_dict.get("links")
+        if raw_links is not None and not isinstance(raw_links, list):
+            warnings.append("data.stateful_links is not a list; link import will be skipped.")
+            raw_links = []
+        for idx, lk in enumerate(raw_links or []):
+            if not isinstance(lk, dict):
+                warnings.append(f"Link entry [{idx}] is not a mapping and will be skipped.")
+                continue
+            src_ref = str(
+                lk.get("source_entity")
+                or lk.get("source")
+                or lk.get("source_entity_id")
+                or lk.get("from")
+                or ""
+            ).strip()
+            tgt_ref = str(
+                lk.get("target_entity")
+                or lk.get("target")
+                or lk.get("target_entity_id")
+                or lk.get("to")
+                or ""
+            ).strip()
+            if not src_ref or not tgt_ref:
+                warnings.append(f"Link [{idx}] missing source or target endpoint.")
+            else:
+                if src_ref == tgt_ref or normalize_entity_name(src_ref) == normalize_entity_name(
+                    tgt_ref
+                ):
+                    warnings.append(f"Self-loop link skipped for endpoint {src_ref!r}.")
+                if (
+                    src_ref not in known_entity_keys
+                    and src_ref.lower() not in known_entity_keys
+                    and normalize_entity_name(src_ref) not in known_entity_keys
+                ):
+                    warnings.append(f"Link [{idx}] references unknown source entity {src_ref!r}.")
+                if (
+                    tgt_ref not in known_entity_keys
+                    and tgt_ref.lower() not in known_entity_keys
+                    and normalize_entity_name(tgt_ref) not in known_entity_keys
+                ):
+                    warnings.append(f"Link [{idx}] references unknown target entity {tgt_ref!r}.")
+            raw_status = lk.get("link_status")
+            if raw_status is None:
+                raw_status = lk.get("status")
+            _, status_warn = _normalize_link_status(raw_status)
+            if status_warn:
+                warnings.append(status_warn)
+
+        # Validate rules
+        raw_rules = data_dict.get("rules")
+        if raw_rules is not None and not isinstance(raw_rules, list):
+            warnings.append("data.rules is not a list; rule import will be skipped.")
+            raw_rules = []
+        for idx, rule in enumerate(raw_rules or []):
+            if not isinstance(rule, dict):
+                warnings.append(f"Rule entry [{idx}] is not a mapping and will be skipped.")
+                continue
+            _, mod_warn = _normalize_rule_modality(rule.get("modality"))
+            if mod_warn:
+                warnings.append(mod_warn)
+            _, st_warn = _normalize_rule_status(rule.get("status"))
+            if st_warn:
+                warnings.append(st_warn)
+
+        # Validate constraints
+        raw_constraints = data_dict.get("constraints")
+        if raw_constraints is not None and not isinstance(raw_constraints, list):
+            warnings.append("data.constraints is not a list; constraint import will be skipped.")
+            raw_constraints = []
+        for idx, con in enumerate(raw_constraints or []):
+            if not isinstance(con, dict):
+                warnings.append(f"Constraint entry [{idx}] is not a mapping and will be skipped.")
+                continue
+            _, op_warn = _normalize_constraint_operator(con.get("operator"))
+            if op_warn:
+                warnings.append(op_warn)
+            _, sev_warn = _normalize_constraint_severity(con.get("severity"))
+            if sev_warn:
+                warnings.append(sev_warn)
+            _, st_warn = _normalize_rule_status(con.get("status"))
+            if st_warn:
+                warnings.append(st_warn)
+
+        return _dedup_warnings(warnings)
+
+    def import_package(
+        self,
+        *,
+        schema_yaml: str,
+        data_yaml: str,
+        document_id: str | None = None,
+        document_title: str = "",
+        source_url: str = "",
+        trigger: str = "linkml_import",
+    ) -> LinkMLImportResult:
+        """Validate and idempotently merge a LinkML schema + data YAML pair into the graph store."""
+        schema_dict, data_dict = self.parse_yaml_pair(schema_yaml, data_yaml)
+        warnings = self.validate_package(schema_dict, data_dict)
+
+        schema_id = str(schema_dict.get("id") or "").strip()
+        schema_name = str(schema_dict.get("name") or "").strip()
+        schema_title = str(schema_dict.get("title") or "").strip()
+        classes_dict = (
+            schema_dict.get("classes") if isinstance(schema_dict.get("classes"), dict) else {}
+        )
+        slots_dict = schema_dict.get("slots") if isinstance(schema_dict.get("slots"), dict) else {}
+        enums_dict = schema_dict.get("enums") if isinstance(schema_dict.get("enums"), dict) else {}
+        default_range = str(schema_dict.get("default_range") or "string").strip() or "string"
+
+        doc_id = self._resolve_document_id(
+            explicit_document_id=document_id,
+            schema_dict=schema_dict,
+            data_dict=data_dict,
+            schema_id=schema_id,
+            schema_name=schema_name,
+        )
+        resolved_title = (
+            (document_title or "").strip()
+            or str(data_dict.get("document_title") or data_dict.get("title") or "").strip()
+            or schema_title
+            or schema_name
+            or doc_id
+        )
+
+        # Ensure provenance Document exists so SQLite FKs on document_domains/rules/constraints hold
+        self._ensure_provenance_document(
+            doc_id=doc_id,
+            title=resolved_title,
+            source_url=source_url,
+            schema_id=schema_id,
+            schema_name=schema_name,
+            schema_description=str(schema_dict.get("description") or "").strip(),
+            schema_yaml=schema_yaml,
+            data_yaml=data_yaml,
+        )
+
+        # 1. Domains (collect & ensure base rows exist before document_domains FK link)
+        domain_candidates, class_domain_map, dom_warnings = self._collect_domain_candidates(
+            schema_dict, data_dict
+        )
+        warnings.extend(dom_warnings)
+        domain_api_names = list(domain_candidates.keys())
+
+        existing_domains_before: dict[str, BusinessDomain | None] = {}
+        domains_created = 0
+        for api_name in domain_api_names:
+            cand = domain_candidates[api_name]
+            existing_dom = self.graph_store.get_domain(api_name)
+            existing_domains_before[api_name] = existing_dom
+            if existing_dom is None:
+                dom = BusinessDomain(
+                    api_name=api_name,
+                    display_name=cand["display_name"],
+                    description=cand["description"],
+                    keywords=cand["keywords"][:24],
+                    source_doc_ids=[doc_id],
+                    object_types=[],
+                    link_types=[],
+                    locked=False,
+                    version=1,
+                )
+                self.graph_store.upsert_domain(dom)
+                domains_created += 1
+
+        if domain_api_names:
+            doc_domain_links = [
+                DocumentDomainLink(
+                    document_id=doc_id,
+                    domain_api_name=api_name,
+                    confidence=domain_candidates[api_name]["confidence"],
+                    assigned_by="external_agent_linkml",
+                    locked=False,
+                )
+                for api_name in domain_api_names
+            ]
+            self.graph_store.set_document_domains(
+                doc_id, doc_domain_links, replace_unlocked_only=True
+            )
+
+        # Pre-scan raw entities to discover instantiated classes and property observations
+        raw_entities = data_dict.get("entities")
+        entities_list: list[dict[str, Any]] = (
+            [e for e in raw_entities if isinstance(e, dict)]
+            if isinstance(raw_entities, list)
+            else []
+        )
+        instantiated_types: set[str] = set()
+        for ent in entities_list:
+            if str(ent.get("name") or "").strip():
+                instantiated_types.add(_extract_entity_type(ent))
+
+        # Identify relation slots declared in schema (slot range is a LinkML class)
+        relation_slot_names: set[str] = set()
+        for s_name, s_def in slots_dict.items():
+            if not isinstance(s_def, dict):
+                continue
+            rng = str(s_def.get("range") or default_range).strip()
+            if rng in classes_dict and rng not in enums_dict:
+                relation_slot_names.add(str(s_name))
+
+        # Count observed property values per (class, normalized_prop_name)
+        observed_prop_counts: dict[tuple[str, str], int] = {}
+        for ent in entities_list:
+            if not str(ent.get("name") or "").strip():
+                continue
+            e_type = _extract_entity_type(ent)
+            ent_props = self._extract_entity_properties(ent, relation_slot_names)
+            for prop_k, prop_v in ent_props.items():
+                if _is_non_empty_value(prop_v):
+                    nk = normalize_property_key(prop_k)
+                    observed_prop_counts[(e_type, nk)] = (
+                        observed_prop_counts.get((e_type, nk), 0) + 1
+                    )
+
+        # 2. ObjectTypes (OntologyType)
+        object_types_upserted = 0
+        imported_object_types: list[str] = []
+        type_domains_map: dict[str, list[str]] = {}
+        slot_units_by_class: dict[tuple[str, str], str] = {}
+        type_initial_existing: dict[str, OntologyType | None] = {}
+
+        # Determine all classes to import from schema + any undeclared instantiated entity types
+        candidate_class_names: list[str] = []
+        for cls_name, cls_def in classes_dict.items():
+            cls_key = str(cls_name).strip()
+            if not cls_key:
+                continue
+            cls_mapping = cls_def if isinstance(cls_def, dict) else {}
+            is_helper = (
+                cls_key in _HELPER_CLASS_NAMES
+                or bool(cls_mapping.get("tree_root"))
+                or bool(cls_mapping.get("abstract"))
+            )
+            if is_helper and cls_key not in instantiated_types:
+                continue
+            candidate_class_names.append(cls_key)
+
+        for inst_type in sorted(instantiated_types):
+            if inst_type not in candidate_class_names:
+                candidate_class_names.append(inst_type)
+
+        for cls_name in candidate_class_names:
+            cls_def = (
+                classes_dict.get(cls_name)
+                if isinstance(classes_dict.get(cls_name), dict)
+                else {}
+            )
+            cls_ann = (
+                cls_def.get("annotations") if isinstance(cls_def.get("annotations"), dict) else {}
+            )
+            cls_domains = class_domain_map.get(cls_name) or list(domain_api_names)
+            type_domains_map[cls_name] = list(cls_domains)
+
+            incoming_specs, schema_rel_names = self._build_property_specs_for_class(
+                cls_name=cls_name,
+                classes_dict=classes_dict,
+                slots_dict=slots_dict,
+                enums_dict=enums_dict,
+                default_range=default_range,
+                observed_prop_counts=observed_prop_counts,
+            )
+            for spec in incoming_specs:
+                if spec.unit:
+                    slot_units_by_class[(cls_name, normalize_property_key(spec.name))] = spec.unit
+
+            existing_type = self.graph_store.get_type(cls_name)
+            type_initial_existing[cls_name] = existing_type
+            display_name = (
+                str(cls_ann.get("doc_tor_display_name") or cls_def.get("title") or "").strip()
+                or (existing_type.display_name if existing_type else cls_name)
+            )
+            incoming_desc = str(cls_def.get("description") or "").strip()
+
+            merged_type = self._merge_ontology_type(
+                cls_name=cls_name,
+                display_name=display_name,
+                incoming_description=incoming_desc,
+                incoming_specs=incoming_specs,
+                incoming_relations=schema_rel_names,
+                target_domains=cls_domains,
+                doc_id=doc_id,
+                existing_type=existing_type,
+            )
+            self.graph_store.upsert_type(merged_type)
+            object_types_upserted += 1
+            imported_object_types.append(cls_name)
+
+        # 3. Entities (EntityInstance) & PropertyFacts
+        entities_upserted = 0
+        entities_merged = 0
+        entity_lookup: dict[str, EntityInstance] = {}
+        existing_alias_index: dict[str, EntityInstance] = {}
+        for ex in self.graph_store.list_entities():
+            self._index_entity_lookup(existing_alias_index, ex)
+
+        facts_to_record: list[PropertyFact] = []
+        for ent in entities_list:
+            raw_name = unicodedata.normalize("NFKC", str(ent.get("name") or "")).strip()
+            if not raw_name:
+                continue
+            raw_id = str(ent.get("id") or "").strip()
+            e_type = _extract_entity_type(ent)
+            incoming_aliases = _extract_string_list(ent.get("aliases"))
+            incoming_summary = unicodedata.normalize("NFKC", str(ent.get("summary") or "")).strip()
+            incoming_props = self._extract_entity_properties(ent, relation_slot_names)
+            raw_explicit_facts = (
+                ent.get("property_facts") if isinstance(ent.get("property_facts"), list) else []
+            )
+
+            # Project explicit property_facts (sorted chronologically) into properties if non-empty
+            parsed_explicit_facts: list[dict[str, Any]] = []
+            for raw_fact in raw_explicit_facts:
+                if not isinstance(raw_fact, dict):
+                    continue
+                fkey = str(raw_fact.get("property_key") or raw_fact.get("key") or "").strip()
+                if not fkey:
+                    continue
+                fval = _sanitize_yaml_value(raw_fact.get("value"))
+                if fval is None and raw_fact.get("text_value") not in (None, ""):
+                    fval = _sanitize_yaml_value(raw_fact.get("text_value"))
+                elif fval is None and raw_fact.get("num_value") is not None:
+                    fval = _to_optional_float(raw_fact.get("num_value"))
+                parsed_explicit_facts.append(
+                    {
+                        "property_key": fkey,
+                        "value": fval,
+                        "text_value": str(raw_fact.get("text_value") or "").strip(),
+                        "num_value": _to_optional_float(raw_fact.get("num_value")),
+                        "unit": str(raw_fact.get("unit") or "").strip(),
+                        "effective_period": str(raw_fact.get("effective_period") or "").strip(),
+                        "as_of": str(_sanitize_yaml_value(raw_fact.get("as_of")) or "").strip(),
+                        "confidence": _clamp_confidence(raw_fact.get("confidence"), default=0.85),
+                        "canonical_metric": str(raw_fact.get("canonical_metric") or "").strip(),
+                    }
+                )
+            parsed_explicit_facts.sort(
+                key=lambda item: (item["effective_period"], item["as_of"], item["confidence"])
+            )
+            for pf in parsed_explicit_facts:
+                if _is_non_empty_value(pf["value"]) and pf["property_key"] not in incoming_props:
+                    incoming_props[pf["property_key"]] = pf["value"]
+
+            # Resolve existing entity by normalized name or alias
+            existing_ent = self._find_existing_entity(
+                name=raw_name,
+                entity_type=e_type,
+                aliases=incoming_aliases,
+                alias_index=existing_alias_index,
+            )
+
+            if existing_ent is not None:
+                merged_props = dict(existing_ent.properties)
+                for k, v in incoming_props.items():
+                    if _is_non_empty_value(v):
+                        merged_props[k] = v
+                extra_aliases = list(incoming_aliases)
+                if normalize_entity_name(raw_name) != normalize_entity_name(existing_ent.name):
+                    extra_aliases.append(raw_name)
+                merged_aliases = _merge_aliases(
+                    existing_ent.aliases, extra_aliases, existing_ent.name
+                )
+                merged_docs = _merge_unique(existing_ent.source_doc_ids, [doc_id])
+                merged_summary = (
+                    incoming_summary
+                    if len(incoming_summary) > len(existing_ent.summary)
+                    else existing_ent.summary
+                )
+                persisted = self.graph_store.upsert_entity(
+                    existing_ent.model_copy(
+                        update={
+                            "aliases": merged_aliases,
+                            "properties": merged_props,
+                            "summary": merged_summary,
+                            "source_doc_ids": merged_docs,
+                        }
+                    )
+                )
+                entities_merged += 1
+            else:
+                clean_props = {k: v for k, v in incoming_props.items() if _is_non_empty_value(v)}
+                clean_aliases = _merge_aliases([], incoming_aliases, raw_name)
+                new_ent = EntityInstance(
+                    id=str(uuid.uuid4()),
+                    name=raw_name,
+                    entity_type=e_type,
+                    canonical_key=normalize_entity_name(raw_name),
+                    aliases=clean_aliases,
+                    properties=clean_props,
+                    summary=incoming_summary,
+                    source_doc_ids=[doc_id],
+                )
+                persisted = self.graph_store.upsert_entity(new_ent)
+
+            entities_upserted += 1
+            self._index_entity_lookup(
+                entity_lookup,
+                persisted,
+                extra_keys=[raw_id, raw_name, *incoming_aliases],
+            )
+            self._index_entity_lookup(
+                existing_alias_index,
+                persisted,
+                extra_keys=[raw_id, raw_name, *incoming_aliases],
+            )
+
+            # Build PropertyFacts for explicit items first, then uncovered scalar properties
+            covered_norm_keys: set[str] = set()
+            for pf in parsed_explicit_facts:
+                norm_fk = normalize_property_key(pf["property_key"])
+                if not norm_fk:
+                    continue
+                covered_norm_keys.add(norm_fk)
+                unit_val = pf["unit"] or slot_units_by_class.get(
+                    (persisted.entity_type, norm_fk), ""
+                )
+                facts_to_record.append(
+                    PropertyFact(
+                        id="",
+                        entity_id=persisted.id,
+                        property_key=pf["property_key"],
+                        normalized_key=norm_fk,
+                        canonical_metric=pf["canonical_metric"],
+                        value=pf["value"],
+                        text_value=pf["text_value"],
+                        num_value=pf["num_value"],
+                        unit=unit_val,
+                        effective_period=pf["effective_period"],
+                        as_of=pf["as_of"],
+                        confidence=pf["confidence"],
+                        source_doc_id=doc_id,
+                    )
+                )
+
+            for prop_k, prop_v in incoming_props.items():
+                if not _is_scalar_value(prop_v):
+                    continue
+                norm_fk = normalize_property_key(prop_k)
+                if not norm_fk or norm_fk in covered_norm_keys:
+                    continue
+                unit_val = slot_units_by_class.get((persisted.entity_type, norm_fk), "")
+                facts_to_record.append(
+                    PropertyFact(
+                        id="",
+                        entity_id=persisted.id,
+                        property_key=prop_k,
+                        normalized_key=norm_fk,
+                        value=prop_v,
+                        unit=unit_val,
+                        source_doc_id=doc_id,
+                    )
+                )
+
+        # Also support optional top-level data_dict["property_facts"]
+        top_facts = data_dict.get("property_facts")
+        if isinstance(top_facts, list):
+            for raw_fact in top_facts:
+                if not isinstance(raw_fact, dict):
+                    continue
+                ent_ref = str(
+                    raw_fact.get("entity_id")
+                    or raw_fact.get("entity")
+                    or raw_fact.get("entity_name")
+                    or ""
+                ).strip()
+                fkey = str(raw_fact.get("property_key") or raw_fact.get("key") or "").strip()
+                if not ent_ref or not fkey:
+                    continue
+                target_ent = self._resolve_entity_ref(ent_ref, entity_lookup, existing_alias_index)
+                if target_ent is None:
+                    warnings.append(
+                        f"Top-level property_fact references unknown entity {ent_ref!r}; skipped."
+                    )
+                    continue
+                norm_fk = normalize_property_key(fkey)
+                fval = _sanitize_yaml_value(raw_fact.get("value"))
+                unit_val = str(raw_fact.get("unit") or "").strip() or slot_units_by_class.get(
+                    (target_ent.entity_type, norm_fk), ""
+                )
+                facts_to_record.append(
+                    PropertyFact(
+                        id="",
+                        entity_id=target_ent.id,
+                        property_key=fkey,
+                        normalized_key=norm_fk,
+                        canonical_metric=str(raw_fact.get("canonical_metric") or "").strip(),
+                        value=fval,
+                        text_value=str(raw_fact.get("text_value") or "").strip(),
+                        num_value=_to_optional_float(raw_fact.get("num_value")),
+                        unit=unit_val,
+                        effective_period=str(raw_fact.get("effective_period") or "").strip(),
+                        as_of=str(_sanitize_yaml_value(raw_fact.get("as_of")) or "").strip(),
+                        confidence=_clamp_confidence(raw_fact.get("confidence"), default=0.85),
+                        source_doc_id=doc_id,
+                    )
+                )
+
+        # Record property facts without overwriting complemented entity.properties
+        property_facts_recorded = self.graph_store.record_property_facts(
+            facts_to_record, rematerialize=False
+        )
+
+        # 4. Stateful Links (RelationLink) & LinkTypeDefinitions
+        raw_links = data_dict.get("stateful_links")
+        if raw_links is None or (
+            isinstance(raw_links, list) and not raw_links and data_dict.get("links")
+        ):
+            raw_links = data_dict.get("links")
+        links_list = (
+            [lk for lk in raw_links if isinstance(lk, dict)] if isinstance(raw_links, list) else []
+        )
+
+        links_upserted = 0
+        link_types_meta: dict[str, dict[str, set[str]]] = {}
+        outgoing_rels_by_src_type: dict[str, set[str]] = {}
+
+        for lk in links_list:
+            src_ref = str(
+                lk.get("source_entity")
+                or lk.get("source")
+                or lk.get("source_entity_id")
+                or lk.get("from")
+                or ""
+            ).strip()
+            tgt_ref = str(
+                lk.get("target_entity")
+                or lk.get("target")
+                or lk.get("target_entity_id")
+                or lk.get("to")
+                or ""
+            ).strip()
+            if not src_ref or not tgt_ref:
+                warnings.append("Skipped link with missing source or target endpoint.")
+                continue
+
+            src_ent = self._resolve_entity_ref(src_ref, entity_lookup, existing_alias_index)
+            tgt_ent = self._resolve_entity_ref(tgt_ref, entity_lookup, existing_alias_index)
+            if src_ent is None or tgt_ent is None:
+                missing = src_ref if src_ent is None else tgt_ref
+                warnings.append(f"Skipped link referencing unresolvable entity {missing!r}.")
+                continue
+            if src_ent.id == tgt_ent.id:
+                warnings.append(f"Self-loop link skipped for endpoint {src_ref!r}.")
+                continue
+
+            rel_type = _normalize_relation_type(
+                lk.get("relation_type")
+                or lk.get("link_type")
+                or lk.get("predicate")
+                or lk.get("relation")
+            )
+            raw_status = lk.get("link_status")
+            if raw_status is None:
+                raw_status = lk.get("status")
+            status, status_warn = _normalize_link_status(raw_status)
+            if status_warn:
+                warnings.append(status_warn)
+
+            condition = unicodedata.normalize("NFKC", str(lk.get("condition") or "")).strip()
+            evidence_excerpt = unicodedata.normalize(
+                "NFKC",
+                str(lk.get("evidence_excerpt") or lk.get("evidence") or ""),
+            ).strip()[:200]
+            lk_props = (
+                _sanitize_yaml_value(lk.get("properties"))
+                if isinstance(lk.get("properties"), dict)
+                else {}
+            )
+            weight_val = _to_optional_float(lk.get("weight"))
+            weight = weight_val if weight_val is not None and weight_val > 0 else 1.0
+
+            self.graph_store.add_link(
+                RelationLink(
+                    id="",
+                    source_entity_id=src_ent.id,
+                    relation_type=rel_type,
+                    target_entity_id=tgt_ent.id,
+                    status=status,
+                    condition=condition,
+                    evidence_excerpt=evidence_excerpt,
+                    properties=lk_props,
+                    weight=weight,
+                    source_doc_id=doc_id,
+                )
+            )
+            links_upserted += 1
+
+            meta = link_types_meta.setdefault(
+                rel_type,
+                {"src_types": set(), "tgt_types": set(), "statuses": set()},
+            )
+            meta["src_types"].add(src_ent.entity_type)
+            meta["tgt_types"].add(tgt_ent.entity_type)
+            meta["statuses"].add(status)
+            outgoing_rels_by_src_type.setdefault(src_ent.entity_type, set()).add(rel_type)
+
+        link_types_upserted = 0
+        imported_link_types = sorted(link_types_meta.keys())
+        for rel_type in imported_link_types:
+            meta = link_types_meta[rel_type]
+            existing_lt = self.graph_store.get_link_type(rel_type)
+            src_types = sorted(
+                _merge_unique(
+                    existing_lt.source_object_types if existing_lt else [],
+                    sorted(meta["src_types"]),
+                )
+            )
+            tgt_types = sorted(
+                _merge_unique(
+                    existing_lt.target_object_types if existing_lt else [],
+                    sorted(meta["tgt_types"]),
+                )
+            )
+            allowed_statuses = sorted(
+                _merge_unique(
+                    existing_lt.allowed_statuses if existing_lt else [],
+                    sorted(meta["statuses"]),
+                )
+            ) or [LinkStatus.ACTIVE.value]
+            lt_domains = sorted(
+                _merge_unique(
+                    existing_lt.domain_api_names if existing_lt else [],
+                    domain_api_names,
+                )
+            )
+            lt_docs = _merge_unique(existing_lt.source_doc_ids if existing_lt else [], [doc_id])
+
+            if existing_lt is None:
+                lt = LinkTypeDefinition(
+                    api_name=rel_type,
+                    display_name=rel_type.replace("_", " ").title(),
+                    description=f"Imported LinkML relation type {rel_type}.",
+                    source_object_types=src_types,
+                    target_object_types=tgt_types,
+                    cardinality="MANY_TO_MANY",
+                    allowed_statuses=allowed_statuses,
+                    domain_api_names=lt_domains,
+                    source_doc_ids=lt_docs,
+                    locked=False,
+                    version=1,
+                )
+            else:
+                lt_changed = (
+                    src_types != existing_lt.source_object_types
+                    or tgt_types != existing_lt.target_object_types
+                    or allowed_statuses != existing_lt.allowed_statuses
+                    or lt_domains != existing_lt.domain_api_names
+                    or lt_docs != existing_lt.source_doc_ids
+                )
+                lt = existing_lt.model_copy(
+                    update={
+                        "source_object_types": src_types,
+                        "target_object_types": tgt_types,
+                        "allowed_statuses": allowed_statuses,
+                        "domain_api_names": lt_domains,
+                        "source_doc_ids": lt_docs,
+                        "version": existing_lt.version + (1 if lt_changed else 0),
+                    }
+                )
+            self.graph_store.upsert_link_type(lt)
+            link_types_upserted += 1
+
+        # Attach observed outgoing relation_types onto source OntologyType.allowed_relations
+        for src_type_name, rels in outgoing_rels_by_src_type.items():
+            current_otype = self.graph_store.get_type(src_type_name)
+            if current_otype is None:
+                continue
+            merged_rels = sorted(_merge_unique(current_otype.allowed_relations, sorted(rels)))
+            if merged_rels != current_otype.allowed_relations:
+                initial_before = type_initial_existing.get(src_type_name)
+                target_version = current_otype.version
+                if initial_before is not None and current_otype.version == initial_before.version:
+                    target_version = initial_before.version + 1
+                self.graph_store.upsert_type(
+                    current_otype.model_copy(
+                        update={
+                            "allowed_relations": merged_rels,
+                            "version": target_version,
+                        }
+                    )
+                )
+
+        # Finalize BusinessDomain upserts with merged keywords, source_doc_ids,
+        # object_types, and link_types (bumping version at most once if existing)
+        for api_name in domain_api_names:
+            cand = domain_candidates[api_name]
+            dom_otypes = sorted(
+                {
+                    ot
+                    for ot in imported_object_types
+                    if api_name in (type_domains_map.get(ot) or domain_api_names)
+                }
+            )
+            existing_before = existing_domains_before[api_name]
+            current_dom = self.graph_store.get_domain(api_name)
+            if current_dom is None:
+                continue
+            if existing_before is None:
+                updated_dom = current_dom.model_copy(
+                    update={
+                        "object_types": dom_otypes,
+                        "link_types": imported_link_types,
+                    }
+                )
+                self.graph_store.upsert_domain(updated_dom)
+            else:
+                merged_kw = _merge_unique(existing_before.keywords, cand["keywords"])[:24]
+                merged_docs = _merge_unique(existing_before.source_doc_ids, [doc_id])
+                merged_otypes = sorted(_merge_unique(existing_before.object_types, dom_otypes))
+                merged_ltypes = sorted(
+                    _merge_unique(existing_before.link_types, imported_link_types)
+                )
+                new_display = existing_before.display_name
+                new_desc = existing_before.description
+                if not existing_before.locked:
+                    if (
+                        cand["display_name"]
+                        and cand["display_name"] != api_name
+                        and (
+                            not existing_before.display_name
+                            or existing_before.display_name == api_name
+                        )
+                    ):
+                        new_display = cand["display_name"]
+                    if cand["description"] and len(cand["description"]) > len(
+                        existing_before.description
+                    ):
+                        new_desc = cand["description"]
+                dom_changed = (
+                    merged_kw != existing_before.keywords
+                    or merged_docs != existing_before.source_doc_ids
+                    or merged_otypes != existing_before.object_types
+                    or merged_ltypes != existing_before.link_types
+                    or new_display != existing_before.display_name
+                    or new_desc != existing_before.description
+                )
+                updated_dom = existing_before.model_copy(
+                    update={
+                        "display_name": new_display,
+                        "description": new_desc,
+                        "keywords": merged_kw,
+                        "source_doc_ids": merged_docs,
+                        "object_types": merged_otypes,
+                        "link_types": merged_ltypes,
+                        "version": existing_before.version + (1 if dom_changed else 0),
+                    }
+                )
+                self.graph_store.upsert_domain(updated_dom)
+
+        # 5. Rules (OntologyRule)
+        rules_upserted, rule_warnings = self._import_rules(
+            doc_id=doc_id,
+            schema_dict=schema_dict,
+            data_dict=data_dict,
+        )
+        warnings.extend(rule_warnings)
+
+        # 6. Constraints (OntologyConstraint)
+        constraints_upserted, cons_warnings = self._import_constraints(
+            doc_id=doc_id,
+            data_dict=data_dict,
+        )
+        warnings.extend(cons_warnings)
+
+        final_warnings = _dedup_warnings(warnings)
+
+        # 7. Revision bump & immutable OntologyEvolutionEvent
+        rev = self.graph_store.bump_ontology_revision()
+        event_id = str(uuid.uuid4())
+        event = OntologyEvolutionEvent(
+            id=event_id,
+            schema_version=rev,
+            trigger=trigger,
+            document_id=doc_id,
+            document_title=(document_title or "").strip() or schema_title,
+            domain_api_name=domain_api_names[0] if domain_api_names else "",
+            event_type="linkml_package_imported",
+            target_api_name=schema_name,
+            summary=(
+                f"Imported LinkML package '{schema_name}' ({len(domain_api_names)} domain(s), "
+                f"{object_types_upserted} object type(s), {entities_upserted} entity(ies), "
+                f"{links_upserted} link(s), {rules_upserted} rule(s), "
+                f"{constraints_upserted} constraint(s))."
+            ),
+            diff={
+                "schema_id": schema_id,
+                "schema_name": schema_name,
+                "domains": domain_api_names,
+                "domains_created": domains_created,
+                "object_types_upserted": object_types_upserted,
+                "link_types_upserted": link_types_upserted,
+                "entities_upserted": entities_upserted,
+                "entities_merged": entities_merged,
+                "property_facts_recorded": property_facts_recorded,
+                "links_upserted": links_upserted,
+                "rules_upserted": rules_upserted,
+                "constraints_upserted": constraints_upserted,
+                "warnings_count": len(final_warnings),
+            },
+        )
+        self.graph_store.record_evolution_event(event)
+
+        return LinkMLImportResult(
+            document_id=doc_id,
+            schema_id=schema_id,
+            schema_name=schema_name,
+            domains=domain_api_names,
+            domains_created=domains_created,
+            object_types_upserted=object_types_upserted,
+            link_types_upserted=link_types_upserted,
+            entities_upserted=entities_upserted,
+            entities_merged=entities_merged,
+            property_facts_recorded=property_facts_recorded,
+            links_upserted=links_upserted,
+            rules_upserted=rules_upserted,
+            constraints_upserted=constraints_upserted,
+            ontology_revision=rev,
+            validation_warnings=final_warnings,
+            event_ids=[event_id],
+        )
+
+    # -- Internal Helpers --
+
+    @staticmethod
+    def _resolve_document_id(
+        *,
+        explicit_document_id: str | None,
+        schema_dict: dict[str, Any],
+        data_dict: dict[str, Any],
+        schema_id: str,
+        schema_name: str,
+    ) -> str:
+        if explicit_document_id and explicit_document_id.strip():
+            return explicit_document_id.strip()
+
+        data_doc_id = data_dict.get("document_id")
+        if isinstance(data_doc_id, str) and data_doc_id.strip():
+            return data_doc_id.strip()
+
+        annotations = schema_dict.get("annotations")
+        if isinstance(annotations, dict):
+            ann_doc_id = annotations.get("doc_tor_document_id")
+            if isinstance(ann_doc_id, str) and ann_doc_id.strip():
+                return ann_doc_id.strip()
+
+        # Round-trip support for doc-tor's LinkMLSchemaBuilder root class annotation
+        classes = schema_dict.get("classes")
+        if isinstance(classes, dict):
+            root_cls = classes.get("DocumentOntologyModel")
+            if isinstance(root_cls, dict):
+                root_ann = root_cls.get("annotations")
+                if isinstance(root_ann, dict):
+                    src_id = root_ann.get("source_document_id")
+                    if isinstance(src_id, str) and src_id.strip():
+                        return src_id.strip()
+
+        seed = schema_id or schema_name or "linkml-package"
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, f"doc-tor:linkml:{seed}"))
+
+    def _ensure_provenance_document(
+        self,
+        *,
+        doc_id: str,
+        title: str,
+        source_url: str,
+        schema_id: str,
+        schema_name: str,
+        schema_description: str,
+        schema_yaml: str,
+        data_yaml: str,
+    ) -> None:
+        if self.graph_store.db.get_document(doc_id) is not None:
+            return
+        content_hash = hashlib.sha256(
+            f"{schema_yaml}\n---\n{data_yaml}".encode()
+        ).hexdigest()
+        metadata: dict[str, Any] = {
+            "imported_from": "linkml_package",
+            "schema_id": schema_id,
+            "schema_name": schema_name,
+        }
+        if source_url and source_url.strip():
+            metadata["source_url"] = source_url.strip()
+        placeholder = Document(
+            id=doc_id,
+            title=title,
+            source_path=(source_url or "").strip() or schema_id or None,
+            format=DocumentFormat.MARKDOWN,
+            content_hash=content_hash,
+            markdown=(
+                schema_description
+                or f"# {title}\n\nImported from LinkML package `{schema_name}`."
+            ),
+            metadata=metadata,
+        )
+        self.graph_store.db.upsert_document(placeholder)
+
+    @staticmethod
+    def _collect_domain_candidates(
+        schema_dict: dict[str, Any],
+        data_dict: dict[str, Any],
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, list[str]], list[str]]:
+        candidates: dict[str, dict[str, Any]] = {}
+        class_domains: dict[str, list[str]] = {}
+        warnings: list[str] = []
+
+        def _register(entry: dict[str, Any], cls_name: str | None = None) -> None:
+            raw_name = str(entry.get("raw_name") or "").strip()
+            if not raw_name:
+                return
+            slug = _normalize_domain_slug(raw_name)
+            if _is_forbidden_domain(raw_name, slug):
+                warnings.append(f"Forbidden domain name skipped: {raw_name!r}.")
+                return
+
+            display = str(entry.get("display_name") or "").strip()
+            desc = str(entry.get("description") or "").strip()
+            raw_kw = _extract_string_list(entry.get("keywords"))
+            clean_kw = [
+                k for k in raw_kw if not _is_forbidden_domain(k, _normalize_domain_slug(k))
+            ]
+            conf = _clamp_confidence(entry.get("confidence"), default=0.9)
+
+            existing = candidates.get(slug)
+            if existing is None:
+                candidates[slug] = {
+                    "api_name": slug,
+                    "display_name": display or slug.replace("_", " ").title(),
+                    "description": desc,
+                    "keywords": _merge_unique([], clean_kw),
+                    "confidence": conf,
+                }
+            else:
+                if display and display != slug and existing["display_name"] in {
+                    slug,
+                    slug.replace("_", " ").title(),
+                }:
+                    existing["display_name"] = display
+                if desc and len(desc) > len(existing["description"]):
+                    existing["description"] = desc
+                existing["keywords"] = _merge_unique(existing["keywords"], clean_kw)
+                existing["confidence"] = max(existing["confidence"], conf)
+
+            if cls_name:
+                cls_list = class_domains.setdefault(cls_name, [])
+                if slug not in cls_list:
+                    cls_list.append(slug)
+
+        annotations = schema_dict.get("annotations")
+        if isinstance(annotations, dict):
+            for key in ("doc_tor_domains", "doc_tor_domain"):
+                for entry in _parse_domain_entries(annotations.get(key)):
+                    _register(entry)
+
+        for entry in _parse_domain_entries(data_dict.get("domains")):
+            _register(entry)
+
+        classes = schema_dict.get("classes")
+        if isinstance(classes, dict):
+            for cls_name, cls_def in classes.items():
+                if not isinstance(cls_def, dict):
+                    continue
+                cls_ann = cls_def.get("annotations")
+                if not isinstance(cls_ann, dict):
+                    continue
+                for key in ("doc_tor_domain", "doc_tor_domains"):
+                    for entry in _parse_domain_entries(cls_ann.get(key)):
+                        _register(entry, cls_name=str(cls_name))
+
+        return candidates, class_domains, _dedup_warnings(warnings)
+
+    @staticmethod
+    def _build_property_specs_for_class(
+        *,
+        cls_name: str,
+        classes_dict: dict[str, Any],
+        slots_dict: dict[str, Any],
+        enums_dict: dict[str, Any],
+        default_range: str,
+        observed_prop_counts: dict[tuple[str, str], int],
+    ) -> tuple[list[PropertySpec], list[str]]:
+        # Walk inheritance chain (excluding helper/abstract base classes) for domain slots
+        chain: list[dict[str, Any]] = []
+        visited: set[str] = set()
+        curr: str | None = cls_name
+        while curr and curr not in visited:
+            visited.add(curr)
+            cdef = classes_dict.get(curr)
+            if not isinstance(cdef, dict):
+                break
+            if curr == cls_name or (
+                curr not in _HELPER_CLASS_NAMES and not bool(cdef.get("abstract"))
+            ):
+                chain.append(cdef)
+            parent = cdef.get("is_a")
+            curr = str(parent).strip() if isinstance(parent, str) and parent.strip() else None
+        chain.reverse()
+
+        ordered_slot_names: list[str] = []
+        merged_usage: dict[str, dict[str, Any]] = {}
+        inline_attributes: dict[str, dict[str, Any]] = {}
+
+        for cdef in chain:
+            for s_name in cdef.get("slots") or []:
+                s_str = str(s_name).strip()
+                if s_str and s_str not in ordered_slot_names:
+                    ordered_slot_names.append(s_str)
+            slot_usage = cdef.get("slot_usage")
+            if isinstance(slot_usage, dict):
+                for u_name, u_def in slot_usage.items():
+                    u_str = str(u_name).strip()
+                    if not u_str:
+                        continue
+                    if u_str not in ordered_slot_names:
+                        ordered_slot_names.append(u_str)
+                    if isinstance(u_def, dict):
+                        merged_usage[u_str] = {**merged_usage.get(u_str, {}), **u_def}
+            attrs = cdef.get("attributes")
+            if isinstance(attrs, dict):
+                for a_name, a_def in attrs.items():
+                    a_str = str(a_name).strip()
+                    if not a_str:
+                        continue
+                    if a_str not in ordered_slot_names:
+                        ordered_slot_names.append(a_str)
+                    if isinstance(a_def, dict):
+                        inline_attributes[a_str] = {**inline_attributes.get(a_str, {}), **a_def}
+
+        specs: list[PropertySpec] = []
+        schema_relations: list[str] = []
+
+        for slot_name in ordered_slot_names:
+            if slot_name in _ENTITY_META_SLOTS:
+                continue
+            top_def = slots_dict.get(slot_name)
+            slot_def = dict(top_def) if isinstance(top_def, dict) else {}
+            if slot_name in inline_attributes:
+                slot_def = {**slot_def, **inline_attributes[slot_name]}
+            usage_def = merged_usage.get(slot_name, {})
+
+            rng = str(usage_def.get("range") or slot_def.get("range") or default_range).strip()
+            if rng in classes_dict and rng not in enums_dict:
+                rel_label = _normalize_relation_type(slot_def.get("title") or slot_name)
+                if rel_label not in schema_relations:
+                    schema_relations.append(rel_label)
+                continue
+
+            enum_values: list[str] = []
+            if rng in enums_dict:
+                enum_values = _extract_enum_values(enums_dict.get(rng))
+                value_type = "enum"
+            else:
+                value_type = _RANGE_TO_VALUE_TYPE.get(rng.lower(), rng or "string")
+
+            required = bool(
+                usage_def["required"]
+                if usage_def.get("required") is not None
+                else slot_def.get("required", False)
+            )
+            description = str(
+                usage_def.get("description")
+                or slot_def.get("description")
+                or slot_def.get("title")
+                or ""
+            ).strip()
+            unit = _extract_unit_from_defs(slot_def, usage_def)
+            min_val = _to_optional_float(
+                usage_def["minimum_value"]
+                if usage_def.get("minimum_value") is not None
+                else slot_def.get("minimum_value")
+            )
+            max_val = _to_optional_float(
+                usage_def["maximum_value"]
+                if usage_def.get("maximum_value") is not None
+                else slot_def.get("maximum_value")
+            )
+            obs_count = observed_prop_counts.get((cls_name, normalize_property_key(slot_name)), 0)
+
+            specs.append(
+                PropertySpec(
+                    name=slot_name,
+                    value_type=value_type,
+                    description=description,
+                    required=required,
+                    unit=unit,
+                    min_value=min_val,
+                    max_value=max_val,
+                    enum_values=enum_values,
+                    observed_count=obs_count,
+                )
+            )
+
+        return specs, schema_relations
+
+    @staticmethod
+    def _merge_ontology_type(
+        *,
+        cls_name: str,
+        display_name: str,
+        incoming_description: str,
+        incoming_specs: list[PropertySpec],
+        incoming_relations: list[str],
+        target_domains: list[str],
+        doc_id: str,
+        existing_type: OntologyType | None,
+    ) -> OntologyType:
+        if existing_type is None:
+            return OntologyType(
+                name=cls_name,
+                api_name=cls_name,
+                display_name=display_name or cls_name,
+                description=incoming_description,
+                properties=sorted(incoming_specs, key=lambda p: p.name.lower()),
+                allowed_relations=sorted(set(incoming_relations)),
+                domain_api_names=sorted(set(target_domains)),
+                source_doc_ids=[doc_id],
+                status="active",
+                locked=False,
+                version=1,
+            )
+
+        already_from_doc = doc_id in existing_type.source_doc_ids
+        merged_props_map: dict[str, PropertySpec] = {
+            normalize_property_key(p.name): p for p in existing_type.properties
+        }
+        props_changed = False
+
+        for inc in incoming_specs:
+            nk = normalize_property_key(inc.name)
+            prev = merged_props_map.get(nk)
+            if prev is None:
+                merged_props_map[nk] = inc
+                props_changed = True
+            else:
+                new_vtype = (
+                    inc.value_type
+                    if (prev.value_type == "string" and inc.value_type != "string")
+                    else prev.value_type
+                )
+                new_desc = prev.description or inc.description
+                new_req = prev.required or inc.required
+                new_unit = prev.unit or inc.unit
+                new_min = inc.min_value if inc.min_value is not None else prev.min_value
+                new_max = inc.max_value if inc.max_value is not None else prev.max_value
+                new_enum = _merge_unique(prev.enum_values, inc.enum_values)
+                new_obs = (
+                    max(prev.observed_count, inc.observed_count)
+                    if already_from_doc
+                    else prev.observed_count + inc.observed_count
+                )
+                updated_spec = prev.model_copy(
+                    update={
+                        "value_type": new_vtype,
+                        "description": new_desc,
+                        "required": new_req,
+                        "unit": new_unit,
+                        "min_value": new_min,
+                        "max_value": new_max,
+                        "enum_values": new_enum,
+                        "observed_count": new_obs,
+                    }
+                )
+                if updated_spec != prev:
+                    props_changed = True
+                merged_props_map[nk] = updated_spec
+
+        merged_props = sorted(merged_props_map.values(), key=lambda p: p.name.lower())
+        merged_rels = sorted(_merge_unique(existing_type.allowed_relations, incoming_relations))
+        merged_domains = sorted(_merge_unique(existing_type.domain_api_names, target_domains))
+        merged_docs = _merge_unique(existing_type.source_doc_ids, [doc_id])
+
+        new_display = existing_type.display_name
+        new_desc = existing_type.description
+        if not existing_type.locked:
+            if display_name and display_name != cls_name and (
+                not existing_type.display_name or existing_type.display_name == cls_name
+            ):
+                new_display = display_name
+            if incoming_description and not existing_type.description:
+                new_desc = incoming_description
+
+        changed = (
+            props_changed
+            or merged_rels != existing_type.allowed_relations
+            or merged_domains != existing_type.domain_api_names
+            or merged_docs != existing_type.source_doc_ids
+            or new_display != existing_type.display_name
+            or new_desc != existing_type.description
+        )
+        return existing_type.model_copy(
+            update={
+                "display_name": new_display,
+                "description": new_desc,
+                "properties": merged_props,
+                "allowed_relations": merged_rels,
+                "domain_api_names": merged_domains,
+                "source_doc_ids": merged_docs,
+                "version": existing_type.version + (1 if changed else 0),
+            }
+        )
+
+    @staticmethod
+    def _extract_entity_properties(
+        ent: dict[str, Any], relation_slot_names: set[str]
+    ) -> dict[str, Any]:
+        """Support both nested `properties: {...}` and flattened LinkML slots."""
+        props: dict[str, Any] = {}
+        nested = ent.get("properties")
+        if isinstance(nested, dict):
+            for k, v in nested.items():
+                key = str(k).strip()
+                if key:
+                    props[key] = _sanitize_yaml_value(v)
+
+        for k, v in ent.items():
+            key = str(k).strip()
+            if not key or key in _ENTITY_META_SLOTS or key in relation_slot_names:
+                continue
+            if key not in props:
+                props[key] = _sanitize_yaml_value(v)
+        return props
+
+    def _find_existing_entity(
+        self,
+        *,
+        name: str,
+        entity_type: str,
+        aliases: list[str],
+        alias_index: dict[str, EntityInstance],
+    ) -> EntityInstance | None:
+        # 1. Exact store lookup by name (+ type first, then any type)
+        found = self.graph_store.get_entity_by_name(name, entity_type=entity_type)
+        if found is not None:
+            return found
+        found = self.graph_store.get_entity_by_name(name)
+        if found is not None:
+            return found
+
+        # 2. Normalized name against existing alias index
+        norm_name = normalize_entity_name(name)
+        if norm_name in alias_index:
+            return alias_index[norm_name]
+
+        # 3. Incoming aliases against store & alias index
+        for alias in aliases:
+            found = self.graph_store.get_entity_by_name(alias)
+            if found is not None:
+                return found
+            norm_alias = normalize_entity_name(alias)
+            if norm_alias in alias_index:
+                return alias_index[norm_alias]
+
+        return None
+
+    @staticmethod
+    def _index_entity_lookup(
+        lookup: dict[str, EntityInstance],
+        entity: EntityInstance,
+        extra_keys: list[str] | None = None,
+    ) -> None:
+        candidates = [entity.id, entity.name, *entity.aliases, *(extra_keys or [])]
+        for raw_key in candidates:
+            cleaned = str(raw_key or "").strip()
+            if not cleaned:
+                continue
+            lookup[cleaned] = entity
+            lookup[cleaned.lower()] = entity
+            norm = normalize_entity_name(cleaned)
+            if norm:
+                lookup[norm] = entity
+
+    def _resolve_entity_ref(
+        self,
+        ref: str,
+        entity_lookup: dict[str, EntityInstance],
+        existing_alias_index: dict[str, EntityInstance],
+    ) -> EntityInstance | None:
+        cleaned = ref.strip()
+        if not cleaned:
+            return None
+        norm = normalize_entity_name(cleaned)
+        for key in (cleaned, cleaned.lower(), norm):
+            if key in entity_lookup:
+                return entity_lookup[key]
+        found = self.graph_store.get_entity(cleaned)
+        if found is not None:
+            return found
+        found = self.graph_store.get_entity_by_name(cleaned)
+        if found is not None:
+            return found
+        for key in (cleaned, cleaned.lower(), norm):
+            if key in existing_alias_index:
+                return existing_alias_index[key]
+        return None
+
+    def _import_rules(
+        self,
+        *,
+        doc_id: str,
+        schema_dict: dict[str, Any],
+        data_dict: dict[str, Any],
+    ) -> tuple[int, list[str]]:
+        warnings: list[str] = []
+        raw_rules: list[dict[str, Any]] = []
+
+        if "rules" in data_dict:
+            if isinstance(data_dict.get("rules"), list):
+                raw_rules = [r for r in data_dict["rules"] if isinstance(r, dict)]
+        else:
+            # Fallback for LinkMLSchemaBuilder round-trip where rules live on classes[*].rules
+            classes = schema_dict.get("classes")
+            if isinstance(classes, dict):
+                for cls_name, cls_def in classes.items():
+                    if not isinstance(cls_def, dict):
+                        continue
+                    cls_rules = cls_def.get("rules")
+                    if not isinstance(cls_rules, list):
+                        continue
+                    for r in cls_rules:
+                        if not isinstance(r, dict):
+                            continue
+                        r_ann = (
+                            r.get("annotations") if isinstance(r.get("annotations"), dict) else {}
+                        )
+                        pre = r.get("preconditions")
+                        post = r.get("postconditions")
+                        raw_rules.append(
+                            {
+                                "name": r.get("title") or r.get("description") or "",
+                                "rule_type": r_ann.get("rule_type") or "business_rule",
+                                "modality": r_ann.get("modality") or "must",
+                                "status": r_ann.get("status") or "active",
+                                "condition": (
+                                    pre.get("description", "")
+                                    if isinstance(pre, dict)
+                                    else str(pre or "")
+                                ),
+                                "action": (
+                                    post.get("description", "")
+                                    if isinstance(post, dict)
+                                    else str(post or r.get("description") or "")
+                                ),
+                                "subject_entities": [str(cls_name)],
+                                "evidence_excerpt": r_ann.get("evidence_excerpt") or "",
+                            }
+                        )
+
+        if not raw_rules:
+            return 0, warnings
+
+        existing_rules = self.graph_store.list_rules(document_id=doc_id)
+        merged_by_name: dict[str, OntologyRule] = {}
+        for r in existing_rules:
+            key = normalize_entity_name(r.name)
+            if key:
+                merged_by_name[key] = r
+
+        upserted = 0
+        for raw in raw_rules:
+            action = unicodedata.normalize("NFKC", str(raw.get("action") or "")).strip()
+            name = unicodedata.normalize(
+                "NFKC", str(raw.get("name") or raw.get("title") or "")
+            ).strip()
+            if not name:
+                name = action[:60].strip()
+            if not name:
+                warnings.append("Skipped rule with empty name and action.")
+                continue
+
+            modality, mod_warn = _normalize_rule_modality(raw.get("modality"))
+            if mod_warn:
+                warnings.append(mod_warn)
+            status, st_warn = _normalize_rule_status(raw.get("status"))
+            if st_warn:
+                warnings.append(st_warn)
+            rule_type = _normalize_snake_label(raw.get("rule_type"), "business_rule")
+            condition = unicodedata.normalize("NFKC", str(raw.get("condition") or "")).strip()
+            subjects = _extract_string_list(raw.get("subject_entities"))
+            evidence = unicodedata.normalize(
+                "NFKC", str(raw.get("evidence_excerpt") or raw.get("evidence") or "")
+            ).strip()[:200]
+            confidence = _clamp_confidence(raw.get("confidence"), default=0.8)
+
+            norm_key = normalize_entity_name(name)
+            prev = merged_by_name.get(norm_key)
+            if prev is not None:
+                merged_by_name[norm_key] = prev.model_copy(
+                    update={
+                        "rule_type": rule_type or prev.rule_type,
+                        "modality": modality,
+                        "status": status,
+                        "condition": condition or prev.condition,
+                        "action": action or prev.action,
+                        "subject_entities": _merge_unique(prev.subject_entities, subjects),
+                        "evidence_excerpt": evidence or prev.evidence_excerpt,
+                        "confidence": max(prev.confidence, confidence),
+                    }
+                )
+            else:
+                merged_by_name[norm_key] = OntologyRule(
+                    id=str(raw.get("id") or "").strip() or str(uuid.uuid4()),
+                    document_id=doc_id,
+                    name=name,
+                    rule_type=rule_type,
+                    modality=modality,
+                    status=status,
+                    condition=condition,
+                    action=action,
+                    subject_entities=subjects,
+                    evidence_excerpt=evidence,
+                    confidence=confidence,
+                )
+            upserted += 1
+
+        if upserted > 0:
+            self.graph_store.replace_document_rules(doc_id, list(merged_by_name.values()))
+        return upserted, warnings
+
+    def _import_constraints(
+        self,
+        *,
+        doc_id: str,
+        data_dict: dict[str, Any],
+    ) -> tuple[int, list[str]]:
+        warnings: list[str] = []
+        raw_constraints = data_dict.get("constraints")
+        if not isinstance(raw_constraints, list) or not raw_constraints:
+            return 0, warnings
+
+        existing_constraints = self.graph_store.list_constraints(document_id=doc_id)
+        merged_by_name: dict[str, OntologyConstraint] = {}
+        for c in existing_constraints:
+            key = normalize_entity_name(c.name)
+            if key:
+                merged_by_name[key] = c
+
+        upserted = 0
+        for raw in raw_constraints:
+            if not isinstance(raw, dict):
+                continue
+            target_entity = unicodedata.normalize(
+                "NFKC", str(raw.get("target_entity") or raw.get("entity") or "")
+            ).strip()
+            target_property = unicodedata.normalize(
+                "NFKC",
+                str(raw.get("target_property") or raw.get("property") or raw.get("slot") or ""),
+            ).strip()
+            operator, op_warn = _normalize_constraint_operator(raw.get("operator"))
+            if op_warn:
+                warnings.append(op_warn)
+            severity, sev_warn = _normalize_constraint_severity(raw.get("severity"))
+            if sev_warn:
+                warnings.append(sev_warn)
+            status, st_warn = _normalize_rule_status(raw.get("status"))
+            if st_warn:
+                warnings.append(st_warn)
+            constraint_type = _normalize_snake_label(raw.get("constraint_type"), "threshold")
+
+            raw_val = _sanitize_yaml_value(raw.get("value"))
+            if isinstance(raw_val, list):
+                value_str = ", ".join(str(x).strip() for x in raw_val if str(x or "").strip())
+            elif raw_val is None:
+                value_str = ""
+            else:
+                value_str = unicodedata.normalize("NFKC", str(raw_val)).strip()
+
+            expression = unicodedata.normalize("NFKC", str(raw.get("expression") or "")).strip()
+            if not expression and (target_property or operator or value_str):
+                expression = " ".join(p for p in (target_property, operator, value_str) if p)
+
+            name = unicodedata.normalize(
+                "NFKC", str(raw.get("name") or raw.get("title") or "")
+            ).strip()
+            if not name:
+                name = " ".join(
+                    p for p in (target_entity, target_property, operator, value_str) if p
+                ).strip() or expression[:60]
+            if not name:
+                warnings.append("Skipped constraint with empty name and expression.")
+                continue
+
+            evidence = unicodedata.normalize(
+                "NFKC", str(raw.get("evidence_excerpt") or raw.get("evidence") or "")
+            ).strip()[:200]
+            confidence = _clamp_confidence(raw.get("confidence"), default=0.8)
+
+            norm_key = normalize_entity_name(name)
+            prev = merged_by_name.get(norm_key)
+            if prev is not None:
+                merged_by_name[norm_key] = prev.model_copy(
+                    update={
+                        "constraint_type": constraint_type or prev.constraint_type,
+                        "target_entity": target_entity or prev.target_entity,
+                        "target_property": target_property or prev.target_property,
+                        "operator": operator or prev.operator,
+                        "value": value_str or prev.value,
+                        "expression": expression or prev.expression,
+                        "severity": severity,
+                        "status": status,
+                        "evidence_excerpt": evidence or prev.evidence_excerpt,
+                        "confidence": max(prev.confidence, confidence),
+                    }
+                )
+            else:
+                merged_by_name[norm_key] = OntologyConstraint(
+                    id=str(raw.get("id") or "").strip() or str(uuid.uuid4()),
+                    document_id=doc_id,
+                    name=name,
+                    constraint_type=constraint_type,
+                    target_entity=target_entity,
+                    target_property=target_property,
+                    operator=operator,
+                    value=value_str,
+                    expression=expression,
+                    severity=severity,
+                    status=status,
+                    evidence_excerpt=evidence,
+                    confidence=confidence,
+                )
+            upserted += 1
+
+        if upserted > 0:
+            self.graph_store.replace_document_constraints(doc_id, list(merged_by_name.values()))
+        return upserted, warnings

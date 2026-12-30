@@ -31,6 +31,7 @@ import type {
 } from "@/types/api";
 
 const DRIVE_TOKEN_SESSION_KEY = "doc-tor-gdrive-oauth-session";
+const OFFLINE_AGENT_QUEUE_KEY = "doc-tor-offline-agent-queue-mode";
 const TOKEN_TTL_MS = 50 * 60 * 1000; // 50 minutes conservative window for Google OAuth access tokens
 
 interface CachedDriveToken {
@@ -38,6 +39,25 @@ interface CachedDriveToken {
   token: string;
   scopeMode: DriveScopeMode;
   expiresAt: number;
+}
+
+function readOfflineAgentQueuePref(): boolean | null {
+  try {
+    const raw = localStorage.getItem(OFFLINE_AGENT_QUEUE_KEY);
+    if (raw === "true" || raw === "1") return true;
+    if (raw === "false" || raw === "0") return false;
+  } catch {
+    // Ignore storage access errors in restricted browsers
+  }
+  return null;
+}
+
+function writeOfflineAgentQueuePref(enabled: boolean): void {
+  try {
+    localStorage.setItem(OFFLINE_AGENT_QUEUE_KEY, enabled ? "true" : "false");
+  } catch {
+    // Ignore storage access errors
+  }
 }
 
 export interface AuthUserSummary {
@@ -154,6 +174,7 @@ export const useAuthStore = defineStore("auth", () => {
   const accountDrawerOpen = ref(false);
   const popupFallbackUrl = ref<string | null>(null);
   const authError = ref<string | null>(null);
+  const offlineAgentQueuePref = ref<boolean | null>(readOfflineAgentQueuePref());
 
   let initialized = false;
   let unsubscribeAuth: (() => void) | null = null;
@@ -175,6 +196,24 @@ export const useAuthStore = defineStore("auth", () => {
   const isDriveStorageReady = computed(
     () => isDriveStorageActive.value && hasValidDriveToken.value,
   );
+
+  function setOfflineAgentQueueMode(enabled: boolean): void {
+    const next = Boolean(enabled);
+    offlineAgentQueuePref.value = next;
+    writeOfflineAgentQueuePref(next);
+  }
+
+  const offlineAgentQueueMode = computed<boolean>({
+    get() {
+      if (offlineAgentQueuePref.value !== null) {
+        return offlineAgentQueuePref.value;
+      }
+      return isDriveStorageBound.value;
+    },
+    set(val: boolean) {
+      setOfflineAgentQueueMode(val);
+    },
+  });
 
   // Register centralized Drive OAuth header provider for all backend API requests
   // Note: Use X-DocTor-Drive-* (not X-Google-*) because Google Frontend (GFE) on Cloud Run strips X-Google-* headers.
@@ -562,12 +601,14 @@ export const useAuthStore = defineStore("auth", () => {
     isDriveStorageBound,
     isDriveStorageActive,
     isDriveStorageReady,
+    offlineAgentQueueMode,
     init,
     dispose,
     signInWithGoogle,
     reconnectDrive,
     setupDriveStorage,
     setDriveStorageEnabled,
+    setOfflineAgentQueueMode,
     skipOnboarding,
     syncFromDrive,
     fetchDriveAbout,

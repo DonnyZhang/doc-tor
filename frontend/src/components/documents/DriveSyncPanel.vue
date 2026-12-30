@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { driveApi } from "@/api/modules/drive";
+import AgentQueuePanel from "@/components/documents/AgentQueuePanel.vue";
 import DriveWatchConfigDrawer from "@/components/documents/DriveWatchConfigDrawer.vue";
 import FluentBadge, { type BadgeTone } from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
@@ -301,6 +302,21 @@ watch(
   },
 );
 
+const refreshOnAgentImportAction = useAsyncAction(
+  async () => {
+    await Promise.all([
+      driveStore.refreshLinkedStores(),
+      driveStore.fetchStatus(),
+      driveStore.fetchItems(),
+    ]);
+  },
+  { silentError: true },
+);
+
+function handleAgentImported() {
+  void refreshOnAgentImportAction.run();
+}
+
 onMounted(() => {
   refreshAllAction.run();
 });
@@ -315,6 +331,13 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="f-drive-panel">
+    <!-- Offline Agent Manifest Queue & LinkML Return Panel -->
+    <AgentQueuePanel
+      :watch-id="driveStore.activeWatchId || undefined"
+      @dissect="emit('dissect', $event)"
+      @imported="handleAgentImported"
+    />
+
     <!-- Top Tonal Sync Control Strip -->
     <div class="f-drive-bar">
       <div class="f-drive-bar-left">

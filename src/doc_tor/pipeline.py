@@ -47,6 +47,7 @@ from doc_tor.ontology.evaluator import ConstraintEvaluator
 from doc_tor.ontology.evolution import DynamicOntologyEngine
 from doc_tor.ontology.extractor import OntologyExtractor
 from doc_tor.ontology.linkml import LinkMLBuildResult, LinkMLSchemaBuilder
+from doc_tor.ontology.linkml_importer import LinkMLImporter
 from doc_tor.ontology.manager import OntologyManager
 from doc_tor.ontology.query import OntologyQueryService
 from doc_tor.processing_log import ProcessingLogCollector, cap_log_items
@@ -257,6 +258,8 @@ class KnowledgeBase:
         *,
         log_collector: ProcessingLogCollector | None = None,
         trigger: str = "ingest",
+        defer_ontology: bool = False,
+        forced_doc_id: str | None = None,
     ) -> dict[str, Any]:
         collector = log_collector or ProcessingLogCollector(
             self.db,
@@ -264,15 +267,27 @@ class KnowledgeBase:
             trigger=trigger,
         )
         try:
-            existing = self.db.get_document_by_hash(parsed.content_hash)
+            clean_forced_id = (forced_doc_id or "").strip()
+            existing: Document | None = None
             existing_by_path: Document | None = None
-            if existing is None and parsed.source_path:
-                existing_by_path = self.db.get_document_by_source_path(parsed.source_path)
+            if clean_forced_id:
+                prior = self.db.get_document(clean_forced_id)
+                updated = prior is not None
+                if prior is not None:
+                    existing_by_path = prior
+                doc_id = clean_forced_id
+            else:
+                existing = self.db.get_document_by_hash(parsed.content_hash)
+                if existing is None and parsed.source_path:
+                    existing_by_path = self.db.get_document_by_source_path(parsed.source_path)
+                updated = existing is None and existing_by_path is not None
+                prior = existing or existing_by_path
+                doc_id = prior.id if prior else str(uuid.uuid4())
 
-            updated = existing is None and existing_by_path is not None
-            prior = existing or existing_by_path
             now = utc_now()
-            doc_id = prior.id if prior else str(uuid.uuid4())
+            doc_metadata = dict(parsed.metadata)
+            if defer_ontology:
+                doc_metadata.setdefault("ontology_status", "pending_agent")
             doc = Document(
                 id=doc_id,
                 title=parsed.title,
@@ -280,7 +295,7 @@ class KnowledgeBase:
                 format=parsed.format,
                 content_hash=parsed.content_hash,
                 markdown=parsed.markdown,
-                metadata=parsed.metadata,
+                metadata=doc_metadata,
                 created_at=prior.created_at if prior else now,
                 updated_at=now,
             )
@@ -291,7 +306,11 @@ class KnowledgeBase:
                 dedup_msg = f"Matched existing document by content hash ({doc.id})."
             elif updated:
                 dedup_mode = "updated"
-                dedup_msg = f"Updating existing document for source_path '{doc.source_path}'."
+                dedup_msg = (
+                    f"Updating existing document '{doc.id}' (forced_doc_id)."
+                    if clean_forced_id
+                    else f"Updating existing document for source_path '{doc.source_path}'."
+                )
             else:
                 dedup_mode = "new"
                 dedup_msg = f"Created new document '{doc.title}' ({doc.id})."
@@ -383,43 +402,74 @@ class KnowledgeBase:
                     },
                 )
 
-            extraction = self.ontology.extract_and_store(
-                doc,
-                chunks,
-                event_logger=collector.event_logger,
-            )
-            self._embed_and_store_entities(extraction.entities)
+            if defer_ontology:
+                extraction_entities: list[EntityInstance] = []
+                entities_count = 0
+                links_count = 0
+                rules_count = 0
+                constraints_count = 0
+                domains: list[str] = []
+                ontology_revision = self.graph_store.get_ontology_revision()
+                ontology_error: str | None = None
+                collector.log(
+                    "ontology_extract",
+                    "info",
+                    (
+                        "Deferred ontology extraction for offline Agent LinkML handoff "
+                        "(skipped LLM extraction and dynamic ontology evolution)."
+                    ),
+                    {
+                        "deferred": True,
+                        "ontology_status": doc.metadata.get("ontology_status", "pending_agent"),
+                        "ontology_revision": ontology_revision,
+                    },
+                )
+            else:
+                extraction = self.ontology.extract_and_store(
+                    doc,
+                    chunks,
+                    event_logger=collector.event_logger,
+                )
+                self._embed_and_store_entities(extraction.entities)
 
-            t0 = time.monotonic()
-            evo = self.ontology_evolution.evolve_for_document(
-                doc,
-                extraction,
-                trigger="update" if updated else "ingest",
-                doc_vectors=doc_chunk_vectors,
-            )
-            self._apply_dynamic_type_hints()
-            if updated:
-                self.ontology_evolution.reconcile_pruned_schemas(trigger="update")
-                evo["ontology_revision"] = self.graph_store.get_ontology_revision()
-            self._refresh_constraint_evaluations()
-            collector.log(
-                "ontology_evolve",
-                "info",
-                (
-                    f"Evolved dynamic ontology to rev #{evo['ontology_revision']} "
-                    f"(domains={', '.join(evo['domains'])}, "
-                    f"object_types={len(evo['evolved_object_types'])}, "
-                    f"link_types={len(evo['evolved_link_types'])})."
-                ),
-                {
-                    "ontology_revision": evo["ontology_revision"],
-                    "domains": evo["domains"],
-                    "evolved_object_types": evo["evolved_object_types"],
-                    "evolved_link_types": evo["evolved_link_types"],
-                    "event_count": len(evo["events"]),
-                    "duration_ms": int((time.monotonic() - t0) * 1000),
-                },
-            )
+                t0 = time.monotonic()
+                evo = self.ontology_evolution.evolve_for_document(
+                    doc,
+                    extraction,
+                    trigger="update" if updated else "ingest",
+                    doc_vectors=doc_chunk_vectors,
+                )
+                self._apply_dynamic_type_hints()
+                if updated:
+                    self.ontology_evolution.reconcile_pruned_schemas(trigger="update")
+                    evo["ontology_revision"] = self.graph_store.get_ontology_revision()
+                self._refresh_constraint_evaluations()
+                collector.log(
+                    "ontology_evolve",
+                    "info",
+                    (
+                        f"Evolved dynamic ontology to rev #{evo['ontology_revision']} "
+                        f"(domains={', '.join(evo['domains'])}, "
+                        f"object_types={len(evo['evolved_object_types'])}, "
+                        f"link_types={len(evo['evolved_link_types'])})."
+                    ),
+                    {
+                        "ontology_revision": evo["ontology_revision"],
+                        "domains": evo["domains"],
+                        "evolved_object_types": evo["evolved_object_types"],
+                        "evolved_link_types": evo["evolved_link_types"],
+                        "event_count": len(evo["events"]),
+                        "duration_ms": int((time.monotonic() - t0) * 1000),
+                    },
+                )
+                extraction_entities = extraction.entities
+                entities_count = len(extraction.entities)
+                links_count = len(extraction.links)
+                rules_count = len(extraction.rules)
+                constraints_count = len(extraction.constraints)
+                domains = evo["domains"]
+                ontology_revision = evo["ontology_revision"]
+                ontology_error = self.ontology.last_extraction_error
 
             wiki_pages: list[str] = []
             if compile_wiki:
@@ -428,7 +478,7 @@ class KnowledgeBase:
                     self.wiki.remove_document_page(doc.id, title=existing_by_path.title)
                 source_page = self.wiki.compile_document(doc.id)
                 wiki_pages.append(source_page.slug)
-                for ent in extraction.entities:
+                for ent in extraction_entities:
                     ent_page = self.wiki.compile_entity(ent.id)
                     wiki_pages.append(ent_page.slug)
                 self.wiki_store.rebuild_index()
@@ -437,7 +487,7 @@ class KnowledgeBase:
                 self.wiki_store.append_log(
                     action,
                     f"{verb} '{doc.title}' ({len(chunks)} chunks, "
-                    f"{len(extraction.entities)} entities, {len(extraction.links)} links).",
+                    f"{entities_count} entities, {links_count} links).",
                     pages=wiki_pages,
                     actor="doc-tor/ingest",
                 )
@@ -466,26 +516,27 @@ class KnowledgeBase:
                 "title": doc.title,
                 "format": doc.format.value,
                 "chunks": len(chunks),
-                "entities": len(extraction.entities),
-                "links": len(extraction.links),
-                "rules": len(extraction.rules),
-                "constraints": len(extraction.constraints),
-                "domains": evo["domains"],
-                "ontology_revision": evo["ontology_revision"],
+                "entities": entities_count,
+                "links": links_count,
+                "rules": rules_count,
+                "constraints": constraints_count,
+                "domains": domains,
+                "ontology_revision": ontology_revision,
+                "ontology_deferred": defer_ontology,
                 "wiki_pages": len(wiki_pages),
                 "deduplicated": existing is not None,
                 "updated": updated,
-                "ontology_error": self.ontology.last_extraction_error,
+                "ontology_error": ontology_error,
             }
             collector.log(
                 "complete",
                 "info",
                 (
                     f"Finished '{doc.title}': {len(chunks)} chunk(s), "
-                    f"{len(extraction.entities)} entity(ies), "
-                    f"{len(extraction.links)} link(s), "
-                    f"{len(extraction.rules)} rule(s), "
-                    f"{len(extraction.constraints)} constraint(s) "
+                    f"{entities_count} entity(ies), "
+                    f"{links_count} link(s), "
+                    f"{rules_count} rule(s), "
+                    f"{constraints_count} constraint(s) "
                     f"in {collector.elapsed_ms()} ms."
                 ),
                 summary,
@@ -497,12 +548,13 @@ class KnowledgeBase:
                 "title": doc.title,
                 "format": doc.format.value,
                 "chunks": len(chunks),
-                "entities": len(extraction.entities),
-                "links": len(extraction.links),
-                "rules": len(extraction.rules),
-                "constraints": len(extraction.constraints),
-                "domains": evo["domains"],
-                "ontology_revision": evo["ontology_revision"],
+                "entities": entities_count,
+                "links": links_count,
+                "rules": rules_count,
+                "constraints": constraints_count,
+                "domains": domains,
+                "ontology_revision": ontology_revision,
+                "ontology_deferred": defer_ontology,
                 "wiki_pages": wiki_pages,
                 "deduplicated": existing is not None,
                 "updated": updated,
@@ -588,6 +640,8 @@ class KnowledgeBase:
         *,
         source_path: str | None = None,
         trigger: str = "upload",
+        defer_ontology: bool = False,
+        forced_doc_id: str | None = None,
     ) -> dict[str, Any]:
         collector = ProcessingLogCollector(
             self.db,
@@ -619,6 +673,8 @@ class KnowledgeBase:
             compile_wiki=compile_wiki,
             log_collector=collector,
             trigger=trigger,
+            defer_ontology=defer_ontology,
+            forced_doc_id=forced_doc_id,
         )
 
     def ingest_text(
@@ -629,6 +685,9 @@ class KnowledgeBase:
         compile_wiki: bool = True,
         metadata: dict[str, Any] | None = None,
         source_path: str | None = None,
+        *,
+        defer_ontology: bool = False,
+        forced_doc_id: str | None = None,
     ) -> dict[str, Any]:
         collector = ProcessingLogCollector(
             self.db,
@@ -660,6 +719,8 @@ class KnowledgeBase:
             compile_wiki=compile_wiki,
             log_collector=collector,
             trigger="text",
+            defer_ontology=defer_ontology,
+            forced_doc_id=forced_doc_id,
         )
 
     def ingest_url(
@@ -668,6 +729,9 @@ class KnowledgeBase:
         title: str | None = None,
         compile_wiki: bool = True,
         metadata: dict[str, Any] | None = None,
+        *,
+        defer_ontology: bool = False,
+        forced_doc_id: str | None = None,
     ) -> dict[str, Any]:
         collector = ProcessingLogCollector(
             self.db,
@@ -702,6 +766,8 @@ class KnowledgeBase:
             compile_wiki=compile_wiki,
             log_collector=collector,
             trigger="url",
+            defer_ontology=defer_ontology,
+            forced_doc_id=forced_doc_id,
         )
 
     def ingest_directory(
@@ -1659,3 +1725,190 @@ class KnowledgeBase:
             source_id="knowledge_base",
             extraction=extraction,
         )
+
+    def import_linkml_package(
+        self,
+        *,
+        schema_yaml: str,
+        data_yaml: str,
+        document_id: str | None = None,
+        document_title: str = "",
+        source_url: str = "",
+        source_markdown: str | None = None,
+        source_type: str = "document",
+        tags: list[str] | None = None,
+        source_drive_file_id: str = "",
+        compile_wiki: bool = True,
+        trigger: str = "linkml_import",
+    ) -> dict[str, Any]:
+        """Validate and idempotently import a paired LinkML schema + data YAML package."""
+        collector = ProcessingLogCollector(
+            self.db,
+            source_label=(document_title or document_id or "linkml_package").strip(),
+            trigger=trigger,
+        )
+        importer = LinkMLImporter(self.graph_store)
+        try:
+            schema_dict, data_dict = importer.parse_yaml_pair(schema_yaml, data_yaml)
+            importer.validate_package(schema_dict, data_dict)
+
+            schema_id = str(schema_dict.get("id") or "").strip()
+            schema_name = str(schema_dict.get("name") or "").strip()
+            schema_title = str(schema_dict.get("title") or "").strip()
+            target_doc_id = importer._resolve_document_id(
+                explicit_document_id=document_id,
+                schema_dict=schema_dict,
+                data_dict=data_dict,
+                schema_id=schema_id,
+                schema_name=schema_name,
+            )
+            resolved_title = (
+                (document_title or "").strip()
+                or str(data_dict.get("document_title") or data_dict.get("title") or "").strip()
+                or schema_title
+                or schema_name
+                or target_doc_id
+            )
+            collector.bind_document(target_doc_id)
+
+            # Cloud Run ephemeral /tmp self-healing: restore missing source Markdown from Drive
+            document_restored = False
+            if source_markdown and source_markdown.strip():
+                existing_doc = self.db.get_document(target_doc_id)
+                if existing_doc is None or not (existing_doc.markdown or "").strip():
+                    restore_meta: dict[str, Any] = {
+                        "source_type": (source_type or "document").strip() or "document",
+                        "restored_from": "linkml_handoff",
+                        "ontology_status": "pending_agent",
+                    }
+                    if source_url and source_url.strip():
+                        restore_meta["source_url"] = source_url.strip()
+                    if tags:
+                        cleaned_tags = [str(t).strip() for t in tags if str(t).strip()]
+                        if cleaned_tags:
+                            restore_meta["tags"] = cleaned_tags
+                    if source_drive_file_id and source_drive_file_id.strip():
+                        restore_meta["drive_file_id"] = source_drive_file_id.strip()
+                        restore_meta["storage_backend"] = "google_drive_api"
+                    self.ingest_text(
+                        content=source_markdown,
+                        title=resolved_title or target_doc_id,
+                        source_path=(source_url or "").strip() or f"gdrive://{target_doc_id}.md",
+                        metadata=restore_meta,
+                        compile_wiki=False,
+                        defer_ontology=True,
+                        forced_doc_id=target_doc_id,
+                    )
+                    document_restored = True
+                    collector.log(
+                        "restore_document",
+                        "info",
+                        f"Restored missing source document '{target_doc_id}' from source Markdown.",
+                        {
+                            "document_id": target_doc_id,
+                            "markdown_chars": len(source_markdown),
+                            "source_drive_file_id": source_drive_file_id,
+                        },
+                    )
+
+            t0 = time.monotonic()
+            result = importer.import_package(
+                schema_yaml=schema_yaml,
+                data_yaml=data_yaml,
+                document_id=document_id,
+                document_title=document_title,
+                source_url=source_url,
+                trigger=trigger,
+            )
+            collector.bind_document(result.document_id)
+
+            now = utc_now()
+            doc = self.db.get_document(result.document_id)
+            if doc is not None:
+                updated_meta = dict(doc.metadata)
+                updated_meta["ontology_status"] = "imported_linkml"
+                updated_meta["linkml_schema_id"] = result.schema_id
+                updated_meta["linkml_imported_at"] = now.isoformat()
+                if source_drive_file_id and source_drive_file_id.strip():
+                    updated_meta.setdefault("drive_file_id", source_drive_file_id.strip())
+                if tags and not updated_meta.get("tags"):
+                    cleaned_tags = [str(t).strip() for t in tags if str(t).strip()]
+                    if cleaned_tags:
+                        updated_meta["tags"] = cleaned_tags
+                self.db.upsert_document(
+                    doc.model_copy(
+                        update={
+                            "metadata": updated_meta,
+                            "updated_at": now,
+                        }
+                    )
+                )
+
+            doc_entities = [
+                ent
+                for ent in self.graph_store.list_entities()
+                if result.document_id in ent.source_doc_ids
+            ]
+            embedded_entities = self._embed_and_store_entities(doc_entities)
+            self._refresh_constraint_evaluations()
+
+            wiki_pages: list[str] = []
+            if (
+                compile_wiki
+                and getattr(self.settings, "enable_wiki", True)
+                and doc is not None
+            ):
+                source_page = self.wiki.compile_document(result.document_id)
+                wiki_pages.append(source_page.slug)
+                for ent in doc_entities:
+                    ent_page = self.wiki.compile_entity(ent.id)
+                    wiki_pages.append(ent_page.slug)
+                self.wiki_store.rebuild_index()
+                self.wiki_store.append_log(
+                    "linkml_import",
+                    (
+                        f"Imported LinkML package '{result.schema_name}' for '{result.document_id}'"
+                        f" ({result.entities_upserted} entities, {result.links_upserted} links,"
+                        f" {result.rules_upserted} rules, {result.constraints_upserted}"
+                        " constraints)."
+                    ),
+                    pages=wiki_pages,
+                    actor="doc-tor/linkml-import",
+                )
+
+            payload: dict[str, Any] = {
+                **result.model_dump(mode="json"),
+                "document_restored": document_restored,
+            }
+            collector.log(
+                "linkml_import",
+                "info",
+                (
+                    f"Imported LinkML package '{result.schema_name}' into rev "
+                    f"#{result.ontology_revision}: {len(result.domains)} domain(s), "
+                    f"{result.object_types_upserted} object type(s), "
+                    f"{result.entities_upserted} entity(ies), {result.links_upserted} link(s), "
+                    f"{result.rules_upserted} rule(s), {result.constraints_upserted} constraint(s)."
+                ),
+                {
+                    **payload,
+                    "embedded_entities": embedded_entities,
+                    "wiki_pages_count": len(wiki_pages),
+                    "duration_ms": int((time.monotonic() - t0) * 1000),
+                },
+            )
+            collector.finish(status="completed", summary=payload)
+            return payload
+        except Exception as exc:
+            collector.log(
+                "error",
+                "error",
+                f"LinkML import failed ({type(exc).__name__}): {exc}",
+                {"error_type": type(exc).__name__, "error": str(exc)},
+            )
+            collector.finish(
+                status="failed",
+                summary={"error_type": type(exc).__name__, "error": str(exc)},
+            )
+            raise
+

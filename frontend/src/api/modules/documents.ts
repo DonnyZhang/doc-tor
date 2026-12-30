@@ -7,6 +7,7 @@ import type {
   DocumentTagCount,
   IngestDocumentResult,
   LinkMLBuildResult,
+  LinkMLImportResult,
   ProcessingRunSummary,
 } from "@/types/api";
 
@@ -20,12 +21,25 @@ export interface IngestTextPayload {
   content: string;
   tags?: string[];
   saveToDrive?: boolean;
+  queueForAgent?: boolean;
+  deferOntology?: boolean;
 }
 
 export interface IngestUrlPayload {
   url: string;
   title?: string;
   tags?: string[];
+  saveToDrive?: boolean;
+  queueForAgent?: boolean;
+  deferOntology?: boolean;
+}
+
+export interface ImportLinkMLPayload {
+  schema_yaml: string;
+  data_yaml: string;
+  document_id?: string;
+  document_title?: string;
+  source_url?: string;
 }
 
 export const documentsApi = {
@@ -62,21 +76,28 @@ export const documentsApi = {
   uploadFile(
     file: File,
     tags: string[],
-    options?: { saveToDrive?: boolean },
-  ): Promise<IngestDocumentResult & { drive_file?: Record<string, unknown> }> {
+    options?: {
+      saveToDrive?: boolean;
+      queueForAgent?: boolean;
+      deferOntology?: boolean;
+    },
+  ): Promise<IngestDocumentResult> {
     const fd = new FormData();
     fd.append("file", file);
     if (tags.length) fd.append("tags", tags.join(","));
     if (options?.saveToDrive !== undefined) {
       fd.append("save_to_drive", String(options.saveToDrive));
     }
-    return apiRequest<IngestDocumentResult & { drive_file?: Record<string, unknown> }>(
-      "/api/v1/documents/upload",
-      {
-        method: "POST",
-        body: fd,
-      },
-    );
+    if (options?.queueForAgent !== undefined) {
+      fd.append("queue_for_agent", String(options.queueForAgent));
+    }
+    if (options?.deferOntology !== undefined) {
+      fd.append("defer_ontology", String(options.deferOntology));
+    }
+    return apiRequest<IngestDocumentResult>("/api/v1/documents/upload", {
+      method: "POST",
+      body: fd,
+    });
   },
   ingestUrl(payload: IngestUrlPayload): Promise<IngestDocumentResult> {
     const body: Record<string, unknown> = {
@@ -84,29 +105,42 @@ export const documentsApi = {
       title: payload.title,
       metadata: payload.tags?.length ? { tags: payload.tags } : {},
       ...(payload.tags?.length ? { tags: payload.tags } : {}),
+      ...(payload.saveToDrive !== undefined ? { save_to_drive: payload.saveToDrive } : {}),
+      ...(payload.queueForAgent !== undefined ? { queue_for_agent: payload.queueForAgent } : {}),
+      ...(payload.deferOntology !== undefined ? { defer_ontology: payload.deferOntology } : {}),
     };
     return apiRequest<IngestDocumentResult>("/api/v1/documents/ingest-url", {
       method: "POST",
       body,
     });
   },
-  ingestText(
-    payload: IngestTextPayload,
-  ): Promise<IngestDocumentResult & { drive_file?: Record<string, unknown> }> {
+  ingestText(payload: IngestTextPayload): Promise<IngestDocumentResult> {
     const body: Record<string, unknown> = {
       title: payload.title,
       content: payload.content,
       metadata: payload.tags?.length ? { tags: payload.tags } : {},
       ...(payload.tags?.length ? { tags: payload.tags } : {}),
       ...(payload.saveToDrive !== undefined ? { save_to_drive: payload.saveToDrive } : {}),
+      ...(payload.queueForAgent !== undefined ? { queue_for_agent: payload.queueForAgent } : {}),
+      ...(payload.deferOntology !== undefined ? { defer_ontology: payload.deferOntology } : {}),
     };
-    return apiRequest<IngestDocumentResult & { drive_file?: Record<string, unknown> }>(
-      "/api/v1/documents/ingest",
-      {
-        method: "POST",
-        body,
-      },
-    );
+    return apiRequest<IngestDocumentResult>("/api/v1/documents/ingest", {
+      method: "POST",
+      body,
+    });
+  },
+  importLinkML(payload: ImportLinkMLPayload): Promise<LinkMLImportResult> {
+    const body: Record<string, unknown> = {
+      schema_yaml: payload.schema_yaml,
+      data_yaml: payload.data_yaml,
+      ...(payload.document_id?.trim() ? { document_id: payload.document_id.trim() } : {}),
+      ...(payload.document_title?.trim() ? { document_title: payload.document_title.trim() } : {}),
+      ...(payload.source_url?.trim() ? { source_url: payload.source_url.trim() } : {}),
+    };
+    return apiRequest<LinkMLImportResult>("/api/v1/documents/import-linkml", {
+      method: "POST",
+      body,
+    });
   },
   getLogs(docId: string): Promise<DocumentLogsResponse> {
     return apiRequest<DocumentLogsResponse>(`/api/v1/documents/${encodeURIComponent(docId)}/logs`);

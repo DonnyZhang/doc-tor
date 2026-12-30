@@ -17,6 +17,12 @@ from doc_tor.ontology.linkml import (
     render_linkml_yaml,
     validate_linkml_schema,
 )
+from doc_tor.ontology.linkml_importer import (
+    FORBIDDEN_DOMAIN_NAMES,
+    LinkMLImporter,
+    LinkMLImportError,
+    LinkMLImportResult,
+)
 from doc_tor.ontology.manager import OntologyManager
 from doc_tor.ontology.query import (
     AggregationSpec,
@@ -38,6 +44,7 @@ from doc_tor.ontology.schema import DEFAULT_ONTOLOGY_TYPES, DEFAULT_RELATIONS
 __all__ = [
     "DEFAULT_ONTOLOGY_TYPES",
     "DEFAULT_RELATIONS",
+    "FORBIDDEN_DOMAIN_NAMES",
     "AggregationSpec",
     "ConstraintEvaluator",
     "ConstraintQueryRequest",
@@ -45,6 +52,9 @@ __all__ = [
     "DomainQueryRequest",
     "DynamicOntologyEngine",
     "LinkMLBuildResult",
+    "LinkMLImportError",
+    "LinkMLImportResult",
+    "LinkMLImporter",
     "LinkMLSchemaBuilder",
     "LinkMLValidationIssue",
     "LinkQueryRequest",

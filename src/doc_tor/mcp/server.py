@@ -382,6 +382,48 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 },
             },
         },
+        {
+            "name": "import_linkml_package",
+            "description": (
+                "Validate and idempotently import a paired LinkML schema YAML and data YAML "
+                "package (BusinessDomains, ObjectTypes, entities, property facts, stateful "
+                "links, rules, and constraints) produced by an external offline Agent into "
+                "doc-tor's dynamic ontology."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "required": ["schema_yaml", "data_yaml"],
+                "properties": {
+                    "schema_yaml": {
+                        "type": "string",
+                        "description": "LinkML schema YAML string (<doc_id>.schema.linkml.yaml).",
+                    },
+                    "data_yaml": {
+                        "type": "string",
+                        "description": "Paired LinkML data YAML string (<doc_id>.data.yaml).",
+                    },
+                    "document_id": {
+                        "type": "string",
+                        "description": "Optional target document ID.",
+                    },
+                    "document_title": {
+                        "type": "string",
+                        "description": "Optional human-readable document title.",
+                    },
+                    "source_url": {
+                        "type": "string",
+                        "description": "Optional original source URL.",
+                    },
+                    "source_markdown": {
+                        "type": "string",
+                        "description": (
+                            "Optional full source Markdown to restore the document if missing "
+                            "from local storage."
+                        ),
+                    },
+                },
+            },
+        },
     ]
 
 
@@ -612,6 +654,22 @@ class OntologyMCPServer:
                 wait=bool(args.get("wait", True)),
             )
             return job.model_dump(mode="json")
+        if name == "import_linkml_package":
+            schema_yaml = str(args.get("schema_yaml") or "")
+            data_yaml = str(args.get("data_yaml") or "")
+            if not schema_yaml.strip() or not data_yaml.strip():
+                raise ValueError("Both 'schema_yaml' and 'data_yaml' are required.")
+            doc_id_arg = args.get("document_id")
+            source_md_arg = args.get("source_markdown")
+            return self.kb.import_linkml_package(
+                schema_yaml=schema_yaml,
+                data_yaml=data_yaml,
+                document_id=str(doc_id_arg).strip() if doc_id_arg is not None else None,
+                document_title=str(args.get("document_title") or ""),
+                source_url=str(args.get("source_url") or ""),
+                source_markdown=str(source_md_arg) if source_md_arg is not None else None,
+                trigger="mcp_linkml_import",
+            )
         raise ValueError(f"Unknown MCP tool: {name}")
 
     def _read_resource(self, uri: str) -> dict[str, Any]:
