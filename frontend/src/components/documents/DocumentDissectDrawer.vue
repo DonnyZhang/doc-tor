@@ -14,11 +14,12 @@ import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
 import type {
   ComplianceReport,
+  DissectionLink,
   DocumentDissection,
   EntityInstance,
   LinkMLBuildResult,
 } from "@/types/api";
-import { copyToClipboard } from "@/utils/format";
+import { copyToClipboard, formatPropertyValue } from "@/utils/format";
 
 const props = defineProps<{
   open: boolean;
@@ -43,13 +44,26 @@ const loadAction = useAsyncAction(async (docId: string) => {
     documentsApi.getDissection(docId),
     documentsApi.evaluateDocument(docId),
   ]);
+  if (props.documentId !== docId) return;
   dissection.value = dis;
   compliance.value = comp;
 });
 
 const loadLinkmlAction = useAsyncAction(async (docId: string) => {
-  linkmlModel.value = await documentsApi.getLinkML(docId);
+  const res = await documentsApi.getLinkML(docId);
+  if (props.documentId !== docId) return;
+  linkmlModel.value = res;
 });
+
+function retryDissection() {
+  if (!props.documentId) return;
+  loadAction.run(props.documentId);
+}
+
+function retryLinkml() {
+  if (!props.documentId) return;
+  loadLinkmlAction.run(props.documentId);
+}
 
 watch(
   () => [props.open, props.documentId] as const,
@@ -59,13 +73,16 @@ watch(
       dissection.value = null;
       compliance.value = null;
       linkmlModel.value = null;
+      loadAction.error.value = null;
+      loadLinkmlAction.error.value = null;
       loadAction.run(docId);
     }
   },
+  { immediate: true },
 );
 
 watch(activeTab, (tab) => {
-  if (tab === "linkml" && props.documentId && !linkmlModel.value) {
+  if (tab === "linkml" && props.documentId && !linkmlModel.value && !loadLinkmlAction.loading.value) {
     loadLinkmlAction.run(props.documentId);
   }
 });
@@ -77,6 +94,26 @@ const entityMap = computed(() => {
   }
   return map;
 });
+
+function resolveLinkSource(item: DissectionLink): string {
+  return (
+    item.source ||
+    entityMap.value.get(item.source_id || item.source_entity_id || "")?.name ||
+    item.source_id ||
+    item.source_entity_id ||
+    "-"
+  );
+}
+
+function resolveLinkTarget(item: DissectionLink): string {
+  return (
+    item.target ||
+    entityMap.value.get(item.target_id || item.target_entity_id || "")?.name ||
+    item.target_id ||
+    item.target_entity_id ||
+    "-"
+  );
+}
 
 const tabs = computed<PivotTab[]>(() => [
   { id: "compliance", label: pick("合规打分卡", "Compliance"), count: compliance.value?.grade ?? "-" },
@@ -119,6 +156,7 @@ function linkTone(status?: string): BadgeTone {
     case "required":
       return "brand";
     case "conditional":
+    case "planned":
     case "pending":
       return "warning";
     case "prohibited":
@@ -126,6 +164,11 @@ function linkTone(status?: string): BadgeTone {
     default:
       return "neutral";
   }
+}
+
+function ruleModalityTone(modality?: string): BadgeTone {
+  if (modality === "must_not" || modality === "FORBIDDEN") return "danger";
+  return "brand";
 }
 
 async function copyJson() {
@@ -154,6 +197,18 @@ async function copyJson() {
       :title="pick('正在剖析文档本体与合规指标...', 'Dissecting ontology & evaluating compliance...')"
     />
 
+    <FluentEmptyState
+      v-else-if="loadAction.error.value"
+      :title="pick('加载文档剖析结果失败', 'Failed to load document dissection')"
+      :description="loadAction.error.value"
+    >
+      <template #action>
+        <FluentButton appearance="primary" @click="retryDissection">
+          {{ pick("重试", "Retry") }}
+        </FluentButton>
+      </template>
+    </FluentEmptyState>
+
     <div v-else-if="dissection && compliance" class="f-dissect-body">
       <FluentPivot v-model="activeTab" :tabs="tabs" :aria-label="pick('剖析维度', 'Dissection dimensions')" />
 
@@ -177,7 +232,7 @@ async function copyJson() {
             <div v-if="Object.keys(item.properties || {}).length" class="f-kv-inline">
               <span v-for="(val, key) in item.properties" :key="String(key)" class="f-kv-pair">
                 <span class="f-kv-k">{{ key }}:</span>
-                <strong>{{ val }}</strong>
+                <strong>{{ formatPropertyValue(val) }}</strong>
               </span>
             </div>
             <span v-else class="f-ent-summary">{{ item.summary || "-" }}</span>
@@ -196,9 +251,9 @@ async function copyJson() {
         >
           <template #cell-relation="{ item }">
             <div class="f-link-expr">
-              <strong>{{ entityMap.get(item.source_entity_id)?.name || item.source_entity_id }}</strong>
+              <strong>{{ resolveLinkSource(item) }}</strong>
               <code class="f-rel-code">{{ item.relation_type }}</code>
-              <strong>{{ entityMap.get(item.target_entity_id)?.name || item.target_entity_id }}</strong>
+              <strong>{{ resolveLinkTarget(item) }}</strong>
             </div>
             <div v-if="item.condition" class="f-link-cond">IF ({{ item.condition }})</div>
             <div v-if="item.evidence_excerpt" class="f-link-ev">{{ item.evidence_excerpt }}</div>
@@ -222,9 +277,30 @@ async function copyJson() {
           :data-download-url="documentsApi.downloadLinkMLUrl(documentId, 'data')"
         />
         <FluentEmptyState
-          v-else
+          v-else-if="loadLinkmlAction.loading.value"
           :title="pick('正在生成 LinkML 本体定义与数据示例...', 'Generating LinkML schema & data instances...')"
         />
+        <FluentEmptyState
+          v-else-if="loadLinkmlAction.error.value"
+          :title="pick('生成 LinkML 失败', 'Failed to generate LinkML')"
+          :description="loadLinkmlAction.error.value"
+        >
+          <template #action>
+            <FluentButton appearance="primary" @click="retryLinkml">
+              {{ pick("重试", "Retry") }}
+            </FluentButton>
+          </template>
+        </FluentEmptyState>
+        <FluentEmptyState
+          v-else
+          :title="pick('暂无 LinkML 输出', 'No LinkML model loaded')"
+        >
+          <template #action>
+            <FluentButton appearance="primary" @click="retryLinkml">
+              {{ pick("生成 LinkML", "Generate LinkML") }}
+            </FluentButton>
+          </template>
+        </FluentEmptyState>
       </div>
 
       <div v-else class="f-dissect-pane f-rules-pane">
@@ -232,7 +308,7 @@ async function copyJson() {
           <h3 class="f-sub-title">{{ pick("业务规则", "Business Rules") }} ({{ dissection.rules.length }})</h3>
           <FluentDataList :items="dissection.rules" :columns="ruleColumns" dense>
             <template #cell-modality="{ item }">
-              <FluentBadge :tone="item.modality === 'FORBIDDEN' ? 'danger' : 'brand'">
+              <FluentBadge :tone="ruleModalityTone(item.modality)">
                 {{ item.modality }}
               </FluentBadge>
             </template>
@@ -270,6 +346,17 @@ async function copyJson() {
         </div>
       </div>
     </div>
+
+    <FluentEmptyState
+      v-else
+      :title="pick('暂无可展示的剖析数据', 'No dissection data available')"
+    >
+      <template #action>
+        <FluentButton appearance="primary" @click="retryDissection">
+          {{ pick("重新加载", "Reload") }}
+        </FluentButton>
+      </template>
+    </FluentEmptyState>
   </FluentDrawer>
 </template>
 

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
-import { useRoute } from "vue-router";
+import { useRoute, useRouter } from "vue-router";
 import { documentsApi } from "@/api/modules/documents";
 import DocumentDissectDrawer from "@/components/documents/DocumentDissectDrawer.vue";
 import DocumentEditDrawer from "@/components/documents/DocumentEditDrawer.vue";
@@ -22,9 +22,10 @@ import { useDriveStore } from "@/stores/drive";
 import { useOntologyStore } from "@/stores/ontology";
 import { useWikiStore } from "@/stores/wiki";
 import type { DocumentItem, ProcessingRunSummary } from "@/types/api";
-import { formatDateTime } from "@/utils/format";
+import { formatDateTime, getDocTags } from "@/utils/format";
 
 const route = useRoute();
+const router = useRouter();
 const { pick } = useI18n();
 const toast = useToast();
 const docsStore = useDocumentsStore();
@@ -56,13 +57,16 @@ const tabs = computed<PivotTab[]>(() => [
 
 const filteredDocs = computed(() => {
   const q = filterQuery.value.trim().toLowerCase();
+  const targetTag = selectedTag.value.trim().toLowerCase();
   return docsStore.items.filter((doc) => {
-    if (selectedTag.value && !(doc.tags ?? []).includes(selectedTag.value)) return false;
+    const docTags = getDocTags(doc);
+    if (targetTag && !docTags.some((t) => t.toLowerCase() === targetTag)) return false;
     if (!q) return true;
     return (
       doc.title.toLowerCase().includes(q) ||
       doc.format.toLowerCase().includes(q) ||
-      (doc.tags ?? []).some((t) => t.toLowerCase().includes(q))
+      (doc.source_path ?? "").toLowerCase().includes(q) ||
+      docTags.some((t) => t.toLowerCase().includes(q))
     );
   });
 });
@@ -120,27 +124,45 @@ function openDriveLogs(target: { docId?: string; runId?: string; title: string }
 }
 
 function openRunLogs(run: ProcessingRunSummary) {
-  logsTarget.value = {
-    runId: run.run_id,
-    title: `${run.document_title || run.run_id} · ${pick("流水线日志", "Run Detail")}`,
-  };
+  const runId = run.id || run.run_id;
+  const runTitle =
+    (typeof run.summary?.title === "string" && run.summary.title.trim()) ||
+    run.document_title ||
+    run.source_label ||
+    runId ||
+    "-";
+  logsTarget.value = { runId, title: `${runTitle} · ${pick("流水线日志", "Run Detail")}` };
   logsOpen.value = true;
 }
 
-watch(activeTab, (tab) => {
-  if (tab === "runs") loadRunsAction.run();
-});
+async function openDocFromRouteQuery(docParam: unknown) {
+  const docId = typeof docParam === "string" ? docParam.trim() : "";
+  if (!docId) return;
+  activeTab.value = "list";
+  let match = docsStore.items.find((d) => d.id === docId);
+  if (!match) {
+    await docsStore.fetchAll();
+    match = docsStore.items.find((d) => d.id === docId);
+  }
+  openDissect(match ? { id: match.id, title: match.title } : { id: docId, title: docId });
+  const nextQuery = { ...route.query };
+  delete nextQuery.doc;
+  router.replace({ query: nextQuery });
+}
+
+watch(activeTab, (tab) => { if (tab === "runs") loadRunsAction.run(); }, { immediate: true });
 
 watch(
   () => route.query.tab,
-  (qTab) => {
-    if (typeof qTab === "string" && VALID_TABS.has(qTab)) activeTab.value = qTab;
-  },
+  (qTab) => { if (typeof qTab === "string" && VALID_TABS.has(qTab)) activeTab.value = qTab; },
 );
+
+watch(() => route.query.doc, (qDoc) => { if (qDoc) openDocFromRouteQuery(qDoc); });
 
 onMounted(() => {
   if (!docsStore.items.length) docsStore.fetchAll();
   driveStore.fetchStatus();
+  if (route.query.doc) openDocFromRouteQuery(route.query.doc);
 });
 </script>
 
@@ -189,30 +211,27 @@ onMounted(() => {
             :key="tg.tag"
             type="button"
             class="f-chip"
-            :aria-pressed="selectedTag === tg.tag"
-            @click="selectedTag = selectedTag === tg.tag ? '' : tg.tag"
+            :title="`#${tg.tag} (${tg.count})`"
+            :aria-pressed="selectedTag.toLowerCase() === tg.tag.toLowerCase()"
+            @click="selectedTag = selectedTag.toLowerCase() === tg.tag.toLowerCase() ? '' : tg.tag"
           >
-            #{{ tg.tag }} ({{ tg.count }})
+            <span class="f-truncate">#{{ tg.tag }}</span><span>({{ tg.count }})</span>
           </button>
         </div>
       </div>
 
-      <FluentDataList
-        :items="filteredDocs"
-        :columns="docColumns"
-        :aria-label="pick('文档数据列表', 'Documents data list')"
-      >
+      <FluentDataList :items="filteredDocs" :columns="docColumns" :aria-label="pick('文档数据列表', 'Documents data list')">
         <template #cell-title="{ item }">
           <div class="f-doc-title">{{ item.title }}</div>
-          <div class="f-doc-path f-truncate">{{ item.source_path || item.id }}</div>
+          <div class="f-doc-path f-truncate" :title="item.source_path || item.id">{{ item.source_path || item.id }}</div>
         </template>
         <template #cell-format="{ item }">
           <FluentBadge tone="info" shape="rounded">{{ item.format }}</FluentBadge>
         </template>
         <template #cell-tags="{ item }">
           <div class="f-tag-list">
-            <FluentBadge v-for="tg in item.tags || []" :key="tg" tone="neutral">{{ tg }}</FluentBadge>
-            <span v-if="!(item.tags || []).length" class="f-muted">-</span>
+            <FluentBadge v-for="tg in getDocTags(item)" :key="tg" tone="neutral">{{ tg }}</FluentBadge>
+            <span v-if="!getDocTags(item).length" class="f-muted">-</span>
           </div>
         </template>
         <template #cell-created_at="{ item }">
@@ -220,18 +239,10 @@ onMounted(() => {
         </template>
         <template #cell-actions="{ item }">
           <div class="f-row-actions">
-            <FluentButton size="sm" appearance="primary" @click="openDissect(item)">
-              {{ pick("剖析", "Dissect") }}
-            </FluentButton>
-            <FluentButton size="sm" appearance="subtle" @click="openDocLogs(item)">
-              {{ pick("日志", "Logs") }}
-            </FluentButton>
-            <FluentButton size="sm" appearance="subtle" @click="openEdit(item)">
-              {{ pick("编辑", "Edit") }}
-            </FluentButton>
-            <FluentButton size="sm" appearance="subtle" @click="deleteDocAction.run(item)">
-              {{ pick("删除", "Delete") }}
-            </FluentButton>
+            <FluentButton size="sm" appearance="primary" @click="openDissect(item)">{{ pick("剖析", "Dissect") }}</FluentButton>
+            <FluentButton size="sm" appearance="subtle" @click="openDocLogs(item)">{{ pick("日志", "Logs") }}</FluentButton>
+            <FluentButton size="sm" appearance="subtle" @click="openEdit(item)">{{ pick("编辑", "Edit") }}</FluentButton>
+            <FluentButton size="sm" appearance="subtle" @click="deleteDocAction.run(item)">{{ pick("删除", "Delete") }}</FluentButton>
           </div>
         </template>
         <template #empty>
@@ -258,22 +269,13 @@ onMounted(() => {
     </section>
 
     <section v-else class="f-docs-section">
-      <DocumentRunsList :runs="recentRuns" @inspect="openRunLogs" />
+      <DocumentRunsList :runs="recentRuns" :loading="loadRunsAction.loading.value" @inspect="openRunLogs" />
     </section>
 
     <DocumentIngestDrawer v-model:open="ingestOpen" @ingested="refreshAll" />
-    <DocumentDissectDrawer
-      v-model:open="dissectOpen"
-      :document-id="dissectTarget?.id ?? null"
-      :document-title="dissectTarget?.title ?? ''"
-    />
+    <DocumentDissectDrawer v-model:open="dissectOpen" :document-id="dissectTarget?.id ?? null" :document-title="dissectTarget?.title ?? ''" />
     <DocumentEditDrawer v-model:open="editOpen" :document="editTarget" @saved="refreshAll" />
-    <DocumentLogsDrawer
-      v-model:open="logsOpen"
-      :document-id="logsTarget.docId"
-      :run-id="logsTarget.runId"
-      :title="logsTarget.title"
-    />
+    <DocumentLogsDrawer v-model:open="logsOpen" :document-id="logsTarget.docId" :run-id="logsTarget.runId" :title="logsTarget.title" />
   </div>
 </template>
 
@@ -281,8 +283,12 @@ onMounted(() => {
 .f-docs-view, .f-docs-section { display: flex; flex-direction: column; gap: var(--space-l); }
 .f-docs-toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-m); flex-wrap: wrap; }
 .f-docs-search { max-width: 340px; }
-.f-doc-title { font-weight: var(--font-weight-semibold); }
+.f-doc-title { font-weight: var(--font-weight-semibold); min-width: 0; overflow-wrap: anywhere; }
 .f-doc-path, .f-muted { font-size: var(--font-size-200); color: var(--color-neutral-foreground-3); }
+.f-doc-path { min-width: 0; max-width: 100%; }
 .f-tag-list { display: flex; gap: 4px; flex-wrap: wrap; }
-.f-row-actions { display: inline-flex; align-items: center; gap: 2px; }
+.f-row-actions { display: inline-flex; align-items: center; gap: 2px; flex-wrap: wrap; }
+@media (max-width: 640px) {
+  .f-doc-path { white-space: normal; overflow-wrap: anywhere; word-break: break-word; min-width: 0; max-width: 100%; }
+}
 </style>

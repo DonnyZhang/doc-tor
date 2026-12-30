@@ -7,21 +7,21 @@ import type {
 } from "@/types/api";
 
 export interface AskPayload {
-  query: string;
-  channel?: string;
+  question: string;
+  mode?: string;
   top_k?: number;
-  use_reranker?: boolean;
+  rerank?: boolean;
   save_to_wiki?: boolean;
   conversation_id?: string | null;
-  tag?: string | null;
+  tags?: string[];
 }
 
 export interface SearchPayload {
   query: string;
-  channel?: string;
+  mode?: string;
   top_k?: number;
-  use_reranker?: boolean;
-  tag?: string | null;
+  rerank?: boolean;
+  tags?: string[];
 }
 
 export const retrievalApi = {

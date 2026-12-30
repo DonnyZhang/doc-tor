@@ -17,8 +17,10 @@ export function useAsyncAction<TArgs extends unknown[], TResult>(
   const loading = ref(false);
   const error = ref<string | null>(null);
   const toast = useToast();
+  let activeCount = 0;
 
   async function run(...args: TArgs): Promise<TResult | undefined> {
+    activeCount += 1;
     loading.value = true;
     error.value = null;
     try {
@@ -35,7 +37,8 @@ export function useAsyncAction<TArgs extends unknown[], TResult>(
       }
       return undefined;
     } finally {
-      loading.value = false;
+      activeCount = Math.max(0, activeCount - 1);
+      loading.value = activeCount > 0;
     }
   }
 

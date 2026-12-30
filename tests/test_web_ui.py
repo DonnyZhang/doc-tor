@@ -71,7 +71,9 @@ def test_web_ui_static_assets(settings: Settings) -> None:
         assert "ontology_extract" in js
         assert "处理日志" in js
         assert "dissect-dialog" in js
-        assert "form-dialog" in js
+        assert "f-ont-form-" in js
+        assert "/api/v2/ontologies/paths/query" in js
+        assert "f-md-datalist" in css
         # Enforce zero <table> tags in rendered Vue bundle
         assert "<table" not in js
 

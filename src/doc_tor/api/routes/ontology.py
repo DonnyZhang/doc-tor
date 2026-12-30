@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
-from doc_tor.models.ontology import EntityInstance, OntologyType, RelationLink
+from doc_tor.models.ontology import EntityInstance, LinkStatus, OntologyType, RelationLink
 from doc_tor.pipeline import KnowledgeBase
 
 router = APIRouter(prefix="/ontology", tags=["ontology"])
@@ -39,6 +39,9 @@ class AddLinkRequest(BaseModel):
     source_entity_id: str
     relation_type: str
     target_entity_id: str
+    status: str = LinkStatus.ACTIVE.value
+    condition: str = ""
+    evidence_excerpt: str = ""
     properties: dict[str, Any] = Field(default_factory=dict)
     weight: float = 1.0
     evidence_chunk_id: str | None = None
@@ -70,6 +73,8 @@ def list_entities(
 
 @router.post("/entities", response_model=EntityInstance)
 def add_entity(payload: AddEntityRequest, request: Request) -> EntityInstance:
+    if not payload.name.strip():
+        raise HTTPException(status_code=400, detail="Entity name must not be empty")
     return _kb(request).ontology.add_entity(
         name=payload.name,
         entity_type=payload.entity_type,
@@ -146,6 +151,11 @@ def list_links(
 @router.post("/links", response_model=RelationLink)
 def add_link(payload: AddLinkRequest, request: Request) -> RelationLink:
     kb = _kb(request)
+    if payload.source_entity_id == payload.target_entity_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Source and target entity IDs must be different",
+        )
     if kb.ontology.get_entity(payload.source_entity_id) is None:
         raise HTTPException(status_code=404, detail="Source entity not found")
     if kb.ontology.get_entity(payload.target_entity_id) is None:
@@ -157,6 +167,9 @@ def add_link(payload: AddLinkRequest, request: Request) -> RelationLink:
         properties=payload.properties,
         weight=payload.weight,
         evidence_chunk_id=payload.evidence_chunk_id,
+        status=payload.status,
+        condition=payload.condition,
+        evidence_excerpt=payload.evidence_excerpt,
     )
 
 
@@ -172,11 +185,13 @@ def delete_link(link_id: str, request: Request) -> dict[str, Any]:
 def evaluate_ontology_compliance(
     request: Request,
     document_id: str | None = Query(default=None),
+    domain: str | None = Query(default=None),
     warning_headroom_pct: float = Query(default=10.0, ge=0.0, le=100.0),
 ) -> dict[str, Any]:
-    """Evaluate ontology constraints across the entire knowledge base or one document."""
+    """Evaluate ontology constraints across the entire knowledge base, a domain, or one document."""
     report = _kb(request).evaluate_compliance(
         document_id=document_id,
+        domain=domain,
         warning_headroom_pct=warning_headroom_pct,
     )
     if report is None:

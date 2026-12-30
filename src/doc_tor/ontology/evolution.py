@@ -2506,15 +2506,26 @@ class DynamicOntologyEngine:
         existing = self.graph_store.get_domain(api_name)
         if existing is None:
             return None
-        updates: dict[str, Any] = {"version": existing.version + 1}
-        if display_name is not None and display_name.strip():
-            updates["display_name"] = display_name.strip()
+        if display_name is not None and not display_name.strip():
+            raise ValueError("Domain display_name must not be empty.")
+        field_updates: dict[str, Any] = {}
+        if display_name is not None:
+            cleaned_display = display_name.strip()
+            if cleaned_display != existing.display_name:
+                field_updates["display_name"] = cleaned_display
         if description is not None:
-            updates["description"] = description.strip()
+            cleaned_desc = description.strip()
+            if cleaned_desc != existing.description:
+                field_updates["description"] = cleaned_desc
         if keywords is not None:
-            updates["keywords"] = [k.strip() for k in keywords if k.strip()]
-        if locked is not None:
-            updates["locked"] = locked
+            cleaned_keywords = [k.strip() for k in keywords if k.strip()]
+            if cleaned_keywords != existing.keywords:
+                field_updates["keywords"] = cleaned_keywords
+        if locked is not None and locked != existing.locked:
+            field_updates["locked"] = locked
+        if not field_updates:
+            return existing
+        updates: dict[str, Any] = {"version": existing.version + 1, **field_updates}
         updated = self.graph_store.upsert_domain(existing.model_copy(update=updates))
         rev = self.graph_store.bump_ontology_revision()
         self.graph_store.record_evolution_event(

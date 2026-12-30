@@ -2,24 +2,19 @@
 title: Architecture
 type: concept
 created_at: '2026-12-24T16:38:35.132902+00:00'
-updated_at: '2026-12-30T02:17:03.421121+00:00'
-revision: 20
+updated_at: '2026-12-30T07:28:09.942163+00:00'
+revision: 21
 body_hash: 1badf12cd6009355
 updated_by: manual
 origin: manual
 sources:
 - path: pyproject.toml
-  content_hash: bd3fc59b1f3be1b946f1e94aa51f29f652ea6adf3a652410fcd73ef771c10cd8
+  content_hash: 02d1cb3c0b23bb27c9c3fbb96c893f0ff9bce7a7a655374906bb2c847a0f6255
 - path: src/doc_tor/pipeline.py
-  content_hash: 6c1aff19c059e7ef757088eee021b58c35f8dd74c2516be0cd4e823676368f72
+  content_hash: c16bf65c26f53f090e6190023c8c57f5cd26fd02fd07c13af84600f87c6ee012
 - path: src/doc_tor/wiki/linter.py
   content_hash: 6a2182b965153054343ebfbfa7a8b07e3dcc4670b6bae0518d90e5aaab3b827d
 changelog:
-- rev: 1
-  at: '2026-12-24T16:38:35.132902+00:00'
-  by: doc-tor
-  note: Migrate architecture documentation into governed docs/concepts/architecture.md.
-  body_hash: 928fd60772d6a869
 - rev: 2
   at: '2026-12-24T17:15:25.916175+00:00'
   by: doc-tor
@@ -127,6 +122,12 @@ changelog:
   by: manual
   note: 'v0.4.1: fix gdrive CLI Google Workspace export flags and self-heal legacy
     entity_links columns'
+  body_hash: 1badf12cd6009355
+- rev: 21
+  at: '2026-12-30T07:28:09.942163+00:00'
+  by: manual
+  note: 'v0.4.2: full web UI user-operation E2E audit fixes across Ask, Documents,
+    Wiki, Doctor, Docs, Ontology, and mobile'
   body_hash: 1badf12cd6009355
 ---
 

@@ -1,18 +1,27 @@
 <script setup lang="ts">
 import { onMounted, ref, watch } from "vue";
+import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
 
 const toast = useToast();
+const { pick } = useI18n();
 const hostRef = ref<HTMLElement | null>(null);
 const supportsPopover =
   typeof HTMLElement !== "undefined" && Object.hasOwn(HTMLElement.prototype, "popover");
 
-function syncTopLayer(hasItems: boolean) {
+function syncTopLayer(hasItems: boolean, promote = false) {
   const el = hostRef.value as (HTMLElement & { showPopover?: () => void; hidePopover?: () => void }) | null;
   if (!el || !supportsPopover) return;
   try {
     if (hasItems) {
-      if (!el.matches(":popover-open")) el.showPopover?.();
+      if (el.matches(":popover-open")) {
+        if (promote) {
+          el.hidePopover?.();
+          el.showPopover?.();
+        }
+      } else {
+        el.showPopover?.();
+      }
     } else if (el.matches(":popover-open")) {
       el.hidePopover?.();
     }
@@ -22,14 +31,16 @@ function syncTopLayer(hasItems: boolean) {
 }
 
 onMounted(() => {
-  syncTopLayer(toast.toasts.value.length > 0);
+  syncTopLayer(toast.toasts.value.length > 0, true);
 });
 
 watch(
-  () => toast.toasts.value.length,
-  (len) => {
-    syncTopLayer(len > 0);
+  () => toast.toasts.value.map((item) => item.id),
+  (nextIds, prevIds = []) => {
+    const hasNew = nextIds.some((id) => !prevIds.includes(id));
+    syncTopLayer(nextIds.length > 0, hasNew);
   },
+  { flush: "post" },
 );
 </script>
 
@@ -45,7 +56,7 @@ watch(
     :class="{ 'has-toasts': toast.toasts.value.length > 0 }"
     :popover="supportsPopover ? 'manual' : undefined"
     role="region"
-    aria-label="通知提示"
+    :aria-label="pick('通知提示', 'Notifications')"
   >
     <TransitionGroup name="f-toast-slide" tag="div" class="f-toast-stack">
       <div
@@ -87,7 +98,7 @@ watch(
         <button
           type="button"
           class="f-toast-close"
-          aria-label="关闭通知"
+          :aria-label="pick('关闭通知', 'Dismiss notification')"
           @click="toast.dismiss(item.id)"
         >
           <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8">

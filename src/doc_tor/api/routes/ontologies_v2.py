@@ -191,13 +191,16 @@ def update_domain(
     request: Request,
 ) -> dict[str, Any]:
     """Curate or lock a BusinessDomain so automatic evolution preserves manual edits."""
-    updated = _kb(request).ontology_evolution.update_domain(
-        domain_api_name,
-        display_name=payload.display_name,
-        description=payload.description,
-        keywords=payload.keywords,
-        locked=payload.locked,
-    )
+    try:
+        updated = _kb(request).ontology_evolution.update_domain(
+            domain_api_name,
+            display_name=payload.display_name,
+            description=payload.description,
+            keywords=payload.keywords,
+            locked=payload.locked,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if updated is None:
         raise HTTPException(status_code=404, detail=f"Domain '{domain_api_name}' not found")
     return updated.model_dump(mode="json")
@@ -211,7 +214,9 @@ def merge_domains(payload: MergeDomainsRequest, request: Request) -> dict[str, A
             payload.source_domain, payload.target_domain
         )
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        msg = str(exc)
+        status_code = 404 if "not found" in msg.lower() else 400
+        raise HTTPException(status_code=status_code, detail=msg) from exc
     return merged.model_dump(mode="json")
 
 
@@ -451,7 +456,7 @@ def query_domain_objects(
     request: Request,
 ) -> dict[str, Any]:
     """Query ObjectSet scoped to a specific BusinessDomain."""
-    scoped = payload.model_copy(update={"domain": domain_api_name})
+    scoped = payload.model_copy(update={"domain": domain_api_name, "domains": []})
     try:
         return _kb(request).ontology_query.query_objects(scoped)
     except ValueError as exc:
@@ -465,7 +470,7 @@ def query_domain_links(
     request: Request,
 ) -> dict[str, Any]:
     """Query stateful relationship links scoped to a specific BusinessDomain."""
-    scoped = payload.model_copy(update={"domain": domain_api_name})
+    scoped = payload.model_copy(update={"domain": domain_api_name, "domains": []})
     try:
         return _kb(request).ontology_query.query_links(scoped)
     except ValueError as exc:
@@ -555,6 +560,7 @@ def osdk_search_domain_objects_by_type(
     scoped = body.model_copy(
         update={
             "domain": domain_api_name,
+            "domains": [],
             "object_types": [object_type],
         }
     )

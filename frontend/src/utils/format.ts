@@ -29,31 +29,196 @@ export function parseTagsCsv(raw: string): string[] {
     .filter(Boolean);
 }
 
+export function formatPropertyValue(val: unknown): string {
+  if (val === null || val === undefined || val === "") return "-";
+  if (typeof val === "string") return val;
+  if (typeof val === "number" || typeof val === "boolean") return String(val);
+  if (Array.isArray(val)) {
+    if (val.length === 0) return "-";
+    const allPrimitive = val.every(
+      (item) =>
+        item === null ||
+        item === undefined ||
+        typeof item === "string" ||
+        typeof item === "number" ||
+        typeof item === "boolean",
+    );
+    if (allPrimitive) {
+      return (
+        val
+          .filter((item) => item !== null && item !== undefined && item !== "")
+          .map((item) => String(item))
+          .join(", ") || "-"
+      );
+    }
+    try {
+      return JSON.stringify(val);
+    } catch {
+      return "[array]";
+    }
+  }
+  if (typeof val === "object") {
+    const rec = val as Record<string, unknown>;
+    if ("raw" in rec && rec.raw !== undefined && "slot" in rec && Object.keys(rec).length <= 4) {
+      return formatPropertyValue(rec.raw);
+    }
+    if (Object.keys(rec).length === 0) return "-";
+    try {
+      return JSON.stringify(rec);
+    } catch {
+      return "[object]";
+    }
+  }
+  return String(val);
+}
+
+export function getDocTags(
+  doc?: { tags?: unknown; metadata?: Record<string, unknown> | null } | null,
+): string[] {
+  if (!doc) return [];
+  const raw =
+    Array.isArray(doc.tags) && doc.tags.length > 0 ? doc.tags : doc.metadata?.tags;
+  if (Array.isArray(raw)) {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of raw) {
+      const tag = String(item ?? "").trim();
+      if (tag && !seen.has(tag)) {
+        seen.add(tag);
+        out.push(tag);
+      }
+    }
+    return out;
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    return parseTagsCsv(raw);
+  }
+  return [];
+}
+
 export async function copyToClipboard(text: string): Promise<void> {
   if (navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(text);
-    return;
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      // Fall back to hidden textarea copy when Clipboard API rejects
+    }
   }
   const ta = document.createElement("textarea");
   ta.value = text;
+  ta.setAttribute("readonly", "");
   ta.style.position = "fixed";
   ta.style.opacity = "0";
+  ta.style.pointerEvents = "none";
   document.body.appendChild(ta);
   ta.select();
-  document.execCommand("copy");
-  ta.remove();
+  try {
+    document.execCommand("copy");
+  } finally {
+    ta.remove();
+  }
+}
+
+function decodeBasicEntities(escaped: string): string {
+  return escaped
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
 }
 
 function renderInlineMarkdown(text: string): string {
   let out = escapeHtml(text);
-  out = out.replace(/`([^`]+)`/g, "<code>$1</code>");
+  const codeTokens: string[] = [];
+  const linkTokens: string[] = [];
+
+  // 1. Protect inline `code` spans first so emphasis/link regexes cannot corrupt code containing `*` or `[[...]]`
+  out = out.replace(/`([^`]+)`/g, (_match, code: string) => {
+    const idx = codeTokens.length;
+    codeTokens.push(`<code>${code}</code>`);
+    return `\uE000C${idx}\uE001`;
+  });
+
+  // 2. Render Obsidian [[slug|Label]] and [[slug]] wikilinks into protected tokens
+  out = out.replace(/\[\[([^\]|]+?)(?:\|([^\]]+?))?\]\]/g, (_match, rawSlug: string, rawLabel?: string) => {
+    const cleanSlug = decodeBasicEntities(rawSlug.trim())
+      .split("#")[0]
+      .replace(/\.md$/i, "")
+      .trim();
+    const displayLabel = (rawLabel ?? rawSlug).trim();
+    const idx = linkTokens.length;
+    if (cleanSlug) {
+      linkTokens.push(
+        `<a class="f-wikilink" href="#/wiki?slug=${encodeURIComponent(cleanSlug)}">${displayLabel}</a>`,
+      );
+    } else {
+      linkTokens.push(`<span class="f-wikilink">${displayLabel}</span>`);
+    }
+    return `\uE000L${idx}\uE001`;
+  });
+
+  // 3. Render external Markdown links into protected tokens so URLs with `*` are never corrupted
+  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (_match, label: string, url: string) => {
+    const idx = linkTokens.length;
+    linkTokens.push(`<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+    return `\uE000L${idx}\uE001`;
+  });
+
+  // 4. Emphasis on prose outside code & links
   out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   out = out.replace(/\*([^*]+)\*/g, "<em>$1</em>");
-  out = out.replace(
-    /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g,
-    '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>',
-  );
+
+  // 5. Restore protected link tokens first, then inline code tokens (supports code inside link labels)
+  out = out.replace(/\uE000L(\d+)\uE001/g, (_m, i: string) => linkTokens[Number(i)] ?? "");
+  out = out.replace(/\uE000C(\d+)\uE001/g, (_m, i: string) => codeTokens[Number(i)] ?? "");
   return out;
+}
+
+function splitTableCells(row: string): string[] {
+  const trimmed = row.trim().replace(/^\|/, "").replace(/\|$/, "");
+  const cells: string[] = [];
+  let cur = "";
+  let inCode = false;
+  let wikiDepth = 0;
+
+  for (let idx = 0; idx < trimmed.length; idx += 1) {
+    const ch = trimmed[idx];
+    const next = trimmed[idx + 1];
+    if (ch === "\\" && next === "|") {
+      cur += "|";
+      idx += 1;
+      continue;
+    }
+    if (ch === "`") {
+      inCode = !inCode;
+      cur += ch;
+      continue;
+    }
+    if (!inCode) {
+      if (ch === "[" && next === "[") {
+        wikiDepth += 1;
+        cur += "[[";
+        idx += 1;
+        continue;
+      }
+      if (ch === "]" && next === "]" && wikiDepth > 0) {
+        wikiDepth -= 1;
+        cur += "]]";
+        idx += 1;
+        continue;
+      }
+      if (ch === "|" && wikiDepth === 0) {
+        cells.push(cur.trim());
+        cur = "";
+        continue;
+      }
+    }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
 }
 
 /**
@@ -101,18 +266,11 @@ export function renderMarkdown(md: string): string {
       /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])
     ) {
       closeList();
-      const splitCells = (row: string) =>
-        row
-          .trim()
-          .replace(/^\|/, "")
-          .replace(/\|$/, "")
-          .split("|")
-          .map((c) => c.trim());
-      const headers = splitCells(line);
+      const headers = splitTableCells(line);
       const rows: string[][] = [];
       i += 2;
       while (i < lines.length && lines[i].includes("|") && lines[i].trim() !== "") {
-        rows.push(splitCells(lines[i]));
+        rows.push(splitTableCells(lines[i]));
         i += 1;
       }
       i -= 1;
@@ -144,7 +302,7 @@ export function renderMarkdown(md: string): string {
       continue;
     }
 
-    const headingMatch = line.match(/^(#{1,3})\s+(.+)$/);
+    const headingMatch = line.match(/^(#{1,6})\s+(.+)$/);
     if (headingMatch) {
       closeList();
       const level = headingMatch[1].length;

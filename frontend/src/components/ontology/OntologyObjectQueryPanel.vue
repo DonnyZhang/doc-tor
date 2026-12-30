@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
 import { ontologyApi } from "@/api/modules/ontology";
+import OntologyPagerBar from "@/components/ontology/OntologyPagerBar.vue";
 import FluentBadge from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
 import FluentDataList, { type DataListColumn } from "@/components/ui/FluentDataList.vue";
@@ -15,20 +16,25 @@ import type {
   PagedOntologyResponse,
   WhereFilterNode,
 } from "@/types/api";
+import { formatPropertyValue } from "@/utils/format";
 
 const props = defineProps<{
   domains: BusinessDomainRecord[];
   objectTypes: ObjectTypeView[];
   activeDomain: string;
+  refreshKey?: number;
 }>();
 
 const emit = defineEmits<{
   (e: "inspect-object", obj: OntologyObjectRecord): void;
   (e: "search-around", obj: OntologyObjectRecord): void;
+  (e: "update:active-domain", apiName: string): void;
 }>();
 
 const { pick } = useI18n();
 const toast = useToast();
+
+const PAGE_SIZE = 50;
 
 const domainFilter = ref(props.activeDomain);
 const objectTypeFilter = ref("");
@@ -38,70 +44,178 @@ const semanticEnabled = ref(true);
 const whereField = ref("");
 const whereOp = ref("gte");
 const whereValue = ref("");
-const activePageToken = ref<string | null>(null);
+
+const currentPageToken = ref<string | null>(null);
+const tokenHistory = ref<Array<string | null>>([]);
 const result = ref<PagedOntologyResponse<OntologyObjectRecord> | null>(null);
+const cachedTypeBuckets = ref<Array<{ key: string; count: number }>>([]);
+const loadError = ref<string | null>(null);
+let querySeq = 0;
+
+function clearPagination() {
+  currentPageToken.value = null;
+  tokenHistory.value = [];
+}
+
+watch(whereOp, (op) => {
+  if (op === "exists") {
+    if (whereValue.value !== "true" && whereValue.value !== "false") {
+      whereValue.value = "true";
+    }
+  } else if (whereValue.value === "true" || whereValue.value === "false") {
+    whereValue.value = "";
+  }
+});
+
+// Reset cursor whenever any filter value changes
+watch(
+  [
+    domainFilter,
+    objectTypeFilter,
+    keyword,
+    periodFilter,
+    semanticEnabled,
+    whereField,
+    whereOp,
+    whereValue,
+  ],
+  () => {
+    clearPagination();
+  },
+);
 
 watch(
   () => props.activeDomain,
   (val) => {
-    domainFilter.value = val;
-    submitFreshQuery();
+    if (val !== domainFilter.value) {
+      domainFilter.value = val;
+      cachedTypeBuckets.value = [];
+      submitFreshQuery();
+    }
   },
 );
 
-const runQueryAction = useAsyncAction(async (pageToken: string | null = null) => {
-  let where: WhereFilterNode | undefined;
-  if (whereField.value.trim()) {
-    const op = whereOp.value;
-    const rawVal = whereValue.value.trim();
-    where = {
-      field: whereField.value.trim(),
-      op,
-      value:
-        op === "exists"
-          ? rawVal.toLowerCase() !== "false"
-          : op === "in"
-            ? rawVal.split(",").map((s) => s.trim()).filter(Boolean)
-            : rawVal,
+function onDomainChange() {
+  cachedTypeBuckets.value = [];
+  if (domainFilter.value !== props.activeDomain) {
+    emit("update:active-domain", domainFilter.value);
+  }
+  submitFreshQuery();
+}
+
+function buildWhereFilter(): { ok: true; where: WhereFilterNode | null } | { ok: false } {
+  const field = whereField.value.trim();
+  if (!field) return { ok: true, where: null };
+
+  const op = whereOp.value;
+  const rawVal = whereValue.value.trim();
+  if (op === "exists") {
+    return {
+      ok: true,
+      where: { field, op, value: rawVal.toLowerCase() !== "false" },
     };
   }
-  const resp = await ontologyApi.queryObjects({
-    domain: domainFilter.value || undefined,
-    object_types: objectTypeFilter.value ? [objectTypeFilter.value] : undefined,
-    query: keyword.value.trim() || undefined,
-    semantic: semanticEnabled.value,
-    period: periodFilter.value.trim() || undefined,
-    where: where ?? null,
-    include: ["facts"],
-    aggregations: [{ name: "by_type", type: "count", group_by: "object_type" }],
-    page_size: 50,
-    page_token: pageToken || undefined,
-  });
-  result.value = resp;
-  if (resp.snapshot_warning) {
-    toast.warning(resp.snapshot_warning);
+  if (!rawVal) {
+    toast.warning(
+      pick("请填写 Where 目标值，或清空属性过滤字段", "Enter a Where value or clear the Where field."),
+    );
+    return { ok: false };
   }
-});
+  if (op === "in") {
+    const items = rawVal
+      .split(/[,，]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!items.length) {
+      toast.warning(pick("in 运算符至少需要一个非空值", "Provide at least one value for the 'in' operator."));
+      return { ok: false };
+    }
+    return { ok: true, where: { field, op, value: items } };
+  }
+  return { ok: true, where: { field, op, value: rawVal } };
+}
+
+type PageTransition = "fresh" | "next" | "prev" | "refresh";
+
+const runQueryAction = useAsyncAction(
+  async (targetToken: string | null = null, transition: PageTransition = "fresh") => {
+    const built = buildWhereFilter();
+    if (!built.ok) return;
+
+    const seq = ++querySeq;
+    loadError.value = null;
+    try {
+      const resp = await ontologyApi.queryObjects({
+        domain: domainFilter.value || undefined,
+        object_types: objectTypeFilter.value ? [objectTypeFilter.value] : undefined,
+        query: keyword.value.trim() || undefined,
+        semantic: semanticEnabled.value,
+        period: periodFilter.value.trim() || undefined,
+        where: built.where,
+        include: ["facts"],
+        aggregations: [{ name: "by_type", type: "count", group_by: "object_type" }],
+        page_size: PAGE_SIZE,
+        page_token: targetToken || undefined,
+      });
+
+      if (seq !== querySeq) return;
+      result.value = resp;
+
+      // Update pagination history ONLY after the request succeeds
+      if (transition === "fresh") {
+        tokenHistory.value = [];
+        currentPageToken.value = null;
+      } else if (transition === "next") {
+        tokenHistory.value = [...tokenHistory.value, currentPageToken.value];
+        currentPageToken.value = targetToken;
+      } else if (transition === "prev") {
+        tokenHistory.value = tokenHistory.value.slice(0, -1);
+        currentPageToken.value = targetToken;
+      }
+
+      const incomingBuckets = resp.aggregations?.by_type?.buckets ?? [];
+      if (!objectTypeFilter.value || incomingBuckets.length > 1) {
+        cachedTypeBuckets.value = incomingBuckets.map((b) => ({ key: b.key, count: b.count }));
+      } else if (cachedTypeBuckets.value.length === 0) {
+        cachedTypeBuckets.value = incomingBuckets.map((b) => ({ key: b.key, count: b.count }));
+      }
+
+      if (resp.snapshot_warning) {
+        toast.warning(resp.snapshot_warning);
+      }
+    } catch (err) {
+      if (seq === querySeq) {
+        loadError.value = err instanceof Error ? err.message : String(err);
+      }
+      throw err;
+    }
+  },
+);
 
 function submitFreshQuery() {
-  activePageToken.value = null;
-  runQueryAction.run(null);
+  clearPagination();
+  runQueryAction.run(null, "fresh");
 }
 
 function goNextPage() {
   const nextTok = result.value?.next_page_token ?? null;
   if (!nextTok) return;
-  activePageToken.value = nextTok;
-  runQueryAction.run(nextTok);
+  runQueryAction.run(nextTok, "next");
+}
+
+function goPrevPage() {
+  if (!tokenHistory.value.length) return;
+  const prevTok = tokenHistory.value[tokenHistory.value.length - 1] ?? null;
+  runQueryAction.run(prevTok, "prev");
 }
 
 function resetFirstPage() {
-  activePageToken.value = null;
-  runQueryAction.run(null);
+  submitFreshQuery();
 }
 
 function resetFilters() {
-  domainFilter.value = props.activeDomain;
+  const hadDomain = Boolean(props.activeDomain || domainFilter.value);
+  domainFilter.value = "";
   objectTypeFilter.value = "";
   keyword.value = "";
   periodFilter.value = "";
@@ -109,8 +223,12 @@ function resetFilters() {
   whereField.value = "";
   whereOp.value = "gte";
   whereValue.value = "";
-  activePageToken.value = null;
-  runQueryAction.run(null);
+  cachedTypeBuckets.value = [];
+  clearPagination();
+  if (hadDomain) {
+    emit("update:active-domain", "");
+  }
+  runQueryAction.run(null, "fresh");
 }
 
 function toggleTypeBucket(typeKey: string) {
@@ -118,8 +236,10 @@ function toggleTypeBucket(typeKey: string) {
   submitFreshQuery();
 }
 
-const typeBuckets = computed(
-  () => result.value?.aggregations?.by_type?.buckets ?? [],
+const typeBuckets = computed(() =>
+  cachedTypeBuckets.value.length
+    ? cachedTypeBuckets.value
+    : (result.value?.aggregations?.by_type?.buckets ?? []),
 );
 
 const columns = computed<DataListColumn[]>(() => [
@@ -132,11 +252,20 @@ const columns = computed<DataListColumn[]>(() => [
 function previewProps(propsMap: Record<string, unknown>): Array<[string, string]> {
   return Object.entries(propsMap || {})
     .slice(0, 3)
-    .map(([k, v]) => [k, String(v)]);
+    .map(([k, v]) => [k, formatPropertyValue(v)]);
 }
 
+watch(
+  () => props.refreshKey,
+  (val, oldVal) => {
+    if (val && val !== oldVal) {
+      runQueryAction.run(currentPageToken.value, "refresh");
+    }
+  },
+);
+
 onMounted(() => {
-  runQueryAction.run(null);
+  runQueryAction.run(null, "fresh");
 });
 </script>
 
@@ -147,7 +276,13 @@ onMounted(() => {
         <div class="f-query-row">
           <div class="f-field">
             <label for="obj-domain-sel" class="f-label">{{ pick("业务域", "Domain") }}</label>
-            <select id="obj-domain-sel" v-model="domainFilter" name="domain" class="f-select">
+            <select
+              id="obj-domain-sel"
+              v-model="domainFilter"
+              name="domain"
+              class="f-select"
+              @change="onDomainChange"
+            >
               <option value="">{{ pick("全部业务域", "All Domains") }}</option>
               <option v-for="d in domains" :key="d.api_name" :value="d.api_name">
                 {{ d.display_name }} ({{ d.api_name }})
@@ -228,8 +363,27 @@ onMounted(() => {
           </div>
 
           <div class="f-field">
-            <label for="obj-where-val" class="f-label">{{ pick("目标值（支持带单位）", "Value (unit-aware)") }}</label>
+            <label for="obj-where-val" class="f-label">
+              {{
+                whereOp === "exists"
+                  ? pick("属性存在性", "Exists")
+                  : whereOp === "in"
+                    ? pick("候选值（逗号分隔）", "Values (comma-separated)")
+                    : pick("目标值（支持带单位）", "Value (unit-aware)")
+              }}
+            </label>
+            <select
+              v-if="whereOp === 'exists'"
+              id="obj-where-val"
+              v-model="whereValue"
+              name="where_value"
+              class="f-select"
+            >
+              <option value="true">true ({{ pick("存在", "Exists") }})</option>
+              <option value="false">false ({{ pick("不存在", "Missing") }})</option>
+            </select>
             <input
+              v-else
               id="obj-where-val"
               v-model="whereValue"
               name="where_value"
@@ -238,7 +392,11 @@ onMounted(() => {
               autocorrect="off"
               autocapitalize="none"
               spellcheck="false"
-              :placeholder="pick('如 15% 或 200ms', 'e.g. 15% or 200ms')"
+              :placeholder="
+                whereOp === 'in'
+                  ? pick('如 A, B, C', 'e.g. A, B, C')
+                  : pick('如 15% 或 200ms', 'e.g. 15% or 200ms')
+              "
             />
           </div>
 
@@ -269,34 +427,39 @@ onMounted(() => {
         type="button"
         class="f-agg-chip"
         :class="{ 'is-active': objectTypeFilter === b.key }"
+        :aria-pressed="objectTypeFilter === b.key"
         @click="toggleTypeBucket(b.key)"
       >
         {{ b.key }} · {{ b.count }}
       </button>
 
-      <div v-if="result?.next_page_token || activePageToken" class="f-pager-btns">
-        <FluentButton
-          type="button"
-          size="sm"
-          appearance="subtle"
-          :disabled="!activePageToken || runQueryAction.loading.value"
-          @click="resetFirstPage"
-        >
-          {{ pick("重置首页", "First Page") }}
-        </FluentButton>
-        <FluentButton
-          type="button"
-          size="sm"
-          appearance="secondary"
-          :disabled="!result?.next_page_token || runQueryAction.loading.value"
-          @click="goNextPage"
-        >
-          {{ pick("下一页", "Next Page") }}
-        </FluentButton>
-      </div>
+      <OntologyPagerBar
+        :offset="result?.offset ?? 0"
+        :count="result?.data?.length ?? 0"
+        :total-count="result?.total_count ?? 0"
+        :has-prev="tokenHistory.length > 0"
+        :has-next="Boolean(result?.next_page_token)"
+        :loading="runQueryAction.loading.value"
+        @first="resetFirstPage"
+        @prev="goPrevPage"
+        @next="goNextPage"
+      />
     </div>
 
+    <FluentEmptyState
+      v-if="loadError && !(result?.data?.length)"
+      :title="pick('实体查询失败', 'Object query failed')"
+      :description="loadError"
+    >
+      <template #action>
+        <FluentButton type="button" appearance="primary" @click="submitFreshQuery">
+          {{ pick("重试", "Retry") }}
+        </FluentButton>
+      </template>
+    </FluentEmptyState>
+
     <FluentDataList
+      v-else
       :items="result?.data ?? []"
       :columns="columns"
       clickable
@@ -408,15 +571,10 @@ onMounted(() => {
   cursor: pointer;
 }
 
-.f-query-btns,
-.f-pager-btns {
+.f-query-btns {
   display: inline-flex;
   align-items: center;
   gap: var(--space-xs);
-}
-
-.f-pager-btns {
-  margin-inline-start: auto;
 }
 
 .f-agg-strip {

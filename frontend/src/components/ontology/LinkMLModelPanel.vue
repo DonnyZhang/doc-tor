@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
+import { apiDownloadBlob } from "@/api/client";
 import FluentBadge from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
 import FluentDataList, { type DataListColumn } from "@/components/ui/FluentDataList.vue";
@@ -7,18 +8,19 @@ import FluentEmptyState from "@/components/ui/FluentEmptyState.vue";
 import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
 import type { LinkMLBuildResult } from "@/types/api";
-import { copyToClipboard } from "@/utils/format";
+import { copyToClipboard, formatPropertyValue } from "@/utils/format";
 
 const props = defineProps<{
   model: LinkMLBuildResult;
-  schemaDownloadUrl: string;
-  dataDownloadUrl: string;
+  schemaDownloadUrl?: string;
+  dataDownloadUrl?: string;
 }>();
 
 const { pick, t } = useI18n();
 const toast = useToast();
 
 const subView = ref<"schema" | "instances" | "data-yaml">("schema");
+const downloadingKind = ref<"schema" | "data" | null>(null);
 
 const instanceColumns = computed<DataListColumn[]>(() => [
   { key: "entity", label: pick("实例标识 / 名称", "Instance ID / Name"), width: "minmax(180px, 1.2fr)" },
@@ -26,12 +28,53 @@ const instanceColumns = computed<DataListColumn[]>(() => [
   { key: "slots", label: pick("类型化属性与关系槽位", "Typed Slots & Links"), width: "minmax(220px, 2fr)" },
 ]);
 
+const validationIssues = computed(() => props.model.validation_issues ?? []);
+
 const RESERVED_KEYS = new Set(["id", "type", "name", "aliases", "summary", "source_document_id"]);
 
 function extractSlots(rec: Record<string, unknown>): Array<[string, string]> {
   return Object.entries(rec)
     .filter(([k, v]) => !RESERVED_KEYS.has(k) && v !== null && v !== undefined && v !== "")
-    .map(([k, v]) => [k, Array.isArray(v) ? v.join(", ") : String(v)]);
+    .map(([k, v]) => [k, formatPropertyValue(v)]);
+}
+
+function triggerClientBlobDownload(content: string, filename: string) {
+  const blob = new Blob([content], { type: "application/yaml;charset=utf-8" });
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = objectUrl;
+  anchor.download = filename;
+  anchor.style.display = "none";
+  document.body.appendChild(anchor);
+  try {
+    anchor.click();
+  } finally {
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  }
+}
+
+async function downloadYaml(kind: "schema" | "data") {
+  downloadingKind.value = kind;
+  const baseName = props.model.schema_name || "ontology";
+  const filename = kind === "schema" ? `${baseName}.linkml.yaml` : `${baseName}.data.yaml`;
+  const text = kind === "schema" ? props.model.yaml_text : props.model.data_yaml_text;
+  try {
+    if (text && text.trim()) {
+      triggerClientBlobDownload(text, filename);
+      return;
+    }
+    const url = kind === "schema" ? props.schemaDownloadUrl : props.dataDownloadUrl;
+    if (url) {
+      await apiDownloadBlob(url, filename);
+    } else {
+      toast.warning(pick("暂无可下载的 YAML 内容", "No YAML content available to download."));
+    }
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : String(err));
+  } finally {
+    downloadingKind.value = null;
+  }
 }
 
 async function copyCurrent() {
@@ -51,7 +94,7 @@ async function copyCurrent() {
       <div class="f-linkml-meta">
         <div class="f-linkml-title-row">
           <FluentBadge :tone="model.valid ? 'success' : 'danger'">
-            {{ model.valid ? pick("LinkML 校验通过", "Valid LinkML") : pick("校验告警", "Issues") }}
+            {{ model.valid ? pick("LinkML 校验通过", "Valid LinkML") : pick("校验告警", "Validation Issues") }}
           </FluentBadge>
           <code>{{ model.schema_name }}.linkml.yaml</code>
         </div>
@@ -65,16 +108,52 @@ async function copyCurrent() {
       </div>
 
       <div class="f-linkml-actions">
-        <FluentButton size="sm" appearance="subtle" @click="copyCurrent">
+        <FluentButton type="button" size="sm" appearance="subtle" @click="copyCurrent">
           {{ pick("复制 YAML", "Copy YAML") }}
         </FluentButton>
-        <a :href="schemaDownloadUrl" class="f-dl-link">
-          <FluentButton size="sm" appearance="primary">{{ pick("下载 Schema", "Schema .yaml") }}</FluentButton>
-        </a>
-        <a :href="dataDownloadUrl" class="f-dl-link">
-          <FluentButton size="sm" appearance="secondary">{{ pick("下载数据示例", "Data .yaml") }}</FluentButton>
-        </a>
+        <FluentButton
+          type="button"
+          size="sm"
+          appearance="primary"
+          :loading="downloadingKind === 'schema'"
+          @click="downloadYaml('schema')"
+        >
+          {{ pick("下载 Schema", "Schema .yaml") }}
+        </FluentButton>
+        <FluentButton
+          type="button"
+          size="sm"
+          appearance="secondary"
+          :loading="downloadingKind === 'data'"
+          @click="downloadYaml('data')"
+        >
+          {{ pick("下载数据示例", "Data .yaml") }}
+        </FluentButton>
       </div>
+    </div>
+
+    <div
+      v-if="!model.valid || validationIssues.length"
+      class="f-linkml-issues"
+      role="alert"
+    >
+      <div class="f-issues-head">
+        <FluentBadge :tone="model.valid ? 'warning' : 'danger'">
+          {{ pick(`LinkML 校验问题 (${validationIssues.length})`, `Validation Issues (${validationIssues.length})`) }}
+        </FluentBadge>
+      </div>
+      <ul v-if="validationIssues.length" class="f-issues-list">
+        <li v-for="(issue, idx) in validationIssues" :key="`${issue.path}-${idx}`" class="f-issue-row">
+          <FluentBadge :tone="(issue.severity || '').toLowerCase() === 'error' ? 'danger' : 'warning'">
+            {{ (issue.severity || "warning").toUpperCase() }}
+          </FluentBadge>
+          <code v-if="issue.path" class="f-issue-path">{{ issue.path }}</code>
+          <span>{{ issue.message }}</span>
+        </li>
+      </ul>
+      <p v-else class="f-muted">
+        {{ pick("LinkML 校验未通过，未返回具体明细。", "LinkML validation failed without detailed issue entries.") }}
+      </p>
     </div>
 
     <div class="f-chip-row">
@@ -112,7 +191,7 @@ async function copyCurrent() {
             <strong>{{ v }}</strong>
           </span>
         </div>
-        <span v-else class="f-muted">{{ item.summary || "-" }}</span>
+        <span v-else class="f-muted">{{ formatPropertyValue(item.summary) }}</span>
       </template>
       <template #empty>
         <FluentEmptyState :title="pick('暂无数据实例', 'No data instances')" />
@@ -168,8 +247,40 @@ async function copyCurrent() {
   flex-wrap: wrap;
 }
 
-.f-dl-link {
-  text-decoration: none;
+.f-linkml-issues {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  padding: var(--space-s) var(--space-m);
+  border-radius: var(--radius-large);
+  background: var(--color-status-warning-bg);
+}
+
+.f-issues-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.f-issues-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: var(--font-size-200);
+}
+
+.f-issue-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.f-issue-path {
+  font-size: 11px;
 }
 
 .f-yaml-code {
@@ -197,6 +308,7 @@ async function copyCurrent() {
 .f-slot-pair {
   display: inline-flex;
   gap: 4px;
+  overflow-wrap: anywhere;
 }
 
 .f-slot-k,

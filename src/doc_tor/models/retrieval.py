@@ -62,3 +62,5 @@ class RAGResponse(BaseModel):
     grounded: bool = True
     invalid_citations: list[int] = Field(default_factory=list)
     abstained: bool = False
+    saved_wiki_slug: str | None = None
+    conversation_id: str | None = None

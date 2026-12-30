@@ -27,6 +27,10 @@ const convStore = useConversationsStore();
 const searchOpen = ref(false);
 const ingestOpen = ref(false);
 const mobileNavOpen = ref(false);
+const isMobileViewport = ref(false);
+const mainRef = ref<HTMLElement | null>(null);
+const mobileMenuBtnRef = ref<HTMLButtonElement | null>(null);
+let mobileMediaQuery: MediaQueryList | null = null;
 
 const navPrimary = computed(() => [
   { id: "ontology", to: "/ontology", label: t("nav_ontology"), count: ontologyStore.entities.length },
@@ -48,6 +52,9 @@ const navSecondary = computed(() => [
 ]);
 
 const lintStatusText = computed(() => {
+  if (wikiStore.loadError) {
+    return pick("Wiki 连接异常", "Wiki offline");
+  }
   if (wikiStore.errorCount > 0) {
     return pick(`Lint ${wikiStore.errorCount} 项错误`, `${wikiStore.errorCount} lint errors`);
   }
@@ -57,9 +64,13 @@ const lintStatusText = computed(() => {
   return pick("Wiki 校验正常", "Wiki healthy");
 });
 
-const lintTone = computed(() =>
-  wikiStore.errorCount > 0 ? "danger" : wikiStore.warningCount > 0 ? "warning" : "success",
-);
+const lintTone = computed(() => {
+  if (wikiStore.loadError || wikiStore.errorCount > 0) return "danger";
+  if (wikiStore.warningCount > 0) return "warning";
+  return "success";
+});
+
+const sidebarInert = computed(() => isMobileViewport.value && !mobileNavOpen.value);
 
 function isActive(id: string): boolean {
   const path = route.path;
@@ -70,6 +81,17 @@ function isActive(id: string): boolean {
 function go(to: string) {
   mobileNavOpen.value = false;
   router.push(to);
+}
+
+function focusMain() {
+  const el = mainRef.value ?? document.getElementById("main-content");
+  el?.focus();
+}
+
+function syncMobileViewport(evt?: MediaQueryListEvent) {
+  const matches = evt ? evt.matches : Boolean(mobileMediaQuery?.matches);
+  isMobileViewport.value = matches;
+  if (!matches) mobileNavOpen.value = false;
 }
 
 async function refreshWorkspace() {
@@ -87,44 +109,61 @@ function onGlobalKeydown(e: KeyboardEvent) {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
     searchOpen.value = true;
+    return;
+  }
+  if (e.key === "Escape" && mobileNavOpen.value) {
+    e.preventDefault();
+    mobileNavOpen.value = false;
+    mobileMenuBtnRef.value?.focus();
   }
 }
 
 onMounted(() => {
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    mobileMediaQuery = window.matchMedia("(max-width: 880px)");
+    syncMobileViewport();
+    mobileMediaQuery.addEventListener("change", syncMobileViewport);
+  }
   refreshWorkspace();
   window.addEventListener("keydown", onGlobalKeydown);
 });
 
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", onGlobalKeydown);
+  mobileMediaQuery?.removeEventListener("change", syncMobileViewport);
 });
 </script>
 
 <template>
-  <a href="#main-content" class="sr-only">{{ t("skip_to_content") }}</a>
+  <a href="#main-content" class="sr-only f-skip-link" @click.prevent="focusMain">
+    {{ t("skip_to_content") }}
+  </a>
 
   <div class="f-shell">
     <header class="f-topbar">
       <div class="f-topbar-left">
         <button
+          ref="mobileMenuBtnRef"
           type="button"
           class="f-mobile-menu-btn"
+          aria-controls="f-primary-sidebar"
+          :aria-expanded="mobileNavOpen"
           :aria-label="pick('切换导航', 'Toggle navigation')"
           @click="mobileNavOpen = !mobileNavOpen"
         >
-          <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8">
+          <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
             <path d="M3 5h14M3 10h14M3 15h14" stroke-linecap="round" />
           </svg>
         </button>
 
-        <a href="#/ontology" class="f-brand" @click.prevent="go('/ontology')">
+        <a href="#/ontology" class="f-brand" aria-label="doc-tor" @click.prevent="go('/ontology')">
           <span class="f-brand-mark" aria-hidden="true">D</span>
           <span class="f-brand-name">doc-tor</span>
         </a>
       </div>
 
       <button type="button" class="f-search-trigger" @click="searchOpen = true">
-        <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8">
+        <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
           <circle cx="9" cy="9" r="6" />
           <path d="M13.5 13.5L17.5 17.5" stroke-linecap="round" />
         </svg>
@@ -170,7 +209,14 @@ onBeforeUnmount(() => {
         @click="mobileNavOpen = false"
       />
 
-      <aside class="f-sidebar" :class="{ 'is-open': mobileNavOpen }" :aria-label="pick('主导航', 'Primary Navigation')">
+      <aside
+        id="f-primary-sidebar"
+        class="f-sidebar"
+        :class="{ 'is-open': mobileNavOpen }"
+        :inert="sidebarInert || undefined"
+        :aria-hidden="sidebarInert ? 'true' : undefined"
+        :aria-label="pick('主导航', 'Primary Navigation')"
+      >
         <nav class="f-nav-group">
           <a
             v-for="item in navPrimary"
@@ -242,7 +288,12 @@ onBeforeUnmount(() => {
         </nav>
 
         <div class="f-sidebar-footer">
-          <button type="button" class="f-lint-pill" @click="go('/wiki')">
+          <button
+            type="button"
+            class="f-lint-pill"
+            :title="wikiStore.loadError || undefined"
+            @click="go('/wiki?tab=lint')"
+          >
             <span class="f-lint-dot" :class="`is-${lintTone}`" />
             <span>{{ lintStatusText }}</span>
           </button>
@@ -250,7 +301,7 @@ onBeforeUnmount(() => {
       </aside>
 
       <!-- Single clean elevated Fluent 2 canvas — no nested boxes inside -->
-      <main id="main-content" class="f-main" tabindex="-1">
+      <main id="main-content" ref="mainRef" class="f-main" tabindex="-1">
         <div class="f-workspace">
           <slot />
         </div>
@@ -264,6 +315,24 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.f-skip-link:focus-visible {
+  position: fixed;
+  top: 8px;
+  left: 8px;
+  z-index: 90;
+  width: auto;
+  height: auto;
+  margin: 0;
+  padding: 6px 12px;
+  overflow: visible;
+  clip: auto;
+  white-space: normal;
+  border-radius: var(--radius-medium);
+  background: var(--color-brand-background);
+  color: var(--color-neutral-foreground-on-brand);
+  box-shadow: var(--shadow-8);
+}
+
 .f-shell {
   min-height: 100dvh;
   display: flex;
@@ -332,6 +401,7 @@ onBeforeUnmount(() => {
 
 .f-search-trigger {
   width: 100%;
+  min-width: 0;
   height: 32px;
   padding: 0 11px;
   border-radius: var(--radius-large);
@@ -349,6 +419,10 @@ onBeforeUnmount(() => {
     box-shadow var(--duration-fast) var(--curve-easy-ease);
 }
 
+.f-search-trigger svg {
+  flex-shrink: 0;
+}
+
 .f-search-trigger:hover {
   border-color: var(--color-neutral-stroke-1);
   color: var(--color-neutral-foreground-2);
@@ -356,6 +430,7 @@ onBeforeUnmount(() => {
 
 .f-search-text {
   flex: 1;
+  min-width: 0;
   text-align: left;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -558,12 +633,19 @@ onBeforeUnmount(() => {
     width: var(--sidebar-w);
     z-index: 45;
     transform: translateX(-100%);
-    transition: transform var(--duration-normal) var(--curve-decelerate);
+    visibility: hidden;
+    transition:
+      transform var(--duration-normal) var(--curve-decelerate),
+      visibility 0s linear var(--duration-normal);
     box-shadow: var(--shadow-16);
   }
 
   .f-sidebar.is-open {
     transform: translateX(0);
+    visibility: visible;
+    transition:
+      transform var(--duration-normal) var(--curve-decelerate),
+      visibility 0s linear 0s;
   }
 
   .f-nav-scrim {
@@ -578,6 +660,27 @@ onBeforeUnmount(() => {
     border-inline-start: none;
     border-start-start-radius: 0;
     padding: var(--space-l);
+  }
+}
+
+@media (max-width: 520px) {
+  .f-topbar {
+    padding-inline: var(--space-s);
+    gap: var(--space-snug);
+  }
+
+  .f-topbar-left,
+  .f-topbar-right {
+    gap: var(--space-xs);
+  }
+
+  .f-brand-name {
+    display: none;
+  }
+
+  .f-search-trigger {
+    padding: 0 9px;
+    gap: 6px;
   }
 }
 </style>

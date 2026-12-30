@@ -183,11 +183,34 @@ pre code {
   font-size: var(--font-size-300);
   line-height: 1.65;
   color: var(--color-neutral-foreground-1);
+  overflow-wrap: anywhere;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.f-prose code {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-width: 100%;
+}
+
+.f-prose pre {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.f-prose pre code {
+  overflow-wrap: normal;
+  word-break: normal;
+  white-space: pre;
 }
 
 .f-prose h1,
 .f-prose h2,
-.f-prose h3 {
+.f-prose h3,
+.f-prose h4,
+.f-prose h5,
+.f-prose h6 {
   margin: 18px 0 8px;
   font-weight: var(--font-weight-semibold);
   line-height: 1.35;
@@ -203,6 +226,17 @@ pre code {
 
 .f-prose h3 {
   font-size: var(--font-size-300);
+}
+
+.f-prose h4 {
+  font-size: var(--font-size-300);
+  color: var(--color-neutral-foreground-2);
+}
+
+.f-prose h5,
+.f-prose h6 {
+  font-size: var(--font-size-200);
+  color: var(--color-neutral-foreground-2);
 }
 
 .f-prose p {
@@ -228,6 +262,140 @@ pre code {
   color: var(--color-neutral-foreground-2);
 }
 
+/* --- Obsidian Wikilinks inside rendered Markdown --- */
+.f-wikilink {
+  display: inline;
+  padding: 1px 6px;
+  border-radius: var(--radius-medium);
+  background: var(--color-brand-background-2);
+  color: var(--color-brand-foreground-2);
+  font-weight: var(--font-weight-medium);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+  transition: background-color var(--duration-fast) var(--curve-easy-ease),
+    color var(--duration-fast) var(--curve-easy-ease);
+}
+
+a.f-wikilink:hover {
+  background: var(--color-brand-background-2-hover);
+  color: var(--color-brand-foreground-link);
+  text-decoration: underline;
+}
+
+/* --- Global Fluent Data List styles for v-html Markdown Pipe Tables --- */
+.f-md-datalist {
+  container-type: inline-size;
+  width: 100%;
+  max-width: 100%;
+  margin: var(--space-m) 0;
+  overflow-x: auto;
+  background: transparent;
+}
+
+.f-md-datalist .f-datalist-head {
+  display: grid;
+  align-items: center;
+  gap: var(--space-m);
+  padding: 8px var(--space-m);
+  border-bottom: 1px solid var(--color-neutral-stroke-2);
+  font-size: var(--font-size-200);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-neutral-foreground-3);
+}
+
+.f-md-datalist .f-datalist-hcell {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.f-md-datalist .f-datalist-row {
+  display: grid;
+  align-items: start;
+  gap: var(--space-m);
+  padding: 11px var(--space-m);
+  border-bottom: 1px solid var(--color-neutral-stroke-3);
+  border-radius: var(--radius-large);
+  transition: background-color var(--duration-fast) var(--curve-easy-ease);
+}
+
+.f-md-datalist .f-datalist-row:last-child {
+  border-bottom-color: transparent;
+}
+
+.f-md-datalist .f-datalist-row:hover {
+  background: var(--color-neutral-background-1-hover);
+}
+
+.f-md-datalist .f-datalist-cell {
+  min-width: 0;
+  max-width: 100%;
+  font-size: var(--font-size-300);
+  color: var(--color-neutral-foreground-1);
+  overflow-wrap: anywhere;
+}
+
+@container (width < 640px) {
+  .f-md-datalist .f-datalist-head {
+    display: none;
+  }
+
+  .f-md-datalist .f-datalist-row {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 12px 4px;
+    grid-template-columns: none !important;
+  }
+
+  .f-md-datalist .f-datalist-cell {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+    text-align: left;
+  }
+
+  .f-md-datalist .f-datalist-cell::before {
+    content: attr(data-label);
+    font-size: 11px;
+    font-weight: var(--font-weight-semibold);
+    color: var(--color-neutral-foreground-3);
+    text-align: left;
+  }
+}
+
+@media (max-width: 640px) {
+  .f-md-datalist .f-datalist-head {
+    display: none;
+  }
+
+  .f-md-datalist .f-datalist-row {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 12px 4px;
+    grid-template-columns: none !important;
+  }
+
+  .f-md-datalist .f-datalist-cell {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+    text-align: left;
+  }
+
+  .f-md-datalist .f-datalist-cell::before {
+    content: attr(data-label);
+    font-size: 11px;
+    font-weight: var(--font-weight-semibold);
+    color: var(--color-neutral-foreground-3);
+    text-align: left;
+  }
+}
+
 /* --- Numeric Tabular Helper --- */
 .f-num {
   font-variant-numeric: tabular-nums;
@@ -238,6 +406,8 @@ pre code {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  max-width: 100%;
+  min-width: 0;
 }
 
 /* --- Shared Composer & Borderless Fluent Filter Chips --- */
@@ -246,12 +416,17 @@ pre code {
   align-items: center;
   gap: var(--space-snug);
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .f-chip {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
   padding: 5px 11px;
   border-radius: var(--radius-circular);
   border: none;

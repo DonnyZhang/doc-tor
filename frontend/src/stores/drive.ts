@@ -45,11 +45,14 @@ export const useDriveStore = defineStore("drive", () => {
   const startingJob = ref(false);
 
   const trackedJob = ref<DriveSyncJob | null>(null);
+  const globalPendingCount = ref<number>(0);
   let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let pollingJobId: string | null = null;
   let pollingInFlight = false;
+  let pollErrorCount = 0;
 
   const counts = computed<DriveStatusCounts>(() => status.value?.counts ?? EMPTY_COUNTS);
-  const pendingCount = computed<number>(() => counts.value.pending_total);
+  const pendingCount = computed<number>(() => globalPendingCount.value);
   const activeJob = computed<DriveSyncJob | null>(() => {
     if (trackedJob.value && trackedJob.value.status === "running") {
       return trackedJob.value;
@@ -66,13 +69,31 @@ export const useDriveStore = defineStore("drive", () => {
 
   async function fetchStatus() {
     try {
-      const res = await driveApi.getStatus(activeWatchId.value || null);
-      status.value = res;
-      if (res.active_job && res.active_job.status === "running") {
-        trackedJob.value = res.active_job;
-        ensurePolling(res.active_job.id);
+      const watchId = activeWatchId.value || null;
+      let filteredRes: DriveStatusResponse;
+      let globalRes: DriveStatusResponse;
+      if (watchId) {
+        [filteredRes, globalRes] = await Promise.all([
+          driveApi.getStatus(watchId),
+          driveApi.getStatus(null),
+        ]);
+      } else {
+        filteredRes = await driveApi.getStatus(null);
+        globalRes = filteredRes;
       }
-      return res;
+
+      status.value = filteredRes;
+      globalPendingCount.value = globalRes.counts.pending_total;
+
+      const serverActiveJob = globalRes.active_job ?? filteredRes.active_job;
+      if (serverActiveJob && serverActiveJob.status === "running") {
+        trackedJob.value = serverActiveJob;
+        ensurePolling(serverActiveJob.id);
+      } else if (serverActiveJob === null && trackedJob.value?.status === "running") {
+        trackedJob.value = null;
+        stopPolling();
+      }
+      return filteredRes;
     } catch {
       return null;
     }
@@ -87,8 +108,9 @@ export const useDriveStore = defineStore("drive", () => {
   }
 
   async function fetchItems() {
+    const watchId = activeWatchId.value || null;
     const res = await driveApi.listItems({
-      watch_id: activeWatchId.value || null,
+      watch_id: watchId,
       status: statusFilter.value,
       q: searchQuery.value,
       limit: 500,
@@ -96,6 +118,9 @@ export const useDriveStore = defineStore("drive", () => {
     items.value = res.data;
     if (status.value) {
       status.value = { ...status.value, counts: res.counts };
+    }
+    if (!watchId) {
+      globalPendingCount.value = res.counts.pending_total;
     }
     return res.data;
   }
@@ -157,28 +182,46 @@ export const useDriveStore = defineStore("drive", () => {
       clearInterval(pollTimer);
       pollTimer = null;
     }
+    pollingJobId = null;
+    pollErrorCount = 0;
   }
 
   function ensurePolling(jobId: string) {
-    if (pollTimer !== null) return;
+    if (pollTimer !== null && pollingJobId === jobId) return;
+    if (pollTimer !== null) {
+      stopPolling();
+    }
+    pollingJobId = jobId;
+    pollErrorCount = 0;
     pollTimer = setInterval(async () => {
       if (pollingInFlight) return;
       pollingInFlight = true;
       try {
-        const [job, latestStatus] = await Promise.all([
+        const watchId = activeWatchId.value || null;
+        const [job, filteredStatus, globalStatus] = await Promise.all([
           driveApi.getJob(jobId),
-          driveApi.getStatus(activeWatchId.value || null),
+          driveApi.getStatus(watchId),
+          watchId ? driveApi.getStatus(null) : Promise.resolve(null),
           fetchItems(),
         ]);
+        pollErrorCount = 0;
         trackedJob.value = job;
-        status.value = latestStatus;
+        status.value = filteredStatus;
+        globalPendingCount.value = (globalStatus ?? filteredStatus).counts.pending_total;
         if (job.status !== "running") {
           stopPolling();
-          await Promise.all([fetchWatches(), refreshLinkedStores()]);
+          await Promise.all([fetchStatus(), fetchWatches(), fetchItems(), refreshLinkedStores()]);
           announceFinishedJob(job);
         }
       } catch {
-        stopPolling();
+        pollErrorCount += 1;
+        if (pollErrorCount >= 3) {
+          stopPolling();
+          if (trackedJob.value?.status === "running") {
+            trackedJob.value = null;
+          }
+          await fetchStatus();
+        }
       } finally {
         pollingInFlight = false;
       }
@@ -256,6 +299,7 @@ export const useDriveStore = defineStore("drive", () => {
     scanning,
     startingJob,
     counts,
+    globalPendingCount,
     pendingCount,
     activeJob,
     recentJob,

@@ -10,6 +10,7 @@ import { useAsyncAction } from "@/composables/useAsyncAction";
 import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
 import type { OntologyEvolutionEvent } from "@/types/api";
+import { formatDateTime } from "@/utils/format";
 
 const props = defineProps<{
   open: boolean;
@@ -25,11 +26,38 @@ const { pick } = useI18n();
 const toast = useToast();
 const events = ref<OntologyEvolutionEvent[]>([]);
 const revision = ref(0);
+const scopeMode = ref<"all" | "current">("all");
+const fetchLimit = ref(60);
+const loadError = ref<string | null>(null);
+let reqSeq = 0;
+
+const visibleEvents = computed(() => {
+  if (scopeMode.value === "all" || !props.activeDomain) {
+    return events.value;
+  }
+  return events.value.filter(
+    (e) =>
+      e.domain_api_name === props.activeDomain ||
+      e.event_type === "ontology_rebuilt" ||
+      !e.domain_api_name,
+  );
+});
 
 const loadAction = useAsyncAction(async () => {
-  const res = await ontologyApi.listEvolution(props.activeDomain || undefined, 60);
-  events.value = res.data;
-  revision.value = res.ontology_revision;
+  const seq = ++reqSeq;
+  loadError.value = null;
+  try {
+    // Always fetch unfiltered when scopeMode === "all", or fetch enough to keep global rebuild events visible
+    const res = await ontologyApi.listEvolution(undefined, fetchLimit.value);
+    if (seq !== reqSeq) return;
+    events.value = res.data;
+    revision.value = res.ontology_revision;
+  } catch (err) {
+    if (seq === reqSeq) {
+      loadError.value = err instanceof Error ? err.message : String(err);
+    }
+    throw err;
+  }
 });
 
 const rebuildAction = useAsyncAction(async () => {
@@ -44,15 +72,31 @@ const rebuildAction = useAsyncAction(async () => {
   emit("rebuilt");
 });
 
+function loadMore() {
+  fetchLimit.value = Math.min(fetchLimit.value + 60, 500);
+  loadAction.run();
+}
+
 watch(
   () => props.open,
   (isOpen) => {
-    if (isOpen) loadAction.run();
+    if (isOpen) {
+      fetchLimit.value = 60;
+      if (!props.activeDomain) scopeMode.value = "all";
+      loadAction.run();
+    }
+  },
+);
+
+watch(
+  () => props.activeDomain,
+  (dom) => {
+    if (!dom) scopeMode.value = "all";
   },
 );
 
 const columns = computed<DataListColumn[]>(() => [
-  { key: "rev", label: pick("版本", "Rev"), width: "74px", nowrap: true },
+  { key: "rev", label: pick("版本 / 时间", "Rev / Time"), width: "136px", nowrap: true },
   { key: "summary", label: pick("演进事件与变更摘要", "Evolution Event"), width: "minmax(220px, 2fr)" },
   { key: "domain", label: pick("业务域 / 触发", "Domain / Trigger"), width: "145px", nowrap: true },
 ]);
@@ -68,9 +112,34 @@ const columns = computed<DataListColumn[]>(() => [
   >
     <div class="f-evo-body">
       <div class="f-evo-toolbar">
-        <span class="f-evo-meta">
-          {{ pick("共", "Total") }} {{ events.length }} {{ pick("条演进记录", "events") }}
-        </span>
+        <div class="f-evo-left">
+          <div
+            v-if="activeDomain"
+            class="f-evo-scope"
+            role="group"
+            :aria-label="pick('演进日志域范围', 'Evolution log domain scope')"
+          >
+            <FluentButton
+              type="button"
+              size="sm"
+              :appearance="scopeMode === 'all' ? 'primary' : 'subtle'"
+              @click="scopeMode = 'all'"
+            >
+              {{ pick("全部域", "All Domains") }}
+            </FluentButton>
+            <FluentButton
+              type="button"
+              size="sm"
+              :appearance="scopeMode === 'current' ? 'primary' : 'subtle'"
+              @click="scopeMode = 'current'"
+            >
+              {{ pick(`当前域 (${activeDomain})`, `Current (${activeDomain})`) }}
+            </FluentButton>
+          </div>
+          <span class="f-evo-meta" role="status" aria-live="polite">
+            {{ pick("显示", "Showing") }} {{ visibleEvents.length }} {{ pick("条演进记录", "events") }}
+          </span>
+        </div>
         <div class="f-evo-actions">
           <FluentButton type="button" size="sm" :loading="loadAction.loading.value" @click="loadAction.run()">
             {{ pick("刷新", "Refresh") }}
@@ -87,30 +156,57 @@ const columns = computed<DataListColumn[]>(() => [
         </div>
       </div>
 
-      <FluentDataList :items="events" :columns="columns">
-        <template #cell-rev="{ item }">
-          <FluentBadge tone="brand">Rev #{{ item.schema_version }}</FluentBadge>
+      <FluentEmptyState
+        v-if="loadError && !events.length"
+        :title="pick('加载演进日志失败', 'Failed to load evolution log')"
+        :description="loadError"
+      >
+        <template #action>
+          <FluentButton type="button" appearance="primary" @click="loadAction.run()">
+            {{ pick("重试", "Retry") }}
+          </FluentButton>
         </template>
-        <template #cell-summary="{ item }">
-          <div class="f-evo-title">{{ item.summary }}</div>
-          <div class="f-evo-sub">
-            <code>{{ item.event_type }}</code> · {{ item.target_api_name }}
-            <span v-if="item.document_title"> · 《{{ item.document_title }}》</span>
-          </div>
-        </template>
-        <template #cell-domain="{ item }">
-          <div class="f-evo-tags">
-            <FluentBadge tone="neutral">{{ item.domain_api_name || "*" }}</FluentBadge>
-            <FluentBadge tone="info">{{ item.trigger }}</FluentBadge>
-          </div>
-        </template>
-        <template #empty>
-          <FluentEmptyState
-            :title="pick('暂无演进记录', 'No evolution events yet')"
-            :description="pick('收录新文档或点击「从文档库重建动态本体」即可生成演进审计流。', 'Ingest a document or click Rebuild from Docs.')"
-          />
-        </template>
-      </FluentDataList>
+      </FluentEmptyState>
+
+      <template v-else>
+        <FluentDataList :items="visibleEvents" :columns="columns">
+          <template #cell-rev="{ item }">
+            <div class="f-evo-rev-cell">
+              <FluentBadge tone="brand">Rev #{{ item.schema_version }}</FluentBadge>
+              <span class="f-evo-time">{{ formatDateTime(item.created_at) }}</span>
+            </div>
+          </template>
+          <template #cell-summary="{ item }">
+            <div class="f-evo-title">{{ item.summary }}</div>
+            <div class="f-evo-sub">
+              <code>{{ item.event_type }}</code> · {{ item.target_api_name }}
+              <span v-if="item.document_title"> · 《{{ item.document_title }}》</span>
+            </div>
+          </template>
+          <template #cell-domain="{ item }">
+            <div class="f-evo-tags">
+              <FluentBadge tone="neutral">{{ item.domain_api_name || pick("全局", "Global") }}</FluentBadge>
+              <FluentBadge tone="info">{{ item.trigger }}</FluentBadge>
+            </div>
+          </template>
+          <template #empty>
+            <FluentEmptyState
+              :title="
+                loadAction.loading.value
+                  ? pick('正在加载演进日志...', 'Loading evolution events...')
+                  : pick('暂无演进记录', 'No evolution events yet')
+              "
+              :description="pick('收录新文档或点击「从文档库重建动态本体」即可生成演进审计流。', 'Ingest a document or click Rebuild from Docs.')"
+            />
+          </template>
+        </FluentDataList>
+
+        <div v-if="events.length >= fetchLimit && fetchLimit < 500" class="f-evo-more">
+          <FluentButton type="button" size="sm" appearance="secondary" :loading="loadAction.loading.value" @click="loadMore">
+            {{ pick("加载更多记录", "Load more events") }}
+          </FluentButton>
+        </div>
+      </template>
     </div>
   </FluentDrawer>
 </template>
@@ -130,6 +226,27 @@ const columns = computed<DataListColumn[]>(() => [
   flex-wrap: wrap;
 }
 
+.f-evo-left,
+.f-evo-scope {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.f-evo-rev-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+}
+
+.f-evo-time {
+  font-size: 11px;
+  color: var(--color-neutral-foreground-3);
+  font-variant-numeric: tabular-nums;
+}
+
 .f-evo-meta,
 .f-evo-sub {
   font-size: var(--font-size-200);
@@ -146,5 +263,10 @@ const columns = computed<DataListColumn[]>(() => [
 
 .f-evo-title {
   font-weight: var(--font-weight-semibold);
+}
+
+.f-evo-more {
+  display: flex;
+  justify-content: center;
 }
 </style>

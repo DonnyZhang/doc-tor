@@ -2297,7 +2297,17 @@ class OntologyQueryService:
                 ):
                     filtered_facts.append(f)
         else:
-            filtered_facts = all_facts
+            filtered_facts = list(all_facts)
+
+        filtered_facts.sort(
+            key=lambda f: (
+                0 if f.effective_period else 1,
+                f.effective_period,
+                f.as_of,
+                f.created_at.isoformat(),
+                f.confidence,
+            )
+        )
 
         # Group chronologically ordered facts into trajectories by unified property key
         grouped_points: dict[str, list[PropertyFact]] = {}
@@ -2312,7 +2322,8 @@ class OntologyQueryService:
                 else f"key:{f_folded}"
             )
             grouped_points.setdefault(gkey, []).append(f)
-            group_display_key[gkey] = f.property_key  # latest observation's display label wins
+            if f.effective_period or gkey not in group_display_key:
+                group_display_key[gkey] = f.property_key
 
         series_map: dict[str, list[dict[str, Any]]] = {}
         trajectories: list[dict[str, Any]] = []
@@ -2323,12 +2334,13 @@ class OntologyQueryService:
             for f in gfacts:
                 delta: float | None = None
                 pct_change: float | None = None
-                if f.num_value is not None and prev_num is not None:
-                    delta = round(f.num_value - prev_num, 4)
-                    if abs(prev_num) > 1e-9:
-                        pct_change = round((delta / abs(prev_num)) * 100.0, 2)
-                if f.num_value is not None:
-                    prev_num = f.num_value
+                if f.effective_period:
+                    if f.num_value is not None and prev_num is not None:
+                        delta = round(f.num_value - prev_num, 4)
+                        if abs(prev_num) > 1e-9:
+                            pct_change = round((delta / abs(prev_num)) * 100.0, 2)
+                    if f.num_value is not None:
+                        prev_num = f.num_value
                 points.append(
                     {
                         "fact_id": f.id,
@@ -2349,25 +2361,25 @@ class OntologyQueryService:
                     }
                 )
             series_map[display_key] = points
-            first_num = next((p["num_value"] for p in points if p["num_value"] is not None), None)
-            last_num = next(
-                (p["num_value"] for p in reversed(points) if p["num_value"] is not None),
-                None,
-            )
+            dated_points = [p for p in points if p["effective_period"]]
+            dated_nums = [
+                p["num_value"] for p in dated_points if p["num_value"] is not None
+            ]
             net_delta = (
-                round(last_num - first_num, 4)
-                if (first_num is not None and last_num is not None and len(points) >= 2)
+                round(dated_nums[-1] - dated_nums[0], 4)
+                if len(dated_nums) >= 2
                 else None
             )
+            dated_facts = [f for f in gfacts if f.effective_period]
+            latest_fact = dated_facts[-1] if dated_facts else gfacts[-1]
+            latest_point = dated_points[-1] if dated_points else (points[-1] if points else None)
             trajectories.append(
                 {
                     "property_key": display_key,
-                    "canonical_metric": gfacts[-1].canonical_metric,
-                    "unit": gfacts[-1].unit,
-                    "periods": [
-                        p["effective_period"] for p in points if p["effective_period"]
-                    ],
-                    "latest_value": points[-1]["value"] if points else None,
+                    "canonical_metric": latest_fact.canonical_metric,
+                    "unit": latest_fact.unit,
+                    "periods": [p["effective_period"] for p in dated_points],
+                    "latest_value": latest_point["value"] if latest_point else None,
                     "net_delta": net_delta,
                     "points": points,
                 }
@@ -2553,16 +2565,20 @@ class OntologyQueryService:
         direction = (req.direction or "both").strip().lower()
 
         # Build adjacency filtered by link_types & statuses
-        adj: dict[str, list[tuple[str, RelationLink]]] = {}
+        adj: dict[str, list[tuple[str, RelationLink, str]]] = {}
         for lk in links:
             if want_rels and lk.relation_type.upper() not in want_rels:
                 continue
             if want_statuses and (lk.status or "active").lower() not in want_statuses:
                 continue
             if direction in {"outgoing", "both"}:
-                adj.setdefault(lk.source_entity_id, []).append((lk.target_entity_id, lk))
+                adj.setdefault(lk.source_entity_id, []).append(
+                    (lk.target_entity_id, lk, "outgoing")
+                )
             if direction in {"incoming", "both"}:
-                adj.setdefault(lk.target_entity_id, []).append((lk.source_entity_id, lk))
+                adj.setdefault(lk.target_entity_id, []).append(
+                    (lk.source_entity_id, lk, "incoming")
+                )
 
         # BFS traversal up to req.depth hops
         seed_set = set(seed_ids)
@@ -2574,20 +2590,31 @@ class OntologyQueryService:
         for step in range(1, req.depth + 1):
             next_frontier: list[str] = []
             for curr in frontier:
-                for nxt, lk in adj.get(curr, []):
+                for nxt, lk, edge_dir in adj.get(curr, []):
                     traversed_links_map[lk.id] = lk
                     if nxt not in visited_depth:
                         visited_depth[nxt] = step
                         next_frontier.append(nxt)
                         src_e = ent_by_id.get(curr)
                         nxt_e = ent_by_id.get(nxt)
+                        link_src_e = ent_by_id.get(lk.source_entity_id)
+                        link_tgt_e = ent_by_id.get(lk.target_entity_id)
                         hop_traces.append(
                             {
                                 "hop": step,
                                 "from_id": curr,
                                 "from_name": src_e.name if src_e else curr,
+                                "edge_direction": edge_dir,
+                                "source_id": lk.source_entity_id,
+                                "source_name": (
+                                    link_src_e.name if link_src_e else lk.source_entity_id
+                                ),
                                 "relation_type": lk.relation_type,
                                 "status": (lk.status or "active").lower(),
+                                "target_id": lk.target_entity_id,
+                                "target_name": (
+                                    link_tgt_e.name if link_tgt_e else lk.target_entity_id
+                                ),
                                 "to_id": nxt,
                                 "to_name": nxt_e.name if nxt_e else nxt,
                             }
@@ -2597,7 +2624,7 @@ class OntologyQueryService:
                 break
 
         # Build filtered target ObjectSet
-        target_records: list[dict[str, Any]] = []
+        all_target_records: list[dict[str, Any]] = []
         for eid, hop in sorted(visited_depth.items(), key=lambda kv: (kv[1], kv[0])):
             if eid in seed_set:
                 continue
@@ -2610,9 +2637,20 @@ class OntologyQueryService:
             if req.target_where and not evaluate_where(rec, req.target_where):
                 continue
             rec["hop_distance"] = hop
-            target_records.append(rec)
+            all_target_records.append(rec)
 
-        target_records = target_records[: req.page_size]
+        total_target_count = len(all_target_records)
+        if want_tgt_types or req.target_where is not None:
+            needed_nodes = {rec["id"] for rec in all_target_records}
+            pruned_hops: list[dict[str, Any]] = []
+            for hop_item in reversed(hop_traces):
+                if hop_item["to_id"] in needed_nodes:
+                    pruned_hops.append(hop_item)
+                    needed_nodes.add(hop_item["from_id"])
+            pruned_hops.reverse()
+            hop_traces = pruned_hops
+
+        target_records = all_target_records[: req.page_size]
         source_records = [
             self._entity_to_record(ent_by_id[sid], doc_to_domains, doc_titles)
             for sid in seed_ids
@@ -2627,7 +2665,7 @@ class OntologyQueryService:
             "depth": req.depth,
             "direction": direction,
             "source_count": len(source_records),
-            "target_count": len(target_records),
+            "target_count": total_target_count,
             "traversed_link_count": len(traversed_link_records),
             "source_objects": source_records,
             "target_objects": target_records,
