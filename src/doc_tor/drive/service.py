@@ -10,6 +10,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from doc_tor.drive.manifest import DriveManifestManager
+from doc_tor.drive.protocol import AGENT_PROTOCOL_FILENAME
 from doc_tor.models.document import utc_now
 from doc_tor.models.drive import (
     AutoProcessMode,
@@ -88,6 +90,7 @@ class DriveSyncService:
         self._cancelled_jobs: set[str] = set()
         self._scheduler_stop = threading.Event()
         self._scheduler_thread: threading.Thread | None = None
+        self.manifest_manager = DriveManifestManager()
 
     def _provider_for(
         self,
@@ -1329,6 +1332,20 @@ class DriveSyncService:
                 created = False
                 sample_count = int(conn.get("sample_file_count") or 0)
 
+            try:
+                self.manifest_manager.ensure_protocol_doc(
+                    prov,
+                    folder_id,
+                    folder_name=resolved_name,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Best-effort sync of %s during storage setup failed for folder '%s': %s",
+                    AGENT_PROTOCOL_FILENAME,
+                    folder_id,
+                    exc,
+                )
+
         watch = self.ensure_watch_for_folder(
             folder_id,
             folder_name=resolved_name,
@@ -1513,3 +1530,269 @@ class DriveSyncService:
     ) -> dict[str, Any]:
         with self._rest_provider_for_token(access_token) as prov:
             return prov.trash_file(file_id, permanent=permanent)
+
+    # ------------------------------------------------------------------
+    # Offline Agent LinkML Handoff Queue (Flat Drive Root Manifest)
+    # ------------------------------------------------------------------
+
+    def _has_configured_drive_credentials(self) -> bool:
+        settings = self.kb.settings
+        return any(
+            bool(getattr(settings, attr, None))
+            for attr in (
+                "drive_access_token",
+                "drive_refresh_token",
+                "drive_service_account_file",
+                "drive_api_key",
+            )
+        )
+
+    def _provider_for_watch(
+        self,
+        watch: DriveWatchConfig,
+        *,
+        access_token: str | None = None,
+    ) -> DriveFolderProvider:
+        token = (access_token or "").strip() or None
+        if (
+            watch.provider == DriveProviderKind.DRIVE_API.value
+            and token
+            and self._resolve_provider is resolve_drive_provider
+        ):
+            return self._rest_provider_for_token(token)
+        return self._provider_for(watch.provider, watch.folder_ref, access_token=token)
+
+    @staticmethod
+    def _close_provider(prov: DriveFolderProvider) -> None:
+        close_fn = getattr(prov, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    def _resolve_manifest_context(
+        self,
+        *,
+        access_token: str | None = None,
+        folder_id: str | None = None,
+        folder_name: str = "",
+        watch_id: str | None = None,
+    ) -> tuple[DriveFolderProvider, str, str]:
+        """Resolve (provider, folder_ref_or_id, folder_name) for flat Drive manifest operations."""
+        clean_token = (access_token or "").strip() or None
+        clean_folder_id = (folder_id or "").strip()
+        clean_folder_name = (folder_name or "").strip()
+        clean_watch_id = (watch_id or "").strip()
+
+        if clean_watch_id:
+            watch = self.kb.db.get_drive_watch(clean_watch_id)
+            if watch is None:
+                raise ValueError(f"Drive watch '{clean_watch_id}' not found.")
+            prov = self._provider_for_watch(watch, access_token=clean_token)
+            resolved_ref = watch.resolved_folder_id or watch.folder_ref
+            return prov, resolved_ref, clean_folder_name or watch.name
+
+        if clean_token and clean_folder_id:
+            prov = self._rest_provider_for_token(clean_token)
+            return prov, clean_folder_id, clean_folder_name or clean_folder_id
+
+        enabled_watches = self.kb.db.list_drive_watches(enabled_only=True)
+        matched_watch: DriveWatchConfig | None = None
+        if clean_folder_id:
+            for watch in enabled_watches:
+                if (
+                    watch.resolved_folder_id == clean_folder_id
+                    or watch.folder_ref.strip() == clean_folder_id
+                ):
+                    matched_watch = watch
+                    break
+
+        if matched_watch is None and enabled_watches:
+            local_watches = [
+                w
+                for w in enabled_watches
+                if w.provider == DriveProviderKind.LOCAL_MIRROR.value
+                or parse_drive_folder_ref(w.folder_ref).get("kind") == "local_path"
+            ]
+            if local_watches:
+                matched_watch = local_watches[0]
+            elif clean_token or self._has_configured_drive_credentials():
+                matched_watch = enabled_watches[0]
+
+        if matched_watch is not None:
+            prov = self._provider_for_watch(matched_watch, access_token=clean_token)
+            resolved_ref = matched_watch.resolved_folder_id or matched_watch.folder_ref
+            return prov, resolved_ref, clean_folder_name or matched_watch.name
+
+        raise DriveSyncError(
+            "Missing Google Drive OAuth token/folder_id or watch_id "
+            "(缺少 Google Drive 访问令牌、目录 ID 或已启用的同步目录配置，"
+            "请先登录并绑定 Google Drive 目录)."
+        )
+
+    def enqueue_agent_document(
+        self,
+        *,
+        doc_id: str,
+        title: str,
+        markdown: str,
+        source_type: str = "document",
+        source_url: str = "",
+        content_hash: str = "",
+        tags: list[str] | None = None,
+        access_token: str | None = None,
+        folder_id: str | None = None,
+        folder_name: str = "",
+        watch_id: str | None = None,
+        ensure_protocol: bool = True,
+    ) -> dict[str, Any]:
+        """Write ``<doc_id>.md`` to the flat Drive root and enqueue it as pending for Agents."""
+        prov, resolved_folder_id, resolved_folder_name = self._resolve_manifest_context(
+            access_token=access_token,
+            folder_id=folder_id,
+            folder_name=folder_name,
+            watch_id=watch_id,
+        )
+        try:
+            res = self.manifest_manager.enqueue_source_document(
+                prov,
+                resolved_folder_id,
+                doc_id=doc_id,
+                title=title,
+                markdown=markdown,
+                source_type=source_type,
+                source_url=source_url,
+                content_hash=content_hash,
+                tags=tags,
+                folder_name=resolved_folder_name,
+                ensure_protocol=ensure_protocol,
+            )
+            return {
+                **res,
+                "folder_id": resolved_folder_id,
+                "folder_name": resolved_folder_name,
+            }
+        finally:
+            self._close_provider(prov)
+
+    def get_agent_manifest(
+        self,
+        *,
+        access_token: str | None = None,
+        folder_id: str | None = None,
+        folder_name: str = "",
+        watch_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Read ``manifest.json`` and ``AGENT_PROTOCOL.md`` status from the flat Drive root."""
+        prov, resolved_folder_id, resolved_folder_name = self._resolve_manifest_context(
+            access_token=access_token,
+            folder_id=folder_id,
+            folder_name=folder_name,
+            watch_id=watch_id,
+        )
+        try:
+            manifest, manifest_meta = self.manifest_manager.read_manifest(
+                prov, resolved_folder_id
+            )
+            protocol_meta = prov.find_root_file(resolved_folder_id, AGENT_PROTOCOL_FILENAME)
+            return {
+                "folder_id": resolved_folder_id,
+                "folder_name": resolved_folder_name,
+                "manifest_exists": manifest_meta is not None,
+                "protocol_exists": protocol_meta is not None,
+                "version": manifest.version,
+                "updated_at": manifest.updated_at,
+                "counts": manifest.counts(),
+                "items": [
+                    item.model_dump(mode="json", by_alias=True)
+                    for item in manifest.items
+                ],
+            }
+        finally:
+            self._close_provider(prov)
+
+    def sync_agent_protocol(
+        self,
+        *,
+        access_token: str | None = None,
+        folder_id: str | None = None,
+        folder_name: str = "",
+        watch_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Ensure ``AGENT_PROTOCOL.md`` exists and matches the current protocol spec in Drive."""
+        prov, resolved_folder_id, resolved_folder_name = self._resolve_manifest_context(
+            access_token=access_token,
+            folder_id=folder_id,
+            folder_name=folder_name,
+            watch_id=watch_id,
+        )
+        try:
+            res = self.manifest_manager.ensure_protocol_doc(
+                prov,
+                resolved_folder_id,
+                folder_name=resolved_folder_name,
+            )
+            return {
+                "ok": True,
+                "filename": AGENT_PROTOCOL_FILENAME,
+                "folder_id": resolved_folder_id,
+                "unchanged": bool(res.get("unchanged", False)),
+                "file_id": str(res.get("file_id") or ""),
+                "web_view_link": str(res.get("web_view_link") or ""),
+            }
+        finally:
+            self._close_provider(prov)
+
+    def import_agent_linkml_results(
+        self,
+        *,
+        access_token: str | None = None,
+        folder_id: str | None = None,
+        folder_name: str = "",
+        watch_id: str | None = None,
+        doc_ids: list[str] | None = None,
+        force_reimport: bool = False,
+    ) -> dict[str, Any]:
+        """Scan ``manifest.json`` for completed LinkML outputs and import them into the KB."""
+        prov, resolved_folder_id, _ = self._resolve_manifest_context(
+            access_token=access_token,
+            folder_id=folder_id,
+            folder_name=folder_name,
+            watch_id=watch_id,
+        )
+        try:
+            summary = self.manifest_manager.scan_and_import_completed(
+                prov,
+                resolved_folder_id,
+                import_fn=self.kb.import_linkml_package,
+                doc_ids=doc_ids,
+                force_reimport=force_reimport,
+            )
+            enriched_results: list[dict[str, Any]] = []
+            for entry in summary["results"]:
+                item_out = dict(entry)
+                imp_res = entry.get("import_result")
+                if isinstance(imp_res, dict):
+                    for key in (
+                        "entities_upserted",
+                        "links_upserted",
+                        "rules_upserted",
+                        "constraints_upserted",
+                        "domains",
+                        "validation_warnings",
+                        "document_restored",
+                    ):
+                        if key in imp_res:
+                            item_out.setdefault(key, imp_res[key])
+                enriched_results.append(item_out)
+            return {
+                "folder_id": resolved_folder_id,
+                "scanned": int(summary["scanned"]),
+                "eligible": int(summary["eligible"]),
+                "imported_count": int(summary["imported_count"]),
+                "failed_count": int(summary["failed_count"]),
+                "skipped_count": int(summary["skipped_count"]),
+                "results": enriched_results,
+                "counts": summary["counts"],
+            }
+        finally:
+            self._close_provider(prov)
+

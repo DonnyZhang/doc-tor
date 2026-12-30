@@ -153,6 +153,12 @@ def is_ignored_drive_entry(
             or cleaned.endswith(".egg-info")
         )
 
+    # Lazy import avoids circular initialization via doc_tor.drive.__init__ -> service.py.
+    from doc_tor.drive.protocol import is_agent_handoff_artifact
+
+    if is_agent_handoff_artifact(cleaned):
+        return True
+
     if cleaned in JUNK_FILE_NAMES:
         return True
     if cleaned.startswith(("~$", ".~", ".")):
@@ -379,6 +385,32 @@ class DriveFolderProvider(ABC):
         rel_subdir: str = "",
     ) -> DriveRemoteFile:
         """Upload or write ``data`` into ``folder_ref`` (optionally under ``rel_subdir``)."""
+
+    def find_root_file(self, folder_ref: str, filename: str) -> dict[str, Any] | None:
+        """Locate a file by exact name in the flat root of ``folder_ref``."""
+        raise NotImplementedError(
+            f"Provider '{self.provider_name}' does not support find_root_file()."
+        )
+
+    def read_root_file(self, folder_ref: str, filename: str) -> tuple[bytes, dict[str, Any]] | None:
+        """Read raw bytes and metadata for a file in the flat root of ``folder_ref``."""
+        raise NotImplementedError(
+            f"Provider '{self.provider_name}' does not support read_root_file()."
+        )
+
+    def upsert_root_file(
+        self,
+        folder_ref: str,
+        filename: str,
+        data: bytes,
+        *,
+        content_type: str = "application/octet-stream",
+        file_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Create or update a file in-place in the flat root of ``folder_ref``."""
+        raise NotImplementedError(
+            f"Provider '{self.provider_name}' does not support upsert_root_file()."
+        )
 
 
 class GoogleDriveRestProvider(DriveFolderProvider):
@@ -1030,6 +1062,52 @@ class GoogleDriveRestProvider(DriveFolderProvider):
             raise DriveSyncError(f"Google Drive mkdir for '{folder_name}' returned no folder ID.")
         return created_id
 
+    def _upload_multipart_raw(
+        self,
+        parent_id: str,
+        clean_name: str,
+        data: bytes,
+        *,
+        content_mime: str,
+    ) -> dict[str, Any]:
+        boundary = f"doc-tor-drive-{uuid.uuid4().hex}"
+        metadata_bytes = json.dumps(
+            {"name": clean_name, "parents": [parent_id]},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        multipart_body = (
+            f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode()
+            + metadata_bytes
+            + f"\r\n--{boundary}\r\nContent-Type: {content_mime}\r\n\r\n".encode()
+            + data
+            + f"\r\n--{boundary}--\r\n".encode()
+        )
+
+        resp = self._request(
+            "POST",
+            f"{self.upload_base_url}/files",
+            params={
+                "uploadType": "multipart",
+                "supportsAllDrives": "true",
+                "fields": (
+                    "id,name,mimeType,size,md5Checksum,"
+                    "modifiedTime,headRevisionId,version,webViewLink"
+                ),
+            },
+            content=multipart_body,
+            extra_headers={"Content-Type": f"multipart/related; boundary={boundary}"},
+            require_write=True,
+        )
+        if resp.status_code not in {200, 201}:
+            raise DriveSyncError(
+                f"Failed to upload '{clean_name}' to Google Drive ({_extract_http_error(resp)})"
+            )
+
+        meta = resp.json() if resp.content else {}
+        if not str(meta.get("id") or "").strip():
+            raise DriveSyncError(f"Google Drive upload for '{clean_name}' returned no file ID.")
+        return meta
+
     def upload_file(
         self,
         folder_ref: str,
@@ -1048,40 +1126,13 @@ class GoogleDriveRestProvider(DriveFolderProvider):
             target_parent_id = self._ensure_remote_subfolder(target_parent_id, seg)
 
         content_mime = mimetypes.guess_type(clean_name)[0] or "application/octet-stream"
-        boundary = f"doc-tor-drive-{uuid.uuid4().hex}"
-        metadata_bytes = json.dumps(
-            {"name": clean_name, "parents": [target_parent_id]},
-            ensure_ascii=False,
-        ).encode("utf-8")
-        multipart_body = (
-            f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode()
-            + metadata_bytes
-            + f"\r\n--{boundary}\r\nContent-Type: {content_mime}\r\n\r\n".encode()
-            + data
-            + f"\r\n--{boundary}--\r\n".encode()
+        meta = self._upload_multipart_raw(
+            target_parent_id,
+            clean_name,
+            data,
+            content_mime=content_mime,
         )
-
-        resp = self._request(
-            "POST",
-            f"{self.upload_base_url}/files",
-            params={
-                "uploadType": "multipart",
-                "supportsAllDrives": "true",
-                "fields": "id,name,mimeType,size,md5Checksum,modifiedTime,version,webViewLink",
-            },
-            content=multipart_body,
-            extra_headers={"Content-Type": f"multipart/related; boundary={boundary}"},
-            require_write=True,
-        )
-        if resp.status_code not in {200, 201}:
-            raise DriveSyncError(
-                f"Failed to upload '{clean_name}' to Google Drive ({_extract_http_error(resp)})"
-            )
-
-        meta = resp.json() if resp.content else {}
-        file_id = str(meta.get("id") or "").strip()
-        if not file_id:
-            raise DriveSyncError(f"Google Drive upload for '{clean_name}' returned no file ID.")
+        file_id = str(meta["id"]).strip()
 
         uploaded_name = str(meta.get("name") or clean_name)
         mime_type = str(meta.get("mimeType") or content_mime)
@@ -1319,6 +1370,140 @@ class GoogleDriveRestProvider(DriveFolderProvider):
             )
         return {"file_id": clean_id, "trashed": True, "permanent": False}
 
+    def find_root_file(self, folder_ref: str, filename: str) -> dict[str, Any] | None:
+        """Locate a non-folder file by exact name in the flat root of ``folder_ref``."""
+        clean_name = _sanitize_filename(filename)
+        root_id, _, _ = self._resolve_folder(folder_ref, fetch_metadata=False)
+        escaped = clean_name.replace("\\", "\\\\").replace("'", "\\'")
+        resp = self._request(
+            "GET",
+            f"{self.api_base_url}/files",
+            params={
+                "q": f"'{root_id}' in parents and name = '{escaped}' and trashed = false",
+                "fields": (
+                    "files(id,name,mimeType,modifiedTime,headRevisionId,version,webViewLink)"
+                ),
+                "orderBy": "modifiedTime desc",
+                "pageSize": "5",
+                "supportsAllDrives": "true",
+                "includeItemsFromAllDrives": "true",
+            },
+        )
+        if resp.status_code != 200:
+            raise DriveSyncError(
+                f"Failed to search Google Drive root file '{clean_name}' "
+                f"({_extract_http_error(resp)})"
+            )
+        files = resp.json().get("files") or []
+        for raw in files:
+            if not isinstance(raw, dict):
+                continue
+            if str(raw.get("mimeType") or "") == FOLDER_MIME:
+                continue
+            fid = str(raw.get("id") or "").strip()
+            if not fid:
+                continue
+            return {
+                "file_id": fid,
+                "name": str(raw.get("name") or clean_name),
+                "modified_time": str(raw.get("modifiedTime") or ""),
+                "head_revision_id": str(raw.get("headRevisionId") or ""),
+                "version": str(raw.get("version") or ""),
+                "web_view_link": str(raw.get("webViewLink") or _drive_file_url(fid)),
+                "mime_type": str(raw.get("mimeType") or ""),
+            }
+        return None
+
+    def read_root_file(self, folder_ref: str, filename: str) -> tuple[bytes, dict[str, Any]] | None:
+        """Download raw bytes and metadata for an exact filename in the flat Drive root."""
+        meta = self.find_root_file(folder_ref, filename)
+        if meta is None:
+            return None
+        fid = str(meta["file_id"])
+        resp = self._request(
+            "GET",
+            f"{self.api_base_url}/files/{fid}",
+            params={"alt": "media", "supportsAllDrives": "true"},
+        )
+        if resp.status_code != 200:
+            raise DriveSyncError(
+                f"Failed to download Google Drive root file '{meta['name']}' ({fid}): "
+                f"{_extract_http_error(resp)}"
+            )
+        return resp.content, meta
+
+    def upsert_root_file(
+        self,
+        folder_ref: str,
+        filename: str,
+        data: bytes,
+        *,
+        content_type: str = "application/octet-stream",
+        file_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Create or in-place update a file in the flat Drive root without creating duplicates."""
+        self._get_auth(require_write=True)
+        clean_name = _sanitize_filename(filename)
+        effective_ct = (
+            (content_type or "").strip()
+            or mimetypes.guess_type(clean_name)[0]
+            or "application/octet-stream"
+        )
+
+        target_id = (file_id or "").strip()
+        if not target_id:
+            existing = self.find_root_file(folder_ref, clean_name)
+            if existing is not None:
+                target_id = str(existing.get("file_id") or "").strip()
+
+        if target_id:
+            resp = self._request(
+                "PATCH",
+                f"{self.upload_base_url}/files/{target_id}",
+                params={
+                    "uploadType": "media",
+                    "supportsAllDrives": "true",
+                    "fields": "id,name,mimeType,modifiedTime,headRevisionId,version,webViewLink",
+                },
+                content=data,
+                extra_headers={"Content-Type": effective_ct},
+                require_write=True,
+            )
+            if resp.status_code not in {200, 201}:
+                raise DriveSyncError(
+                    f"Failed to update Google Drive root file '{clean_name}' ({target_id}): "
+                    f"{_extract_http_error(resp)}"
+                )
+            meta = resp.json() if resp.content else {}
+            fid = str(meta.get("id") or target_id).strip()
+            return {
+                "file_id": fid,
+                "name": str(meta.get("name") or clean_name),
+                "modified_time": str(meta.get("modifiedTime") or datetime.now(UTC).isoformat()),
+                "head_revision_id": str(meta.get("headRevisionId") or ""),
+                "version": str(meta.get("version") or ""),
+                "web_view_link": str(meta.get("webViewLink") or _drive_file_url(fid)),
+                "mime_type": str(meta.get("mimeType") or effective_ct),
+            }
+
+        root_id, _, _ = self._resolve_folder(folder_ref, fetch_metadata=False)
+        meta = self._upload_multipart_raw(
+            root_id,
+            clean_name,
+            data,
+            content_mime=effective_ct,
+        )
+        fid = str(meta["id"]).strip()
+        return {
+            "file_id": fid,
+            "name": str(meta.get("name") or clean_name),
+            "modified_time": str(meta.get("modifiedTime") or datetime.now(UTC).isoformat()),
+            "head_revision_id": str(meta.get("headRevisionId") or ""),
+            "version": str(meta.get("version") or ""),
+            "web_view_link": str(meta.get("webViewLink") or _drive_file_url(fid)),
+            "mime_type": str(meta.get("mimeType") or effective_ct),
+        }
+
 
 class LocalMirrorDriveProvider(DriveFolderProvider):
     """Local filesystem mirror provider (Google Drive for Desktop, rclone mount, or sync folder)."""
@@ -1488,6 +1673,89 @@ class LocalMirrorDriveProvider(DriveFolderProvider):
 
         root_sha1 = hashlib.sha1(str(root).encode("utf-8")).hexdigest()
         return self._build_local_remote_file(root, root_sha1, target_file)
+
+    @staticmethod
+    def _build_local_root_meta(fp: Path, *, content_type: str = "") -> dict[str, Any]:
+        st = fp.stat()
+        mtime_ns = str(st.st_mtime_ns)
+        return {
+            "file_id": str(fp),
+            "name": fp.name,
+            "modified_time": datetime.fromtimestamp(st.st_mtime, tz=UTC).isoformat(),
+            "head_revision_id": mtime_ns,
+            "version": mtime_ns,
+            "web_view_link": fp.as_uri(),
+            "mime_type": (
+                (content_type or "").strip()
+                or mimetypes.guess_type(fp.name)[0]
+                or "application/octet-stream"
+            ),
+        }
+
+    def find_root_file(self, folder_ref: str, filename: str) -> dict[str, Any] | None:
+        """Locate an exact filename in the flat root of a local mirror directory."""
+        root = self._resolve_local_root(folder_ref, create_if_missing=False)
+        clean_name = _sanitize_filename(filename)
+        fp = (root / clean_name).resolve()
+        if not fp.is_relative_to(root):
+            raise DriveSyncError(
+                f"Unsafe target filename '{filename}' escapes watched root '{root}'."
+            )
+        if not fp.is_file():
+            return None
+        return self._build_local_root_meta(fp)
+
+    def read_root_file(self, folder_ref: str, filename: str) -> tuple[bytes, dict[str, Any]] | None:
+        """Read raw bytes and metadata for an exact filename in the local mirror root."""
+        meta = self.find_root_file(folder_ref, filename)
+        if meta is None:
+            return None
+        fp = Path(meta["file_id"])
+        if not fp.is_file():
+            return None
+        return fp.read_bytes(), meta
+
+    def upsert_root_file(
+        self,
+        folder_ref: str,
+        filename: str,
+        data: bytes,
+        *,
+        content_type: str = "application/octet-stream",
+        file_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically create or replace a file in the flat local mirror root."""
+        del file_id
+        root = self._resolve_local_root(folder_ref, create_if_missing=True)
+        clean_name = _sanitize_filename(filename)
+        target_file = (root / clean_name).resolve()
+        if not target_file.is_relative_to(root):
+            raise DriveSyncError(
+                f"Unsafe target filename '{filename}' escapes watched root '{root}'."
+            )
+
+        prev_mtime_ns = target_file.stat().st_mtime_ns if target_file.is_file() else None
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{clean_name}.",
+            suffix=".tmp",
+            dir=str(root),
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, target_file)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+        st = target_file.stat()
+        if prev_mtime_ns is not None and st.st_mtime_ns <= prev_mtime_ns:
+            os.utime(target_file, ns=(st.st_atime_ns, prev_mtime_ns + 1))
+
+        return self._build_local_root_meta(target_file, content_type=content_type)
 
 
 class GDriveCliFolderProvider(DriveFolderProvider):

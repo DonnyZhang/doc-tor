@@ -40,6 +40,10 @@ export interface IngestDocumentResult {
   deduplicated: boolean;
   updated: boolean;
   run_id?: string | null;
+  ontology_deferred?: boolean;
+  drive_file?: Record<string, unknown>;
+  manifest_item?: AgentManifestItem;
+  protocol_synced?: boolean;
 }
 
 export interface DocumentTagCount {
@@ -1208,4 +1212,110 @@ export interface UserDriveStorageProfile {
   driveAutoSync: boolean;
   driveScopeMode: "drive.file" | "drive";
 }
+
+/* ---------- Wave 5: Offline Agent Manifest Queue & LinkML Return ---------- */
+
+export interface LinkMLImportResult {
+  document_id: string;
+  schema_id: string;
+  schema_name: string;
+  domains: string[];
+  domains_created: number;
+  object_types_upserted: number;
+  link_types_upserted: number;
+  entities_upserted: number;
+  entities_merged: number;
+  property_facts_recorded: number;
+  links_upserted: number;
+  rules_upserted: number;
+  constraints_upserted: number;
+  ontology_revision: number;
+  validation_warnings: string[];
+  event_ids: string[];
+  document_restored?: boolean;
+}
+
+export interface AgentManifestResultFiles {
+  schema: string;
+  data: string;
+}
+
+export interface AgentManifestItem {
+  doc_id: string;
+  title: string;
+  source_type: string;
+  source_url: string;
+  source_file: string;
+  source_drive_file_id: string;
+  content_hash: string;
+  tags: string[];
+  created_at: string;
+  status: "pending" | "processing" | "completed" | "imported" | "failed" | string;
+  result_files: AgentManifestResultFiles | null;
+  agent_model: string;
+  processed_at: string | null;
+  imported_at: string | null;
+  ontology_revision: number | null;
+  error: string | null;
+}
+
+export interface AgentManifestCounts {
+  pending: number;
+  processing: number;
+  completed: number;
+  imported: number;
+  failed: number;
+  total: number;
+}
+
+export interface AgentManifestResponse {
+  folder_id: string;
+  folder_name: string;
+  manifest_exists: boolean;
+  protocol_exists: boolean;
+  version: string;
+  updated_at: string;
+  counts: AgentManifestCounts;
+  items: AgentManifestItem[];
+}
+
+export interface AgentProtocolResponse {
+  filename: string;
+  content: string;
+}
+
+export interface AgentProtocolSyncResponse {
+  ok: boolean;
+  filename: string;
+  folder_id: string;
+  unchanged: boolean;
+  file_id: string;
+  web_view_link: string;
+}
+
+export interface DriveLinkMLImportItemResult {
+  doc_id: string;
+  title: string;
+  status: "imported" | "failed" | "skipped" | string;
+  ontology_revision?: number | null;
+  entities_upserted?: number;
+  links_upserted?: number;
+  rules_upserted?: number;
+  constraints_upserted?: number;
+  domains?: string[];
+  validation_warnings?: string[];
+  error?: string | null;
+}
+
+export interface DriveLinkMLImportResponse {
+  folder_id: string;
+  scanned: number;
+  eligible: number;
+  imported_count: number;
+  failed_count: number;
+  skipped_count: number;
+  results: DriveLinkMLImportItemResult[];
+  counts: AgentManifestCounts;
+}
+
 

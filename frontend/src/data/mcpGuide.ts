@@ -117,6 +117,12 @@ export const MCP_TOOLS_CATALOG: McpToolDoc[] = [
     descZh: "对 Drive 待处理新文档/更新文档启动自动入库、向量化与动态本体剖析",
     descEn: "Automatically ingest and dissect pending new/updated Google Drive documents",
   },
+  {
+    name: "import_linkml_package",
+    params: "schema_yaml, data_yaml, document_id, document_title, source_url, source_markdown",
+    descZh: "直接导入外部离线 Agent 生成的成对 LinkML 模型包（schema.linkml.yaml + data.yaml）并幂等合并入动态本体库",
+    descEn: "Import a paired LinkML schema + data YAML package produced by an offline Agent and idempotently upsert it into the ontology",
+  },
 ];
 
 export const MCP_RESOURCES_CATALOG: McpResourceDoc[] = [
