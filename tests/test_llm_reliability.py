@@ -378,3 +378,30 @@ def test_llm_stream_parses_openai_sse_deltas() -> None:
 
     assert captured_payload["stream"] is True
     assert chunks == ["你好", "，世界"]
+
+
+def test_llm_fails_over_to_fallback_model_on_422() -> None:
+    seen_models: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen_models.append(body["model"])
+        if body["model"] == "quota-exceeded-model":
+            return httpx.Response(422, json={"error": "daily limit exceeded"})
+        return _chat_response('{"ok": true}')
+
+    llm = OpenAICompatibleLLM(
+        base_url="https://api.example.com/v1",
+        model="quota-exceeded-model, healthy-fallback-model",
+        max_retries=0,
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        res = llm.complete_json("ping")
+    finally:
+        llm.close()
+
+    assert res == {"ok": True}
+    assert seen_models == ["quota-exceeded-model", "healthy-fallback-model"]
+    assert llm.model == "healthy-fallback-model"
+

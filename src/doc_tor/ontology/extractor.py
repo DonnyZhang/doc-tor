@@ -68,6 +68,9 @@ _NON_ONTOLOGY_TAGS = frozenset(
         "file",
         "web",
         "auto",
+        "x-post",
+        "x-article",
+        "shared",
     }
 )
 

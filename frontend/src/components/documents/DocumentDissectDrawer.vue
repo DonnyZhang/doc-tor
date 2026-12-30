@@ -52,6 +52,16 @@ const driveWebLink = computed(() =>
     : "",
 );
 
+const sourceUrl = computed(() => {
+  const fromDoc =
+    typeof docDetail.value?.metadata?.source_url === "string"
+      ? docDetail.value.metadata.source_url
+      : "";
+  const fromMeta =
+    typeof currentDocMeta.value?.source_url === "string" ? currentDocMeta.value.source_url : "";
+  return fromDoc || fromMeta;
+});
+
 const downloadDriveAction = useAsyncAction(async () => {
   if (!props.documentId || !driveFileId.value) return;
   if (!authStore.hasValidDriveToken) {
@@ -68,17 +78,20 @@ const downloadDriveAction = useAsyncAction(async () => {
   toast.success(pick("已从 Google Drive 下载原件", "Downloaded original file from Google Drive."));
 });
 
-const activeTab = ref("compliance");
+const activeTab = ref("content");
+const docDetail = ref<import("@/types/api").DocumentItem | null>(null);
 const dissection = ref<DocumentDissection | null>(null);
 const compliance = ref<ComplianceReport | null>(null);
 const linkmlModel = ref<LinkMLBuildResult | null>(null);
 
 const loadAction = useAsyncAction(async (docId: string) => {
-  const [dis, comp] = await Promise.all([
+  const [docRes, dis, comp] = await Promise.all([
+    documentsApi.get(docId).catch(() => null),
     documentsApi.getDissection(docId),
     documentsApi.evaluateDocument(docId),
   ]);
   if (props.documentId !== docId) return;
+  docDetail.value = docRes;
   dissection.value = dis;
   compliance.value = comp;
 });
@@ -103,7 +116,8 @@ watch(
   () => [props.open, props.documentId] as const,
   ([isOpen, docId]) => {
     if (isOpen && docId) {
-      activeTab.value = "compliance";
+      activeTab.value = "content";
+      docDetail.value = null;
       dissection.value = null;
       compliance.value = null;
       linkmlModel.value = null;
@@ -150,7 +164,7 @@ function resolveLinkTarget(item: DissectionLink): string {
 }
 
 const tabs = computed<PivotTab[]>(() => [
-  { id: "compliance", label: pick("合规打分卡", "Compliance"), count: compliance.value?.grade ?? "-" },
+  { id: "content", label: pick("全文内容", "Full Text"), count: docDetail.value?.markdown?.length ?? 0 },
   { id: "entities", label: pick("实体与属性", "Entities"), count: dissection.value?.entities.length ?? 0 },
   { id: "links", label: pick("Link 状态", "Links"), count: dissection.value?.links.length ?? 0 },
   {
@@ -158,6 +172,7 @@ const tabs = computed<PivotTab[]>(() => [
     label: pick("规则与约束", "Rules"),
     count: (dissection.value?.rules.length ?? 0) + (dissection.value?.constraints.length ?? 0),
   },
+  { id: "compliance", label: pick("合规打分卡", "Compliance"), count: compliance.value?.grade ?? "-" },
   { id: "linkml", label: "LinkML" },
 ]);
 
@@ -210,6 +225,13 @@ async function copyJson() {
   await copyToClipboard(JSON.stringify({ dissection: dissection.value, compliance: compliance.value }, null, 2));
   toast.success(t("copied"));
 }
+
+async function copyMarkdown() {
+  const md = docDetail.value?.markdown ?? "";
+  if (!md) return;
+  await copyToClipboard(md);
+  toast.success(t("copied"));
+}
 </script>
 
 <template>
@@ -221,6 +243,15 @@ async function copyJson() {
     @update:open="emit('update:open', $event)"
   >
     <template #header-actions>
+      <a
+        v-if="sourceUrl"
+        :href="sourceUrl"
+        target="_blank"
+        rel="noopener noreferrer"
+        class="f-btn f-btn--subtle f-btn--sm"
+      >
+        {{ pick("查看原文 ↗", "Open Source ↗") }}
+      </a>
       <FluentButton
         v-if="driveFileId"
         size="sm"
@@ -264,7 +295,20 @@ async function copyJson() {
     <div v-else-if="dissection && compliance" class="f-dissect-body">
       <FluentPivot v-model="activeTab" :tabs="tabs" :aria-label="pick('剖析维度', 'Dissection dimensions')" />
 
-      <div v-if="activeTab === 'compliance'" class="f-dissect-pane">
+      <div v-if="activeTab === 'content'" class="f-dissect-pane">
+        <div class="f-doc-content-bar">
+          <span class="f-ent-summary">
+            {{ pick("已入库正文", "Stored Markdown") }} · {{ docDetail?.markdown?.length ?? 0 }} {{ pick("字符", "chars") }}
+          </span>
+          <FluentButton v-if="docDetail?.markdown" size="sm" appearance="subtle" @click="copyMarkdown">
+            {{ pick("复制全文", "Copy Text") }}
+          </FluentButton>
+        </div>
+        <pre v-if="docDetail?.markdown" class="f-doc-markdown">{{ docDetail.markdown }}</pre>
+        <FluentEmptyState v-else :title="pick('暂无全文内容', 'No document content stored')" />
+      </div>
+
+      <div v-else-if="activeTab === 'compliance'" class="f-dissect-pane">
         <ComplianceScorecard :report="compliance" :notify-alerts="true" />
       </div>
 
@@ -485,5 +529,26 @@ async function copyJson() {
   margin-top: 2px;
   font-size: var(--font-size-200);
   color: var(--color-neutral-foreground-2);
+}
+
+.f-doc-content-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-s);
+}
+
+.f-doc-markdown {
+  margin: 0;
+  padding: var(--space-m);
+  border-radius: var(--radius-large);
+  background: var(--color-neutral-background-2);
+  color: var(--color-neutral-foreground-1);
+  font-family: inherit;
+  font-size: var(--font-size-300);
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 </style>

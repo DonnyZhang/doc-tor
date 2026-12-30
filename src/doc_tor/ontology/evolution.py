@@ -346,6 +346,9 @@ _NON_DOMAIN_TAGS = frozenset(
         "file",
         "web",
         "auto",
+        "x-post",
+        "x-article",
+        "shared",
     }
 )
 _ASCII_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9\-]{1,30}")
