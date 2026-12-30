@@ -32,6 +32,9 @@ export const documentsApi = {
   list(): Promise<DocumentItem[]> {
     return apiRequest<DocumentItem[]>("/api/v1/documents");
   },
+  get(docId: string): Promise<DocumentItem> {
+    return apiRequest<DocumentItem>(`/api/v1/documents/${encodeURIComponent(docId)}`);
+  },
   listTags(): Promise<DocumentTagCount[]> {
     return apiRequest<DocumentTagCount[]>("/api/v1/documents/tags");
   },

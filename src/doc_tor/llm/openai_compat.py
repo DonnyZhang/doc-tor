@@ -143,6 +143,9 @@ class _RetryingHTTPClient:
         )
 
 
+_FAILOVER_STATUS_CODES = frozenset({402, 422, 429, 500, 502, 503, 504})
+
+
 class OpenAICompatibleLLM(_RetryingHTTPClient):
     """HTTP client for any OpenAI-compatible /chat/completions endpoint."""
 
@@ -165,7 +168,9 @@ class OpenAICompatibleLLM(_RetryingHTTPClient):
             retry_backoff=retry_backoff,
             transport=transport,
         )
-        self.model = model
+        candidates = [m.strip() for m in str(model).split(",") if m.strip()]
+        self.fallback_models = candidates or [str(model).strip()]
+        self.model = self.fallback_models[0]
         self.max_tokens = max_tokens
 
     def _build_payload(
@@ -175,6 +180,7 @@ class OpenAICompatibleLLM(_RetryingHTTPClient):
         temperature: float = 0.0,
         max_tokens: int | None = None,
         *,
+        model_override: str | None = None,
         stream: bool = False,
     ) -> dict[str, Any]:
         messages: list[dict[str, str]] = []
@@ -183,7 +189,7 @@ class OpenAICompatibleLLM(_RetryingHTTPClient):
         messages.append({"role": "user", "content": prompt})
 
         payload: dict[str, Any] = {
-            "model": self.model,
+            "model": model_override or self.model,
             "messages": messages,
             "temperature": temperature,
         }
@@ -201,14 +207,37 @@ class OpenAICompatibleLLM(_RetryingHTTPClient):
         temperature: float = 0.0,
         max_tokens: int | None = None,
     ) -> str:
-        payload = self._build_payload(
-            prompt,
-            system=system,
-            temperature=temperature,
-            max_tokens=max_tokens,
-        )
-        data = self._post_json(f"{self.base_url}/chat/completions", payload)
-        return str(data["choices"][0]["message"]["content"]).strip()
+        last_exc: Exception | None = None
+        for idx, candidate in enumerate(self.fallback_models):
+            payload = self._build_payload(
+                prompt,
+                system=system,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                model_override=candidate,
+            )
+            try:
+                data = self._post_json(f"{self.base_url}/chat/completions", payload)
+                content = data["choices"][0]["message"]["content"]
+                if content is None:
+                    raise ValueError(f"Empty response content from model {candidate}")
+                self.model = candidate
+                return str(content).strip()
+            except httpx.HTTPStatusError as exc:
+                last_exc = exc
+                if (
+                    idx + 1 < len(self.fallback_models)
+                    and exc.response.status_code in _FAILOVER_STATUS_CODES
+                ):
+                    continue
+                raise
+            except (httpx.RequestError, KeyError, IndexError, TypeError, ValueError) as exc:
+                last_exc = exc
+                if idx + 1 < len(self.fallback_models):
+                    continue
+                raise
+        assert last_exc is not None  # pragma: no cover
+        raise last_exc
 
     def stream(
         self,
@@ -218,35 +247,61 @@ class OpenAICompatibleLLM(_RetryingHTTPClient):
         max_tokens: int | None = None,
     ) -> Iterator[str]:
         """Stream text deltas from an OpenAI-compatible SSE /chat/completions endpoint."""
-        payload = self._build_payload(
-            prompt,
-            system=system,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            stream=True,
-        )
         url = f"{self.base_url}/chat/completions"
-        with self._get_client().stream("POST", url, headers=self._headers(), json=payload) as resp:
-            resp.raise_for_status()
-            for raw_line in resp.iter_lines():
-                line = raw_line.strip()
-                if not line or not line.startswith("data:"):
+        last_exc: Exception | None = None
+        for idx, candidate in enumerate(self.fallback_models):
+            payload = self._build_payload(
+                prompt,
+                system=system,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                model_override=candidate,
+                stream=True,
+            )
+            emitted = False
+            try:
+                with self._get_client().stream(
+                    "POST", url, headers=self._headers(), json=payload
+                ) as resp:
+                    resp.raise_for_status()
+                    self.model = candidate
+                    for raw_line in resp.iter_lines():
+                        line = raw_line.strip()
+                        if not line or not line.startswith("data:"):
+                            continue
+                        body = line[5:].strip()
+                        if body == "[DONE]":
+                            break
+                        try:
+                            event = json.loads(body)
+                        except json.JSONDecodeError:
+                            continue
+                        choices = event.get("choices")
+                        if not isinstance(choices, list) or not choices:
+                            continue
+                        delta = choices[0].get("delta")
+                        if isinstance(delta, dict):
+                            content = delta.get("content")
+                            if isinstance(content, str) and content:
+                                emitted = True
+                                yield content
+                return
+            except httpx.HTTPStatusError as exc:
+                last_exc = exc
+                if (
+                    not emitted
+                    and idx + 1 < len(self.fallback_models)
+                    and exc.response.status_code in _FAILOVER_STATUS_CODES
+                ):
                     continue
-                body = line[5:].strip()
-                if body == "[DONE]":
-                    break
-                try:
-                    event = json.loads(body)
-                except json.JSONDecodeError:
+                raise
+            except httpx.RequestError as exc:
+                last_exc = exc
+                if not emitted and idx + 1 < len(self.fallback_models):
                     continue
-                choices = event.get("choices")
-                if not isinstance(choices, list) or not choices:
-                    continue
-                delta = choices[0].get("delta")
-                if isinstance(delta, dict):
-                    content = delta.get("content")
-                    if isinstance(content, str) and content:
-                        yield content
+                raise
+        if last_exc is not None:  # pragma: no cover
+            raise last_exc
 
     def complete_json(
         self,
