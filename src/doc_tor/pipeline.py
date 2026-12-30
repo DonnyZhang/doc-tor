@@ -26,8 +26,11 @@ from doc_tor.ingestion.url_loader import JinaReaderClient
 from doc_tor.llm import (
     EmbeddingProvider,
     LLMProvider,
+    RequestScopedLLM,
     create_embedding_provider,
     create_llm_provider,
+    is_byok_active,
+    unwrap_llm,
 )
 from doc_tor.models.document import Document, DocumentFormat, ParsedDocument, utc_now
 from doc_tor.models.ontology import (
@@ -79,7 +82,7 @@ class KnowledgeBase:
         self.fts = SQLiteFTSIndex(self.db)
         self.graph_store = OntologyGraphStore(self.db)
 
-        self.llm = llm or create_llm_provider(self.settings)
+        self.llm = RequestScopedLLM(llm or create_llm_provider(self.settings))
         self.embedder = embedder or create_embedding_provider(self.settings)
 
         if vector_store is not None:
@@ -816,13 +819,14 @@ class KnowledgeBase:
             self._apply_dynamic_type_hints()
         self._embed_and_store_entities(self.graph_store.list_entities())
         self._refresh_constraint_evaluations()
-        llm_provider = type(self.llm).__name__
+        llm_provider = type(unwrap_llm(self.llm)).__name__
         llm_model = str(getattr(self.llm, "model", self.settings.llm_model))
         return {
             **res,
             "reextracted_docs": reextracted_docs,
             "llm_provider": llm_provider,
             "llm_model": llm_model,
+            "llm_source": "byok" if is_byok_active() else "server",
         }
 
     def reindex_vectors(self, batch_size: int = 64) -> dict[str, Any]:
@@ -984,9 +988,11 @@ class KnowledgeBase:
                 )
             },
             "providers": {
-                "llm_provider": type(self.llm).__name__,
+                "llm_provider": type(unwrap_llm(self.llm)).__name__,
                 "llm_preset": self.settings.llm_preset,
-                "llm_model": self.settings.llm_model,
+                "llm_model": str(getattr(self.llm, "model", self.settings.llm_model))
+                or self.settings.llm_model,
+                "llm_source": "byok" if is_byok_active() else "server",
                 "embedding_provider": type(self.embedder).__name__,
                 "embedding_model": emb_model,
                 "reranker_provider": self.settings.reranker_provider,

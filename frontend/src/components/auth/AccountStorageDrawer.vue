@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue";
+import ByokLlmSection from "@/components/auth/ByokLlmSection.vue";
 import FluentBadge from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
 import FluentDrawer from "@/components/ui/FluentDrawer.vue";
@@ -226,6 +227,8 @@ const signOutAction = useAsyncAction(async () => {
           </div>
         </section>
       </template>
+
+      <ByokLlmSection />
     </div>
 
     <template #footer>

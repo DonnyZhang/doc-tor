@@ -4,6 +4,16 @@ from __future__ import annotations
 
 from doc_tor.config import DEFAULT_OPENAI_BASE_URL, Settings
 from doc_tor.llm.base import EmbeddingProvider, LLMProvider
+from doc_tor.llm.byok import (
+    BYOKLLMConfig,
+    RequestScopedLLM,
+    byok_llm_context,
+    get_active_byok_meta,
+    is_byok_active,
+    is_real_llm,
+    parse_byok_headers,
+    unwrap_llm,
+)
 from doc_tor.llm.local import HashingEmbeddingProvider, HeuristicLLMProvider, tokenize_multilingual
 from doc_tor.llm.openai_compat import OpenAICompatibleEmbedding, OpenAICompatibleLLM
 from doc_tor.llm.presets import (
@@ -86,6 +96,7 @@ def create_embedding_provider(settings: Settings) -> EmbeddingProvider:
 
 
 __all__ = [
+    "BYOKLLMConfig",
     "LLM_PRESETS",
     "RERANKER_PRESETS",
     "EmbeddingProvider",
@@ -95,10 +106,17 @@ __all__ = [
     "OpenAICompatibleEmbedding",
     "OpenAICompatibleLLM",
     "ProviderPreset",
+    "RequestScopedLLM",
     "apply_llm_preset",
+    "byok_llm_context",
     "create_embedding_provider",
     "create_llm_provider",
+    "get_active_byok_meta",
+    "is_byok_active",
+    "is_real_llm",
     "list_presets",
+    "parse_byok_headers",
     "resolve_preset",
     "tokenize_multilingual",
+    "unwrap_llm",
 ]
