@@ -24,7 +24,7 @@ from typing import Any
 import numpy as np
 
 from doc_tor.llm.base import LLMProvider
-from doc_tor.llm.local import HeuristicLLMProvider
+from doc_tor.llm.byok import is_real_llm
 from doc_tor.models.document import Document
 from doc_tor.models.ontology import (
     BusinessDomain,
@@ -1082,7 +1082,7 @@ def _infer_cardinality(links: list[RelationLink]) -> str:
 
 
 def _has_real_llm(llm: LLMProvider | None) -> bool:
-    return llm is not None and not isinstance(llm, HeuristicLLMProvider)
+    return is_real_llm(llm)
 
 
 class DynamicOntologyEngine:

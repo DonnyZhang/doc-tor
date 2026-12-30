@@ -2,8 +2,8 @@
 title: Architecture
 type: concept
 created_at: '2026-12-24T16:38:35.132902+00:00'
-updated_at: '2026-12-30T16:15:46.560184+00:00'
-revision: 24
+updated_at: '2026-12-30T18:58:32.546291+00:00'
+revision: 25
 body_hash: 1badf12cd6009355
 updated_by: manual
 origin: manual
@@ -11,15 +11,10 @@ sources:
 - path: pyproject.toml
   content_hash: 03f52b3128f8c91d29c592fccf717ee7e0df7aef6c63ed69b4f7cccadaa719db
 - path: src/doc_tor/pipeline.py
-  content_hash: 831a6485304fcdbbf0953c48b6e23c16da5702e0cf8409943b44c4b654168f59
+  content_hash: 260664f8677ecfff4acc8855cec116bf0cedd01f2ea329433ed0b7aaa6d4b4cd
 - path: src/doc_tor/wiki/linter.py
   content_hash: 6a2182b965153054343ebfbfa7a8b07e3dcc4670b6bae0518d90e5aaab3b827d
 changelog:
-- rev: 5
-  at: '2026-12-25T02:01:14.308334+00:00'
-  by: doc-tor
-  note: Fix reindex batching, wikilink exact match, and empty reindex metadata
-  body_hash: 928fd60772d6a869
 - rev: 6
   at: '2026-12-25T05:06:42.395719+00:00'
   by: doc-tor
@@ -129,6 +124,11 @@ changelog:
   at: '2026-12-30T16:15:46.560184+00:00'
   by: manual
   note: sync v0.5.2 X no-login fetcher and Android PWA Share Target
+  body_hash: 1badf12cd6009355
+- rev: 25
+  at: '2026-12-30T18:58:32.546291+00:00'
+  by: manual
+  note: Wrap KnowledgeBase LLM in RequestScopedLLM for per-request BYOK header override
   body_hash: 1badf12cd6009355
 ---
 

@@ -38,9 +38,14 @@ function buildUrl(
 type ExtraHeaderProvider = () => Record<string, string>;
 
 let driveContextHeaderProvider: ExtraHeaderProvider | null = null;
+let llmContextHeaderProvider: ExtraHeaderProvider | null = null;
 
 export function registerDriveContextProvider(provider: ExtraHeaderProvider | null): void {
   driveContextHeaderProvider = provider;
+}
+
+export function registerLlmContextProvider(provider: ExtraHeaderProvider | null): void {
+  llmContextHeaderProvider = provider;
 }
 
 function getAuthHeaders(): Record<string, string> {
@@ -52,6 +57,12 @@ function getAuthHeaders(): Record<string, string> {
   if (driveContextHeaderProvider) {
     const extra = driveContextHeaderProvider();
     for (const [k, v] of Object.entries(extra)) {
+      if (v) headers[k] = v;
+    }
+  }
+  if (llmContextHeaderProvider) {
+    const llmExtra = llmContextHeaderProvider();
+    for (const [k, v] of Object.entries(llmExtra)) {
       if (v) headers[k] = v;
     }
   }

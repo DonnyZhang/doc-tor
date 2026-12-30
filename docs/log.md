@@ -54,3 +54,5 @@ updated_at: '2026-12-24T16:38:35.144406+00:00'
 - **[2026-12-30 14:42:23 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — sync v0.5.1 LLM domain induction, dynamic types, and extraction hygiene
 
 - **[2026-12-30 16:15:46 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — sync v0.5.2 X no-login fetcher and Android PWA Share Target
+
+- **[2026-12-30 18:58:32 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — Wrap KnowledgeBase LLM in RequestScopedLLM for per-request BYOK header override
