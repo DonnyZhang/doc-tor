@@ -1181,10 +1181,16 @@ class Database:
                 str(r["name"])
                 for r in self.conn.execute("PRAGMA table_info(entity_links)").fetchall()
             }
-            if existing_link_cols and "source_doc_id" not in existing_link_cols:
-                self.conn.execute(
-                    "ALTER TABLE entity_links ADD COLUMN source_doc_id TEXT NOT NULL DEFAULT ''"
+            if existing_link_cols:
+                link_col_ddls = (
+                    ("status", "TEXT NOT NULL DEFAULT 'active'"),
+                    ("condition", "TEXT NOT NULL DEFAULT ''"),
+                    ("evidence_excerpt", "TEXT NOT NULL DEFAULT ''"),
+                    ("source_doc_id", "TEXT NOT NULL DEFAULT ''"),
                 )
+                for col, col_spec in link_col_ddls:
+                    if col not in existing_link_cols:
+                        self.conn.execute(f"ALTER TABLE entity_links ADD COLUMN {col} {col_spec}")
             self.conn.executescript(_SCHEMA_SQL)
             with self.conn:
                 if current_version < 2:

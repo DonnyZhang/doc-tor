@@ -2,14 +2,14 @@
 title: Architecture
 type: concept
 created_at: '2026-12-24T16:38:35.132902+00:00'
-updated_at: '2026-12-30T00:12:26.891380+00:00'
-revision: 19
+updated_at: '2026-12-30T02:17:03.421121+00:00'
+revision: 20
 body_hash: 1badf12cd6009355
 updated_by: manual
 origin: manual
 sources:
 - path: pyproject.toml
-  content_hash: 00f7c7d83af90830984b3e19acb9a87cdfe8d99efe71f163f0438efdbeecfd5d
+  content_hash: bd3fc59b1f3be1b946f1e94aa51f29f652ea6adf3a652410fcd73ef771c10cd8
 - path: src/doc_tor/pipeline.py
   content_hash: 6c1aff19c059e7ef757088eee021b58c35f8dd74c2516be0cd4e823676368f72
 - path: src/doc_tor/wiki/linter.py
@@ -121,6 +121,12 @@ changelog:
   by: manual
   note: 'v0.4.0: Google Drive watched folder discovery, 6-state sync inbox, automated
     batch & background ontology processing'
+  body_hash: 1badf12cd6009355
+- rev: 20
+  at: '2026-12-30T02:17:03.421121+00:00'
+  by: manual
+  note: 'v0.4.1: fix gdrive CLI Google Workspace export flags and self-heal legacy
+    entity_links columns'
   body_hash: 1badf12cd6009355
 ---
 

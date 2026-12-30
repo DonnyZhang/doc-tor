@@ -1502,8 +1502,20 @@ class GDriveCliFolderProvider(DriveFolderProvider):
 
         with tempfile.TemporaryDirectory(prefix="doc-tor-gdrive-dl-") as tmp:
             out_path = Path(tmp) / Path(effective_filename).name
-            subcmd = "export" if is_ws else "download"
-            stdout = self._exec(["readonly", subcmd, item.remote_file_id, "--out", str(out_path)])
+            if is_ws:
+                ext = item.export_extension or (ws_spec or {}).get("export_extension") or ".txt"
+                export_fmt = ext.lstrip(".").lower() or "txt"
+                cmd = [
+                    "readonly",
+                    "export",
+                    item.remote_file_id,
+                    str(out_path),
+                    "--format",
+                    export_fmt,
+                ]
+            else:
+                cmd = ["readonly", "download", item.remote_file_id, "--out", str(out_path)]
+            stdout = self._exec(cmd)
             if out_path.is_file():
                 return out_path.read_bytes(), effective_filename
             return stdout.encode("utf-8"), effective_filename

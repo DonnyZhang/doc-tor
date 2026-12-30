@@ -633,8 +633,9 @@ def test_gdrive_cli_folder_provider_recursive_list_download_export_and_upload() 
             return subprocess.CompletedProcess(cmd, 0, stdout="Downloaded\n", stderr="")
 
         if args[:2] == ["readonly", "export"]:
-            out_idx = args.index("--out") + 1
-            Path(args[out_idx]).write_bytes(b"# Governance Charter\n\nExported via CLI")
+            assert "--out" not in args
+            assert args[4:6] == ["--format", "md"]
+            Path(args[3]).write_bytes(b"# Governance Charter\n\nExported via CLI")
             return subprocess.CompletedProcess(cmd, 0, stdout="Exported\n", stderr="")
 
         if args[:2] == ["mutate", "mkdir"]:
