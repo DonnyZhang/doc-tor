@@ -74,7 +74,7 @@ def test_web_ui_static_assets(settings: Settings) -> None:
         assert "f-ont-form-" in js
         assert "/api/v2/ontologies/paths/query" in js
         assert "/api/v1/drive/storage/setup" in js
-        assert "X-Google-Drive-Token" in js
+        assert "X-DocTor-Drive-Token" in js
         assert "drive.file" in js
         assert "f-md-datalist" in css
         # Enforce zero <table> tags in rendered Vue bundle

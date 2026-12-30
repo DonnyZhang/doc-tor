@@ -107,7 +107,7 @@ function defaultProfile(u: AuthUserSummary): UserDriveStorageProfile {
     driveFolderName: "",
     driveFolderUrl: "",
     driveAutoSync: true,
-    driveScopeMode: "drive.file",
+    driveScopeMode: "drive",
   };
 }
 
@@ -128,7 +128,7 @@ function parseProfileData(
     driveFolderName: typeof raw.driveFolderName === "string" ? raw.driveFolderName : "",
     driveFolderUrl: typeof raw.driveFolderUrl === "string" ? raw.driveFolderUrl : "",
     driveAutoSync: raw.driveAutoSync === undefined ? true : Boolean(raw.driveAutoSync),
-    driveScopeMode: raw.driveScopeMode === "drive" ? "drive" : "drive.file",
+    driveScopeMode: raw.driveScopeMode === "drive.file" ? "drive.file" : "drive",
   };
 }
 
@@ -147,7 +147,7 @@ export const useAuthStore = defineStore("auth", () => {
   const storageProfile = ref<UserDriveStorageProfile | null>(null);
   const driveAccessToken = ref<string | null>(null);
   const tokenExpiresAt = ref(0);
-  const driveScopeMode = ref<DriveScopeMode>("drive.file");
+  const driveScopeMode = ref<DriveScopeMode>("drive");
   const driveAbout = ref<DriveStorageAboutResponse | null>(null);
   const onboardingOpen = ref(false);
   const accountDrawerOpen = ref(false);
@@ -176,15 +176,18 @@ export const useAuthStore = defineStore("auth", () => {
   );
 
   // Register centralized Drive OAuth header provider for all backend API requests
+  // Note: Use X-DocTor-Drive-* (not X-Google-*) because Google Frontend (GFE) on Cloud Run strips X-Google-* headers.
   registerDriveContextProvider(() => {
     const headers: Record<string, string> = {};
     if (driveAccessToken.value && Date.now() < tokenExpiresAt.value) {
-      headers["X-Google-Drive-Token"] = driveAccessToken.value;
+      headers["X-DocTor-Drive-Token"] = driveAccessToken.value;
     }
     if (isDriveStorageActive.value && storageProfile.value?.driveFolderId) {
-      headers["X-Google-Drive-Folder-Id"] = storageProfile.value.driveFolderId;
+      headers["X-DocTor-Drive-Folder-Id"] = storageProfile.value.driveFolderId;
       if (storageProfile.value.driveFolderName) {
-        headers["X-Google-Drive-Folder-Name"] = storageProfile.value.driveFolderName;
+        headers["X-DocTor-Drive-Folder-Name"] = encodeURIComponent(
+          storageProfile.value.driveFolderName,
+        );
       }
     }
     return headers;
@@ -356,7 +359,7 @@ export const useAuthStore = defineStore("auth", () => {
   }
 
   async function signInWithGoogle(
-    scopeMode: DriveScopeMode = "drive.file",
+    scopeMode: DriveScopeMode = "drive",
     forceConsent = false,
   ): Promise<boolean> {
     if (redirect127ToLocalhostIfNeeded()) {
@@ -407,11 +410,11 @@ export const useAuthStore = defineStore("auth", () => {
     }
   }
 
-  async function reconnectDrive(scopeMode?: DriveScopeMode): Promise<boolean> {
+  async function reconnectDrive(scopeMode: DriveScopeMode = "drive"): Promise<boolean> {
     if (redirect127ToLocalhostIfNeeded()) {
       return false;
     }
-    const targetScope: DriveScopeMode = scopeMode ?? storageProfile.value?.driveScopeMode ?? driveScopeMode.value;
+    const targetScope: DriveScopeMode = scopeMode;
     authError.value = null;
     popupFallbackUrl.value = null;
     authBusy.value = true;

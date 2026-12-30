@@ -89,7 +89,7 @@ const reconnectDriveAction = useAsyncAction(async () => {
 });
 
 const signInAction = useAsyncAction(async () => {
-  const ok = await authStore.signInWithGoogle("drive.file");
+  const ok = await authStore.signInWithGoogle("drive");
   if (ok) {
     toast.success(pick("已登录 Google 账号", "Signed in with Google."));
     saveToDrive.value = authStore.isDriveStorageActive;

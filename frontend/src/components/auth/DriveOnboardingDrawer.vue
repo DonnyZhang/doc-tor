@@ -77,7 +77,7 @@ async function goToStep(nextStep: 1 | 2 | 3) {
   stepHeadingRef.value?.focus({ preventScroll: true });
 }
 
-const authorizeAction = useAsyncAction(async (scopeMode: "drive.file" | "drive" = "drive.file") => {
+const authorizeAction = useAsyncAction(async (scopeMode: "drive.file" | "drive" = "drive") => {
   const ok = await authStore.reconnectDrive(scopeMode);
   if (ok) {
     toast.success(pick("Google Drive API 权限已授权", "Google Drive API authorized."));
@@ -219,8 +219,8 @@ const syncExistingAction = useAsyncAction(async () => {
                 <span class="f-muted">
                   {{
                     pick(
-                      "在您的 Google Drive 根目录自动创建或复用 doc-tor 专属存储文件夹，仅请求最小安全权限（drive.file）。",
-                      "Automatically creates or reuses a dedicated folder in your Drive root using least-privilege drive.file scope.",
+                      "在您的 Google Drive 根目录自动创建或复用 doc-tor 专属存储文件夹，同时支持站内上传与云盘手动拖入文件的自动扫描。",
+                      "Automatically creates or reuses a dedicated folder in your Drive root, supporting both in-app uploads and manually added Drive files.",
                     )
                   }}
                 </span>
@@ -343,7 +343,7 @@ const syncExistingAction = useAsyncAction(async () => {
           v-if="!authStore.hasValidDriveToken"
           appearance="primary"
           :loading="authorizeAction.loading.value"
-          @click="authorizeAction.run('drive.file')"
+          @click="authorizeAction.run('drive')"
         >
           {{ pick("授权 Google Drive", "Authorize Google Drive") }}
         </FluentButton>

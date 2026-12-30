@@ -37,7 +37,7 @@ const storageTooltip = computed(() => {
 });
 
 async function handleSignIn() {
-  const ok = await authStore.signInWithGoogle("drive.file");
+  const ok = await authStore.signInWithGoogle("drive");
   if (ok) {
     toast.success(
       pick(

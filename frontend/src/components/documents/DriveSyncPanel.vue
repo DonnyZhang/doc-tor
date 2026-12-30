@@ -9,6 +9,7 @@ import FluentEmptyState from "@/components/ui/FluentEmptyState.vue";
 import { useAsyncAction } from "@/composables/useAsyncAction";
 import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
+import { useAuthStore } from "@/stores/auth";
 import { useDriveStore } from "@/stores/drive";
 import type { DriveSyncItem } from "@/types/api";
 import { formatDateTime } from "@/utils/format";
@@ -20,6 +21,7 @@ const emit = defineEmits<{
 
 const { pick } = useI18n();
 const toast = useToast();
+const authStore = useAuthStore();
 const driveStore = useDriveStore();
 
 const configDrawerOpen = ref(false);
@@ -150,6 +152,24 @@ function toggleSelectAllActionable(checked: boolean) {
   }
 }
 
+const needsFullDriveScope = computed(
+  () =>
+    authStore.isSignedIn &&
+    (!authStore.hasValidDriveToken || authStore.driveScopeMode !== "drive"),
+);
+
+const upgradeScopeAndScanAction = useAsyncAction(async () => {
+  const ok = await authStore.reconnectDrive("drive");
+  if (!ok) {
+    if (authStore.authError) toast.error(authStore.authError);
+    return;
+  }
+  toast.success(pick("已升级完整 Google Drive 权限，正在重新扫描...", "Full Drive scope granted, rescanning..."));
+  if (driveStore.watches.length) {
+    await scanAction.run();
+  }
+});
+
 const scanAction = useAsyncAction(async () => {
   if (!driveStore.watches.length) {
     configDrawerOpen.value = true;
@@ -158,6 +178,15 @@ const scanAction = useAsyncAction(async () => {
   const res = await driveStore.scanNow();
   if (res.errors.length) {
     toast.error(res.errors.map((e) => `${e.watch_name}: ${e.error}`).join("; "));
+    return;
+  }
+  if (res.total_discovered === 0 && authStore.isSignedIn && authStore.driveScopeMode !== "drive") {
+    toast.warning(
+      pick(
+        "发现 0 篇文档：当前授权为 drive.file（仅可见本应用上传的文件），无法读取您在云盘手动放入的文件。请点击「授权完整 Drive」后重扫。",
+        "0 files found: current drive.file scope cannot see files manually added in Google Drive. Click 'Grant Full Drive' to rescan.",
+      ),
+    );
     return;
   }
   toast.success(
@@ -328,6 +357,20 @@ onBeforeUnmount(() => {
           @click="configDrawerOpen = true"
         >
           {{ pick("配置同步目录", "Configure Folders") }}
+        </FluentButton>
+        <FluentButton
+          v-if="needsFullDriveScope"
+          id="btn-drive-upgrade-scope"
+          type="button"
+          appearance="secondary"
+          :loading="upgradeScopeAndScanAction.loading.value"
+          @click="upgradeScopeAndScanAction.run()"
+        >
+          {{
+            authStore.hasValidDriveToken
+              ? pick("授权完整 Drive", "Grant Full Drive")
+              : pick("重新授权 Drive", "Reconnect Drive")
+          }}
         </FluentButton>
         <FluentButton
           id="btn-drive-scan"
