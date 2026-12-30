@@ -99,6 +99,24 @@ export const MCP_TOOLS_CATALOG: McpToolDoc[] = [
     descZh: "扫描跨文档重复实体候选对或执行受治理的实体消歧合并",
     descEn: "Discover duplicate entity candidates or execute governed entity merges",
   },
+  {
+    name: "drive_list_watches",
+    params: "enabled_only",
+    descZh: "列出已配置的 Google Drive 同步监控目录、待处理文档统计与后台轮询状态",
+    descEn: "List configured Google Drive watched folders, pending counts, and scheduler status",
+  },
+  {
+    name: "drive_scan_pending",
+    params: "watch_id, auto_process",
+    descZh: "扫描 Google Drive 同步目录，自动识别新发现、云端已更新或云端已移除的文档",
+    descEn: "Scan watched Google Drive folders to discover new, modified, or removed documents",
+  },
+  {
+    name: "drive_process_pending",
+    params: "watch_id, item_ids, include_updated, retry_failed, wait",
+    descZh: "对 Drive 待处理新文档/更新文档启动自动入库、向量化与动态本体剖析",
+    descEn: "Automatically ingest and dissect pending new/updated Google Drive documents",
+  },
 ];
 
 export const MCP_RESOURCES_CATALOG: McpResourceDoc[] = [
@@ -119,6 +137,12 @@ export const MCP_RESOURCES_CATALOG: McpResourceDoc[] = [
     mimeType: "application/yaml",
     descZh: "从当前动态本体实时编译的标准 LinkML YAML 模型文件",
     descEn: "Live standards-compliant LinkML YAML compiled from the ontology",
+  },
+  {
+    uri: "drive://inbox",
+    mimeType: "application/json",
+    descZh: "Google Drive 同步监控目录列表、待处理新文档收件箱与最近批处理进度",
+    descEn: "Google Drive watched folders, pending sync inbox items, and recent batch job status",
   },
 ];
 
@@ -158,6 +182,13 @@ export const MCP_CALL_EXAMPLES: McpExampleDoc[] = [
       set_properties: { 支付延迟: "240ms" },
       add_links: [{ relation_type: "ACCESSES", target: "CoreLedgerDB" }],
     },
+  },
+  {
+    id: "drive-scan",
+    titleZh: "5. 扫描 Google Drive 待处理新文档",
+    titleEn: "5. Scan Google Drive Pending Documents",
+    toolName: "drive_scan_pending",
+    args: { auto_process: false },
   },
 ];
 

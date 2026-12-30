@@ -157,6 +157,9 @@ class KnowledgeBase:
             github_searcher=self.github_searcher,
         )
         self.drive_store = GoogleDriveCodeStore()
+        from doc_tor.drive.service import DriveSyncService
+
+        self.drive = DriveSyncService(self)
 
     def initialize(self) -> None:
         """Create directories, initialize SQLite tables, seed ontology types, and init Wiki."""
@@ -164,8 +167,10 @@ class KnowledgeBase:
         self.db.initialize()
         self.ontology.seed_default_types()
         self.wiki_store.ensure_initialized()
+        self.drive.ensure_default_watch_from_settings()
 
     def close(self) -> None:
+        self.drive.stop_background_scheduler()
         self.db.close()
 
     def _current_embedding_info(self) -> tuple[str, str, int]:
@@ -576,17 +581,22 @@ class KnowledgeBase:
         fmt: DocumentFormat | None = None,
         compile_wiki: bool = True,
         metadata: dict[str, Any] | None = None,
+        *,
+        source_path: str | None = None,
+        trigger: str = "upload",
     ) -> dict[str, Any]:
         collector = ProcessingLogCollector(
             self.db,
-            source_label=filename,
-            trigger="upload",
+            source_label=source_path or filename,
+            trigger=trigger,
         )
         t0 = time.monotonic()
         try:
             parsed = self.parser.parse_bytes(
                 data=data, filename=filename, fmt=fmt, extra_metadata=metadata
             )
+            if source_path:
+                parsed.source_path = source_path
         except Exception as exc:
             collector.log(
                 "parse",
@@ -604,7 +614,7 @@ class KnowledgeBase:
             parsed,
             compile_wiki=compile_wiki,
             log_collector=collector,
-            trigger="upload",
+            trigger=trigger,
         )
 
     def ingest_text(
@@ -722,6 +732,7 @@ class KnowledgeBase:
         retract_stats = self.graph_store.remove_document_references(doc_id)
         deleted = self.db.delete_document(doc_id)
         if deleted:
+            self.db.detach_deleted_document_from_drive_items(doc_id)
             self.ontology_evolution.on_document_deleted(doc_id, doc.title if doc else "")
             if retract_stats.get("updated_entities", 0) > 0:
                 self._embed_and_store_entities(self.graph_store.list_entities())

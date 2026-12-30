@@ -37,10 +37,14 @@ wiki_app = typer.Typer(help="Compile, inspect, stamp, and lint the Markdown LLM 
 code_app = typer.Typer(
     help="Python Code Ontology modeling, semantic locate, reasoning, recomposition, and Drive sync."
 )
+drive_app = typer.Typer(
+    help="Google Drive watched folder discovery, pending inbox, and automated ontology processing."
+)
 app.add_typer(ontology_app, name="ontology")
 app.add_typer(query_app, name="query")
 app.add_typer(wiki_app, name="wiki")
 app.add_typer(code_app, name="code")
+app.add_typer(drive_app, name="drive")
 
 DataDirOption = Annotated[
     Path | None,
@@ -2154,6 +2158,230 @@ def simulate_cmd(
         )
         for reason in res.get("reasons") or []:
             typer.echo(f"  - {reason}")
+    finally:
+        kb.close()
+
+
+@drive_app.command("status")
+def drive_status_cmd(
+    watch_id: Annotated[str | None, typer.Option("--watch", "-w")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Show Google Drive sync watches, pending/processed counts, and active job state."""
+    kb = _open_kb(data_dir)
+    try:
+        st = kb.drive.get_status(watch_id=watch_id)
+        if as_json:
+            typer.echo(json.dumps(st, ensure_ascii=False, indent=2))
+            return
+        c = st["counts"]
+        typer.echo(
+            f"Drive Watches: {st['enabled_watches_count']}/{st['watches_count']} enabled | "
+            f"Pending: {c['pending_total']} "
+            f"(new={c['pending_new']}, updated={c['pending_updated']}) | "
+            f"Processed: {c['processed']} | Failed: {c['failed']} | Missing: {c['missing_remote']}"
+        )
+    finally:
+        kb.close()
+
+
+@drive_app.command("watch-add")
+def drive_watch_add_cmd(
+    folder_ref: Annotated[
+        str,
+        typer.Argument(help="Google Drive folder URL, folder ID, or local synced Drive path."),
+    ],
+    name: Annotated[str, typer.Option("--name", "-n")] = "",
+    provider: Annotated[str, typer.Option("--provider")] = "auto",
+    domain: Annotated[str, typer.Option("--domain")] = "",
+    tags: Annotated[str, typer.Option("--tags", help="Comma-separated default tags.")] = "",
+    auto_mode: Annotated[
+        str,
+        typer.Option(
+            "--auto-mode",
+            help="manual_confirm | auto_on_scan | scheduled_background",
+        ),
+    ] = "manual_confirm",
+    poll_seconds: Annotated[int, typer.Option("--poll-seconds")] = 300,
+    no_subfolders: Annotated[bool, typer.Option("--no-subfolders")] = False,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Register a Google Drive folder to watch for new and updated documents."""
+    tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else []
+    kb = _open_kb(data_dir)
+    try:
+        watch = kb.drive.create_watch(
+            name=name,
+            folder_ref=folder_ref,
+            provider=provider,
+            include_subfolders=not no_subfolders,
+            default_domain=domain,
+            default_tags=tag_list,
+            auto_process_mode=auto_mode,
+            poll_interval_seconds=poll_seconds,
+        )
+        if as_json:
+            typer.echo(json.dumps(watch.model_dump(mode="json"), ensure_ascii=False, indent=2))
+            return
+        typer.echo(
+            f"Added Drive watch '{watch.name}' (id={watch.id}, mode={watch.auto_process_mode})"
+        )
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    finally:
+        kb.close()
+
+
+@drive_app.command("watch-list")
+def drive_watch_list_cmd(
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """List configured Google Drive watched folders."""
+    kb = _open_kb(data_dir)
+    try:
+        watches = kb.drive.list_watches()
+        if as_json:
+            typer.echo(
+                json.dumps(
+                    [w.model_dump(mode="json") for w in watches],
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return
+        if not watches:
+            typer.echo("No Google Drive watched folders configured.")
+            return
+        for w in watches:
+            flag = "ON" if w.enabled else "OFF"
+            typer.echo(
+                f"  - [{flag}] {w.name} (id={w.id}, provider={w.provider}, "
+                f"mode={w.auto_process_mode}, ref={w.folder_ref})"
+            )
+    finally:
+        kb.close()
+
+
+@drive_app.command("watch-remove")
+def drive_watch_remove_cmd(
+    watch_id: Annotated[str, typer.Argument(help="Watch configuration ID.")],
+    retract: Annotated[
+        bool,
+        typer.Option("--retract", help="Also retract ingested documents & ontology facts."),
+    ] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Remove a watched Google Drive folder configuration."""
+    kb = _open_kb(data_dir)
+    try:
+        ok = kb.drive.delete_watch(watch_id, retract_documents=retract)
+        if not ok:
+            typer.echo(f"Watch '{watch_id}' not found.", err=True)
+            raise typer.Exit(code=1)
+        typer.echo(f"Removed Drive watch '{watch_id}'.")
+    finally:
+        kb.close()
+
+
+@drive_app.command("scan")
+def drive_scan_cmd(
+    watch_id: Annotated[str | None, typer.Option("--watch", "-w")] = None,
+    status: Annotated[str, typer.Option("--status", "-s")] = "all",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Scan configured Google Drive folder(s) and list newly discovered unprocessed files."""
+    kb = _open_kb(data_dir)
+    try:
+        res = kb.drive.scan(watch_id=watch_id, trigger="cli", wait_auto=True)
+        items = kb.drive.list_items(watch_id=watch_id, status=status, limit=200)
+        if as_json:
+            typer.echo(
+                json.dumps(
+                    {
+                        "scan": res,
+                        "items": [it.model_dump(mode="json") for it in items],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return
+        typer.echo(
+            f"Scanned {res['scanned_watches']} watch(es): "
+            f"new={res['pending_new']}, updated={res['pending_updated']}, "
+            f"unchanged={res['unchanged']}, missing={res['missing_remote']}"
+        )
+        for it in items:
+            typer.echo(f"  - [{it.sync_status.upper()}] {it.rel_path} ({it.size_bytes} B)")
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    finally:
+        kb.close()
+
+
+@drive_app.command("process")
+def drive_process_cmd(
+    watch_id: Annotated[str | None, typer.Option("--watch", "-w")] = None,
+    item_id: Annotated[list[str] | None, typer.Option("--item", "-i")] = None,
+    retry_failed: Annotated[bool, typer.Option("--retry-failed")] = False,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Run automated ingestion and dynamic ontology extraction for pending Google Drive files."""
+    kb = _open_kb(data_dir)
+    try:
+        job = kb.drive.start_processing(
+            watch_id=watch_id,
+            item_ids=list(item_id) if item_id else None,
+            retry_failed=retry_failed,
+            trigger="cli",
+            wait=True,
+        )
+        if as_json:
+            typer.echo(json.dumps(job.model_dump(mode="json"), ensure_ascii=False, indent=2))
+            return
+        typer.echo(
+            f"Drive job {job.id[:8]} [{job.status}]: "
+            f"completed={job.completed_items}/{job.total_items}, failed={job.failed_items} | "
+            f"Ontology Rev #{job.ontology_revision_before} -> #{job.ontology_revision_after}"
+        )
+    finally:
+        kb.close()
+
+
+@drive_app.command("push-doc")
+def drive_push_doc_cmd(
+    path: Annotated[Path, typer.Argument(help="Local file to upload into watched Drive folder.")],
+    watch_id: Annotated[str, typer.Option("--watch", "-w", help="Target Drive watch ID.")],
+    subdir: Annotated[str, typer.Option("--subdir")] = "",
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Upload a local document into a configured Google Drive watched folder."""
+    if not path.is_file():
+        typer.echo(f"File not found: {path}", err=True)
+        raise typer.Exit(code=1)
+    kb = _open_kb(data_dir)
+    try:
+        uploaded = kb.drive.upload_to_watch(
+            watch_id,
+            filename=path.name,
+            data=path.read_bytes(),
+            rel_subdir=subdir,
+        )
+        if as_json:
+            typer.echo(json.dumps(uploaded.model_dump(mode="json"), ensure_ascii=False, indent=2))
+            return
+        typer.echo(f"Uploaded '{uploaded.rel_path}' (remote_id={uploaded.remote_file_id})")
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
     finally:
         kb.close()
 
