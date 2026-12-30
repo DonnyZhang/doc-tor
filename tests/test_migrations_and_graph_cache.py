@@ -143,6 +143,21 @@ def test_initialize_does_not_downgrade_future_schema_version(tmp_path: Path) -> 
         db.close()
 
 
+def test_initialize_self_heals_missing_entity_links_v6_columns(tmp_path: Path) -> None:
+    db_path = tmp_path / "partial_v9.db"
+    _create_legacy_db(db_path, version=SCHEMA_VERSION)
+    db = Database(db_path)
+    try:
+        db.initialize()
+        cols = {
+            str(r["name"])
+            for r in db.conn.execute("PRAGMA table_info(entity_links)").fetchall()
+        }
+        assert {"status", "condition", "evidence_excerpt", "source_doc_id"}.issubset(cols)
+    finally:
+        db.close()
+
+
 def test_graph_cache_reuses_and_invalidates_on_mutations(tmp_path: Path) -> None:
     db = Database(tmp_path / "graph_cache.db")
     db.initialize()
