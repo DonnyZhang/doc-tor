@@ -21,7 +21,12 @@ from doc_tor.models.drive import (
     DriveWatchConfig,
     parse_drive_folder_ref,
 )
-from doc_tor.storage.drive_providers import DriveFolderProvider, resolve_drive_provider
+from doc_tor.storage.drive_providers import (
+    DriveFolderProvider,
+    GoogleDriveRestProvider,
+    resolve_drive_provider,
+)
+from doc_tor.storage.gdrive import DriveSyncError
 
 if TYPE_CHECKING:
     from doc_tor.pipeline import KnowledgeBase
@@ -29,6 +34,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 ProviderResolver = Callable[..., DriveFolderProvider]
+UserRestProviderFactory = Callable[[str], GoogleDriveRestProvider]
 
 _VALID_PROVIDERS = {k.value for k in DriveProviderKind}
 _VALID_AUTO_MODES = {m.value for m in AutoProcessMode}
@@ -69,9 +75,13 @@ class DriveSyncService:
         kb: KnowledgeBase,
         *,
         provider_resolver: ProviderResolver | None = None,
+        user_rest_provider_factory: UserRestProviderFactory | None = None,
     ) -> None:
         self.kb = kb
         self._resolve_provider: ProviderResolver = provider_resolver or resolve_drive_provider
+        self._user_rest_factory: UserRestProviderFactory = (
+            user_rest_provider_factory or (lambda tok: GoogleDriveRestProvider(access_token=tok))
+        )
         self._job_lock = threading.RLock()
         self._active_job_id: str | None = None
         self._active_thread: threading.Thread | None = None
@@ -79,12 +89,35 @@ class DriveSyncService:
         self._scheduler_stop = threading.Event()
         self._scheduler_thread: threading.Thread | None = None
 
-    def _provider_for(self, provider: str, folder_ref: str) -> DriveFolderProvider:
+    def _provider_for(
+        self,
+        provider: str,
+        folder_ref: str,
+        *,
+        access_token: str | None = None,
+    ) -> DriveFolderProvider:
+        token = (access_token or "").strip() or None
+        if self._resolve_provider is resolve_drive_provider:
+            return resolve_drive_provider(
+                provider or "auto",
+                self.kb.settings,
+                folder_ref=folder_ref,
+                access_token_override=token,
+            )
         return self._resolve_provider(
             provider or "auto",
             self.kb.settings,
             folder_ref=folder_ref,
         )
+
+    def _rest_provider_for_token(self, access_token: str) -> GoogleDriveRestProvider:
+        cleaned = (access_token or "").strip()
+        if not cleaned:
+            raise DriveSyncError(
+                "Missing Google Drive OAuth access token "
+                "(缺少 Google Drive 访问令牌，请先使用 Google 账号登录并授权 Drive 权限)."
+            )
+        return self._user_rest_factory(cleaned)
 
     # ------------------------------------------------------------------
     # Watch Folder Configuration & Connection Validation
@@ -110,6 +143,7 @@ class DriveSyncService:
         *,
         folder_ref: str,
         provider: str = "auto",
+        access_token: str | None = None,
     ) -> dict[str, Any]:
         """Validate a Drive folder URL/ID/local path and preview accessible document count."""
         cleaned_ref = (folder_ref or "").strip()
@@ -124,7 +158,7 @@ class DriveSyncService:
                 "message": "请输入 Google Drive 目录链接、Folder ID 或本地同步目录路径。",
             }
         try:
-            prov = self._provider_for(provider, cleaned_ref)
+            prov = self._provider_for(provider, cleaned_ref, access_token=access_token)
             return prov.check_connection(cleaned_ref)
         except Exception as exc:
             return {
@@ -267,11 +301,12 @@ class DriveSyncService:
         filename: str,
         data: bytes,
         rel_subdir: str = "",
+        access_token: str | None = None,
     ) -> DriveRemoteFile:
         watch = self.kb.db.get_drive_watch(watch_id)
         if watch is None:
             raise ValueError(f"Drive watch '{watch_id}' not found.")
-        prov = self._provider_for(watch.provider, watch.folder_ref)
+        prov = self._provider_for(watch.provider, watch.folder_ref, access_token=access_token)
         return prov.upload_file(watch.folder_ref, filename, data, rel_subdir=rel_subdir)
 
     # ------------------------------------------------------------------
@@ -285,6 +320,7 @@ class DriveSyncService:
         trigger: str = "manual",
         auto_process: bool | None = None,
         wait_auto: bool = False,
+        access_token: str | None = None,
     ) -> dict[str, Any]:
         """Scan configured Drive folder(s) and diff remote files against local sync state."""
         if watch_id and watch_id.strip():
@@ -306,7 +342,11 @@ class DriveSyncService:
         for watch in watches:
             now = utc_now()
             try:
-                prov = self._provider_for(watch.provider, watch.folder_ref)
+                prov = self._provider_for(
+                    watch.provider,
+                    watch.folder_ref,
+                    access_token=access_token,
+                )
                 resolved_id, folder_url, remote_files = prov.list_files(
                     watch.folder_ref,
                     include_subfolders=watch.include_subfolders,
@@ -525,6 +565,7 @@ class DriveSyncService:
                 include_updated=True,
                 trigger=f"auto_{trigger}",
                 wait=wait_auto,
+                access_token=access_token,
             )
 
         return {
@@ -654,6 +695,7 @@ class DriveSyncService:
         retry_failed: bool = False,
         trigger: str = "manual",
         wait: bool = False,
+        access_token: str | None = None,
     ) -> DriveSyncJob:
         """Launch automated download, ingestion, and dynamic ontology dissection for Drive items."""
         with self._job_lock:
@@ -738,12 +780,12 @@ class DriveSyncService:
             self._active_job_id = job.id
 
             if wait:
-                self._run_job(job.id, target_ids)
+                self._run_job(job.id, target_ids, access_token=access_token)
                 return self.kb.db.get_drive_sync_job(job.id) or job
 
             worker = threading.Thread(
                 target=self._run_job,
-                args=(job.id, target_ids),
+                args=(job.id, target_ids, access_token),
                 name=f"doc-tor-drive-job-{job.id[:8]}",
                 daemon=True,
             )
@@ -751,7 +793,12 @@ class DriveSyncService:
             worker.start()
             return self.kb.db.get_drive_sync_job(job.id) or job
 
-    def _run_job(self, job_id: str, item_ids: list[str]) -> None:
+    def _run_job(
+        self,
+        job_id: str,
+        item_ids: list[str],
+        access_token: str | None = None,
+    ) -> None:
         completed = 0
         failed = 0
         skipped = 0
@@ -826,7 +873,11 @@ class DriveSyncService:
                 )
 
                 try:
-                    prov = self._provider_for(watch.provider, watch.folder_ref)
+                    prov = self._provider_for(
+                        watch.provider,
+                        watch.folder_ref,
+                        access_token=access_token,
+                    )
                     remote_stub = DriveRemoteFile(
                         remote_file_id=item.remote_file_id,
                         name=item.name,
@@ -1178,3 +1229,287 @@ class DriveSyncService:
             return True
         elapsed = (now - watch.last_scanned_at).total_seconds()
         return elapsed >= float(watch.poll_interval_seconds)
+
+    # ------------------------------------------------------------------
+    # User Google Drive Storage Lifecycle (Drive REST API v3)
+    # ------------------------------------------------------------------
+
+    def get_user_storage_about(self, *, access_token: str) -> dict[str, Any]:
+        """Return signed-in user's Google Drive info and storage quota."""
+        with self._rest_provider_for_token(access_token) as prov:
+            return prov.get_about()
+
+    def ensure_watch_for_folder(
+        self,
+        folder_id: str,
+        *,
+        folder_name: str = "",
+        folder_url: str = "",
+        auto_process_mode: str = "manual_confirm",
+    ) -> DriveWatchConfig:
+        """Find or create a ``drive_api`` watch bound to ``folder_id``."""
+        clean_id = (folder_id or "").strip()
+        if not clean_id:
+            raise ValueError("folder_id must not be empty.")
+        for existing in self.kb.db.list_drive_watches():
+            if existing.resolved_folder_id == clean_id or existing.folder_ref.strip() == clean_id:
+                patch: dict[str, Any] = {}
+                if folder_name and existing.name != folder_name:
+                    patch["name"] = folder_name
+                if folder_url and existing.folder_url != folder_url:
+                    patch["folder_url"] = folder_url
+                if existing.provider != DriveProviderKind.DRIVE_API.value:
+                    patch["provider"] = DriveProviderKind.DRIVE_API.value
+                if not existing.enabled:
+                    patch["enabled"] = True
+                if patch:
+                    patch["updated_at"] = utc_now()
+                    return self.kb.db.upsert_drive_watch(existing.model_copy(update=patch))
+                return existing
+
+        resolved_url = folder_url or f"https://drive.google.com/drive/folders/{clean_id}"
+        created = self.create_watch(
+            name=(folder_name or "doc-tor-storage").strip(),
+            folder_ref=clean_id,
+            provider=DriveProviderKind.DRIVE_API.value,
+            auto_process_mode=auto_process_mode,
+            enabled=True,
+        )
+        if created.folder_url != resolved_url or created.resolved_folder_id != clean_id:
+            created = self.kb.db.upsert_drive_watch(
+                created.model_copy(
+                    update={
+                        "resolved_folder_id": clean_id,
+                        "folder_url": resolved_url,
+                        "updated_at": utc_now(),
+                    }
+                )
+            )
+        return created
+
+    def setup_user_storage(
+        self,
+        *,
+        access_token: str,
+        mode: str = "create",
+        folder_name: str = "doc-tor-storage",
+        folder_ref: str = "",
+        auto_process_mode: str = "manual_confirm",
+    ) -> dict[str, Any]:
+        """First-time setup or switch of user's persistent Google Drive storage folder."""
+        clean_mode = (mode or "create").strip().lower()
+        if clean_mode not in {"create", "bind"}:
+            raise ValueError("mode must be 'create' or 'bind'.")
+
+        with self._rest_provider_for_token(access_token) as prov:
+            quota_info: dict[str, Any] | None = None
+            try:
+                quota_info = prov.get_about()
+            except DriveSyncError:
+                quota_info = None
+
+            if clean_mode == "create":
+                folder = prov.ensure_root_folder(folder_name or "doc-tor-storage")
+                folder_id = folder["folder_id"]
+                resolved_name = folder["folder_name"]
+                folder_url = folder["folder_url"]
+                created = bool(folder["created"])
+                _, _, files = prov.list_files(folder_id, include_subfolders=True)
+                sample_count = len(files)
+            else:
+                cleaned_ref = (folder_ref or "").strip()
+                if not cleaned_ref:
+                    raise ValueError("folder_ref must not be empty when mode='bind'.")
+                conn = prov.check_connection(cleaned_ref, raise_on_error=True)
+                folder_id = str(conn["resolved_folder_id"])
+                resolved_name = str(conn["folder_name"] or folder_id)
+                folder_url = str(
+                    conn["folder_url"] or f"https://drive.google.com/drive/folders/{folder_id}"
+                )
+                created = False
+                sample_count = int(conn.get("sample_file_count") or 0)
+
+        watch = self.ensure_watch_for_folder(
+            folder_id,
+            folder_name=resolved_name,
+            folder_url=folder_url,
+            auto_process_mode=auto_process_mode,
+        )
+        return {
+            "ok": True,
+            "folder_id": folder_id,
+            "folder_name": resolved_name,
+            "folder_url": folder_url,
+            "created": created,
+            "watch_id": watch.id,
+            "existing_file_count": sample_count,
+            "about": quota_info,
+        }
+
+    def list_user_storage_files(
+        self,
+        *,
+        access_token: str,
+        folder_id: str,
+    ) -> dict[str, Any]:
+        """List files stored in user's Google Drive folder and map indexed KB documents."""
+        clean_id = (folder_id or "").strip()
+        if not clean_id:
+            raise ValueError("folder_id must not be empty.")
+        with self._rest_provider_for_token(access_token) as prov:
+            resolved_id, folder_url, remote_files = prov.list_files(
+                clean_id,
+                include_subfolders=True,
+            )
+
+        doc_by_drive_id: dict[str, str] = {}
+        for doc in self.kb.db.list_documents():
+            did = str(doc.metadata.get("drive_file_id") or "").strip()
+            if did:
+                doc_by_drive_id[did] = doc.id
+
+        files_out: list[dict[str, Any]] = []
+        for rf in remote_files:
+            files_out.append(
+                {
+                    **rf.model_dump(mode="json"),
+                    "indexed_document_id": doc_by_drive_id.get(rf.remote_file_id),
+                }
+            )
+        return {
+            "folder_id": resolved_id,
+            "folder_url": folder_url,
+            "total": len(files_out),
+            "indexed_count": sum(1 for f in files_out if f["indexed_document_id"]),
+            "files": files_out,
+        }
+
+    def upload_user_file(
+        self,
+        *,
+        access_token: str,
+        folder_id: str,
+        folder_name: str = "",
+        folder_url: str = "",
+        filename: str,
+        data: bytes,
+        rel_subdir: str = "",
+    ) -> tuple[DriveRemoteFile, DriveWatchConfig]:
+        """Upload raw file bytes directly into user's bound Google Drive folder via REST API v3."""
+        clean_id = (folder_id or "").strip()
+        if not clean_id:
+            raise ValueError("folder_id must not be empty.")
+        watch = self.ensure_watch_for_folder(
+            clean_id,
+            folder_name=folder_name,
+            folder_url=folder_url,
+        )
+        with self._rest_provider_for_token(access_token) as prov:
+            remote = prov.upload_file(clean_id, filename, data, rel_subdir=rel_subdir)
+        return remote, watch
+
+    def mark_uploaded_item_processed(
+        self,
+        watch: DriveWatchConfig,
+        remote: DriveRemoteFile,
+        *,
+        document_id: str,
+        ingest_res: dict[str, Any],
+    ) -> DriveSyncItem:
+        """Record a directly uploaded Drive file as PROCESSED so future scans never duplicate it."""
+        now = utc_now()
+        fmt_label = _detect_format_label(remote.name, remote.export_extension, remote.mime_type)
+        summary: dict[str, Any] = {
+            "chunks": ingest_res.get("chunks", 0),
+            "entities": ingest_res.get("entities", 0),
+            "links": ingest_res.get("links", 0),
+            "rules": ingest_res.get("rules", 0),
+            "constraints": ingest_res.get("constraints", 0),
+        }
+        item = DriveSyncItem(
+            id=str(uuid.uuid4()),
+            watch_id=watch.id,
+            watch_name=watch.name,
+            remote_file_id=remote.remote_file_id,
+            name=remote.name,
+            rel_path=remote.rel_path,
+            mime_type=remote.mime_type,
+            detected_format=fmt_label,
+            size_bytes=remote.size_bytes,
+            remote_checksum=remote.checksum,
+            remote_modified_at=remote.modified_at,
+            remote_version=remote.version,
+            web_view_link=remote.web_view_link,
+            is_google_workspace_doc=remote.is_google_workspace_doc,
+            export_mime_type=remote.export_mime_type,
+            export_extension=remote.export_extension,
+            subfolder_tags=list(remote.subfolder_tags),
+            sync_status=DriveItemStatus.PROCESSED.value,
+            document_id=document_id,
+            last_processed_checksum=remote.checksum,
+            last_processed_modified_at=remote.modified_at,
+            last_processed_at=now,
+            extracted_summary=summary,
+            discovered_at=now,
+            updated_at=now,
+        )
+        return self.kb.db.upsert_drive_sync_item(item)
+
+    def sync_user_storage(
+        self,
+        *,
+        access_token: str,
+        folder_id: str,
+        folder_name: str = "",
+        folder_url: str = "",
+        auto_process: bool = True,
+        wait: bool = False,
+    ) -> dict[str, Any]:
+        """Ensure watch for user's Drive storage folder, scan via Drive API, and sync/index."""
+        watch = self.ensure_watch_for_folder(
+            folder_id,
+            folder_name=folder_name,
+            folder_url=folder_url,
+        )
+        result = self.scan(
+            watch_id=watch.id,
+            trigger="user_storage_sync",
+            auto_process=auto_process,
+            wait_auto=wait,
+            access_token=access_token,
+        )
+        return {
+            "watch_id": watch.id,
+            "folder_id": watch.resolved_folder_id or folder_id,
+            "folder_name": watch.name,
+            **result,
+        }
+
+    def download_user_storage_file(
+        self,
+        *,
+        access_token: str,
+        file_id: str,
+    ) -> tuple[bytes, str, str]:
+        with self._rest_provider_for_token(access_token) as prov:
+            return prov.download_by_id(file_id)
+
+    def rename_user_storage_file(
+        self,
+        *,
+        access_token: str,
+        file_id: str,
+        new_name: str,
+    ) -> dict[str, Any]:
+        with self._rest_provider_for_token(access_token) as prov:
+            return prov.rename_file(file_id, new_name)
+
+    def trash_user_storage_file(
+        self,
+        *,
+        access_token: str,
+        file_id: str,
+        permanent: bool = False,
+    ) -> dict[str, Any]:
+        with self._rest_provider_for_token(access_token) as prov:
+            return prov.trash_file(file_id, permanent=permanent)

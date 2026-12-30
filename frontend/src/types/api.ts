@@ -1141,3 +1141,71 @@ export interface CreateDriveWatchPayload {
 }
 
 export type UpdateDriveWatchPayload = Partial<CreateDriveWatchPayload>;
+
+export interface DriveStorageQuota {
+  limit_bytes: number;
+  usage_bytes: number;
+  usage_in_drive_bytes: number;
+  usage_in_trash_bytes: number;
+  unlimited: boolean;
+}
+
+export interface DriveStorageAboutResponse {
+  user: {
+    display_name: string;
+    email: string;
+    photo_link: string;
+  };
+  quota: DriveStorageQuota;
+}
+
+export interface DriveStorageSetupResponse {
+  ok: boolean;
+  folder_id: string;
+  folder_name: string;
+  folder_url: string;
+  created: boolean;
+  watch_id: string;
+  existing_file_count: number;
+  about: DriveStorageAboutResponse | null;
+}
+
+export interface DriveStorageFileRecord {
+  remote_file_id: string;
+  name: string;
+  rel_path: string;
+  mime_type: string;
+  size_bytes: number;
+  modified_at: string;
+  web_view_link: string;
+  indexed_document_id: string | null;
+}
+
+export interface DriveStorageFilesResponse {
+  folder_id: string;
+  folder_url: string;
+  total: number;
+  indexed_count: number;
+  files: DriveStorageFileRecord[];
+}
+
+export interface DriveStorageSyncResponse extends DriveScanResponse {
+  watch_id: string;
+  folder_id: string;
+  folder_name: string;
+}
+
+export interface UserDriveStorageProfile {
+  uid: string;
+  displayName: string;
+  photoURL?: string;
+  driveStorageConfigured: boolean;
+  driveStorageEnabled: boolean;
+  driveOnboardingSkipped: boolean;
+  driveFolderId: string;
+  driveFolderName: string;
+  driveFolderUrl: string;
+  driveAutoSync: boolean;
+  driveScopeMode: "drive.file" | "drive";
+}
+

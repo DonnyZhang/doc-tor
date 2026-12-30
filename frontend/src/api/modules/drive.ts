@@ -1,10 +1,14 @@
-import { apiRequest } from "@/api/client";
+import { apiDownloadBlob, apiRequest } from "@/api/client";
 import type {
   CreateDriveWatchPayload,
   DriveConnectionTestResult,
   DriveItemsResponse,
   DriveScanResponse,
   DriveStatusResponse,
+  DriveStorageAboutResponse,
+  DriveStorageFilesResponse,
+  DriveStorageSetupResponse,
+  DriveStorageSyncResponse,
   DriveSyncItem,
   DriveSyncJob,
   DriveWatchConfig,
@@ -12,6 +16,58 @@ import type {
 } from "@/types/api";
 
 export const driveApi = {
+  getUserStorageAbout(): Promise<DriveStorageAboutResponse> {
+    return apiRequest<DriveStorageAboutResponse>("/api/v1/drive/storage/about");
+  },
+
+  setupUserStorage(payload: {
+    mode: "create" | "bind";
+    folder_name?: string;
+    folder_ref?: string;
+    auto_process_mode?: string;
+  }): Promise<DriveStorageSetupResponse> {
+    return apiRequest<DriveStorageSetupResponse>("/api/v1/drive/storage/setup", {
+      method: "POST",
+      body: payload as unknown as Record<string, unknown>,
+    });
+  },
+
+  listUserStorageFiles(folderId: string): Promise<DriveStorageFilesResponse> {
+    return apiRequest<DriveStorageFilesResponse>("/api/v1/drive/storage/files", {
+      params: { folder_id: folderId },
+    });
+  },
+
+  syncUserStorage(payload: {
+    folder_id: string;
+    folder_name?: string;
+    folder_url?: string;
+    auto_process?: boolean;
+    wait?: boolean;
+  }): Promise<DriveStorageSyncResponse> {
+    return apiRequest<DriveStorageSyncResponse>("/api/v1/drive/storage/sync", {
+      method: "POST",
+      body: payload as unknown as Record<string, unknown>,
+    });
+  },
+
+  downloadUserStorageFile(fileId: string, fallbackFilename: string): Promise<void> {
+    return apiDownloadBlob(
+      `/api/v1/drive/storage/files/${encodeURIComponent(fileId)}/download`,
+      fallbackFilename,
+    );
+  },
+
+  trashUserStorageFile(fileId: string, permanent = false): Promise<{ file_id: string; trashed: boolean }> {
+    return apiRequest<{ file_id: string; trashed: boolean }>(
+      `/api/v1/drive/storage/files/${encodeURIComponent(fileId)}`,
+      {
+        method: "DELETE",
+        params: permanent ? { permanent: true } : undefined,
+      },
+    );
+  },
+
   getStatus(watchId?: string | null): Promise<DriveStatusResponse> {
     return apiRequest<DriveStatusResponse>("/api/v1/drive/status", {
       params: { watch_id: watchId || undefined },

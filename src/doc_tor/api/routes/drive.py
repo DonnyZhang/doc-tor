@@ -3,18 +3,50 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from doc_tor.pipeline import KnowledgeBase
+from doc_tor.storage.gdrive import DriveSyncError
 
 router = APIRouter(prefix="/drive", tags=["drive-sync"])
 
 
 def _kb(request: Request) -> KnowledgeBase:
     return request.app.state.kb
+
+
+def _drive_token(request: Request) -> str | None:
+    raw = (request.headers.get("x-google-drive-token") or "").strip()
+    return raw or None
+
+
+def _require_drive_token(request: Request) -> str:
+    tok = _drive_token(request)
+    if not tok:
+        raise HTTPException(
+            status_code=401,
+            detail=(
+                "Google Drive OAuth token required. Please sign in with Google and "
+                "authorize Drive access (请先使用 Google 账号登录并授权 Google Drive 访问)."
+            ),
+        )
+    return tok
+
+
+def _map_drive_error(exc: DriveSyncError) -> HTTPException:
+    msg = str(exc)
+    if "HTTP 401" in msg:
+        return HTTPException(status_code=401, detail=msg)
+    if "HTTP 403" in msg:
+        return HTTPException(status_code=403, detail=msg)
+    if "HTTP 404" in msg:
+        return HTTPException(status_code=404, detail=msg)
+    return HTTPException(status_code=502, detail=msg)
 
 
 class TestDriveConnectionRequest(BaseModel):
@@ -65,6 +97,133 @@ class ProcessDriveRequest(BaseModel):
     wait: bool = False
 
 
+class DriveStorageSetupRequest(BaseModel):
+    mode: str = "create"
+    folder_name: str = "doc-tor-storage"
+    folder_ref: str = ""
+    auto_process_mode: str = "manual_confirm"
+
+
+class DriveStorageSyncRequest(BaseModel):
+    folder_id: str
+    folder_name: str = ""
+    folder_url: str = ""
+    auto_process: bool = True
+    wait: bool = False
+
+
+@router.get("/storage/about")
+async def get_drive_storage_about(request: Request) -> dict[str, Any]:
+    token = _require_drive_token(request)
+    try:
+        return await run_in_threadpool(
+            _kb(request).drive.get_user_storage_about,
+            access_token=token,
+        )
+    except DriveSyncError as exc:
+        raise _map_drive_error(exc) from exc
+
+
+@router.post("/storage/setup")
+async def setup_drive_storage(
+    payload: DriveStorageSetupRequest,
+    request: Request,
+) -> dict[str, Any]:
+    token = _require_drive_token(request)
+    try:
+        return await run_in_threadpool(
+            _kb(request).drive.setup_user_storage,
+            access_token=token,
+            mode=payload.mode,
+            folder_name=payload.folder_name,
+            folder_ref=payload.folder_ref,
+            auto_process_mode=payload.auto_process_mode,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except DriveSyncError as exc:
+        raise _map_drive_error(exc) from exc
+
+
+@router.get("/storage/files")
+async def list_drive_storage_files(
+    request: Request,
+    folder_id: str = Query(..., min_length=1),
+) -> dict[str, Any]:
+    token = _require_drive_token(request)
+    try:
+        return await run_in_threadpool(
+            _kb(request).drive.list_user_storage_files,
+            access_token=token,
+            folder_id=folder_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except DriveSyncError as exc:
+        raise _map_drive_error(exc) from exc
+
+
+@router.post("/storage/sync")
+async def sync_drive_storage(
+    payload: DriveStorageSyncRequest,
+    request: Request,
+) -> dict[str, Any]:
+    token = _require_drive_token(request)
+    try:
+        return await run_in_threadpool(
+            _kb(request).drive.sync_user_storage,
+            access_token=token,
+            folder_id=payload.folder_id,
+            folder_name=payload.folder_name,
+            folder_url=payload.folder_url,
+            auto_process=payload.auto_process,
+            wait=payload.wait,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except DriveSyncError as exc:
+        raise _map_drive_error(exc) from exc
+
+
+@router.get("/storage/files/{file_id}/download")
+async def download_drive_storage_file(file_id: str, request: Request) -> Response:
+    token = _require_drive_token(request)
+    try:
+        data, filename, mime_type = await run_in_threadpool(
+            _kb(request).drive.download_user_storage_file,
+            access_token=token,
+            file_id=file_id,
+        )
+    except DriveSyncError as exc:
+        raise _map_drive_error(exc) from exc
+    encoded = quote(filename)
+    return Response(
+        content=data,
+        media_type=mime_type,
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{encoded}",
+        },
+    )
+
+
+@router.delete("/storage/files/{file_id}")
+async def trash_drive_storage_file(
+    file_id: str,
+    request: Request,
+    permanent: bool = Query(default=False),
+) -> dict[str, Any]:
+    token = _require_drive_token(request)
+    try:
+        return await run_in_threadpool(
+            _kb(request).drive.trash_user_storage_file,
+            access_token=token,
+            file_id=file_id,
+            permanent=permanent,
+        )
+    except DriveSyncError as exc:
+        raise _map_drive_error(exc) from exc
+
+
 @router.get("/status")
 def get_drive_status(
     request: Request,
@@ -82,6 +241,7 @@ async def test_drive_connection(
         _kb(request).drive.test_connection,
         folder_ref=payload.folder_ref,
         provider=payload.provider,
+        access_token=_drive_token(request),
     )
 
 
@@ -182,9 +342,12 @@ async def upload_to_drive_watch(
             filename=filename,
             data=data,
             rel_subdir=rel_subdir,
+            access_token=_drive_token(request),
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except DriveSyncError as exc:
+        raise _map_drive_error(exc) from exc
     return uploaded.model_dump(mode="json")
 
 
@@ -201,6 +364,7 @@ async def scan_drive_watches(
             trigger="api",
             auto_process=body.auto_process,
             wait_auto=False,
+            access_token=_drive_token(request),
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -264,6 +428,7 @@ async def process_drive_items(
         retry_failed=body.retry_failed,
         trigger="api",
         wait=body.wait,
+        access_token=_drive_token(request),
     )
     return job.model_dump(mode="json")
 

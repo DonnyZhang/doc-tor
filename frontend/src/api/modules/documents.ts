@@ -1,4 +1,4 @@
-import { apiRequest } from "@/api/client";
+import { apiDownloadBlob, apiRequest } from "@/api/client";
 import type {
   ComplianceReport,
   DocumentDissection,
@@ -19,6 +19,7 @@ export interface IngestTextPayload {
   title: string;
   content: string;
   tags?: string[];
+  saveToDrive?: boolean;
 }
 
 export interface IngestUrlPayload {
@@ -40,19 +41,39 @@ export const documentsApi = {
       body: payload as Record<string, unknown>,
     });
   },
-  remove(docId: string): Promise<void> {
-    return apiRequest<void>(`/api/v1/documents/${encodeURIComponent(docId)}`, {
-      method: "DELETE",
-    });
+  remove(docId: string, deleteFromDrive = false): Promise<{ deleted: boolean; drive_trashed?: boolean }> {
+    return apiRequest<{ deleted: boolean; drive_trashed?: boolean }>(
+      `/api/v1/documents/${encodeURIComponent(docId)}`,
+      {
+        method: "DELETE",
+        params: deleteFromDrive ? { delete_from_drive: true } : undefined,
+      },
+    );
   },
-  uploadFile(file: File, tags: string[]): Promise<IngestDocumentResult> {
+  downloadFromDrive(docId: string, fallbackFilename: string): Promise<void> {
+    return apiDownloadBlob(
+      `/api/v1/documents/${encodeURIComponent(docId)}/drive-download`,
+      fallbackFilename,
+    );
+  },
+  uploadFile(
+    file: File,
+    tags: string[],
+    options?: { saveToDrive?: boolean },
+  ): Promise<IngestDocumentResult & { drive_file?: Record<string, unknown> }> {
     const fd = new FormData();
     fd.append("file", file);
     if (tags.length) fd.append("tags", tags.join(","));
-    return apiRequest<IngestDocumentResult>("/api/v1/documents/upload", {
-      method: "POST",
-      body: fd,
-    });
+    if (options?.saveToDrive !== undefined) {
+      fd.append("save_to_drive", String(options.saveToDrive));
+    }
+    return apiRequest<IngestDocumentResult & { drive_file?: Record<string, unknown> }>(
+      "/api/v1/documents/upload",
+      {
+        method: "POST",
+        body: fd,
+      },
+    );
   },
   ingestUrl(payload: IngestUrlPayload): Promise<IngestDocumentResult> {
     const body: Record<string, unknown> = {
@@ -66,17 +87,23 @@ export const documentsApi = {
       body,
     });
   },
-  ingestText(payload: IngestTextPayload): Promise<IngestDocumentResult> {
+  ingestText(
+    payload: IngestTextPayload,
+  ): Promise<IngestDocumentResult & { drive_file?: Record<string, unknown> }> {
     const body: Record<string, unknown> = {
       title: payload.title,
       content: payload.content,
       metadata: payload.tags?.length ? { tags: payload.tags } : {},
       ...(payload.tags?.length ? { tags: payload.tags } : {}),
+      ...(payload.saveToDrive !== undefined ? { save_to_drive: payload.saveToDrive } : {}),
     };
-    return apiRequest<IngestDocumentResult>("/api/v1/documents/ingest", {
-      method: "POST",
-      body,
-    });
+    return apiRequest<IngestDocumentResult & { drive_file?: Record<string, unknown> }>(
+      "/api/v1/documents/ingest",
+      {
+        method: "POST",
+        body,
+      },
+    );
   },
   getLogs(docId: string): Promise<DocumentLogsResponse> {
     return apiRequest<DocumentLogsResponse>(`/api/v1/documents/${encodeURIComponent(docId)}/logs`);

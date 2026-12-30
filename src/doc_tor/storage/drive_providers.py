@@ -1107,6 +1107,218 @@ class GoogleDriveRestProvider(DriveFolderProvider):
             subfolder_tags=list(rel_parts),
         )
 
+    def get_about(self) -> dict[str, Any]:
+        """Return signed-in Google Drive user info and storage quota via Drive REST API v3."""
+        self._get_auth(require_write=False)
+        resp = self._request(
+            "GET",
+            f"{self.api_base_url}/about",
+            params={
+                "fields": (
+                    "user(displayName,emailAddress,photoLink),"
+                    "storageQuota(limit,usage,usageInDrive,usageInDriveTrash)"
+                )
+            },
+        )
+        if resp.status_code != 200:
+            raise DriveSyncError(
+                f"Failed to query Google Drive account quota ({_extract_http_error(resp)})"
+            )
+        payload = resp.json() if resp.content else {}
+        user_info = payload.get("user") if isinstance(payload.get("user"), dict) else {}
+        quota_raw = (
+            payload.get("storageQuota") if isinstance(payload.get("storageQuota"), dict) else {}
+        )
+        limit_bytes = _safe_int(quota_raw.get("limit"))
+        usage_bytes = _safe_int(quota_raw.get("usage"))
+        usage_drive = _safe_int(quota_raw.get("usageInDrive"))
+        usage_trash = _safe_int(quota_raw.get("usageInDriveTrash"))
+        return {
+            "user": {
+                "display_name": str(user_info.get("displayName") or ""),
+                "email": str(user_info.get("emailAddress") or ""),
+                "photo_link": str(user_info.get("photoLink") or ""),
+            },
+            "quota": {
+                "limit_bytes": limit_bytes,
+                "usage_bytes": usage_bytes,
+                "usage_in_drive_bytes": usage_drive,
+                "usage_in_trash_bytes": usage_trash,
+                "unlimited": limit_bytes == 0 and bool(quota_raw),
+            },
+        }
+
+    def ensure_root_folder(
+        self,
+        folder_name: str = "doc-tor-storage",
+        *,
+        parent_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Find or create a dedicated Google Drive folder via Drive REST API v3."""
+        self._get_auth(require_write=True)
+        clean_name = (folder_name or "doc-tor-storage").strip()
+        if not clean_name or "/" in clean_name or "\\" in clean_name:
+            raise DriveSyncError(
+                f"Invalid Google Drive folder name '{folder_name}' "
+                "(文件夹名称不能为空且不能包含斜杠)."
+            )
+        escaped = clean_name.replace("\\", "\\\\").replace("'", "\\'")
+        parent_clause = f"'{parent_id}' in parents and " if parent_id else "'root' in parents and "
+        resp = self._request(
+            "GET",
+            f"{self.api_base_url}/files",
+            params={
+                "q": (
+                    f"{parent_clause}name = '{escaped}' "
+                    f"and mimeType = '{FOLDER_MIME}' and trashed = false"
+                ),
+                "fields": "files(id,name,webViewLink)",
+                "pageSize": "5",
+                "supportsAllDrives": "true",
+                "includeItemsFromAllDrives": "true",
+            },
+            require_write=True,
+        )
+        if resp.status_code == 200:
+            existing = resp.json().get("files") or []
+            if existing and existing[0].get("id"):
+                first = existing[0]
+                fid = str(first["id"])
+                return {
+                    "folder_id": fid,
+                    "folder_name": str(first.get("name") or clean_name),
+                    "folder_url": str(first.get("webViewLink") or _drive_folder_url(fid)),
+                    "created": False,
+                }
+
+        body: dict[str, Any] = {
+            "name": clean_name,
+            "mimeType": FOLDER_MIME,
+        }
+        if parent_id:
+            body["parents"] = [parent_id]
+
+        create_resp = self._request(
+            "POST",
+            f"{self.api_base_url}/files",
+            params={"supportsAllDrives": "true", "fields": "id,name,webViewLink"},
+            json_body=body,
+            require_write=True,
+        )
+        if create_resp.status_code not in {200, 201}:
+            raise DriveSyncError(
+                f"Failed to create Google Drive storage folder '{clean_name}' "
+                f"({_extract_http_error(create_resp)})"
+            )
+        created = create_resp.json() if create_resp.content else {}
+        fid = str(created.get("id") or "").strip()
+        if not fid:
+            raise DriveSyncError(f"Google Drive folder creation for '{clean_name}' returned no ID.")
+        return {
+            "folder_id": fid,
+            "folder_name": str(created.get("name") or clean_name),
+            "folder_url": str(created.get("webViewLink") or _drive_folder_url(fid)),
+            "created": True,
+        }
+
+    def download_by_id(self, file_id: str) -> tuple[bytes, str, str]:
+        """Download or export a Google Drive file by ID, returning (bytes, filename, mime_type)."""
+        clean_id = (file_id or "").strip()
+        if not clean_id:
+            raise DriveSyncError("Google Drive file_id must not be empty.")
+        meta_resp = self._request(
+            "GET",
+            f"{self.api_base_url}/files/{clean_id}",
+            params={
+                "fields": "id,name,mimeType,size,modifiedTime,webViewLink",
+                "supportsAllDrives": "true",
+            },
+        )
+        if meta_resp.status_code != 200:
+            raise DriveSyncError(
+                f"Cannot access Google Drive file '{clean_id}' ({_extract_http_error(meta_resp)})"
+            )
+        meta = meta_resp.json() if meta_resp.content else {}
+        name = str(meta.get("name") or f"{clean_id}.bin")
+        mime_type = str(meta.get("mimeType") or "application/octet-stream")
+        ws_spec = GOOGLE_WORKSPACE_EXPORTS.get(mime_type)
+        stub = DriveRemoteFile(
+            remote_file_id=clean_id,
+            name=name,
+            rel_path=name,
+            mime_type=mime_type,
+            size_bytes=_safe_int(meta.get("size")),
+            modified_at=str(meta.get("modifiedTime") or ""),
+            web_view_link=str(meta.get("webViewLink") or _drive_file_url(clean_id)),
+            is_google_workspace_doc=ws_spec is not None,
+            export_mime_type=ws_spec["export_mime_type"] if ws_spec else "",
+            export_extension=ws_spec["export_extension"] if ws_spec else "",
+        )
+        data, eff_name = self.download_file(stub)
+        out_mime = (
+            ws_spec["export_mime_type"]
+            if ws_spec is not None
+            else (mime_type or mimetypes.guess_type(eff_name)[0] or "application/octet-stream")
+        )
+        return data, eff_name, out_mime
+
+    def rename_file(self, file_id: str, new_name: str) -> dict[str, Any]:
+        """Rename a Google Drive file via Drive REST API v3 PATCH."""
+        clean_id = (file_id or "").strip()
+        clean_name = _sanitize_filename(new_name)
+        if not clean_id:
+            raise DriveSyncError("Google Drive file_id must not be empty.")
+        resp = self._request(
+            "PATCH",
+            f"{self.api_base_url}/files/{clean_id}",
+            params={"supportsAllDrives": "true", "fields": "id,name,webViewLink,modifiedTime"},
+            json_body={"name": clean_name},
+            require_write=True,
+        )
+        if resp.status_code != 200:
+            raise DriveSyncError(
+                f"Failed to rename Google Drive file '{clean_id}' ({_extract_http_error(resp)})"
+            )
+        meta = resp.json() if resp.content else {}
+        return {
+            "file_id": str(meta.get("id") or clean_id),
+            "name": str(meta.get("name") or clean_name),
+            "web_view_link": str(meta.get("webViewLink") or _drive_file_url(clean_id)),
+            "modified_at": str(meta.get("modifiedTime") or ""),
+        }
+
+    def trash_file(self, file_id: str, *, permanent: bool = False) -> dict[str, Any]:
+        """Move a Google Drive file to Trash (or permanently delete) via Drive REST API v3."""
+        clean_id = (file_id or "").strip()
+        if not clean_id:
+            raise DriveSyncError("Google Drive file_id must not be empty.")
+        if permanent:
+            resp = self._request(
+                "DELETE",
+                f"{self.api_base_url}/files/{clean_id}",
+                params={"supportsAllDrives": "true"},
+                require_write=True,
+            )
+            if resp.status_code not in {200, 204}:
+                raise DriveSyncError(
+                    f"Failed to delete Google Drive file '{clean_id}' ({_extract_http_error(resp)})"
+                )
+            return {"file_id": clean_id, "trashed": True, "permanent": True}
+
+        resp = self._request(
+            "PATCH",
+            f"{self.api_base_url}/files/{clean_id}",
+            params={"supportsAllDrives": "true", "fields": "id,trashed"},
+            json_body={"trashed": True},
+            require_write=True,
+        )
+        if resp.status_code != 200:
+            raise DriveSyncError(
+                f"Failed to move Google Drive file '{clean_id}' to Trash "
+                f"({_extract_http_error(resp)})"
+            )
+        return {"file_id": clean_id, "trashed": True, "permanent": False}
+
 
 class LocalMirrorDriveProvider(DriveFolderProvider):
     """Local filesystem mirror provider (Google Drive for Desktop, rclone mount, or sync folder)."""
@@ -1618,14 +1830,18 @@ def _build_google_drive_rest_provider(
     *,
     http_transport: httpx.BaseTransport | None = None,
     http_client: httpx.Client | None = None,
+    access_token_override: str | None = None,
 ) -> GoogleDriveRestProvider:
+    token_override = (access_token_override or "").strip() or None
     return GoogleDriveRestProvider(
-        access_token=_get_setting(settings, "drive_access_token"),
-        refresh_token=_get_setting(settings, "drive_refresh_token"),
+        access_token=token_override or _get_setting(settings, "drive_access_token"),
+        refresh_token=None if token_override else _get_setting(settings, "drive_refresh_token"),
         client_id=_get_setting(settings, "drive_client_id"),
         client_secret=_get_setting(settings, "drive_client_secret"),
-        service_account_file=_get_setting(settings, "drive_service_account_file"),
-        api_key=_get_setting(settings, "drive_api_key"),
+        service_account_file=(
+            None if token_override else _get_setting(settings, "drive_service_account_file")
+        ),
+        api_key=None if token_override else _get_setting(settings, "drive_api_key"),
         client=http_client,
         transport=http_transport,
     )
@@ -1638,6 +1854,7 @@ def resolve_drive_provider(
     folder_ref: str = "",
     http_transport: Any = None,
     cli_runner: Any = None,
+    access_token_override: str | None = None,
 ) -> DriveFolderProvider:
     """Resolve and instantiate the appropriate ``DriveFolderProvider`` for ``folder_ref``."""
     kind = (provider_kind or _get_setting(settings, "drive_provider") or "auto").strip().lower()
@@ -1656,7 +1873,8 @@ def resolve_drive_provider(
     ):
         return LocalMirrorDriveProvider()
 
-    has_drive_api_creds = any(
+    token_override = (access_token_override or "").strip() or None
+    has_drive_api_creds = bool(token_override) or any(
         bool(_get_setting(settings, attr))
         for attr in (
             "drive_access_token",
@@ -1668,9 +1886,17 @@ def resolve_drive_provider(
     if kind == "drive_api" or (
         kind == "auto" and (has_drive_api_creds or http_transport is not None)
     ):
-        return _build_google_drive_rest_provider(settings, http_transport=http_transport)
+        return _build_google_drive_rest_provider(
+            settings,
+            http_transport=http_transport,
+            access_token_override=token_override,
+        )
 
     if kind == "gdrive_cli" or (kind == "auto" and cli_runner is not None):
         return GDriveCliFolderProvider(runner=cli_runner)
 
-    return _build_google_drive_rest_provider(settings, http_transport=http_transport)
+    return _build_google_drive_rest_provider(
+        settings,
+        http_transport=http_transport,
+        access_token_override=token_override,
+    )
