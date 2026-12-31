@@ -41,10 +41,31 @@ _X_STATUS_RE = re.compile(
 )
 _X_ARTICLE_RE = re.compile(r"^/i/article/(\d+)(?:/|$)", re.IGNORECASE)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
+_TRAILING_URL_PUNCT = ".,;:!?)]}>）】》。，、！？；：\"'”’》〉」』"
+_X_MIRROR_MAX_TIMEOUT = 15.0
 
 
 class UrlFetchError(RuntimeError):
     """Raised when fetching a URL via Jina Reader fails."""
+
+
+def _clean_url(url: str) -> str:
+    """Remove invisible zero-width characters and trailing share punctuation from a URL."""
+    cleaned = _ZERO_WIDTH_RE.sub("", url or "").strip()
+    while cleaned:
+        last = cleaned[-1]
+        if last in ")]}":
+            opener = {")": "(", "]": "[", "}": "{"}[last]
+            if cleaned.count(last) > cleaned.count(opener):
+                cleaned = cleaned[:-1]
+                continue
+            break
+        if last in _TRAILING_URL_PUNCT:
+            cleaned = cleaned[:-1]
+            continue
+        break
+    return cleaned
 
 
 def _is_disallowed_ip(hostname: str) -> bool:
@@ -66,7 +87,7 @@ def _is_disallowed_ip(hostname: str) -> bool:
 
 def _validate_url(url: str, allow_private: bool = False) -> tuple[str, str]:
     """Validate URL scheme and host, returning (cleaned_url, fallback_title)."""
-    cleaned = url.strip()
+    cleaned = _clean_url(url)
     if not cleaned:
         raise ValueError("URL must not be empty.")
     parsed = urlparse(cleaned)
@@ -287,8 +308,9 @@ class JinaReaderClient:
         self, handle: str, status_id: str, canonical_url: str
     ) -> tuple[str, str, dict[str, Any]] | None:
         """Attempt no-login X post/thread/article retrieval via FxTwitter, vxTwitter, oEmbed."""
+        bounded_timeout = min(float(self.timeout), _X_MIRROR_MAX_TIMEOUT)
         with httpx.Client(
-            timeout=min(self.timeout, 15.0),
+            timeout=httpx.Timeout(bounded_timeout, connect=min(bounded_timeout, 8.0)),
             transport=self.transport,
             follow_redirects=True,
             headers={"User-Agent": "doc-tor/0.5.2 (+https://github.com/DonnyZhang/doc-tor)"},

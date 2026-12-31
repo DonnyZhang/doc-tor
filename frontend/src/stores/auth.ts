@@ -24,6 +24,7 @@ import {
   redirect127ToLocalhostIfNeeded,
 } from "@/firebase";
 import type {
+  DriveEnqueuePendingResponse,
   DriveStorageAboutResponse,
   DriveStorageSetupResponse,
   DriveStorageSyncResponse,
@@ -67,37 +68,108 @@ export interface AuthUserSummary {
   photoURL: string;
 }
 
-function readSessionToken(uid: string): CachedDriveToken | null {
+function parseCachedToken(
+  raw: string | null,
+  uid: string,
+): { entry: CachedDriveToken | null; shouldRemove: boolean } {
+  if (!raw) return { entry: null, shouldRemove: false };
   try {
-    const raw = sessionStorage.getItem(DRIVE_TOKEN_SESSION_KEY);
-    if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<CachedDriveToken>;
+    if (typeof parsed.expiresAt !== "number" || Date.now() >= parsed.expiresAt) {
+      return { entry: null, shouldRemove: true };
+    }
     if (
       parsed.uid === uid &&
       typeof parsed.token === "string" &&
-      parsed.token.trim() &&
-      typeof parsed.expiresAt === "number" &&
-      Date.now() < parsed.expiresAt
+      parsed.token.trim()
     ) {
       return {
-        uid: parsed.uid,
-        token: parsed.token,
-        scopeMode: parsed.scopeMode === "drive" ? "drive" : "drive.file",
-        expiresAt: parsed.expiresAt,
+        entry: {
+          uid: parsed.uid,
+          token: parsed.token,
+          scopeMode: parsed.scopeMode === "drive" ? "drive" : "drive.file",
+          expiresAt: parsed.expiresAt,
+        },
+        shouldRemove: false,
       };
+    }
+    return { entry: null, shouldRemove: false };
+  } catch {
+    return { entry: null, shouldRemove: true };
+  }
+}
+
+function readSessionToken(uid: string): CachedDriveToken | null {
+  // Primary: localStorage so Android WebAPK /share intents inherit valid Drive OAuth tokens across contexts
+  try {
+    const raw = localStorage.getItem(DRIVE_TOKEN_SESSION_KEY);
+    const { entry, shouldRemove } = parseCachedToken(raw, uid);
+    if (entry) {
+      try {
+        sessionStorage.removeItem(DRIVE_TOKEN_SESSION_KEY);
+      } catch {
+        // Ignore storage errors
+      }
+      return entry;
+    }
+    if (shouldRemove) {
+      localStorage.removeItem(DRIVE_TOKEN_SESSION_KEY);
     }
   } catch {
     // Ignore storage access errors in restricted browsers
   }
+
+  // Fallback & clean migration from legacy sessionStorage
+  try {
+    const raw = sessionStorage.getItem(DRIVE_TOKEN_SESSION_KEY);
+    const { entry, shouldRemove } = parseCachedToken(raw, uid);
+    if (entry) {
+      try {
+        localStorage.setItem(DRIVE_TOKEN_SESSION_KEY, JSON.stringify(entry));
+        sessionStorage.removeItem(DRIVE_TOKEN_SESSION_KEY);
+      } catch {
+        // Keep sessionStorage copy if localStorage is unavailable
+      }
+      return entry;
+    }
+    if (shouldRemove) {
+      sessionStorage.removeItem(DRIVE_TOKEN_SESSION_KEY);
+    }
+  } catch {
+    // Ignore storage access errors in restricted browsers
+  }
+
   return null;
 }
 
 function writeSessionToken(entry: CachedDriveToken | null): void {
+  if (!entry) {
+    try {
+      localStorage.removeItem(DRIVE_TOKEN_SESSION_KEY);
+    } catch {
+      // Ignore storage access errors
+    }
+    try {
+      sessionStorage.removeItem(DRIVE_TOKEN_SESSION_KEY);
+    } catch {
+      // Ignore storage access errors
+    }
+    return;
+  }
+
+  const serialized = JSON.stringify(entry);
+  let storedInLocal = false;
   try {
-    if (!entry) {
+    localStorage.setItem(DRIVE_TOKEN_SESSION_KEY, serialized);
+    storedInLocal = true;
+  } catch {
+    // Fallback to sessionStorage in restricted browsers
+  }
+  try {
+    if (storedInLocal) {
       sessionStorage.removeItem(DRIVE_TOKEN_SESSION_KEY);
     } else {
-      sessionStorage.setItem(DRIVE_TOKEN_SESSION_KEY, JSON.stringify(entry));
+      sessionStorage.setItem(DRIVE_TOKEN_SESSION_KEY, serialized);
     }
   } catch {
     // Ignore storage access errors
@@ -208,7 +280,7 @@ export const useAuthStore = defineStore("auth", () => {
       if (offlineAgentQueuePref.value !== null) {
         return offlineAgentQueuePref.value;
       }
-      return isDriveStorageBound.value;
+      return true;
     },
     set(val: boolean) {
       setOfflineAgentQueueMode(val);
@@ -219,8 +291,12 @@ export const useAuthStore = defineStore("auth", () => {
   // Note: Use X-DocTor-Drive-* (not X-Google-*) because Google Frontend (GFE) on Cloud Run strips X-Google-* headers.
   registerDriveContextProvider(() => {
     const headers: Record<string, string> = {};
-    if (driveAccessToken.value && Date.now() < tokenExpiresAt.value) {
-      headers["X-DocTor-Drive-Token"] = driveAccessToken.value;
+    if (driveAccessToken.value) {
+      if (Date.now() < tokenExpiresAt.value) {
+        headers["X-DocTor-Drive-Token"] = driveAccessToken.value;
+      } else {
+        writeSessionToken(null);
+      }
     }
     if (isDriveStorageActive.value && storageProfile.value?.driveFolderId) {
       headers["X-DocTor-Drive-Folder-Id"] = storageProfile.value.driveFolderId;
@@ -350,6 +426,29 @@ export const useAuthStore = defineStore("auth", () => {
     }
   }
 
+  let pendingFlushPromise: Promise<DriveEnqueuePendingResponse | null> | null = null;
+
+  async function flushPendingDriveQueue(): Promise<DriveEnqueuePendingResponse | null> {
+    if (!isDriveStorageReady.value || !storageProfile.value?.driveFolderId) {
+      return null;
+    }
+    if (pendingFlushPromise) {
+      return pendingFlushPromise;
+    }
+    const folderId = storageProfile.value.driveFolderId;
+    const folderName = storageProfile.value.driveFolderName || undefined;
+    pendingFlushPromise = driveApi
+      .enqueuePending({
+        folder_id: folderId,
+        folder_name: folderName,
+      })
+      .catch(() => null)
+      .finally(() => {
+        pendingFlushPromise = null;
+      });
+    return pendingFlushPromise;
+  }
+
   function init(): void {
     if (initialized) return;
     initialized = true;
@@ -453,7 +552,10 @@ export const useAuthStore = defineStore("auth", () => {
     }
   }
 
-  async function reconnectDrive(scopeMode: DriveScopeMode = "drive"): Promise<boolean> {
+  async function reconnectDrive(
+    scopeMode: DriveScopeMode = "drive",
+    options?: { autoFlushPending?: boolean },
+  ): Promise<boolean> {
     if (redirect127ToLocalhostIfNeeded()) {
       return false;
     }
@@ -479,6 +581,9 @@ export const useAuthStore = defineStore("auth", () => {
         await persistProfilePatch({ driveScopeMode: targetScope });
       }
       await fetchDriveAbout();
+      if (options?.autoFlushPending !== false) {
+        void flushPendingDriveQueue();
+      }
       return true;
     } catch (err) {
       const code = extractFirebaseAuthErrorCode(err);
@@ -527,6 +632,7 @@ export const useAuthStore = defineStore("auth", () => {
       driveAutoSync: true,
       driveScopeMode: driveScopeMode.value,
     });
+    void flushPendingDriveQueue();
     return res;
   }
 
@@ -612,6 +718,7 @@ export const useAuthStore = defineStore("auth", () => {
     skipOnboarding,
     syncFromDrive,
     fetchDriveAbout,
+    flushPendingDriveQueue,
     signOutUser,
     openOnboarding,
   };

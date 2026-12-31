@@ -9,6 +9,7 @@ import DocumentLogsDrawer from "@/components/documents/DocumentLogsDrawer.vue";
 import DocumentRunsList from "@/components/documents/DocumentRunsList.vue";
 import DriveSyncPanel from "@/components/documents/DriveSyncPanel.vue";
 import OntologyDiffPanel from "@/components/documents/OntologyDiffPanel.vue";
+import ShareCaptureBanner from "@/components/documents/ShareCaptureBanner.vue";
 import FluentBadge from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
 import FluentDataList, { type DataListColumn } from "@/components/ui/FluentDataList.vue";
@@ -56,6 +57,10 @@ const tabs = computed<PivotTab[]>(() => [
   { id: "runs", label: pick("处理日志", "Processing Logs"), count: recentRuns.value.length || undefined },
 ]);
 
+const pendingDriveDocsCount = computed(
+  () => docsStore.items.filter((d) => Boolean(d.metadata?.pending_drive_queue)).length,
+);
+
 const filteredDocs = computed(() => {
   const q = filterQuery.value.trim().toLowerCase();
   const targetTag = selectedTag.value.trim().toLowerCase();
@@ -80,9 +85,7 @@ const docColumns = computed<DataListColumn[]>(() => [
   { key: "actions", label: pick("操作", "Actions"), width: "248px", align: "right", nowrap: true },
 ]);
 
-const loadRunsAction = useAsyncAction(async () => {
-  recentRuns.value = await documentsApi.getRecentRuns(50);
-});
+const loadRunsAction = useAsyncAction(async () => { recentRuns.value = await documentsApi.getRecentRuns(50); });
 
 const deleteDocAction = useAsyncAction(async (doc: DocumentItem) => {
   if (!window.confirm(pick(`确认删除文档「${doc.title}」？`, `Delete '${doc.title}'?`))) return;
@@ -94,46 +97,25 @@ const deleteDocAction = useAsyncAction(async (doc: DocumentItem) => {
 });
 
 async function refreshAll() {
-  await Promise.all([
-    docsStore.fetchAll(),
-    driveStore.fetchStatus(),
-    ontologyStore.fetchAll(),
-    wikiStore.fetchAll(),
-  ]);
+  await Promise.all([docsStore.fetchAll(), driveStore.fetchStatus(), ontologyStore.fetchAll(), wikiStore.fetchAll()]);
 }
 
-function openDissect(doc: { id: string; title: string }) {
-  dissectTarget.value = { id: doc.id, title: doc.title };
-  dissectOpen.value = true;
+async function handleShareIngested() {
+  activeTab.value = "list";
+  await docsStore.fetchAll();
+  void Promise.all([driveStore.fetchStatus(), ontologyStore.fetchAll(), wikiStore.fetchAll()]);
 }
 
-function openEdit(doc: DocumentItem) {
-  editTarget.value = doc;
-  editOpen.value = true;
-}
-
-function openDocLogs(doc: DocumentItem) {
-  logsTarget.value = { docId: doc.id, title: `${doc.title} · ${pick("处理日志", "Logs")}` };
-  logsOpen.value = true;
-}
-
+function openDissect(doc: { id: string; title: string }) { dissectTarget.value = { id: doc.id, title: doc.title }; dissectOpen.value = true; }
+function openEdit(doc: DocumentItem) { editTarget.value = doc; editOpen.value = true; }
+function openDocLogs(doc: DocumentItem) { logsTarget.value = { docId: doc.id, title: `${doc.title} · ${pick("处理日志", "Logs")}` }; logsOpen.value = true; }
 function openDriveLogs(target: { docId?: string; runId?: string; title: string }) {
-  logsTarget.value = {
-    docId: target.docId,
-    runId: target.runId,
-    title: `${target.title} · ${pick("处理日志", "Logs")}`,
-  };
+  logsTarget.value = { docId: target.docId, runId: target.runId, title: `${target.title} · ${pick("处理日志", "Logs")}` };
   logsOpen.value = true;
 }
-
 function openRunLogs(run: ProcessingRunSummary) {
   const runId = run.id || run.run_id;
-  const runTitle =
-    (typeof run.summary?.title === "string" && run.summary.title.trim()) ||
-    run.document_title ||
-    run.source_label ||
-    runId ||
-    "-";
+  const runTitle = (typeof run.summary?.title === "string" && run.summary.title.trim()) || run.document_title || run.source_label || runId || "-";
   logsTarget.value = { runId, title: `${runTitle} · ${pick("流水线日志", "Run Detail")}` };
   logsOpen.value = true;
 }
@@ -154,19 +136,20 @@ async function openDocFromRouteQuery(docParam: unknown) {
 }
 
 watch(activeTab, (tab) => { if (tab === "runs") loadRunsAction.run(); }, { immediate: true });
-
-watch(
-  () => route.query.tab,
-  (qTab) => { if (typeof qTab === "string" && VALID_TABS.has(qTab)) activeTab.value = qTab; },
-);
-
+watch(() => route.query.tab, (qTab) => { if (typeof qTab === "string" && VALID_TABS.has(qTab)) activeTab.value = qTab; });
 watch(() => route.query.doc, (qDoc) => { if (qDoc) openDocFromRouteQuery(qDoc); });
 
-const { consumeShareQuery } = useShareIngest(refreshAll);
-watch(() => [route.query.share_url, route.query.share_text], () => { consumeShareQuery(); });
+const { shareState, pushingToDrive, consumeShareQuery, retryShare, dismissShare, pushPendingToDrive } = useShareIngest(handleShareIngested);
+function triggerShareConsume() {
+  if (route.query.share_url || route.query.share_text) activeTab.value = "list";
+  void consumeShareQuery();
+}
+watch(() => [route.query.share_url, route.query.share_text], triggerShareConsume);
 onMounted(() => {
   if (!docsStore.items.length) docsStore.fetchAll();
-  driveStore.fetchStatus(); if (route.query.doc) openDocFromRouteQuery(route.query.doc); consumeShareQuery();
+  driveStore.fetchStatus();
+  if (route.query.doc) openDocFromRouteQuery(route.query.doc);
+  triggerShareConsume();
 });
 </script>
 
@@ -190,9 +173,7 @@ onMounted(() => {
               : pick("Drive 同步", "Drive Sync")
           }}
         </FluentButton>
-        <FluentButton appearance="primary" @click="ingestOpen = true">
-          + {{ pick("添加文档", "Add Document") }}
-        </FluentButton>
+        <FluentButton appearance="primary" @click="ingestOpen = true">+ {{ pick("添加文档", "Add Document") }}</FluentButton>
       </div>
     </div>
 
@@ -207,9 +188,7 @@ onMounted(() => {
           :placeholder="pick('按标题、格式或标签筛选...', 'Filter by title, format, or tag...')"
         />
         <div v-if="docsStore.tags.length" class="f-chip-row">
-          <button type="button" class="f-chip" :aria-pressed="selectedTag === ''" @click="selectedTag = ''">
-            {{ pick("全部", "All") }}
-          </button>
+          <button type="button" class="f-chip" :aria-pressed="selectedTag === ''" @click="selectedTag = ''">{{ pick("全部", "All") }}</button>
           <button
             v-for="tg in docsStore.tags"
             :key="tg.tag"
@@ -224,9 +203,25 @@ onMounted(() => {
         </div>
       </div>
 
+      <ShareCaptureBanner
+        :state="shareState"
+        :pending-drive-docs-count="pendingDriveDocsCount"
+        :pushing="pushingToDrive"
+        @view-doc="openDissect"
+        @retry="retryShare"
+        @dismiss="dismissShare"
+        @manual-paste="ingestOpen = true"
+        @push-drive="pushPendingToDrive"
+      />
+
       <FluentDataList :items="filteredDocs" :columns="docColumns" :aria-label="pick('文档数据列表', 'Documents data list')">
         <template #cell-title="{ item }">
-          <div class="f-doc-title">{{ item.title }} <FluentBadge v-if="item.metadata?.drive_file_id" tone="success" shape="rounded">Drive</FluentBadge></div>
+          <div class="f-doc-title">
+            <span>{{ item.title }}</span>
+            <FluentBadge v-if="item.metadata?.drive_file_id" tone="success" shape="rounded">Drive</FluentBadge>
+            <FluentBadge v-if="item.metadata?.pending_drive_queue" tone="warning" shape="rounded">{{ pick("待推 Drive", "Pending Drive") }}</FluentBadge>
+            <FluentBadge v-if="item.metadata?.ontology_status === 'pending_agent'" tone="info" shape="rounded">{{ pick("待离线剖析", "Pending Agent") }}</FluentBadge>
+          </div>
           <div class="f-doc-path f-truncate" :title="item.source_path || item.id">{{ item.source_path || item.id }}</div>
         </template>
         <template #cell-format="{ item }">
@@ -255,9 +250,7 @@ onMounted(() => {
             :description="pick('上传 PDF、财报、Markdown 或网页链接，即可自动建立知识库并剖析本体。', 'Upload files or URLs to build your knowledge base.')"
           >
             <template #action>
-              <FluentButton appearance="primary" @click="ingestOpen = true">
-                + {{ pick("添加首篇文档", "Add First Document") }}
-              </FluentButton>
+              <FluentButton appearance="primary" @click="ingestOpen = true">+ {{ pick("添加首篇文档", "Add First Document") }}</FluentButton>
             </template>
           </FluentEmptyState>
         </template>
@@ -287,7 +280,7 @@ onMounted(() => {
 .f-docs-view, .f-docs-section { display: flex; flex-direction: column; gap: var(--space-l); }
 .f-docs-toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-m); flex-wrap: wrap; }
 .f-docs-search { max-width: 340px; }
-.f-doc-title { font-weight: var(--font-weight-semibold); min-width: 0; overflow-wrap: anywhere; }
+.f-doc-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-weight: var(--font-weight-semibold); min-width: 0; overflow-wrap: anywhere; }
 .f-doc-path, .f-muted { font-size: var(--font-size-200); color: var(--color-neutral-foreground-3); }
 .f-doc-path { min-width: 0; max-width: 100%; }
 .f-tag-list { display: flex; gap: 4px; flex-wrap: wrap; }

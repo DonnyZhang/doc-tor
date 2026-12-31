@@ -14,6 +14,7 @@ from doc_tor.drive.protocol import (
     AGENT_PROTOCOL_FILENAME,
     render_agent_protocol_markdown,
 )
+from doc_tor.models.document import utc_now
 from doc_tor.pipeline import KnowledgeBase
 from doc_tor.storage.gdrive import DriveSyncError
 
@@ -149,6 +150,13 @@ class DriveImportLinkMLRequest(BaseModel):
     watch_id: str | None = None
     doc_ids: list[str] | None = None
     force_reimport: bool = False
+
+
+class EnqueuePendingRequest(BaseModel):
+    folder_id: str | None = None
+    folder_name: str = ""
+    watch_id: str | None = None
+    doc_ids: list[str] | None = None
 
 
 @router.get("/storage/about")
@@ -582,3 +590,150 @@ async def import_drive_linkml_results(
     except DriveSyncError as exc:
         raise _map_drive_error(exc) from exc
 
+
+def _format_content_hash(raw_hash: str) -> str:
+    cleaned = (raw_hash or "").strip()
+    if not cleaned:
+        return ""
+    return cleaned if cleaned.startswith("sha256:") else f"sha256:{cleaned}"
+
+
+@router.post("/enqueue-pending")
+async def enqueue_pending_documents(
+    request: Request,
+    payload: EnqueuePendingRequest | None = None,
+) -> dict[str, Any]:
+    """Batch-flush locally captured documents marked ``pending_drive_queue=True`` to Drive."""
+    kb = _kb(request)
+    body = payload or EnqueuePendingRequest()
+    token = _drive_token(request)
+    effective_folder_id = (body.folder_id or "").strip() or _drive_folder_id(request)
+    effective_folder_name = (body.folder_name or "").strip() or _drive_folder_name(request)
+    clean_watch_id = (body.watch_id or "").strip() or None
+
+    if clean_watch_id and kb.db.get_drive_watch(clean_watch_id) is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Drive watch '{clean_watch_id}' not found.",
+        )
+
+    all_docs = await run_in_threadpool(kb.db.list_documents)
+    requested_ids: set[str] | None = (
+        {d.strip() for d in body.doc_ids if d and d.strip()}
+        if body.doc_ids is not None
+        else None
+    )
+    pending_docs = [
+        doc
+        for doc in all_docs
+        if doc.metadata.get("pending_drive_queue") is True
+        and (requested_ids is None or doc.id in requested_ids)
+    ]
+
+    if not pending_docs:
+        return {
+            "ok": True,
+            "total_pending": 0,
+            "enqueued_count": 0,
+            "failed_count": 0,
+            "results": [],
+        }
+
+    def _flush_all() -> dict[str, Any]:
+        enqueued_count = 0
+        failed_count = 0
+        protocol_synced = False
+        results: list[dict[str, Any]] = []
+
+        for doc in pending_docs:
+            doc_tags = (
+                list(doc.metadata.get("tags") or [])
+                if isinstance(doc.metadata.get("tags"), list)
+                else []
+            )
+            source_type = str(
+                doc.metadata.get("content_kind")
+                or doc.metadata.get("source_type")
+                or "document"
+            )
+            source_url = str(doc.metadata.get("source_url") or doc.source_path or "")
+            try:
+                enq = kb.drive.enqueue_agent_document(
+                    doc_id=doc.id,
+                    title=doc.title,
+                    markdown=doc.markdown,
+                    source_type=source_type,
+                    source_url=source_url,
+                    content_hash=_format_content_hash(doc.content_hash),
+                    tags=doc_tags,
+                    access_token=token,
+                    folder_id=effective_folder_id,
+                    folder_name=effective_folder_name,
+                    watch_id=clean_watch_id,
+                    ensure_protocol=not protocol_synced,
+                )
+            except ValueError as exc:
+                status = 404 if "not found" in str(exc).lower() else 400
+                raise HTTPException(status_code=status, detail=str(exc)) from exc
+            except DriveSyncError as exc:
+                msg = str(exc)
+                if enqueued_count == 0 and (
+                    "HTTP 401" in msg
+                    or "HTTP 403" in msg
+                    or "Missing Google Drive OAuth" in msg
+                ):
+                    raise _map_drive_error(exc) from exc
+                failed_count += 1
+                results.append(
+                    {
+                        "doc_id": doc.id,
+                        "title": doc.title,
+                        "status": "failed",
+                        "error": msg,
+                    }
+                )
+                continue
+
+            if enq.get("protocol_synced"):
+                protocol_synced = True
+            drive_file = enq.get("drive_file") or {}
+            updated_meta = dict(doc.metadata)
+            updated_meta["drive_file_id"] = str(drive_file.get("file_id") or "")
+            updated_meta["drive_folder_id"] = str(
+                enq.get("folder_id") or effective_folder_id or ""
+            )
+            resolved_folder_name = str(
+                enq.get("folder_name") or effective_folder_name or ""
+            )
+            if resolved_folder_name:
+                updated_meta["drive_folder_name"] = resolved_folder_name
+            updated_meta["drive_rel_path"] = str(enq.get("source_file") or f"{doc.id}.md")
+            web_link = str(drive_file.get("web_view_link") or "")
+            if web_link:
+                updated_meta["drive_web_view_link"] = web_link
+            updated_meta["storage_backend"] = "google_drive_api"
+            updated_meta["ontology_status"] = "pending_agent"
+            updated_meta["pending_drive_queue"] = False
+            kb.db.upsert_document(
+                doc.model_copy(update={"metadata": updated_meta, "updated_at": utc_now()})
+            )
+            enqueued_count += 1
+            results.append(
+                {
+                    "doc_id": doc.id,
+                    "title": doc.title,
+                    "status": "enqueued",
+                    "drive_file_id": updated_meta["drive_file_id"],
+                    "error": None,
+                }
+            )
+
+        return {
+            "ok": failed_count == 0,
+            "total_pending": len(pending_docs),
+            "enqueued_count": enqueued_count,
+            "failed_count": failed_count,
+            "results": results,
+        }
+
+    return await run_in_threadpool(_flush_all)

@@ -324,6 +324,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(conversations.router, prefix="/api/v1")
     application.include_router(code.router, prefix="/api/v1")
 
+    _share_zero_width_re = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
+    _share_trailing_punct = ".,;:!?)]}>）】》。，、！？；：\"'”’》〉」』"
+
+    def _clean_shared_url(raw: str) -> str:
+        cleaned = _share_zero_width_re.sub("", raw or "").strip()
+        while cleaned:
+            last = cleaned[-1]
+            if last in ")]}":
+                opener = {")": "(", "]": "[", "}": "{"}[last]
+                if cleaned.count(last) > cleaned.count(opener):
+                    cleaned = cleaned[:-1]
+                    continue
+                break
+            if last in _share_trailing_punct:
+                cleaned = cleaned[:-1]
+                continue
+            break
+        return cleaned
+
     @application.get("/share", include_in_schema=False)
     def web_share_target(
         url: str = "",
@@ -331,16 +350,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         title: str = "",
     ) -> RedirectResponse:
         """Accept Android PWA Web Share Target intents and route to Documents view."""
-        raw_url = url.strip()
-        raw_text = text.strip()
-        raw_title = title.strip()
+        raw_url = _clean_shared_url(url)
+        raw_text = _share_zero_width_re.sub("", text or "").strip()
+        raw_title = _share_zero_width_re.sub("", title or "").strip()
         params: dict[str, str] = {}
         if raw_url:
             params["share_url"] = raw_url
         elif raw_text:
-            m = re.search(r"https?://[^\s\"'<>]+", raw_text)
-            if m:
-                params["share_url"] = m.group(0)
+            m = re.search(r"https?://[^\s\"'<>）】》。，、！？；：]+", raw_text)
+            extracted = _clean_shared_url(m.group(0)) if m else ""
+            if extracted:
+                params["share_url"] = extracted
             else:
                 params["share_text"] = raw_text[:1500]
         if raw_title:

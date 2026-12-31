@@ -4,6 +4,7 @@ import type {
   DocumentDissection,
   DocumentItem,
   DocumentLogsResponse,
+  DocumentQueueDriveResponse,
   DocumentTagCount,
   IngestDocumentResult,
   LinkMLBuildResult,
@@ -23,6 +24,7 @@ export interface IngestTextPayload {
   saveToDrive?: boolean;
   queueForAgent?: boolean;
   deferOntology?: boolean;
+  fallbackLocalIfNoDriveToken?: boolean;
 }
 
 export interface IngestUrlPayload {
@@ -32,6 +34,7 @@ export interface IngestUrlPayload {
   saveToDrive?: boolean;
   queueForAgent?: boolean;
   deferOntology?: boolean;
+  fallbackLocalIfNoDriveToken?: boolean;
 }
 
 export interface ImportLinkMLPayload {
@@ -108,6 +111,9 @@ export const documentsApi = {
       ...(payload.saveToDrive !== undefined ? { save_to_drive: payload.saveToDrive } : {}),
       ...(payload.queueForAgent !== undefined ? { queue_for_agent: payload.queueForAgent } : {}),
       ...(payload.deferOntology !== undefined ? { defer_ontology: payload.deferOntology } : {}),
+      ...(payload.fallbackLocalIfNoDriveToken !== undefined
+        ? { fallback_local_if_no_drive_token: payload.fallbackLocalIfNoDriveToken }
+        : {}),
     };
     return apiRequest<IngestDocumentResult>("/api/v1/documents/ingest-url", {
       method: "POST",
@@ -123,11 +129,30 @@ export const documentsApi = {
       ...(payload.saveToDrive !== undefined ? { save_to_drive: payload.saveToDrive } : {}),
       ...(payload.queueForAgent !== undefined ? { queue_for_agent: payload.queueForAgent } : {}),
       ...(payload.deferOntology !== undefined ? { defer_ontology: payload.deferOntology } : {}),
+      ...(payload.fallbackLocalIfNoDriveToken !== undefined
+        ? { fallback_local_if_no_drive_token: payload.fallbackLocalIfNoDriveToken }
+        : {}),
     };
     return apiRequest<IngestDocumentResult>("/api/v1/documents/ingest", {
       method: "POST",
       body,
     });
+  },
+  queueToDrive(
+    docId: string,
+    options?: { driveFolderId?: string; driveFolderName?: string },
+  ): Promise<DocumentQueueDriveResponse> {
+    const body: Record<string, unknown> = {
+      ...(options?.driveFolderId ? { drive_folder_id: options.driveFolderId } : {}),
+      ...(options?.driveFolderName ? { drive_folder_name: options.driveFolderName } : {}),
+    };
+    return apiRequest<DocumentQueueDriveResponse>(
+      `/api/v1/documents/${encodeURIComponent(docId)}/queue-drive`,
+      {
+        method: "POST",
+        body,
+      },
+    );
   },
   importLinkML(payload: ImportLinkMLPayload): Promise<LinkMLImportResult> {
     const body: Record<string, unknown> = {
