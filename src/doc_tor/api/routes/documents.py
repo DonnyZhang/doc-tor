@@ -12,6 +12,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
+from doc_tor.ingestion.markdown_normalizer import build_document_markdown_export
 from doc_tor.ingestion.url_loader import UrlFetchError
 from doc_tor.models.document import Document, DocumentFormat, utc_now
 from doc_tor.ontology.linkml_importer import LinkMLImportError
@@ -897,6 +898,34 @@ def get_document(doc_id: str, request: Request) -> Document:
     if doc is None:
         raise HTTPException(status_code=404, detail="Document not found")
     return doc
+
+
+@router.get("/{doc_id}/markdown")
+def get_document_markdown(
+    doc_id: str,
+    request: Request,
+    download: bool = Query(default=False),
+) -> Response:
+    """Return canonical normalized Markdown for a document (inline or as .md download)."""
+    doc = _kb(request).db.get_document(doc_id)
+    if doc is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+    markdown = build_document_markdown_export(
+        title=doc.title,
+        markdown=doc.markdown,
+        metadata=doc.metadata,
+        fmt=doc.format.value,
+    )
+    headers: dict[str, str] = {}
+    if download:
+        safe_name = _safe_text_filename(doc.title, DocumentFormat.MARKDOWN)
+        encoded = quote(safe_name)
+        headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{encoded}"
+    return Response(
+        content=markdown,
+        media_type="text/markdown; charset=utf-8",
+        headers=headers,
+    )
 
 
 @router.get("/{doc_id}/logs")

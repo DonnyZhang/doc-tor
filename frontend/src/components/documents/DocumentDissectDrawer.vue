@@ -9,6 +9,7 @@ import FluentDataList, { type DataListColumn } from "@/components/ui/FluentDataL
 import FluentDrawer from "@/components/ui/FluentDrawer.vue";
 import FluentEmptyState from "@/components/ui/FluentEmptyState.vue";
 import FluentPivot, { type PivotTab } from "@/components/ui/FluentPivot.vue";
+import MarkdownViewer from "@/components/ui/MarkdownViewer.vue";
 import { useAsyncAction } from "@/composables/useAsyncAction";
 import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
@@ -18,10 +19,11 @@ import type {
   ComplianceReport,
   DissectionLink,
   DocumentDissection,
+  DocumentItem,
   EntityInstance,
   LinkMLBuildResult,
 } from "@/types/api";
-import { copyToClipboard, formatPropertyValue } from "@/utils/format";
+import { copyToClipboard, formatPropertyValue, sanitizeUrl } from "@/utils/format";
 
 const props = defineProps<{
   open: boolean;
@@ -43,6 +45,9 @@ const currentDocMeta = computed(() => {
   const found = docsStore.items.find((d) => d.id === props.documentId);
   return (found?.metadata as Record<string, unknown> | undefined) ?? null;
 });
+const currentDocSummary = computed(() =>
+  props.documentId ? docsStore.items.find((d) => d.id === props.documentId) ?? null : null,
+);
 const driveFileId = computed(() =>
   typeof currentDocMeta.value?.drive_file_id === "string" ? currentDocMeta.value.drive_file_id : "",
 );
@@ -59,8 +64,33 @@ const sourceUrl = computed(() => {
       : "";
   const fromMeta =
     typeof currentDocMeta.value?.source_url === "string" ? currentDocMeta.value.source_url : "";
+  return sanitizeUrl(fromDoc || fromMeta, false);
+});
+
+const docFormat = computed(() => docDetail.value?.format ?? currentDocSummary.value?.format ?? "");
+const docAuthor = computed(() => {
+  const fromDoc =
+    typeof docDetail.value?.metadata?.author === "string" ? docDetail.value.metadata.author : "";
+  const fromMeta =
+    typeof currentDocMeta.value?.author === "string" ? currentDocMeta.value.author : "";
   return fromDoc || fromMeta;
 });
+const docPublishedTime = computed(() => {
+  const fromDoc =
+    typeof docDetail.value?.metadata?.published_time === "string"
+      ? docDetail.value.metadata.published_time
+      : "";
+  const fromMeta =
+    typeof currentDocMeta.value?.published_time === "string"
+      ? currentDocMeta.value.published_time
+      : "";
+  return fromDoc || fromMeta;
+});
+const markdownDownloadUrl = computed(() =>
+  props.documentId
+    ? `/api/v1/documents/${encodeURIComponent(props.documentId)}/markdown?download=true`
+    : "",
+);
 
 const downloadDriveAction = useAsyncAction(async () => {
   if (!props.documentId || !driveFileId.value) return;
@@ -78,22 +108,65 @@ const downloadDriveAction = useAsyncAction(async () => {
   toast.success(pick("已从 Google Drive 下载原件", "Downloaded original file from Google Drive."));
 });
 
+const downloadMdAction = useAsyncAction(async () => {
+  if (!props.documentId) return;
+  const baseName =
+    (docDetail.value?.title || props.documentTitle || props.documentId)
+      .replace(/[\\/:*?"<>|]+/g, "_")
+      .trim() || "document";
+  const filename = baseName.toLowerCase().endsWith(".md") ? baseName : `${baseName}.md`;
+  await documentsApi.downloadMarkdown(props.documentId, filename);
+  toast.success(pick("已下载 Markdown 文档", "Downloaded Markdown file."));
+});
+
 const activeTab = ref("content");
-const docDetail = ref<import("@/types/api").DocumentItem | null>(null);
+const docDetail = ref<DocumentItem | null>(null);
 const dissection = ref<DocumentDissection | null>(null);
 const compliance = ref<ComplianceReport | null>(null);
 const linkmlModel = ref<LinkMLBuildResult | null>(null);
+const dissectionLoading = ref(false);
+const dissectionError = ref<string | null>(null);
+const docError = ref<string | null>(null);
 
 const loadAction = useAsyncAction(async (docId: string) => {
-  const [docRes, dis, comp] = await Promise.all([
-    documentsApi.get(docId).catch(() => null),
+  dissectionError.value = null;
+  docError.value = null;
+  dissectionLoading.value = true;
+
+  const docPromise = documentsApi
+    .get(docId)
+    .then((res) => {
+      if (props.documentId === docId) docDetail.value = res;
+      return res;
+    })
+    .catch((err) => {
+      if (props.documentId === docId) {
+        docError.value = err instanceof Error ? err.message : String(err);
+      }
+      return null;
+    });
+
+  const disPromise = Promise.all([
     documentsApi.getDissection(docId),
     documentsApi.evaluateDocument(docId),
-  ]);
-  if (props.documentId !== docId) return;
-  docDetail.value = docRes;
-  dissection.value = dis;
-  compliance.value = comp;
+  ])
+    .then(([dis, comp]) => {
+      if (props.documentId !== docId) return true;
+      dissection.value = dis;
+      compliance.value = comp;
+      return true;
+    })
+    .catch((err) => {
+      if (props.documentId === docId) {
+        dissectionError.value = err instanceof Error ? err.message : String(err);
+      }
+      return false;
+    })
+    .finally(() => {
+      if (props.documentId === docId) dissectionLoading.value = false;
+    });
+
+  await Promise.all([docPromise, disPromise]);
 });
 
 const loadLinkmlAction = useAsyncAction(async (docId: string) => {
@@ -121,6 +194,9 @@ watch(
       dissection.value = null;
       compliance.value = null;
       linkmlModel.value = null;
+      dissectionLoading.value = false;
+      dissectionError.value = null;
+      docError.value = null;
       loadAction.error.value = null;
       loadLinkmlAction.error.value = null;
       loadAction.run(docId);
@@ -164,7 +240,7 @@ function resolveLinkTarget(item: DissectionLink): string {
 }
 
 const tabs = computed<PivotTab[]>(() => [
-  { id: "content", label: pick("全文内容", "Full Text"), count: docDetail.value?.markdown?.length ?? 0 },
+  { id: "content", label: pick("Markdown 全文", "Markdown"), count: docDetail.value?.markdown?.length ?? 0 },
   { id: "entities", label: pick("实体与属性", "Entities"), count: dissection.value?.entities.length ?? 0 },
   { id: "links", label: pick("Link 状态", "Links"), count: dissection.value?.links.length ?? 0 },
   {
@@ -225,13 +301,6 @@ async function copyJson() {
   await copyToClipboard(JSON.stringify({ dissection: dissection.value, compliance: compliance.value }, null, 2));
   toast.success(t("copied"));
 }
-
-async function copyMarkdown() {
-  const md = docDetail.value?.markdown ?? "";
-  if (!md) return;
-  await copyToClipboard(md);
-  toast.success(t("copied"));
-}
 </script>
 
 <template>
@@ -239,7 +308,7 @@ async function copyMarkdown() {
     drawer-id="dissect-dialog"
     :open="open"
     size="lg"
-    :title="documentTitle || pick('文档本体剖析', 'Document Dissection')"
+    :title="docDetail?.title || documentTitle || pick('文档本体剖析', 'Document Dissection')"
     @update:open="emit('update:open', $event)"
   >
     <template #header-actions>
@@ -276,14 +345,14 @@ async function copyMarkdown() {
     </template>
 
     <FluentEmptyState
-      v-if="loadAction.loading.value"
-      :title="pick('正在剖析文档本体与合规指标...', 'Dissecting ontology & evaluating compliance...')"
+      v-if="loadAction.loading.value && !docDetail && !dissection && !compliance"
+      :title="pick('正在加载文档内容与本体剖析...', 'Loading Markdown & ontology dissection...')"
     />
 
     <FluentEmptyState
-      v-else-if="loadAction.error.value"
+      v-else-if="!docDetail && !dissection && !compliance && (docError || dissectionError || loadAction.error.value)"
       :title="pick('加载文档剖析结果失败', 'Failed to load document dissection')"
-      :description="loadAction.error.value"
+      :description="docError || dissectionError || loadAction.error.value || undefined"
     >
       <template #action>
         <FluentButton appearance="primary" @click="retryDissection">
@@ -292,28 +361,57 @@ async function copyMarkdown() {
       </template>
     </FluentEmptyState>
 
-    <div v-else-if="dissection && compliance" class="f-dissect-body">
+    <div v-else-if="docDetail || (dissection && compliance)" class="f-dissect-body">
       <FluentPivot v-model="activeTab" :tabs="tabs" :aria-label="pick('剖析维度', 'Dissection dimensions')" />
 
       <div v-if="activeTab === 'content'" class="f-dissect-pane">
-        <div class="f-doc-content-bar">
-          <span class="f-ent-summary">
-            {{ pick("已入库正文", "Stored Markdown") }} · {{ docDetail?.markdown?.length ?? 0 }} {{ pick("字符", "chars") }}
-          </span>
-          <FluentButton v-if="docDetail?.markdown" size="sm" appearance="subtle" @click="copyMarkdown">
-            {{ pick("复制全文", "Copy Text") }}
-          </FluentButton>
-        </div>
-        <pre v-if="docDetail?.markdown" class="f-doc-markdown">{{ docDetail.markdown }}</pre>
+        <MarkdownViewer
+          v-if="docDetail?.markdown"
+          :content="docDetail.markdown"
+          :title="docDetail.title || documentTitle"
+          :format="docFormat"
+          :author="docAuthor"
+          :source-url="sourceUrl"
+          :published-time="docPublishedTime"
+          :download-url="markdownDownloadUrl"
+          @download="downloadMdAction.run()"
+        />
+        <FluentEmptyState
+          v-else-if="docError"
+          :title="pick('加载 Markdown 正文失败', 'Failed to load Markdown content')"
+          :description="docError"
+        >
+          <template #action>
+            <FluentButton appearance="primary" @click="retryDissection">
+              {{ pick("重试", "Retry") }}
+            </FluentButton>
+          </template>
+        </FluentEmptyState>
         <FluentEmptyState v-else :title="pick('暂无全文内容', 'No document content stored')" />
       </div>
 
       <div v-else-if="activeTab === 'compliance'" class="f-dissect-pane">
-        <ComplianceScorecard :report="compliance" :notify-alerts="true" />
+        <ComplianceScorecard v-if="compliance" :report="compliance" :notify-alerts="true" />
+        <FluentEmptyState
+          v-else-if="dissectionLoading"
+          :title="pick('正在计算合规打分卡...', 'Evaluating compliance scorecard...')"
+        />
+        <FluentEmptyState
+          v-else
+          :title="pick('暂无法加载合规打分卡', 'Compliance scorecard unavailable')"
+          :description="dissectionError || undefined"
+        >
+          <template #action>
+            <FluentButton appearance="primary" @click="retryDissection">
+              {{ pick("重试", "Retry") }}
+            </FluentButton>
+          </template>
+        </FluentEmptyState>
       </div>
 
       <div v-else-if="activeTab === 'entities'" class="f-dissect-pane">
         <FluentDataList
+          v-if="dissection"
           :items="dissection.entities"
           :columns="entityColumns"
           :aria-label="pick('剖析实体属性列表', 'Dissected entities list')"
@@ -337,10 +435,26 @@ async function copyMarkdown() {
             <FluentEmptyState :title="pick('未抽取到实体', 'No entities extracted')" />
           </template>
         </FluentDataList>
+        <FluentEmptyState
+          v-else-if="dissectionLoading"
+          :title="pick('正在加载实体剖析结果...', 'Loading dissected entities...')"
+        />
+        <FluentEmptyState
+          v-else
+          :title="pick('暂无法加载实体剖析结果', 'Dissected entities unavailable')"
+          :description="dissectionError || undefined"
+        >
+          <template #action>
+            <FluentButton appearance="primary" @click="retryDissection">
+              {{ pick("重试", "Retry") }}
+            </FluentButton>
+          </template>
+        </FluentEmptyState>
       </div>
 
       <div v-else-if="activeTab === 'links'" class="f-dissect-pane">
         <FluentDataList
+          v-if="dissection"
           :items="dissection.links"
           :columns="linkColumns"
           :aria-label="pick('有状态关系 Link 列表', 'Stateful links data list')"
@@ -363,6 +477,21 @@ async function copyMarkdown() {
             <FluentEmptyState :title="pick('未抽取到有状态关系 Link', 'No stateful links extracted')" />
           </template>
         </FluentDataList>
+        <FluentEmptyState
+          v-else-if="dissectionLoading"
+          :title="pick('正在加载关系 Link...', 'Loading stateful links...')"
+        />
+        <FluentEmptyState
+          v-else
+          :title="pick('暂无法加载关系 Link', 'Stateful links unavailable')"
+          :description="dissectionError || undefined"
+        >
+          <template #action>
+            <FluentButton appearance="primary" @click="retryDissection">
+              {{ pick("重试", "Retry") }}
+            </FluentButton>
+          </template>
+        </FluentEmptyState>
       </div>
 
       <div v-else-if="activeTab === 'linkml'" class="f-dissect-pane">
@@ -400,46 +529,63 @@ async function copyMarkdown() {
       </div>
 
       <div v-else class="f-dissect-pane f-rules-pane">
-        <div class="f-sub-block">
-          <h3 class="f-sub-title">{{ pick("业务规则", "Business Rules") }} ({{ dissection.rules.length }})</h3>
-          <FluentDataList :items="dissection.rules" :columns="ruleColumns" dense>
-            <template #cell-modality="{ item }">
-              <FluentBadge :tone="ruleModalityTone(item.modality)">
-                {{ item.modality }}
-              </FluentBadge>
-            </template>
-            <template #cell-rule="{ item }">
-              <div class="f-rule-title">{{ item.name }}</div>
-              <div class="f-rule-expr">
-                <span v-if="item.condition">IF ({{ item.condition }}) ⇒ </span>{{ item.action }}
-              </div>
-            </template>
-            <template #empty>
-              <FluentEmptyState :title="pick('未抽取到规则', 'No rules extracted')" />
-            </template>
-          </FluentDataList>
-        </div>
+        <template v-if="dissection">
+          <div class="f-sub-block">
+            <h3 class="f-sub-title">{{ pick("业务规则", "Business Rules") }} ({{ dissection.rules.length }})</h3>
+            <FluentDataList :items="dissection.rules" :columns="ruleColumns" dense>
+              <template #cell-modality="{ item }">
+                <FluentBadge :tone="ruleModalityTone(item.modality)">
+                  {{ item.modality }}
+                </FluentBadge>
+              </template>
+              <template #cell-rule="{ item }">
+                <div class="f-rule-title">{{ item.name }}</div>
+                <div class="f-rule-expr">
+                  <span v-if="item.condition">IF ({{ item.condition }}) ⇒ </span>{{ item.action }}
+                </div>
+              </template>
+              <template #empty>
+                <FluentEmptyState :title="pick('未抽取到规则', 'No rules extracted')" />
+              </template>
+            </FluentDataList>
+          </div>
 
-        <div class="f-sub-block">
-          <h3 class="f-sub-title">{{ pick("监管与数值约束", "Constraints") }} ({{ dissection.constraints.length }})</h3>
-          <FluentDataList :items="dissection.constraints" :columns="constraintColumns" dense>
-            <template #cell-severity="{ item }">
-              <FluentBadge :tone="item.severity === 'hard' ? 'danger' : 'warning'">
-                {{ item.severity }}
-              </FluentBadge>
-            </template>
-            <template #cell-target="{ item }">
-              <div class="f-rule-title">{{ item.target_property }}</div>
-              <div class="f-ent-summary">{{ item.target_entity }}</div>
-            </template>
-            <template #cell-expr="{ item }">
-              <code class="f-num">{{ item.operator }} {{ item.value }}</code>
-            </template>
-            <template #empty>
-              <FluentEmptyState :title="pick('未抽取到约束', 'No constraints extracted')" />
-            </template>
-          </FluentDataList>
-        </div>
+          <div class="f-sub-block">
+            <h3 class="f-sub-title">{{ pick("监管与数值约束", "Constraints") }} ({{ dissection.constraints.length }})</h3>
+            <FluentDataList :items="dissection.constraints" :columns="constraintColumns" dense>
+              <template #cell-severity="{ item }">
+                <FluentBadge :tone="item.severity === 'hard' ? 'danger' : 'warning'">
+                  {{ item.severity }}
+                </FluentBadge>
+              </template>
+              <template #cell-target="{ item }">
+                <div class="f-rule-title">{{ item.target_property }}</div>
+                <div class="f-ent-summary">{{ item.target_entity }}</div>
+              </template>
+              <template #cell-expr="{ item }">
+                <code class="f-num">{{ item.operator }} {{ item.value }}</code>
+              </template>
+              <template #empty>
+                <FluentEmptyState :title="pick('未抽取到约束', 'No constraints extracted')" />
+              </template>
+            </FluentDataList>
+          </div>
+        </template>
+        <FluentEmptyState
+          v-else-if="dissectionLoading"
+          :title="pick('正在加载规则与约束...', 'Loading rules & constraints...')"
+        />
+        <FluentEmptyState
+          v-else
+          :title="pick('暂无法加载规则与约束', 'Rules & constraints unavailable')"
+          :description="dissectionError || undefined"
+        >
+          <template #action>
+            <FluentButton appearance="primary" @click="retryDissection">
+              {{ pick("重试", "Retry") }}
+            </FluentButton>
+          </template>
+        </FluentEmptyState>
       </div>
     </div>
 
@@ -462,6 +608,8 @@ async function copyMarkdown() {
   display: flex;
   flex-direction: column;
   gap: var(--space-l);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .f-kv-inline {
@@ -529,26 +677,5 @@ async function copyMarkdown() {
   margin-top: 2px;
   font-size: var(--font-size-200);
   color: var(--color-neutral-foreground-2);
-}
-
-.f-doc-content-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-s);
-}
-
-.f-doc-markdown {
-  margin: 0;
-  padding: var(--space-m);
-  border-radius: var(--radius-large);
-  background: var(--color-neutral-background-2);
-  color: var(--color-neutral-foreground-1);
-  font-family: inherit;
-  font-size: var(--font-size-300);
-  line-height: 1.65;
-  white-space: pre-wrap;
-  word-break: break-word;
-  overflow-wrap: anywhere;
 }
 </style>

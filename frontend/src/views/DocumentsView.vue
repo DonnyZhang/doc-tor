@@ -82,7 +82,7 @@ const docColumns = computed<DataListColumn[]>(() => [
   { key: "format", label: pick("格式", "Format"), width: "78px", nowrap: true },
   { key: "tags", label: pick("标签", "Tags"), width: "minmax(110px, 0.9fr)" },
   { key: "created_at", label: pick("摄取时间", "Ingested"), width: "140px", nowrap: true },
-  { key: "actions", label: pick("操作", "Actions"), width: "248px", align: "right", nowrap: true },
+  { key: "actions", label: pick("操作", "Actions"), width: "268px", align: "right", nowrap: true },
 ]);
 
 const loadRunsAction = useAsyncAction(async () => { recentRuns.value = await documentsApi.getRecentRuns(50); });
@@ -217,7 +217,7 @@ onMounted(() => {
       <FluentDataList :items="filteredDocs" :columns="docColumns" :aria-label="pick('文档数据列表', 'Documents data list')">
         <template #cell-title="{ item }">
           <div class="f-doc-title">
-            <span>{{ item.title }}</span>
+            <button type="button" class="f-doc-title-btn" @click="openDissect(item)">{{ item.title }}</button>
             <FluentBadge v-if="item.metadata?.drive_file_id" tone="success" shape="rounded">Drive</FluentBadge>
             <FluentBadge v-if="item.metadata?.pending_drive_queue" tone="warning" shape="rounded">{{ pick("待推 Drive", "Pending Drive") }}</FluentBadge>
             <FluentBadge v-if="item.metadata?.ontology_status === 'pending_agent'" tone="info" shape="rounded">{{ pick("待离线剖析", "Pending Agent") }}</FluentBadge>
@@ -238,7 +238,7 @@ onMounted(() => {
         </template>
         <template #cell-actions="{ item }">
           <div class="f-row-actions">
-            <FluentButton size="sm" appearance="primary" @click="openDissect(item)">{{ pick("剖析", "Dissect") }}</FluentButton>
+            <FluentButton size="sm" appearance="primary" @click="openDissect(item)">{{ pick("查看 / 剖析", "View") }}</FluentButton>
             <FluentButton size="sm" appearance="subtle" @click="openDocLogs(item)">{{ pick("日志", "Logs") }}</FluentButton>
             <FluentButton size="sm" appearance="subtle" @click="openEdit(item)">{{ pick("编辑", "Edit") }}</FluentButton>
             <FluentButton size="sm" appearance="subtle" @click="deleteDocAction.run(item)">{{ pick("删除", "Delete") }}</FluentButton>
@@ -281,6 +281,8 @@ onMounted(() => {
 .f-docs-toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-m); flex-wrap: wrap; }
 .f-docs-search { max-width: 340px; }
 .f-doc-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-weight: var(--font-weight-semibold); min-width: 0; overflow-wrap: anywhere; }
+.f-doc-title-btn { padding: 0; border: none; border-radius: var(--radius-small); background: transparent; color: var(--color-neutral-foreground-1); font: inherit; font-weight: var(--font-weight-semibold); text-align: left; cursor: pointer; min-width: 0; overflow-wrap: anywhere; }
+.f-doc-title-btn:hover { color: var(--color-brand-foreground-link); text-decoration: underline; }
 .f-doc-path, .f-muted { font-size: var(--font-size-200); color: var(--color-neutral-foreground-3); }
 .f-doc-path { min-width: 0; max-width: 100%; }
 .f-tag-list { display: flex; gap: 4px; flex-wrap: wrap; }

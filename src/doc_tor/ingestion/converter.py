@@ -10,8 +10,9 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import yaml
-from bs4 import BeautifulSoup, Tag
+from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
+from doc_tor.ingestion.markdown_normalizer import safe_http_url
 from doc_tor.ingestion.markitdown_converter import MarkItDownConverter, supports_markitdown
 from doc_tor.models.document import DocumentFormat
 
@@ -93,15 +94,80 @@ class TextConverter:
     supported_formats = (DocumentFormat.TEXT,)
 
     def convert(self, data: bytes, filename: str | None = None) -> tuple[str, dict[str, Any]]:
-        text = _decode_bytes(data).replace("\r\n", "\n").strip()
+        text = _decode_bytes(data).replace("\r\n", "\n").replace("\r", "\n").strip()
         return text, {}
+
+
+def _escape_md_url(url: str) -> str:
+    return url.replace("(", "%28").replace(")", "%29")
+
+
+def _clean_md_alt(raw: Any) -> str:
+    text = re.sub(r"\s+", " ", str(raw or "")).strip()
+    return text.replace("[", "").replace("]", "")
+
+
+def _render_inline_children(tag: Tag) -> str:
+    return "".join(_render_inline_node(child) for child in tag.children)
+
+
+def _render_inline_node(node: Any) -> str:
+    if isinstance(node, Comment):
+        return ""
+    if isinstance(node, NavigableString):
+        return re.sub(r"\s+", " ", str(node))
+    if not isinstance(node, Tag):
+        return ""
+
+    name = node.name.lower()
+    if name == "br":
+        return "\n"
+    if name == "a":
+        label = _clean_inline_ws(_render_inline_children(node))
+        href = safe_http_url(node.get("href"))
+        if href:
+            safe_target = _escape_md_url(href)
+            return f"[{label or href}]({safe_target})"
+        return label
+    if name == "img":
+        src = safe_http_url(node.get("src"))
+        if not src:
+            return ""
+        alt = _clean_md_alt(node.get("alt"))
+        return f"![{alt}]({_escape_md_url(src)})"
+    if name == "code":
+        code_text = re.sub(r"\s+", " ", node.get_text("")).strip()
+        if not code_text:
+            return ""
+        if "`" in code_text:
+            return f"`` {code_text} ``"
+        return f"`{code_text}`"
+    if name in {"strong", "b"}:
+        inner = _clean_inline_ws(_render_inline_children(node))
+        return f"**{inner}**" if inner else ""
+    if name in {"em", "i"}:
+        inner = _clean_inline_ws(_render_inline_children(node))
+        return f"*{inner}*" if inner else ""
+    if name in {"del", "s"}:
+        inner = _clean_inline_ws(_render_inline_children(node))
+        return f"~~{inner}~~" if inner else ""
+    return _render_inline_children(node)
+
+
+def _clean_inline_ws(raw: str) -> str:
+    lines = [re.sub(r"[ \t]{2,}", " ", line).strip() for line in raw.split("\n")]
+    return "\n".join(line for line in lines if line != "").strip()
+
+
+def _render_inline_html(tag: Tag) -> str:
+    return _clean_inline_ws(_render_inline_children(tag))
 
 
 def _table_to_markdown(table: Tag) -> str:
     rows: list[list[str]] = []
     for tr in table.find_all("tr"):
         cells = [
-            cell.get_text(" ", strip=True).replace("|", "\\|")
+            _render_inline_html(cell).replace("\n", " ").replace("|", "\\|")
             for cell in tr.find_all(["th", "td"])
         ]
         if cells:
@@ -134,29 +200,79 @@ class HtmlConverter:
         blocks: list[str] = []
 
         for elem in root.find_all(
-            ["h1", "h2", "h3", "h4", "h5", "h6", "p", "ul", "ol", "pre", "table", "blockquote"]
+            [
+                "h1",
+                "h2",
+                "h3",
+                "h4",
+                "h5",
+                "h6",
+                "p",
+                "ul",
+                "ol",
+                "pre",
+                "table",
+                "blockquote",
+                "hr",
+                "img",
+            ]
         ):
+            name = elem.name.lower()
+            if name == "img":
+                if elem.find_parent(
+                    [
+                        "p",
+                        "h1",
+                        "h2",
+                        "h3",
+                        "h4",
+                        "h5",
+                        "h6",
+                        "li",
+                        "ul",
+                        "ol",
+                        "table",
+                        "blockquote",
+                        "pre",
+                        "a",
+                    ]
+                ):
+                    continue
+                src = safe_http_url(elem.get("src"))
+                if src:
+                    alt = _clean_md_alt(elem.get("alt"))
+                    blocks.append(f"![{alt}]({_escape_md_url(src)})")
+                continue
+
             if elem.find_parent(["ul", "ol", "table", "blockquote", "pre"]):
                 continue
-            name = elem.name.lower()
             if name in {"h1", "h2", "h3", "h4", "h5", "h6"}:
                 level = int(name[1])
-                text = elem.get_text(" ", strip=True)
+                text = _render_inline_html(elem).replace("\n", " ")
                 if text:
                     blocks.append(f"{'#' * level} {text}")
+            elif name == "hr":
+                blocks.append("---")
             elif name == "p":
-                text = elem.get_text(" ", strip=True)
+                text = _render_inline_html(elem)
                 if text:
                     blocks.append(text)
             elif name == "blockquote":
-                text = elem.get_text("\n", strip=True)
-                if text:
-                    quoted = "\n".join(f"> {line}" for line in text.splitlines())
+                nested_ps = elem.find_all("p", recursive=False)
+                if nested_ps:
+                    para_texts = [t for p in nested_ps if (t := _render_inline_html(p))]
+                    raw_quote = "\n\n".join(para_texts)
+                else:
+                    raw_quote = _render_inline_html(elem)
+                if raw_quote:
+                    quoted = "\n".join(
+                        f"> {line}" if line else ">" for line in raw_quote.splitlines()
+                    )
                     blocks.append(quoted)
             elif name in {"ul", "ol"}:
                 items: list[str] = []
                 for idx, li in enumerate(elem.find_all("li", recursive=False), start=1):
-                    text = li.get_text(" ", strip=True)
+                    text = _render_inline_html(li).replace("\n", " ")
                     if not text:
                         continue
                     prefix = f"{idx}." if name == "ol" else "-"
