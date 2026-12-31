@@ -822,3 +822,138 @@ def test_create_watch_integrity_error_race_returns_winner(
     )
     assert recovered.id == winner.id
     kb.close()
+
+
+def test_read_root_file_exports_google_doc_task_list() -> None:
+    """Google Docs Editors task-list.json must use /export?mimeType=text/plain."""
+    requests_seen: list[tuple[str, dict[str, str]]] = []
+    json_body = b'\xef\xbb\xbf{"tasks": [{"file": "report.pdf", "status": "done"}]}'
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        params = dict(req.url.params)
+        requests_seen.append((req.url.path, params))
+        if req.url.path.endswith("/files") and "q" in params:
+            return httpx.Response(
+                200,
+                json={
+                    "files": [
+                        {
+                            "id": "gdoc_task_1",
+                            "name": "task-list.json",
+                            "mimeType": "application/vnd.google-apps.document",
+                            "modifiedTime": "2026-12-31T10:00:00Z",
+                            "webViewLink": "https://docs.google.com/document/d/gdoc_task_1/edit",
+                        }
+                    ]
+                },
+            )
+        if req.url.path.endswith("/files/gdoc_task_1/export"):
+            assert params.get("mimeType") == "text/plain"
+            return httpx.Response(200, content=json_body)
+        if req.url.path.endswith("/files/gdoc_task_1") and params.get("alt") == "media":
+            raise AssertionError("Should not call alt=media on Google Doc root file")
+        return httpx.Response(404, json={"error": {"message": "not found"}})
+
+    prov = GoogleDriveRestProvider(
+        access_token="tok",
+        transport=httpx.MockTransport(handler),
+    )
+    loaded = prov.read_root_file("root_folder", "task-list.json")
+    assert loaded is not None
+    raw_bytes, meta = loaded
+    assert meta["file_id"] == "gdoc_task_1"
+    entries = parse_task_list_bytes(raw_bytes)
+    assert entries is not None
+    assert len(entries) == 1
+    assert entries[0].filename == "report.pdf"
+    assert entries[0].is_completed is True
+
+
+def test_read_root_file_and_download_fallback_on_non_binary_403() -> None:
+    """When alt=media returns HTTP 403 'Use Export with Docs Editors files', fall back to export."""
+    err_json = {
+        "error": {
+            "code": 403,
+            "message": (
+                "Only files with binary content can be downloaded. "
+                "Use Export with Docs Editors files."
+            ),
+            "errors": [{"reason": "fileNotDownloadable"}],
+        }
+    }
+    task_json = b'{"tasks": [{"file": "notes.md", "status": "completed"}]}'
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        params = dict(req.url.params)
+        if req.url.path.endswith("/files") and "q" in params:
+            return httpx.Response(
+                200,
+                json={
+                    "files": [
+                        {
+                            "id": "ambiguous_task_1",
+                            "name": "task-list.json",
+                            "mimeType": "application/json",
+                            "modifiedTime": "2026-12-31T10:00:00Z",
+                        }
+                    ]
+                },
+            )
+        if req.url.path.endswith("/files/ambiguous_task_1") and params.get("alt") == "media":
+            return httpx.Response(403, json=err_json)
+        if req.url.path.endswith("/files/ambiguous_task_1/export"):
+            assert params.get("mimeType") == "text/plain"
+            return httpx.Response(200, content=task_json)
+        return httpx.Response(404, json={"error": {"message": "not found"}})
+
+    prov = GoogleDriveRestProvider(
+        access_token="tok",
+        transport=httpx.MockTransport(handler),
+    )
+    loaded = prov.read_root_file("root_folder", "task-list.json")
+    assert loaded is not None
+    entries = parse_task_list_bytes(loaded[0])
+    assert entries is not None and entries[0].is_completed is True
+
+    # download_file() should follow the same fallback.
+    data, name = prov.download_file(
+        DriveRemoteFile(
+            remote_file_id="ambiguous_task_1",
+            name="task-list.json",
+            rel_path="task-list.json",
+            mime_type="application/json",
+        )
+    )
+    assert data == task_json
+    assert name == "task-list.json"
+
+
+def test_is_drive_auth_error_ignores_docs_editor_403() -> None:
+    from doc_tor.drive.service import _is_drive_auth_error
+    from doc_tor.storage.drive_providers import DriveSyncError
+
+    assert (
+        _is_drive_auth_error(
+            DriveSyncError(
+                "HTTP 403: Only files with binary content can be downloaded. "
+                "Use Export with Docs Editors files."
+            )
+        )
+        is False
+    )
+    assert _is_drive_auth_error(DriveSyncError("HTTP 403: Request had insufficient scopes")) is True
+    assert _is_drive_auth_error(DriveSyncError("HTTP 401: Invalid Credentials")) is True
+
+
+def test_parse_task_list_bytes_google_docs_export_quirks() -> None:
+    raw = (
+        "\ufeff```json\n"
+        '{\u00a0“tasks”: [{“file”: “a.pdf”, “status”: “已完成”}]}\n'
+        "```"
+    ).encode()
+    entries = parse_task_list_bytes(raw)
+    assert entries is not None
+    assert len(entries) == 1
+    assert entries[0].filename == "a.pdf"
+    assert entries[0].is_completed is True
+

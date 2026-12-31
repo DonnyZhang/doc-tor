@@ -203,6 +203,16 @@ def _is_drive_auth_error(exc: Exception) -> bool:
         return True
     if isinstance(exc, DriveSyncError):
         msg = str(exc)
+        low = msg.lower()
+        if any(
+            marker in low
+            for marker in (
+                "only files with binary content",
+                "use export with docs editors",
+                "filenotdownloadable",
+            )
+        ):
+            return False
         return any(
             marker in msg for marker in ("HTTP 401", "HTTP 403", "Missing Google Drive OAuth")
         )

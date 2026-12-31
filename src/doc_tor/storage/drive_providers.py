@@ -321,6 +321,22 @@ def _extract_http_error(resp: httpx.Response) -> str:
     return f"HTTP {resp.status_code}" + (f": {detail}" if detail else "")
 
 
+def _is_docs_editor_export_error(resp: httpx.Response) -> bool:
+    """Return True when Drive returns HTTP 403 asking to use Export for a Docs Editors file."""
+    if resp.status_code != 403:
+        return False
+    low = (resp.text or "").lower()
+    return any(
+        marker in low
+        for marker in (
+            "only files with binary content",
+            "use export with docs editors",
+            "filenotdownloadable",
+            "exportnotpermitted",
+        )
+    )
+
+
 def _sort_remote_files(items: list[DriveRemoteFile]) -> list[DriveRemoteFile]:
     return sorted(
         items,
@@ -1022,6 +1038,27 @@ class GoogleDriveRestProvider(DriveFolderProvider):
             f"{self.api_base_url}/files/{item.remote_file_id}",
             params={"alt": "media", "supportsAllDrives": "true"},
         )
+        if _is_docs_editor_export_error(resp):
+            export_resp = self._request(
+                "GET",
+                f"{self.api_base_url}/files/{item.remote_file_id}/export",
+                params={"mimeType": "text/plain"},
+            )
+            if export_resp.status_code == 200:
+                return export_resp.content, effective_filename
+            err_cls = (
+                DriveAuthError
+                if export_resp.status_code == 401
+                or (
+                    export_resp.status_code == 403
+                    and not _is_docs_editor_export_error(export_resp)
+                )
+                else DriveSyncError
+            )
+            raise err_cls(
+                f"Failed to export Google Drive file '{item.name}' "
+                f"({item.remote_file_id}): {_extract_http_error(export_resp)}"
+            )
         if resp.status_code != 200:
             err_cls = DriveAuthError if resp.status_code in {401, 403} else DriveSyncError
             raise err_cls(
@@ -1495,16 +1532,66 @@ class GoogleDriveRestProvider(DriveFolderProvider):
         }
 
     def read_root_file(self, folder_ref: str, filename: str) -> tuple[bytes, dict[str, Any]] | None:
-        """Download raw bytes and metadata for an exact filename in the flat Drive root."""
+        """Download or export raw bytes and metadata for an exact filename in the Drive root."""
         meta = self.find_root_file(folder_ref, filename)
         if meta is None:
             return None
         fid = str(meta["file_id"])
+        mime_type = str(meta.get("mime_type") or "").strip().lower()
+        is_google_app_file = mime_type.startswith("application/vnd.google-apps.") and (
+            mime_type != FOLDER_MIME.lower()
+        )
+        export_mime = "text/plain"
+        if mime_type == "application/vnd.google-apps.spreadsheet" and not str(
+            meta.get("name") or filename
+        ).lower().endswith(".json"):
+            export_mime = "text/csv"
+
+        if is_google_app_file:
+            resp = self._request(
+                "GET",
+                f"{self.api_base_url}/files/{fid}/export",
+                params={"mimeType": export_mime},
+            )
+            if resp.status_code != 200:
+                err_cls = (
+                    DriveAuthError
+                    if resp.status_code == 401
+                    or (resp.status_code == 403 and not _is_docs_editor_export_error(resp))
+                    else DriveSyncError
+                )
+                raise err_cls(
+                    f"Failed to export Google Drive root file '{meta['name']}' ({fid}): "
+                    f"{_extract_http_error(resp)}"
+                )
+            return resp.content, meta
+
         resp = self._request(
             "GET",
             f"{self.api_base_url}/files/{fid}",
             params={"alt": "media", "supportsAllDrives": "true"},
         )
+        if _is_docs_editor_export_error(resp):
+            export_resp = self._request(
+                "GET",
+                f"{self.api_base_url}/files/{fid}/export",
+                params={"mimeType": export_mime},
+            )
+            if export_resp.status_code == 200:
+                return export_resp.content, meta
+            err_cls = (
+                DriveAuthError
+                if export_resp.status_code == 401
+                or (
+                    export_resp.status_code == 403
+                    and not _is_docs_editor_export_error(export_resp)
+                )
+                else DriveSyncError
+            )
+            raise err_cls(
+                f"Failed to export Google Drive root file '{meta['name']}' ({fid}): "
+                f"{_extract_http_error(export_resp)}"
+            )
         if resp.status_code != 200:
             err_cls = DriveAuthError if resp.status_code in {401, 403} else DriveSyncError
             raise err_cls(

@@ -392,8 +392,23 @@ def parse_task_list_bytes(raw: bytes | None) -> list[TaskListEntry] | None:
     try:
         payload = json.loads(text)
     except ValueError as exc:
-        logger.warning("Failed to parse task-list.json as JSON: %s", exc)
-        return None
+        # Fallback for Google Docs plain-text exports (fenced code blocks, NBSP, smart quotes).
+        cleaned = text.strip().replace("\u00a0", " ")
+        if cleaned.startswith("```"):
+            lines = cleaned.splitlines()
+            if len(lines) >= 2 and lines[-1].strip().startswith("```"):
+                cleaned = "\n".join(lines[1:-1]).strip()
+        cleaned = (
+            cleaned.replace("\u201c", '"')
+            .replace("\u201d", '"')
+            .replace("\u2018", "'")
+            .replace("\u2019", "'")
+        )
+        try:
+            payload = json.loads(cleaned)
+        except ValueError:
+            logger.warning("Failed to parse task-list.json as JSON: %s", exc)
+            return None
     entries = parse_task_list_data(payload)
     if entries is None:
         logger.warning(
