@@ -39,6 +39,8 @@ def test_drive_enums_and_model_defaults() -> None:
         "pending_updated",
         "queued",
         "processing",
+        "linkml_completed",
+        "linkml_artifact",
         "processed",
         "failed",
         "ignored",
@@ -210,9 +212,9 @@ def test_migrate_v8_to_v9_matches_fresh_schema(tmp_path: Path) -> None:
         migrated_db.initialize()
         fresh_db.initialize()
 
-        assert SCHEMA_VERSION == 9
-        assert migrated_db.schema_version() == 9
-        assert fresh_db.schema_version() == 9
+        assert SCHEMA_VERSION == 10
+        assert migrated_db.schema_version() == 10
+        assert fresh_db.schema_version() == 10
         assert migrated_db.get_meta("v8_marker") == "preserved"
 
         drive_tables = ("drive_watch_configs", "drive_sync_items", "drive_sync_jobs")

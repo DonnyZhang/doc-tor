@@ -13,6 +13,7 @@ import { useToast } from "@/composables/useToast";
 import { useAuthStore } from "@/stores/auth";
 import type { LinkMLImportResult } from "@/types/api";
 import { copyToClipboard, renderMarkdown } from "@/utils/format";
+import { inferDocIdFromFilename } from "@/utils/linkmlDetect";
 
 const props = withDefaults(
   defineProps<{
@@ -87,15 +88,6 @@ const canSyncToDrive = computed(() =>
   ),
 );
 
-function inferDocIdFromFilename(filename: string): string {
-  const cleaned = filename
-    .replace(/\.schema\.linkml\.ya?ml$/i, "")
-    .replace(/\.linkml\.ya?ml$/i, "")
-    .replace(/\.data\.ya?ml$/i, "")
-    .trim();
-  return cleaned;
-}
-
 async function readTextFile(file: File): Promise<string> {
   if (typeof file.text === "function") {
     return file.text();
@@ -162,8 +154,8 @@ const importAction = useAsyncAction(async () => {
   if (!schemaYaml.value.trim() || !dataYaml.value.trim()) {
     toast.warning(
       pick(
-        "请同时提供 .schema.linkml.yaml 和 .data.yaml 内容",
-        "Both .schema.linkml.yaml and .data.yaml contents are required.",
+        "请同时提供 Schema YAML 与 Data YAML 内容（支持 .yaml/.yml、.linkml.yaml、.schema.linkml.yaml、.data.yaml）",
+        "Both Schema YAML and Data YAML contents are required.",
       ),
     );
     return;
@@ -275,12 +267,16 @@ watch(
   (isOpen) => {
     if (!isOpen) return;
     activeTab.value = props.initialTab || "import";
-    if (props.initialDocumentId) {
-      documentId.value = props.initialDocumentId;
-    }
-    if (props.initialDocumentTitle) {
-      documentTitle.value = props.initialDocumentTitle;
-    }
+    // 每次打开严格同步或重置文档 ID 与标题，防止残留上一次目标导致误覆写
+    documentId.value = props.initialDocumentId || "";
+    documentTitle.value = props.initialDocumentTitle || "";
+    sourceUrl.value = "";
+    schemaYaml.value = "";
+    dataYaml.value = "";
+    schemaFilename.value = "";
+    dataFilename.value = "";
+    if (schemaFileInputRef.value) schemaFileInputRef.value.value = "";
+    if (dataFileInputRef.value) dataFileInputRef.value.value = "";
     if (activeTab.value === "protocol" && !protocolContent.value) {
       void loadProtocolAction.run();
     }
@@ -306,8 +302,8 @@ onBeforeUnmount(() => {
     :title="pick('外部 Agent 协议与 LinkML 导入', 'Agent Protocol & LinkML Import')"
     :subtitle="
       pick(
-        '上传成对 .schema.linkml.yaml + .data.yaml 幂等合入本体库，或查看/同步 AGENT_PROTOCOL.md 规范',
-        'Import paired .schema.linkml.yaml + .data.yaml packages or inspect & sync AGENT_PROTOCOL.md',
+        '上传成对 Schema 与 Data 文件（支持 .yaml/.yml、.linkml.yaml、.schema.linkml.yaml、.data.yaml）幂等合入本体库，或查看并同步 AGENT_PROTOCOL.md',
+        'Import paired LinkML YAML packages (.yaml/.yml, .linkml.yaml, .schema.linkml.yaml, .data.yaml) or inspect AGENT_PROTOCOL.md',
       )
     "
     @update:open="emit('update:open', $event)"
@@ -480,7 +476,10 @@ onBeforeUnmount(() => {
         <FluentEmptyState
           v-else-if="!protocolContent"
           :title="pick('未能加载协议内容', 'Could not load protocol')"
-          :description="pick('点击重新获取最新的 AGENT_PROTOCOL.md 协议规范。', 'Click retry to fetch AGENT_PROTOCOL.md from server.')"
+          :description="
+            loadProtocolAction.error.value ||
+              pick('请点击重新加载以获取最新的 AGENT_PROTOCOL.md 协议规范。', 'Click retry to fetch AGENT_PROTOCOL.md from server.')
+          "
         >
           <template #action>
             <FluentButton type="button" appearance="secondary" @click="loadProtocolAction.run()">

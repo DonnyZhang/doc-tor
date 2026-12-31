@@ -12,7 +12,7 @@ import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -20,10 +20,16 @@ from doc_tor.drive.protocol import (
     AGENT_PROTOCOL_FILENAME,
     MANIFEST_FILENAME,
     MANIFEST_VERSION,
+    extract_linkml_artifact_stem,
+    extract_source_stem_for_linkml,
+    is_linkml_output_dir,
+    normalize_content_hash,
     render_agent_protocol_markdown,
 )
-from doc_tor.storage.drive_providers import DriveFolderProvider
 from doc_tor.storage.gdrive import DriveSyncError
+
+if TYPE_CHECKING:
+    from doc_tor.storage.drive_providers import DriveFolderProvider
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +72,37 @@ def _version_token(meta: dict[str, Any] | None) -> str:
     ).strip()
 
 
+def _artifact_signature(meta: dict[str, Any] | None) -> str:
+    """Return a stable checksum/mtime/revision token for change detection on failed retries."""
+    if not meta:
+        return ""
+    return str(
+        meta.get("checksum")
+        or meta.get("md5_checksum")
+        or meta.get("head_revision_id")
+        or meta.get("modified_time")
+        or meta.get("version")
+        or ""
+    ).strip()
+
+
+def _format_manifest_hash(raw_hash: str) -> str:
+    stripped = normalize_content_hash(raw_hash)
+    return f"sha256:{stripped}" if stripped else ""
+
+
+_SCHEMA_CANDIDATE_SUFFIXES: tuple[str, ...] = (
+    ".schema.linkml.yaml",
+    ".schema.linkml.yml",
+    ".linkml.yaml",
+    ".linkml.yml",
+)
+_DATA_CANDIDATE_SUFFIXES: tuple[str, ...] = (
+    ".data.yaml",
+    ".data.yml",
+)
+
+
 class ManifestItemStatus(StrEnum):
     """Lifecycle states of an item in the flat Drive ``manifest.json`` handoff queue."""
 
@@ -106,6 +143,7 @@ class ManifestItem(BaseModel):
     imported_at: str | None = None
     ontology_revision: int | None = None
     error: str | None = None
+    result_signature: str | None = None
 
 
 class AgentManifest(BaseModel):
@@ -310,9 +348,10 @@ class DriveManifestManager:
 
         source_file = f"{clean_id}.md"
         markdown_bytes = (markdown or "").encode("utf-8")
-        effective_hash = (content_hash or "").strip()
+        effective_hash = _format_manifest_hash(content_hash)
         if not effective_hash:
             effective_hash = f"sha256:{hashlib.sha256(markdown_bytes).hexdigest()}"
+        effective_hash_norm = normalize_content_hash(effective_hash)
 
         drive_file = provider.upsert_root_file(
             folder_ref,
@@ -325,15 +364,16 @@ class DriveManifestManager:
         def _upsert_item(manifest: AgentManifest) -> None:
             existing = manifest.get_item(clean_id)
             if existing is not None:
+                same_hash = normalize_content_hash(existing.content_hash) == effective_hash_norm
                 preserved_done = (
-                    existing.content_hash == effective_hash
+                    same_hash
                     and existing.status
                     in {
                         ManifestItemStatus.COMPLETED.value,
                         ManifestItemStatus.IMPORTED.value,
                     }
                 )
-                hash_changed = existing.content_hash != effective_hash
+                hash_changed = not same_hash
                 existing.title = clean_title
                 existing.source_type = clean_source_type
                 existing.source_url = clean_source_url
@@ -348,6 +388,7 @@ class DriveManifestManager:
                         existing.result_files = None
                         existing.processed_at = None
                         existing.imported_at = None
+                        existing.result_signature = None
                 return
 
             manifest.items.append(
@@ -391,6 +432,97 @@ class DriveManifestManager:
             "protocol_synced": protocol_synced,
         }
 
+    def _resolve_paired_root_files(
+        self,
+        provider: DriveFolderProvider,
+        folder_ref: str,
+        item: ManifestItem,
+    ) -> tuple[str, str, dict[str, Any] | None, dict[str, Any] | None]:
+        """Resolve paired schema/data filenames supporting both ``.yaml`` and ``.yml``."""
+        explicit_schema = (
+            item.result_files.schema_file.strip()
+            if item.result_files and item.result_files.schema_file
+            else ""
+        )
+        explicit_data = (
+            item.result_files.data_file.strip()
+            if item.result_files and item.result_files.data_file
+            else ""
+        )
+
+        schema_name = explicit_schema or f"{item.doc_id}.schema.linkml.yaml"
+        data_name = explicit_data or f"{item.doc_id}.data.yaml"
+        schema_meta = provider.find_root_file(folder_ref, schema_name)
+        data_meta = provider.find_root_file(folder_ref, data_name)
+
+        if schema_meta is None and not explicit_schema:
+            for suffix in _SCHEMA_CANDIDATE_SUFFIXES:
+                candidate = f"{item.doc_id}{suffix}"
+                found = provider.find_root_file(folder_ref, candidate)
+                if found is not None:
+                    schema_name = candidate
+                    schema_meta = found
+                    break
+
+        if data_meta is None and not explicit_data:
+            for suffix in _DATA_CANDIDATE_SUFFIXES:
+                candidate = f"{item.doc_id}{suffix}"
+                found = provider.find_root_file(folder_ref, candidate)
+                if found is not None:
+                    data_name = candidate
+                    data_meta = found
+                    break
+
+        return schema_name, data_name, schema_meta, data_meta
+
+    def _discover_linkml_subdir_files(
+        self,
+        provider: DriveFolderProvider,
+        folder_ref: str,
+        item: ManifestItem,
+    ) -> tuple[Any | None, Any | None]:
+        """Best-effort discovery of matching LinkML schema/data files inside ``LinkML/``."""
+        list_fn = getattr(provider, "list_files", None)
+        if not callable(list_fn):
+            return None, None
+        try:
+            _, _, remote_files = list_fn(folder_ref, include_subfolders=True)
+        except Exception:
+            return None, None
+
+        source_stem = extract_source_stem_for_linkml(item.source_file or item.doc_id)
+        doc_id_stem = (item.doc_id or "").strip().lower()
+        match_stems = {s for s in (source_stem, doc_id_stem) if s}
+        if not match_stems:
+            return None, None
+
+        source_norm = (item.source_file or "").replace("\\", "/").strip("/")
+        source_dir_segs = [p.lower() for p in source_norm.split("/") if p][:-1]
+
+        schema_rf = None
+        data_rf = None
+        for rf in remote_files:
+            rel_norm = (rf.rel_path or "").replace("\\", "/")
+            parts = [p for p in rel_norm.split("/") if p]
+            if len(parts) < 2 or not is_linkml_output_dir(parts[-2]):
+                continue
+            art_owner_segs = [p.lower() for p in parts[:-2]]
+            if art_owner_segs != source_dir_segs:
+                continue
+            low_name = (rf.name or "").strip().lower()
+            if not low_name.endswith((".yaml", ".yml")):
+                continue
+            art_stem = extract_linkml_artifact_stem(rf.name)
+            if art_stem not in match_stems:
+                continue
+            if any(low_name.endswith(s) for s in _DATA_CANDIDATE_SUFFIXES):
+                data_rf = data_rf or rf
+            elif any(low_name.endswith(s) for s in _SCHEMA_CANDIDATE_SUFFIXES):
+                schema_rf = schema_rf or rf
+            else:
+                schema_rf = schema_rf or rf
+        return schema_rf, data_rf
+
     def scan_and_import_completed(
         self,
         provider: DriveFolderProvider,
@@ -399,13 +531,16 @@ class DriveManifestManager:
         import_fn: Callable[..., dict[str, Any]],
         doc_ids: list[str] | None = None,
         force_reimport: bool = False,
+        on_imported: Callable[[ManifestItem, dict[str, Any], list[str], str], None] | None = None,
     ) -> dict[str, Any]:
         """Scan ``manifest.json`` for completed or paired LinkML packages and import them."""
         manifest, _ = self.read_manifest(provider, folder_ref)
         filter_ids = {d.strip() for d in doc_ids if d and d.strip()} if doc_ids else None
 
         scanned = len(manifest.items)
-        eligible_entries: list[tuple[ManifestItem, str, str]] = []
+        eligible_entries: list[
+            tuple[ManifestItem, str, str, str, str, Any | None, Any | None]
+        ] = []
         skipped_count = 0
 
         for item in manifest.items:
@@ -413,35 +548,107 @@ class DriveManifestManager:
                 skipped_count += 1
                 continue
 
-            default_schema = f"{item.doc_id}.schema.linkml.yaml"
-            default_data = f"{item.doc_id}.data.yaml"
-            schema_name = (
-                item.result_files.schema_file.strip()
-                if item.result_files and item.result_files.schema_file
-                else ""
-            ) or default_schema
-            data_name = (
-                item.result_files.data_file.strip()
-                if item.result_files and item.result_files.data_file
-                else ""
-            ) or default_data
+            schema_name, data_name, schema_meta, data_meta = self._resolve_paired_root_files(
+                provider, folder_ref, item
+            )
+            schema_subdir_rf = None
+            data_subdir_rf = None
+            completion_source = "manifest_flat"
 
             status = (item.status or "").strip().lower()
+            pair_sig = f"{_artifact_signature(schema_meta)}|{_artifact_signature(data_meta)}"
+
             if status == ManifestItemStatus.COMPLETED.value or (
                 force_reimport and status == ManifestItemStatus.IMPORTED.value
             ):
-                eligible_entries.append((item, schema_name, data_name))
+                if schema_meta is None or data_meta is None:
+                    schema_subdir_rf, data_subdir_rf = self._discover_linkml_subdir_files(
+                        provider, folder_ref, item
+                    )
+                    if schema_subdir_rf is not None and data_subdir_rf is not None:
+                        schema_name = schema_subdir_rf.rel_path
+                        data_name = data_subdir_rf.rel_path
+                        completion_source = "linkml_subdir"
+                        pair_sig = (
+                            f"{schema_subdir_rf.checksum or schema_subdir_rf.modified_at}|"
+                            f"{data_subdir_rf.checksum or data_subdir_rf.modified_at}"
+                        )
+                eligible_entries.append(
+                    (
+                        item,
+                        schema_name,
+                        data_name,
+                        pair_sig,
+                        completion_source,
+                        schema_subdir_rf,
+                        data_subdir_rf,
+                    )
+                )
             elif status in {
                 ManifestItemStatus.PENDING.value,
                 ManifestItemStatus.PROCESSING.value,
             }:
-                if (
-                    provider.find_root_file(folder_ref, schema_name) is not None
-                    and provider.find_root_file(folder_ref, data_name) is not None
-                ):
-                    eligible_entries.append((item, schema_name, data_name))
+                if schema_meta is not None and data_meta is not None:
+                    eligible_entries.append(
+                        (item, schema_name, data_name, pair_sig, completion_source, None, None)
+                    )
                 else:
-                    skipped_count += 1
+                    schema_subdir_rf, data_subdir_rf = self._discover_linkml_subdir_files(
+                        provider, folder_ref, item
+                    )
+                    if schema_subdir_rf is not None and data_subdir_rf is not None:
+                        sub_sig = (
+                            f"{schema_subdir_rf.checksum or schema_subdir_rf.modified_at}|"
+                            f"{data_subdir_rf.checksum or data_subdir_rf.modified_at}"
+                        )
+                        eligible_entries.append(
+                            (
+                                item,
+                                schema_subdir_rf.rel_path,
+                                data_subdir_rf.rel_path,
+                                sub_sig,
+                                "linkml_subdir",
+                                schema_subdir_rf,
+                                data_subdir_rf,
+                            )
+                        )
+                    else:
+                        skipped_count += 1
+            elif status == ManifestItemStatus.FAILED.value:
+                if schema_meta is not None and data_meta is not None:
+                    prev_sig = (item.result_signature or "").strip()
+                    if pair_sig != "|" and pair_sig != prev_sig:
+                        eligible_entries.append(
+                            (item, schema_name, data_name, pair_sig, completion_source, None, None)
+                        )
+                    else:
+                        skipped_count += 1
+                else:
+                    schema_subdir_rf, data_subdir_rf = self._discover_linkml_subdir_files(
+                        provider, folder_ref, item
+                    )
+                    if schema_subdir_rf is not None and data_subdir_rf is not None:
+                        sub_sig = (
+                            f"{schema_subdir_rf.checksum or schema_subdir_rf.modified_at}|"
+                            f"{data_subdir_rf.checksum or data_subdir_rf.modified_at}"
+                        )
+                        prev_sig = (item.result_signature or "").strip()
+                        if sub_sig != "|" and sub_sig != prev_sig:
+                            eligible_entries.append(
+                                (
+                                    item,
+                                    schema_subdir_rf.rel_path,
+                                    data_subdir_rf.rel_path,
+                                    sub_sig,
+                                    "linkml_subdir",
+                                    schema_subdir_rf,
+                                    data_subdir_rf,
+                                )
+                            )
+                        else:
+                            skipped_count += 1
+                    else:
+                        skipped_count += 1
             else:
                 skipped_count += 1
 
@@ -449,21 +656,39 @@ class DriveManifestManager:
         failed_count = 0
         results: list[dict[str, Any]] = []
 
-        for item, schema_name, data_name in eligible_entries:
+        for (
+            item,
+            schema_name,
+            data_name,
+            pair_sig,
+            completion_source,
+            schema_subdir_rf,
+            data_subdir_rf,
+        ) in eligible_entries:
             try:
-                schema_loaded = provider.read_root_file(folder_ref, schema_name)
-                if schema_loaded is None:
-                    raise DriveSyncError(
-                        f"Missing LinkML schema file '{schema_name}' in Drive root."
+                if schema_subdir_rf is not None and data_subdir_rf is not None:
+                    schema_bytes, _ = provider.download_file(
+                        schema_subdir_rf, folder_ref=folder_ref
                     )
-                data_loaded = provider.read_root_file(folder_ref, data_name)
-                if data_loaded is None:
-                    raise DriveSyncError(
-                        f"Missing LinkML data file '{data_name}' in Drive root."
+                    data_bytes, _ = provider.download_file(
+                        data_subdir_rf, folder_ref=folder_ref
                     )
+                else:
+                    schema_loaded = provider.read_root_file(folder_ref, schema_name)
+                    if schema_loaded is None:
+                        raise DriveSyncError(
+                            f"Missing LinkML schema file '{schema_name}' in Drive root."
+                        )
+                    data_loaded = provider.read_root_file(folder_ref, data_name)
+                    if data_loaded is None:
+                        raise DriveSyncError(
+                            f"Missing LinkML data file '{data_name}' in Drive root."
+                        )
+                    schema_bytes = schema_loaded[0]
+                    data_bytes = data_loaded[0]
 
-                schema_yaml = schema_loaded[0].decode("utf-8")
-                data_yaml = data_loaded[0].decode("utf-8")
+                schema_yaml = schema_bytes.decode("utf-8")
+                data_yaml = data_bytes.decode("utf-8")
 
                 source_markdown = ""
                 source_filename = (item.source_file or f"{item.doc_id}.md").strip()
@@ -502,6 +727,7 @@ class DriveManifestManager:
                     _rev: int | None = ontology_revision,
                     _schema_name: str = schema_name,
                     _data_name: str = data_name,
+                    _sig: str = pair_sig,
                 ) -> None:
                     target = m.get_item(_doc_id)
                     if target is not None:
@@ -512,9 +738,25 @@ class DriveManifestManager:
                             schema=_schema_name,
                             data=_data_name,
                         )
+                        target.result_signature = _sig
                         target.error = None
 
                 self.update_manifest_optimistic(provider, folder_ref, _mark_imported)
+                if on_imported is not None:
+                    try:
+                        on_imported(
+                            item,
+                            res_dict,
+                            [schema_name, data_name],
+                            completion_source,
+                        )
+                    except Exception as cb_exc:
+                        logger.warning(
+                            "Failed to backfill drive_sync_items for imported doc '%s': %s",
+                            item.doc_id,
+                            cb_exc,
+                        )
+
                 imported_count += 1
                 results.append(
                     {
@@ -536,11 +778,13 @@ class DriveManifestManager:
                     *,
                     _doc_id: str = item.doc_id,
                     _err_msg: str = err_msg,
+                    _sig: str = pair_sig,
                 ) -> None:
                     target = m.get_item(_doc_id)
                     if target is not None:
                         target.status = ManifestItemStatus.FAILED.value
                         target.error = _err_msg
+                        target.result_signature = _sig
 
                 self.update_manifest_optimistic(provider, folder_ref, _mark_failed)
                 failed_count += 1

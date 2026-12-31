@@ -984,15 +984,25 @@ export interface EntityDuplicatesResponse {
 
 export type DriveProviderKind = "auto" | "drive_api" | "gdrive_cli" | "local_mirror";
 export type DriveAutoProcessMode = "manual_confirm" | "auto_on_scan" | "scheduled_background";
+export type DriveFileRole = "source" | "linkml_artifact";
+export type DriveLinkMLArtifactKind = "linkml_schema" | "linkml_data" | "linkml_bundle";
+export type DriveLinkMLCompletionSource =
+  | "linkml_subdir"
+  | "manifest_flat"
+  | "manual_import"
+  | "llm_pipeline";
 export type DriveItemStatus =
   | "pending_new"
   | "pending_updated"
   | "queued"
   | "processing"
+  | "linkml_completed"
+  | "linkml_artifact"
   | "processed"
   | "failed"
   | "ignored"
   | "missing_remote";
+export type DriveSyncItemStatus = DriveItemStatus;
 
 export interface DriveExtractedSummary {
   chunks?: number;
@@ -1004,6 +1014,8 @@ export interface DriveExtractedSummary {
   ontology_revision?: number;
   updated?: boolean;
   deduplicated?: boolean;
+  handed_off_to_agent?: boolean;
+  ontology_status?: string;
 }
 
 export interface DriveWatchConfig {
@@ -1048,6 +1060,12 @@ export interface DriveSyncItem {
   export_extension: string;
   subfolder_tags: string[];
   sync_status: DriveItemStatus | string;
+  file_role?: DriveFileRole | string;
+  linkml_artifact_detected?: boolean;
+  linkml_artifact_files?: string[];
+  linkml_artifact_remote_ids?: string[];
+  linkml_completion_source?: DriveLinkMLCompletionSource | string | null;
+  linkml_artifact_kind?: DriveLinkMLArtifactKind | string | null;
   current_stage: string;
   document_id: string | null;
   last_run_id: string | null;
@@ -1087,6 +1105,8 @@ export interface DriveStatusCounts {
   pending_total: number;
   queued: number;
   processing: number;
+  linkml_completed: number;
+  linkml_artifacts: number;
   processed: number;
   failed: number;
   ignored: number;
@@ -1334,6 +1354,7 @@ export interface DriveEnqueuePendingItemResult {
   doc_id: string;
   title: string;
   status: string;
+  drive_file_id?: string;
   error?: string | null;
 }
 

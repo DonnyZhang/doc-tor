@@ -3,18 +3,26 @@
 from __future__ import annotations
 
 from typing import Any
-from urllib.parse import quote, unquote
+from urllib.parse import quote
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
+from doc_tor.api.drive_helpers import (
+    attach_queued_drive_metadata,
+    extract_drive_headers,
+    format_content_hash,
+    map_drive_http_error,
+    reject_linkml_artifact_if_needed,
+    require_drive_token,
+    resolve_drive_context,
+)
 from doc_tor.drive.protocol import (
     AGENT_PROTOCOL_FILENAME,
     render_agent_protocol_markdown,
 )
-from doc_tor.models.document import utc_now
 from doc_tor.pipeline import KnowledgeBase
 from doc_tor.storage.gdrive import DriveSyncError
 
@@ -26,54 +34,26 @@ def _kb(request: Request) -> KnowledgeBase:
 
 
 def _drive_token(request: Request) -> str | None:
-    raw = (
-        request.headers.get("x-doctor-drive-token")
-        or request.headers.get("x-google-drive-token")
-        or ""
-    ).strip()
-    return raw or None
+    token, _, _ = extract_drive_headers(request)
+    return token
 
 
 def _drive_folder_id(request: Request) -> str | None:
-    raw = (
-        request.headers.get("x-doctor-drive-folder-id")
-        or request.headers.get("x-google-drive-folder-id")
-        or ""
-    ).strip()
-    return raw or None
+    _, folder_id, _ = extract_drive_headers(request)
+    return folder_id or None
 
 
 def _drive_folder_name(request: Request) -> str:
-    raw = (
-        request.headers.get("x-doctor-drive-folder-name")
-        or request.headers.get("x-google-drive-folder-name")
-        or ""
-    ).strip()
-    return unquote(raw) if raw else ""
+    _, _, folder_name = extract_drive_headers(request)
+    return folder_name
 
 
 def _require_drive_token(request: Request) -> str:
-    tok = _drive_token(request)
-    if not tok:
-        raise HTTPException(
-            status_code=401,
-            detail=(
-                "Google Drive OAuth token required. Please sign in with Google and "
-                "authorize Drive access (请先使用 Google 账号登录并授权 Google Drive 访问)."
-            ),
-        )
-    return tok
+    return require_drive_token(request)
 
 
 def _map_drive_error(exc: DriveSyncError) -> HTTPException:
-    msg = str(exc)
-    if "HTTP 401" in msg or "Missing Google Drive OAuth" in msg:
-        return HTTPException(status_code=401, detail=msg)
-    if "HTTP 403" in msg:
-        return HTTPException(status_code=403, detail=msg)
-    if "HTTP 404" in msg:
-        return HTTPException(status_code=404, detail=msg)
-    return HTTPException(status_code=502, detail=msg)
+    return map_drive_http_error(exc)
 
 
 class TestDriveConnectionRequest(BaseModel):
@@ -135,7 +115,7 @@ class DriveStorageSyncRequest(BaseModel):
     folder_id: str
     folder_name: str = ""
     folder_url: str = ""
-    auto_process: bool = True
+    auto_process: bool | None = None
     wait: bool = False
 
 
@@ -382,6 +362,7 @@ async def upload_to_drive_watch(
         chunks.append(chunk)
     data = b"".join(chunks)
     filename = file.filename or "uploaded.txt"
+    reject_linkml_artifact_if_needed(filename, data, rel_subdir=rel_subdir)
     try:
         uploaded = await run_in_threadpool(
             kb.drive.upload_to_watch,
@@ -423,10 +404,17 @@ def list_drive_items(
     watch_id: str | None = Query(default=None),
     status: str | None = Query(default=None),
     q: str | None = Query(default=None),
+    include_artifacts: bool = Query(default=False),
     limit: int = Query(default=500, ge=1, le=2000),
 ) -> dict[str, Any]:
     kb = _kb(request)
-    items = kb.drive.list_items(watch_id=watch_id, status=status, query=q, limit=limit)
+    items = kb.drive.list_items(
+        watch_id=watch_id,
+        status=status,
+        query=q,
+        include_artifacts=include_artifacts,
+        limit=limit,
+    )
     return {
         "counts": kb.drive.get_status(watch_id=watch_id)["counts"],
         "data": [i.model_dump(mode="json") for i in items],
@@ -435,7 +423,10 @@ def list_drive_items(
 
 @router.post("/items/{item_id}/ignore")
 def ignore_drive_item(item_id: str, request: Request) -> dict[str, Any]:
-    item = _kb(request).drive.set_item_ignored(item_id, True)
+    try:
+        item = _kb(request).drive.set_item_ignored(item_id, True)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if item is None:
         raise HTTPException(status_code=404, detail=f"Drive sync item '{item_id}' not found")
     return item.model_dump(mode="json")
@@ -443,7 +434,10 @@ def ignore_drive_item(item_id: str, request: Request) -> dict[str, Any]:
 
 @router.post("/items/{item_id}/unignore")
 def unignore_drive_item(item_id: str, request: Request) -> dict[str, Any]:
-    item = _kb(request).drive.set_item_ignored(item_id, False)
+    try:
+        item = _kb(request).drive.set_item_ignored(item_id, False)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if item is None:
         raise HTTPException(status_code=404, detail=f"Drive sync item '{item_id}' not found")
     return item.model_dump(mode="json")
@@ -458,7 +452,8 @@ def retract_drive_item(
     try:
         return _kb(request).drive.retract_item(item_id, remove_record=remove_record)
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        status = 404 if "not found" in str(exc).lower() else 400
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
 
 
 @router.post("/process")
@@ -606,9 +601,11 @@ async def enqueue_pending_documents(
     """Batch-flush locally captured documents marked ``pending_drive_queue=True`` to Drive."""
     kb = _kb(request)
     body = payload or EnqueuePendingRequest()
-    token = _drive_token(request)
-    effective_folder_id = (body.folder_id or "").strip() or _drive_folder_id(request)
-    effective_folder_name = (body.folder_name or "").strip() or _drive_folder_name(request)
+    token, effective_folder_id, effective_folder_name = resolve_drive_context(
+        request,
+        body_folder_id=body.folder_id,
+        body_folder_name=body.folder_name,
+    )
     clean_watch_id = (body.watch_id or "").strip() or None
 
     if clean_watch_id and kb.db.get_drive_watch(clean_watch_id) is None:
@@ -664,10 +661,10 @@ async def enqueue_pending_documents(
                     markdown=doc.markdown,
                     source_type=source_type,
                     source_url=source_url,
-                    content_hash=_format_content_hash(doc.content_hash),
+                    content_hash=format_content_hash(doc.content_hash),
                     tags=doc_tags,
                     access_token=token,
-                    folder_id=effective_folder_id,
+                    folder_id=effective_folder_id or None,
                     folder_name=effective_folder_name,
                     watch_id=clean_watch_id,
                     ensure_protocol=not protocol_synced,
@@ -677,7 +674,7 @@ async def enqueue_pending_documents(
                 raise HTTPException(status_code=status, detail=str(exc)) from exc
             except DriveSyncError as exc:
                 msg = str(exc)
-                if enqueued_count == 0 and (
+                if (
                     "HTTP 401" in msg
                     or "HTTP 403" in msg
                     or "Missing Google Drive OAuth" in msg
@@ -689,6 +686,7 @@ async def enqueue_pending_documents(
                         "doc_id": doc.id,
                         "title": doc.title,
                         "status": "failed",
+                        "drive_file_id": "",
                         "error": msg,
                     }
                 )
@@ -696,34 +694,22 @@ async def enqueue_pending_documents(
 
             if enq.get("protocol_synced"):
                 protocol_synced = True
+            attach_queued_drive_metadata(
+                kb,
+                doc.id,
+                enq,
+                fallback_folder_id=effective_folder_id,
+                fallback_folder_name=effective_folder_name,
+                watch_id=clean_watch_id,
+            )
             drive_file = enq.get("drive_file") or {}
-            updated_meta = dict(doc.metadata)
-            updated_meta["drive_file_id"] = str(drive_file.get("file_id") or "")
-            updated_meta["drive_folder_id"] = str(
-                enq.get("folder_id") or effective_folder_id or ""
-            )
-            resolved_folder_name = str(
-                enq.get("folder_name") or effective_folder_name or ""
-            )
-            if resolved_folder_name:
-                updated_meta["drive_folder_name"] = resolved_folder_name
-            updated_meta["drive_rel_path"] = str(enq.get("source_file") or f"{doc.id}.md")
-            web_link = str(drive_file.get("web_view_link") or "")
-            if web_link:
-                updated_meta["drive_web_view_link"] = web_link
-            updated_meta["storage_backend"] = "google_drive_api"
-            updated_meta["ontology_status"] = "pending_agent"
-            updated_meta["pending_drive_queue"] = False
-            kb.db.upsert_document(
-                doc.model_copy(update={"metadata": updated_meta, "updated_at": utc_now()})
-            )
             enqueued_count += 1
             results.append(
                 {
                     "doc_id": doc.id,
                     "title": doc.title,
                     "status": "enqueued",
-                    "drive_file_id": updated_meta["drive_file_id"],
+                    "drive_file_id": str(drive_file.get("file_id") or ""),
                     "error": None,
                 }
             )

@@ -5,16 +5,25 @@ from __future__ import annotations
 import re
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, unquote
+from urllib.parse import quote
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
+from doc_tor.api.drive_helpers import (
+    attach_queued_drive_metadata,
+    extract_drive_headers,
+    format_content_hash,
+    has_agent_drive_context,
+    map_drive_http_error,
+    mark_pending_drive_queue,
+    reject_linkml_artifact_if_needed,
+)
 from doc_tor.ingestion.markdown_normalizer import build_document_markdown_export
 from doc_tor.ingestion.url_loader import UrlFetchError
-from doc_tor.models.document import Document, DocumentFormat, utc_now
+from doc_tor.models.document import Document, DocumentFormat
 from doc_tor.ontology.linkml_importer import LinkMLImportError
 from doc_tor.pipeline import KnowledgeBase
 from doc_tor.storage.gdrive import DriveSyncError
@@ -37,34 +46,11 @@ def _kb(request: Request) -> KnowledgeBase:
 
 
 def _drive_headers(request: Request) -> tuple[str | None, str, str]:
-    token = (
-        request.headers.get("x-doctor-drive-token")
-        or request.headers.get("x-google-drive-token")
-        or ""
-    ).strip() or None
-    folder_id = (
-        request.headers.get("x-doctor-drive-folder-id")
-        or request.headers.get("x-google-drive-folder-id")
-        or ""
-    ).strip()
-    raw_name = (
-        request.headers.get("x-doctor-drive-folder-name")
-        or request.headers.get("x-google-drive-folder-name")
-        or ""
-    ).strip()
-    folder_name = unquote(raw_name) if raw_name else ""
-    return token, folder_id, folder_name
+    return extract_drive_headers(request)
 
 
 def _map_drive_http_error(exc: DriveSyncError) -> HTTPException:
-    msg = str(exc)
-    if "HTTP 401" in msg or "Missing Google Drive OAuth" in msg:
-        return HTTPException(status_code=401, detail=msg)
-    if "HTTP 403" in msg:
-        return HTTPException(status_code=403, detail=msg)
-    if "HTTP 404" in msg:
-        return HTTPException(status_code=404, detail=msg)
-    return HTTPException(status_code=502, detail=msg)
+    return map_drive_http_error(exc)
 
 
 def _has_agent_drive_context(
@@ -72,19 +58,11 @@ def _has_agent_drive_context(
     token: str | None,
     folder_id: str,
 ) -> bool:
-    if token and folder_id:
-        return True
-    return any(
-        w.provider == "local_mirror"
-        for w in kb.db.list_drive_watches(enabled_only=True)
-    )
+    return has_agent_drive_context(kb, token, folder_id)
 
 
 def _format_content_hash(raw_hash: str) -> str:
-    cleaned = (raw_hash or "").strip()
-    if not cleaned:
-        return ""
-    return cleaned if cleaned.startswith("sha256:") else f"sha256:{cleaned}"
+    return format_content_hash(raw_hash)
 
 
 def _attach_queued_drive_metadata(
@@ -95,42 +73,17 @@ def _attach_queued_drive_metadata(
     fallback_folder_id: str = "",
     fallback_folder_name: str = "",
 ) -> None:
-    if not doc_id:
-        return
-    doc = kb.db.get_document(doc_id)
-    if doc is None:
-        return
-    drive_file = queue_res.get("drive_file") or {}
-    updated_meta = dict(doc.metadata)
-    updated_meta["drive_file_id"] = str(drive_file.get("file_id") or "")
-    updated_meta["drive_folder_id"] = str(queue_res.get("folder_id") or fallback_folder_id)
-    folder_name = str(queue_res.get("folder_name") or fallback_folder_name)
-    if folder_name:
-        updated_meta["drive_folder_name"] = folder_name
-    updated_meta["drive_rel_path"] = str(queue_res.get("source_file") or f"{doc_id}.md")
-    web_link = str(drive_file.get("web_view_link") or "")
-    if web_link:
-        updated_meta["drive_web_view_link"] = web_link
-    updated_meta["storage_backend"] = "google_drive_api"
-    updated_meta["ontology_status"] = "pending_agent"
-    updated_meta["pending_drive_queue"] = False
-    kb.db.upsert_document(
-        doc.model_copy(update={"metadata": updated_meta, "updated_at": utc_now()})
+    attach_queued_drive_metadata(
+        kb,
+        doc_id,
+        queue_res,
+        fallback_folder_id=fallback_folder_id,
+        fallback_folder_name=fallback_folder_name,
     )
 
 
 def _mark_pending_drive_queue(kb: KnowledgeBase, doc_id: str) -> None:
-    if not doc_id:
-        return
-    doc = kb.db.get_document(doc_id)
-    if doc is None:
-        return
-    updated_meta = dict(doc.metadata)
-    updated_meta["pending_drive_queue"] = True
-    updated_meta["ontology_status"] = "pending_agent"
-    kb.db.upsert_document(
-        doc.model_copy(update={"metadata": updated_meta, "updated_at": utc_now()})
-    )
+    mark_pending_drive_queue(kb, doc_id)
 
 
 def _safe_text_filename(title: str, fmt: DocumentFormat) -> str:
@@ -642,6 +595,7 @@ async def upload_document(
     drive_folder_name: str = Form(""),
     defer_ontology: bool = Form(False),
     queue_for_agent: bool = Form(False),
+    fallback_local_if_no_drive_token: bool = Form(False),
 ) -> dict[str, Any]:
     kb = _kb(request)
     max_bytes = kb.settings.max_upload_bytes
@@ -662,6 +616,8 @@ async def upload_document(
         chunks.append(chunk)
     data = b"".join(chunks)
     filename = file.filename or "uploaded.txt"
+    # Reject LinkML YAML artifacts before uploading to Drive or ingesting as raw text.
+    reject_linkml_artifact_if_needed(filename, data)
     parsed_tags = _normalize_tags(tags.split(",")) if tags else []
     extra_metadata: dict[str, Any] = {"tags": parsed_tags} if parsed_tags else {}
 
@@ -670,6 +626,27 @@ async def upload_document(
     target_folder_name = (drive_folder_name or hdr_folder_name or "").strip()
 
     if queue_for_agent:
+        has_explicit_drive = bool(hdr_token and target_folder_id)
+        if fallback_local_if_no_drive_token and not has_explicit_drive:
+            extra_metadata["pending_drive_queue"] = True
+            extra_metadata["ontology_status"] = "pending_agent"
+            try:
+                res = await run_in_threadpool(
+                    kb.ingest_bytes,
+                    data=data,
+                    filename=filename,
+                    compile_wiki=compile_wiki,
+                    metadata=extra_metadata,
+                    defer_ontology=True,
+                )
+            except ImportError as exc:
+                raise HTTPException(status_code=501, detail=str(exc)) from exc
+            res["ontology_deferred"] = True
+            res["drive_queued"] = False
+            res["pending_drive_queue"] = True
+            res["drive_queue_reason"] = "missing_drive_token"
+            return res
+
         if not _has_agent_drive_context(kb, hdr_token, target_folder_id):
             raise HTTPException(
                 status_code=401,
@@ -712,6 +689,13 @@ async def upload_document(
                 ensure_protocol=True,
             )
         except DriveSyncError as exc:
+            if fallback_local_if_no_drive_token:
+                await run_in_threadpool(_mark_pending_drive_queue, kb, doc_id)
+                res["ontology_deferred"] = True
+                res["drive_queued"] = False
+                res["pending_drive_queue"] = True
+                res["drive_queue_reason"] = "drive_auth_expired"
+                return res
             raise _map_drive_http_error(exc) from exc
 
         await run_in_threadpool(
@@ -813,7 +797,7 @@ async def import_linkml_package(
     """Validate and idempotently import a paired LinkML schema + data YAML package."""
     kb = _kb(request)
     try:
-        return await run_in_threadpool(
+        res = await run_in_threadpool(
             kb.import_linkml_package,
             schema_yaml=payload.schema_yaml,
             data_yaml=payload.data_yaml,
@@ -825,6 +809,15 @@ async def import_linkml_package(
         )
     except LinkMLImportError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    resolved_doc_id = str(res.get("document_id") or payload.document_id or "").strip()
+    if resolved_doc_id:
+        await run_in_threadpool(
+            kb.drive.mark_linkml_imported_item,
+            document_id=resolved_doc_id,
+            completion_source="manual_import",
+            import_result=res,
+        )
+    return res
 
 
 

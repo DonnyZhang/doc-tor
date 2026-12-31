@@ -8,6 +8,7 @@ import DocumentIngestDrawer from "@/components/documents/DocumentIngestDrawer.vu
 import DocumentLogsDrawer from "@/components/documents/DocumentLogsDrawer.vue";
 import DocumentRunsList from "@/components/documents/DocumentRunsList.vue";
 import DriveSyncPanel from "@/components/documents/DriveSyncPanel.vue";
+import LinkMLImportDrawer from "@/components/documents/LinkMLImportDrawer.vue";
 import OntologyDiffPanel from "@/components/documents/OntologyDiffPanel.vue";
 import ShareCaptureBanner from "@/components/documents/ShareCaptureBanner.vue";
 import FluentBadge from "@/components/ui/FluentBadge.vue";
@@ -49,6 +50,12 @@ const editOpen = ref(false);
 const editTarget = ref<DocumentItem | null>(null);
 const logsOpen = ref(false);
 const logsTarget = ref<{ docId?: string; runId?: string; title: string }>({ title: "" });
+const linkmlDrawerOpen = ref(false);
+const linkmlDrawerTab = ref<"import" | "protocol">("import");
+const linkmlDocId = ref("");
+const linkmlDocTitle = ref("");
+const linkmlWatchId = ref("");
+const deletingDocId = ref<string | null>(null);
 
 const tabs = computed<PivotTab[]>(() => [
   { id: "list", label: pick("文档列表", "Documents"), count: docsStore.items.length },
@@ -88,22 +95,58 @@ const docColumns = computed<DataListColumn[]>(() => [
 const loadRunsAction = useAsyncAction(async () => { recentRuns.value = await documentsApi.getRecentRuns(50); });
 
 const deleteDocAction = useAsyncAction(async (doc: DocumentItem) => {
+  if (deletingDocId.value) return;
   if (!window.confirm(pick(`确认删除文档「${doc.title}」？`, `Delete '${doc.title}'?`))) return;
-  const trashDrive = Boolean(doc.metadata?.drive_file_id) && authStore.hasValidDriveToken
-    && window.confirm(pick("是否同时将该文件移至 Google Drive 回收站？", "Also move original file to Google Drive Trash?"));
-  const res = await documentsApi.remove(doc.id, trashDrive);
-  toast.success(res?.drive_trashed ? pick(`已删除「${doc.title}」并移至 Drive 回收站`, `Deleted '${doc.title}' & trashed in Drive.`) : pick(`已删除「${doc.title}」`, `Deleted '${doc.title}'`));
-  await refreshAll();
+  deletingDocId.value = doc.id;
+  try {
+    const trashDrive = Boolean(doc.metadata?.drive_file_id) && authStore.hasValidDriveToken
+      && window.confirm(pick("是否同时将该文件移至 Google Drive 回收站？", "Also move original file to Google Drive Trash?"));
+    const res = await documentsApi.remove(doc.id, trashDrive);
+    toast.success(
+      res?.drive_trashed
+        ? pick(`已删除「${doc.title}」并移至 Drive 回收站`, `Deleted '${doc.title}' & trashed in Drive.`)
+        : pick(`已删除「${doc.title}」`, `Deleted '${doc.title}'`),
+    );
+    await refreshAll();
+  } finally {
+    deletingDocId.value = null;
+  }
 });
 
 async function refreshAll() {
-  await Promise.all([docsStore.fetchAll(), driveStore.fetchStatus(), ontologyStore.fetchAll(), wikiStore.fetchAll()]);
+  await Promise.all([
+    docsStore.fetchAll(),
+    driveStore.fetchStatus(),
+    driveStore.fetchWatches(),
+    driveStore.fetchItems(),
+    ontologyStore.fetchAll(),
+    wikiStore.fetchAll(),
+  ]);
 }
 
 async function handleShareIngested() {
   activeTab.value = "list";
   await docsStore.fetchAll();
-  void Promise.all([driveStore.fetchStatus(), ontologyStore.fetchAll(), wikiStore.fetchAll()]);
+  void Promise.all([
+    driveStore.fetchStatus(),
+    driveStore.fetchWatches(),
+    driveStore.fetchItems(),
+    ontologyStore.fetchAll(),
+    wikiStore.fetchAll(),
+  ]);
+}
+
+function openLinkMLImport(target?: {
+  docId?: string;
+  title?: string;
+  watchId?: string;
+  tab?: "import" | "protocol";
+}) {
+  linkmlDrawerTab.value = target?.tab ?? "import";
+  linkmlDocId.value = target?.docId ?? "";
+  linkmlDocTitle.value = target?.title ?? "";
+  linkmlWatchId.value = target?.watchId ?? driveStore.activeWatchId ?? "";
+  linkmlDrawerOpen.value = true;
 }
 
 function openDissect(doc: { id: string; title: string }) { dissectTarget.value = { id: doc.id, title: doc.title }; dissectOpen.value = true; }
@@ -135,8 +178,25 @@ async function openDocFromRouteQuery(docParam: unknown) {
   router.replace({ query: nextQuery });
 }
 
-watch(activeTab, (tab) => { if (tab === "runs") loadRunsAction.run(); }, { immediate: true });
-watch(() => route.query.tab, (qTab) => { if (typeof qTab === "string" && VALID_TABS.has(qTab)) activeTab.value = qTab; });
+watch(activeTab, (tab) => {
+  if (tab === "runs") loadRunsAction.run();
+  const currentQueryTab = typeof route.query.tab === "string" ? route.query.tab : "list";
+  if (currentQueryTab !== tab) {
+    const nextQuery = { ...route.query };
+    if (tab === "list") {
+      delete nextQuery.tab;
+    } else {
+      nextQuery.tab = tab;
+    }
+    router.replace({ query: nextQuery });
+  }
+}, { immediate: true });
+watch(() => route.query.tab, (qTab) => {
+  const nextTab = typeof qTab === "string" && VALID_TABS.has(qTab) ? qTab : "list";
+  if (activeTab.value !== nextTab) {
+    activeTab.value = nextTab;
+  }
+});
 watch(() => route.query.doc, (qDoc) => { if (qDoc) openDocFromRouteQuery(qDoc); });
 
 const { shareState, pushingToDrive, consumeShareQuery, retryShare, dismissShare, pushPendingToDrive } = useShareIngest(handleShareIngested);
@@ -146,8 +206,8 @@ function triggerShareConsume() {
 }
 watch(() => [route.query.share_url, route.query.share_text], triggerShareConsume);
 onMounted(() => {
-  if (!docsStore.items.length) docsStore.fetchAll();
-  driveStore.fetchStatus();
+  void docsStore.fetchAll();
+  void driveStore.fetchStatus();
   if (route.query.doc) openDocFromRouteQuery(route.query.doc);
   triggerShareConsume();
 });
@@ -241,7 +301,15 @@ onMounted(() => {
             <FluentButton size="sm" appearance="primary" @click="openDissect(item)">{{ pick("查看 / 剖析", "View") }}</FluentButton>
             <FluentButton size="sm" appearance="subtle" @click="openDocLogs(item)">{{ pick("日志", "Logs") }}</FluentButton>
             <FluentButton size="sm" appearance="subtle" @click="openEdit(item)">{{ pick("编辑", "Edit") }}</FluentButton>
-            <FluentButton size="sm" appearance="subtle" @click="deleteDocAction.run(item)">{{ pick("删除", "Delete") }}</FluentButton>
+            <FluentButton
+              size="sm"
+              appearance="subtle"
+              :loading="deletingDocId === item.id"
+              :disabled="Boolean(deletingDocId)"
+              @click="deleteDocAction.run(item)"
+            >
+              {{ pick("删除", "Delete") }}
+            </FluentButton>
           </div>
         </template>
         <template #empty>
@@ -258,7 +326,11 @@ onMounted(() => {
     </section>
 
     <section v-else-if="activeTab === 'drive'" class="f-docs-section">
-      <DriveSyncPanel @dissect="openDissect" @logs="openDriveLogs" />
+      <DriveSyncPanel
+        @dissect="openDissect"
+        @logs="openDriveLogs"
+        @open-linkml-import="openLinkMLImport"
+      />
     </section>
 
     <section v-else-if="activeTab === 'diff'" class="f-docs-section">
@@ -269,7 +341,19 @@ onMounted(() => {
       <DocumentRunsList :runs="recentRuns" :loading="loadRunsAction.loading.value" @inspect="openRunLogs" />
     </section>
 
-    <DocumentIngestDrawer v-model:open="ingestOpen" @ingested="refreshAll" />
+    <DocumentIngestDrawer
+      v-model:open="ingestOpen"
+      @ingested="refreshAll"
+      @open-linkml-import="openLinkMLImport({ tab: 'import' })"
+    />
+    <LinkMLImportDrawer
+      v-model:open="linkmlDrawerOpen"
+      :initial-tab="linkmlDrawerTab"
+      :initial-document-id="linkmlDocId"
+      :initial-document-title="linkmlDocTitle"
+      :watch-id="linkmlWatchId"
+      @imported="refreshAll"
+    />
     <DocumentDissectDrawer v-model:open="dissectOpen" :document-id="dissectTarget?.id ?? null" :document-title="dissectTarget?.title ?? ''" />
     <DocumentEditDrawer v-model:open="editOpen" :document="editTarget" @saved="refreshAll" />
     <DocumentLogsDrawer v-model:open="logsOpen" :document-id="logsTarget.docId" :run-id="logsTarget.runId" :title="logsTarget.title" />

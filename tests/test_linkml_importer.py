@@ -402,7 +402,7 @@ def test_idempotent_reimport_and_cross_document_entity_merge(tmp_path: Path) -> 
         assert res1.entities_merged == 0
         assert res1.domains_created == 2
 
-        # Exact same package re-imported -> zero duplicates!
+        # Exact same package re-imported -> zero duplicates, no revision bump or event!
         res2 = importer.import_package(
             schema_yaml=_AGENT_SCHEMA_YAML,
             data_yaml=_AGENT_DATA_YAML,
@@ -410,7 +410,8 @@ def test_idempotent_reimport_and_cross_document_entity_merge(tmp_path: Path) -> 
         assert res2.document_id == res1.document_id
         assert res2.domains_created == 0
         assert res2.entities_merged == 2
-        assert res2.ontology_revision == res1.ontology_revision + 1
+        assert res2.ontology_revision == res1.ontology_revision
+        assert res2.event_ids == []
         assert len(store.list_entities()) == 2
         assert len(store.list_links()) == 2
         assert len(store.list_rules(document_id="doc-basel-001")) == 2

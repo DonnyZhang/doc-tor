@@ -11,6 +11,11 @@ import typer
 import uvicorn
 
 from doc_tor.config import Settings
+from doc_tor.drive.protocol import (
+    classify_yaml_artifact,
+    is_linkml_artifact_kind,
+    is_linkml_output_dir,
+)
 from doc_tor.ingestion.converter import EXTENSION_TO_FORMAT
 from doc_tor.ingestion.url_loader import UrlFetchError
 from doc_tor.llm import LLM_PRESETS, RERANKER_PRESETS
@@ -560,10 +565,40 @@ def sync_directory_once(
 
     current_state: dict[str, tuple[int, int]] = {}
     for file_path in sorted(iterator):
-        if not file_path.is_file() or file_path.suffix.lower() not in supported:
+        if not file_path.is_file():
             continue
         resolved_file = file_path.resolve()
         if any(resolved_file.is_relative_to(ex) for ex in excluded_roots):
+            continue
+        try:
+            rel_parts = resolved_file.relative_to(resolved_root).parts
+            rel_posix = resolved_file.relative_to(resolved_root).as_posix()
+        except ValueError:
+            rel_parts = (resolved_file.name,)
+            rel_posix = resolved_file.name
+        if any(is_linkml_output_dir(part) for part in rel_parts[:-1]):
+            typer.echo(
+                f"跳过 LinkML 子目录下的处理后文件（不作为待处理原文档入库）：{rel_posix}"
+            )
+            continue
+        if file_path.suffix.lower() in {".yaml", ".yml"}:
+            try:
+                raw_bytes = resolved_file.read_bytes()
+            except OSError:
+                continue
+            artifact_kind = classify_yaml_artifact(
+                resolved_file.name,
+                raw_bytes,
+                parent_dir_name=resolved_file.parent.name,
+                rel_path=rel_posix,
+            )
+            if is_linkml_artifact_kind(artifact_kind):
+                typer.echo(
+                    f"检测到 LinkML YAML 格式文件（处理后的文件，type={artifact_kind}），"
+                    f"跳过待处理入库：{rel_posix}"
+                )
+            continue
+        if file_path.suffix.lower() not in supported:
             continue
         stat = resolved_file.stat()
         current_state[str(resolved_file)] = (stat.st_mtime_ns, stat.st_size)

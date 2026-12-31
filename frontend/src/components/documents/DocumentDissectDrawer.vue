@@ -391,7 +391,7 @@ async function copyJson() {
       </div>
 
       <div v-else-if="activeTab === 'compliance'" class="f-dissect-pane">
-        <ComplianceScorecard v-if="compliance" :report="compliance" :notify-alerts="true" />
+        <ComplianceScorecard v-if="compliance" :report="compliance" :notify-alerts="false" />
         <FluentEmptyState
           v-else-if="dissectionLoading"
           :title="pick('正在计算合规打分卡...', 'Evaluating compliance scorecard...')"

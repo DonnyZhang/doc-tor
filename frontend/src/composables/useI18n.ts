@@ -5,7 +5,7 @@ const MESSAGES = {
   "zh-CN": {
     skip_to_content: "跳至主要内容",
     search_placeholder: "搜索业务域、实体、关系或文档...",
-    add_cta: "收录文档",
+    add_cta: "添加文档",
     copied: "已复制到剪贴板",
     nav_ask: "问答",
     nav_documents: "文档源",

@@ -692,10 +692,20 @@ class LinkMLImporter:
         document_title: str = "",
         source_url: str = "",
         trigger: str = "linkml_import",
+        parsed_schema: dict[str, Any] | None = None,
+        parsed_data: dict[str, Any] | None = None,
+        validation_result: list[str] | None = None,
     ) -> LinkMLImportResult:
         """Validate and idempotently merge a LinkML schema + data YAML pair into the graph store."""
-        schema_dict, data_dict = self.parse_yaml_pair(schema_yaml, data_yaml)
-        warnings = self.validate_package(schema_dict, data_dict)
+        if parsed_schema is not None and parsed_data is not None:
+            schema_dict, data_dict = parsed_schema, parsed_data
+        else:
+            schema_dict, data_dict = self.parse_yaml_pair(schema_yaml, data_yaml)
+
+        if validation_result is not None:
+            warnings = list(validation_result)
+        else:
+            warnings = self.validate_package(schema_dict, data_dict)
 
         schema_id = str(schema_dict.get("id") or "").strip()
         schema_name = str(schema_dict.get("name") or "").strip()
@@ -721,6 +731,10 @@ class LinkMLImporter:
             or schema_name
             or doc_id
         )
+
+        # Capture content snapshot before mutation so pure no-op reimports avoid
+        # bumping ontology_revision or emitting duplicate evolution events.
+        snapshot_before = self._capture_import_snapshot(doc_id)
 
         # Ensure provenance Document exists so SQLite FKs on document_domains/rules/constraints hold
         self._ensure_provenance_document(
@@ -1363,41 +1377,49 @@ class LinkMLImporter:
 
         final_warnings = _dedup_warnings(warnings)
 
-        # 7. Revision bump & immutable OntologyEvolutionEvent
-        rev = self.graph_store.bump_ontology_revision()
-        event_id = str(uuid.uuid4())
-        event = OntologyEvolutionEvent(
-            id=event_id,
-            schema_version=rev,
-            trigger=trigger,
-            document_id=doc_id,
-            document_title=(document_title or "").strip() or schema_title,
-            domain_api_name=domain_api_names[0] if domain_api_names else "",
-            event_type="linkml_package_imported",
-            target_api_name=schema_name,
-            summary=(
-                f"Imported LinkML package '{schema_name}' ({len(domain_api_names)} domain(s), "
-                f"{object_types_upserted} object type(s), {entities_upserted} entity(ies), "
-                f"{links_upserted} link(s), {rules_upserted} rule(s), "
-                f"{constraints_upserted} constraint(s))."
-            ),
-            diff={
-                "schema_id": schema_id,
-                "schema_name": schema_name,
-                "domains": domain_api_names,
-                "domains_created": domains_created,
-                "object_types_upserted": object_types_upserted,
-                "link_types_upserted": link_types_upserted,
-                "entities_upserted": entities_upserted,
-                "entities_merged": entities_merged,
-                "property_facts_recorded": property_facts_recorded,
-                "links_upserted": links_upserted,
-                "rules_upserted": rules_upserted,
-                "constraints_upserted": constraints_upserted,
-                "warnings_count": len(final_warnings),
-            },
-        )
-        self.graph_store.record_evolution_event(event)
+        # 7. Revision bump & immutable OntologyEvolutionEvent (skip if no semantic change)
+        snapshot_after = self._capture_import_snapshot(doc_id)
+        has_changes = snapshot_after != snapshot_before
+
+        event_ids: list[str] = []
+        if has_changes:
+            rev = self.graph_store.bump_ontology_revision()
+            event_id = str(uuid.uuid4())
+            event = OntologyEvolutionEvent(
+                id=event_id,
+                schema_version=rev,
+                trigger=trigger,
+                document_id=doc_id,
+                document_title=(document_title or "").strip() or schema_title,
+                domain_api_name=domain_api_names[0] if domain_api_names else "",
+                event_type="linkml_package_imported",
+                target_api_name=schema_name,
+                summary=(
+                    f"Imported LinkML package '{schema_name}' ({len(domain_api_names)} domain(s), "
+                    f"{object_types_upserted} object type(s), {entities_upserted} entity(ies), "
+                    f"{links_upserted} link(s), {rules_upserted} rule(s), "
+                    f"{constraints_upserted} constraint(s))."
+                ),
+                diff={
+                    "schema_id": schema_id,
+                    "schema_name": schema_name,
+                    "domains": domain_api_names,
+                    "domains_created": domains_created,
+                    "object_types_upserted": object_types_upserted,
+                    "link_types_upserted": link_types_upserted,
+                    "entities_upserted": entities_upserted,
+                    "entities_merged": entities_merged,
+                    "property_facts_recorded": property_facts_recorded,
+                    "links_upserted": links_upserted,
+                    "rules_upserted": rules_upserted,
+                    "constraints_upserted": constraints_upserted,
+                    "warnings_count": len(final_warnings),
+                },
+            )
+            self.graph_store.record_evolution_event(event)
+            event_ids.append(event_id)
+        else:
+            rev = self.graph_store.get_ontology_revision()
 
         return LinkMLImportResult(
             document_id=doc_id,
@@ -1415,10 +1437,157 @@ class LinkMLImporter:
             constraints_upserted=constraints_upserted,
             ontology_revision=rev,
             validation_warnings=final_warnings,
-            event_ids=[event_id],
+            event_ids=event_ids,
         )
 
     # -- Internal Helpers --
+
+    def _capture_import_snapshot(self, doc_id: str) -> str:
+        """Build a canonical fingerprint of graph state relevant to idempotent LinkML imports."""
+        import json as _json
+
+        doc_exists = self.graph_store.db.get_document(doc_id) is not None
+        doc_domains = sorted(
+            (d.domain_api_name, round(float(d.confidence), 6), d.assigned_by, bool(d.locked))
+            for d in self.graph_store.get_document_domains(doc_id)
+        )
+        domains = sorted(
+            (
+                d.api_name,
+                d.display_name,
+                d.description,
+                sorted(d.keywords),
+                sorted(d.source_doc_ids),
+                sorted(d.object_types),
+                sorted(d.link_types),
+            )
+            for d in self.graph_store.list_domains()
+        )
+        types = sorted(
+            (
+                t.name,
+                t.display_name,
+                t.description,
+                sorted(t.allowed_relations),
+                sorted(t.domain_api_names),
+                sorted(t.source_doc_ids),
+                sorted(
+                    (
+                        p.name,
+                        p.value_type,
+                        p.description,
+                        bool(p.required),
+                        p.unit,
+                        p.min_value,
+                        p.max_value,
+                        sorted(p.enum_values),
+                        int(p.observed_count),
+                    )
+                    for p in t.properties
+                ),
+            )
+            for t in self.graph_store.list_types()
+        )
+        link_types = sorted(
+            (
+                lt.api_name,
+                lt.display_name,
+                sorted(lt.source_object_types),
+                sorted(lt.target_object_types),
+                sorted(lt.allowed_statuses),
+                sorted(lt.domain_api_names),
+                sorted(lt.source_doc_ids),
+            )
+            for lt in self.graph_store.list_link_types()
+        )
+        entities = sorted(
+            (
+                e.id,
+                e.name,
+                e.entity_type,
+                sorted(e.aliases),
+                e.summary,
+                sorted(e.source_doc_ids),
+                _json.dumps(e.properties, sort_keys=True, ensure_ascii=False, default=str),
+            )
+            for e in self.graph_store.list_entities()
+        )
+        links = sorted(
+            (
+                lk.source_entity_id,
+                lk.relation_type,
+                lk.target_entity_id,
+                lk.status,
+                lk.condition,
+                lk.evidence_excerpt,
+                float(lk.weight),
+                lk.source_doc_id,
+                _json.dumps(lk.properties, sort_keys=True, ensure_ascii=False, default=str),
+            )
+            for lk in self.graph_store.list_links()
+        )
+        facts = sorted(
+            (
+                f.entity_id,
+                f.normalized_key,
+                f.source_doc_id,
+                f.effective_period,
+                f.as_of,
+                _json.dumps(f.value, sort_keys=True, ensure_ascii=False, default=str),
+                f.unit,
+                round(float(f.confidence), 6),
+                f.canonical_metric,
+            )
+            for f in self.graph_store.list_property_facts(source_doc_id=doc_id)
+        )
+        rules = sorted(
+            (
+                r.name,
+                r.rule_type,
+                r.modality,
+                r.status,
+                r.condition,
+                r.action,
+                sorted(r.subject_entities),
+                r.evidence_excerpt,
+                round(float(r.confidence), 6),
+            )
+            for r in self.graph_store.list_rules(document_id=doc_id)
+        )
+        constraints = sorted(
+            (
+                c.name,
+                c.constraint_type,
+                c.target_entity,
+                c.target_property,
+                c.operator,
+                c.value,
+                c.expression,
+                c.severity,
+                c.status,
+                c.evidence_excerpt,
+                round(float(c.confidence), 6),
+            )
+            for c in self.graph_store.list_constraints(document_id=doc_id)
+        )
+        blob = _json.dumps(
+            {
+                "doc_exists": doc_exists,
+                "doc_domains": doc_domains,
+                "domains": domains,
+                "types": types,
+                "link_types": link_types,
+                "entities": entities,
+                "links": links,
+                "facts": facts,
+                "rules": rules,
+                "constraints": constraints,
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+            default=str,
+        ).encode("utf-8")
+        return hashlib.sha256(blob).hexdigest()
 
     @staticmethod
     def _resolve_document_id(

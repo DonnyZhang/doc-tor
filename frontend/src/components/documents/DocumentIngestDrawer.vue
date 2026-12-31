@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, useId, watch } from "vue";
+import { ApiError } from "@/api/client";
 import { documentsApi } from "@/api/modules/documents";
 import FluentBadge from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
@@ -10,6 +11,7 @@ import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
 import { useAuthStore } from "@/stores/auth";
 import { parseTagsCsv } from "@/utils/format";
+import { inspectFileForLinkML } from "@/utils/linkmlDetect";
 
 const props = defineProps<{
   open: boolean;
@@ -18,6 +20,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: "update:open", val: boolean): void;
   (e: "ingested"): void;
+  (e: "openLinkmlImport"): void;
 }>();
 
 const { pick } = useI18n();
@@ -37,6 +40,9 @@ const text = ref("");
 const tagsInput = ref("");
 const saveToDrive = ref(true);
 const queueForAgent = ref(false);
+const linkmlBlockedReason = ref("");
+const inspectingFile = ref(false);
+let fileCheckSeq = 0;
 
 const tabs = computed<PivotTab[]>(() => [
   { id: "file", label: pick("上传文件", "Upload File") },
@@ -66,7 +72,10 @@ function onQueueForAgentChange(checked: boolean) {
 }
 
 function clearFileInput() {
+  fileCheckSeq += 1;
   selectedFile.value = null;
+  linkmlBlockedReason.value = "";
+  inspectingFile.value = false;
   if (fileInputRef.value) {
     fileInputRef.value.value = "";
   }
@@ -80,9 +89,33 @@ function resetForm() {
   tagsInput.value = "";
 }
 
-function onFileChange(e: Event) {
+async function onFileChange(e: Event) {
   const input = e.target as HTMLInputElement;
-  selectedFile.value = input.files?.[0] ?? null;
+  const file = input.files?.[0] ?? null;
+  selectedFile.value = file;
+  linkmlBlockedReason.value = "";
+  if (!file) return;
+
+  const seq = ++fileCheckSeq;
+  inspectingFile.value = true;
+  try {
+    const result = await inspectFileForLinkML(file);
+    if (seq !== fileCheckSeq) return;
+    if (result.isLinkML) {
+      linkmlBlockedReason.value = result.reason || pick("检测到 LinkML YAML 格式文件", "LinkML YAML detected");
+    }
+  } catch {
+    // 客户端预检异常时不阻断，交由后端最终校验拦截
+  } finally {
+    if (seq === fileCheckSeq) {
+      inspectingFile.value = false;
+    }
+  }
+}
+
+function goToLinkMLImport() {
+  emit("update:open", false);
+  emit("openLinkmlImport");
 }
 
 watch(
@@ -118,6 +151,16 @@ const signInAction = useAsyncAction(async () => {
 });
 
 const submitAction = useAsyncAction(async () => {
+  if (mode.value === "file" && linkmlBlockedReason.value) {
+    toast.warning(
+      pick(
+        "检测到 LinkML YAML 格式文件（处理后的文件），不能作为待处理原文档上传或处理",
+        "LinkML YAML artifact cannot be uploaded as a source document.",
+      ),
+    );
+    return;
+  }
+
   const tags = parseTagsCsv(tagsInput.value);
   let useQueue = willQueueForAgent.value;
   let useDrive = willUploadToDrive.value;
@@ -139,48 +182,57 @@ const submitAction = useAsyncAction(async () => {
 
   let storedInDrive = false;
   let ontologyDeferred = false;
-  if (mode.value === "file") {
-    if (!selectedFile.value) {
-      toast.warning(pick("请先选择要上传的文件", "Please choose a file first."));
+  try {
+    if (mode.value === "file") {
+      if (!selectedFile.value) {
+        toast.warning(pick("请先选择要上传的文件", "Please choose a file first."));
+        return;
+      }
+      const res = await documentsApi.uploadFile(selectedFile.value, tags, {
+        saveToDrive: useDrive,
+        queueForAgent: useQueue,
+        deferOntology: useQueue,
+      });
+      storedInDrive = Boolean(res.drive_file);
+      ontologyDeferred = Boolean(res.ontology_deferred);
+    } else if (mode.value === "url") {
+      if (!url.value.trim()) {
+        toast.warning(pick("请输入有效的网页地址", "Please enter a valid URL."));
+        return;
+      }
+      const res = await documentsApi.ingestUrl({
+        url: url.value.trim(),
+        title: title.value.trim() || undefined,
+        tags,
+        saveToDrive: useDrive,
+        queueForAgent: useQueue,
+        deferOntology: useQueue,
+      });
+      storedInDrive = Boolean(res.drive_file);
+      ontologyDeferred = Boolean(res.ontology_deferred);
+    } else {
+      if (!title.value.trim() || !text.value.trim()) {
+        toast.warning(pick("请填写标题和正文内容", "Title and content are required."));
+        return;
+      }
+      const res = await documentsApi.ingestText({
+        title: title.value.trim(),
+        content: text.value,
+        tags,
+        saveToDrive: useDrive,
+        queueForAgent: useQueue,
+        deferOntology: useQueue,
+      });
+      storedInDrive = Boolean(res.drive_file);
+      ontologyDeferred = Boolean(res.ontology_deferred);
+    }
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 400 && err.code === "linkml_artifact_not_ingestible") {
+      linkmlBlockedReason.value = err.message;
+      toast.warning(err.message);
       return;
     }
-    const res = await documentsApi.uploadFile(selectedFile.value, tags, {
-      saveToDrive: useDrive,
-      queueForAgent: useQueue,
-      deferOntology: useQueue,
-    });
-    storedInDrive = Boolean(res.drive_file);
-    ontologyDeferred = Boolean(res.ontology_deferred);
-  } else if (mode.value === "url") {
-    if (!url.value.trim()) {
-      toast.warning(pick("请输入有效的网页地址", "Please enter a valid URL."));
-      return;
-    }
-    const res = await documentsApi.ingestUrl({
-      url: url.value.trim(),
-      title: title.value.trim() || undefined,
-      tags,
-      saveToDrive: useDrive,
-      queueForAgent: useQueue,
-      deferOntology: useQueue,
-    });
-    storedInDrive = Boolean(res.drive_file);
-    ontologyDeferred = Boolean(res.ontology_deferred);
-  } else {
-    if (!title.value.trim() || !text.value.trim()) {
-      toast.warning(pick("请填写标题和正文内容", "Title and content are required."));
-      return;
-    }
-    const res = await documentsApi.ingestText({
-      title: title.value.trim(),
-      content: text.value,
-      tags,
-      saveToDrive: useDrive,
-      queueForAgent: useQueue,
-      deferOntology: useQueue,
-    });
-    storedInDrive = Boolean(res.drive_file);
-    ontologyDeferred = Boolean(res.ontology_deferred);
+    throw err;
   }
 
   if (ontologyDeferred || useQueue) {
@@ -302,10 +354,33 @@ const submitAction = useAsyncAction(async () => {
       </div>
 
       <form :id="formId" class="f-form-stack" @submit.prevent="submitAction.run()">
-        <label v-if="mode === 'file'" class="f-field">
-          <span class="f-label">{{ pick("选择文件", "File") }}</span>
-          <input ref="fileInputRef" name="file" type="file" class="f-input" @change="onFileChange" />
-        </label>
+        <template v-if="mode === 'file'">
+          <label class="f-field">
+            <span class="f-label">{{ pick("选择文件", "File") }}</span>
+            <input ref="fileInputRef" name="file" type="file" class="f-input" @change="onFileChange" />
+          </label>
+          <div v-if="linkmlBlockedReason" class="f-linkml-alert" role="alert">
+            <div class="f-linkml-alert-text">
+              <strong>
+                {{
+                  pick(
+                    "检测到 LinkML YAML 格式文件（处理后的文件），不能作为待处理原文档上传或处理",
+                    "Detected LinkML YAML artifact (processed file); cannot be uploaded as a source document.",
+                  )
+                }}
+              </strong>
+              <span>{{ linkmlBlockedReason }}</span>
+            </div>
+            <FluentButton
+              type="button"
+              size="sm"
+              appearance="primary"
+              @click="goToLinkMLImport"
+            >
+              {{ pick("前往 LinkML 导入", "Go to LinkML Import") }}
+            </FluentButton>
+          </div>
+        </template>
 
         <template v-else-if="mode === 'url'">
           <label class="f-field">
@@ -349,14 +424,15 @@ const submitAction = useAsyncAction(async () => {
         type="submit"
         :form="formId"
         appearance="primary"
-        :loading="submitAction.loading.value"
+        :loading="submitAction.loading.value || inspectingFile"
+        :disabled="mode === 'file' && Boolean(linkmlBlockedReason)"
       >
         {{
           willQueueForAgent
             ? pick("存入 Drive 离线队列", "Queue to Drive for Agent")
             : willUploadToDrive
               ? pick("存入 Google Drive 并摄取", "Save to Drive & Ingest")
-              : pick("开始摄取", "Ingest")
+              : pick("开始添加", "Ingest")
         }}
       </FluentButton>
     </template>
@@ -401,5 +477,25 @@ const submitAction = useAsyncAction(async () => {
   margin-top: 2px;
   flex-shrink: 0;
   accent-color: var(--color-brand-background);
+}
+
+.f-linkml-alert {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-medium);
+  border: 1px solid var(--color-status-warning-fg);
+  background: var(--color-status-warning-bg);
+  color: var(--color-status-warning-fg);
+  font-size: var(--font-size-200);
+}
+
+.f-linkml-alert-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  line-height: 1.45;
 }
 </style>

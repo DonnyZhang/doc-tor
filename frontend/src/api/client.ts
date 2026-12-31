@@ -4,11 +4,15 @@
 
 export class ApiError extends Error {
   readonly status: number;
+  readonly code?: string;
+  readonly detail?: unknown;
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, options?: { code?: string; detail?: unknown }) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.code = options?.code;
+    this.detail = options?.detail;
   }
 }
 
@@ -103,6 +107,10 @@ function formatErrorDetail(detail: unknown): string | null {
     return parts.length ? parts.join("; ") : null;
   }
   if (typeof detail === "object") {
+    const rec = detail as Record<string, unknown>;
+    if (typeof rec.message === "string" && rec.message.trim()) {
+      return rec.message.trim();
+    }
     try {
       return JSON.stringify(detail);
     } catch {
@@ -112,36 +120,52 @@ function formatErrorDetail(detail: unknown): string | null {
   return String(detail);
 }
 
-async function extractErrorMessage(res: Response): Promise<string> {
+function extractErrorCode(detail: unknown): string | undefined {
+  if (detail && typeof detail === "object" && !Array.isArray(detail)) {
+    const code = (detail as Record<string, unknown>).code;
+    if (typeof code === "string" && code.trim()) return code.trim();
+  }
+  return undefined;
+}
+
+async function extractErrorInfo(
+  res: Response,
+): Promise<{ message: string; code?: string; detail?: unknown }> {
   const fallback = `HTTP ${res.status}`;
   const contentType = res.headers.get("content-type") ?? "";
   if (contentType.includes("application/json")) {
     try {
-      const errJson = (await res.json()) as { detail?: unknown; message?: unknown };
-      const formatted =
-        formatErrorDetail(errJson?.detail) ?? formatErrorDetail(errJson?.message);
-      if (formatted) return formatted;
+      const errJson = (await res.json()) as { detail?: unknown; message?: unknown; code?: unknown };
+      const detail = errJson?.detail;
+      const formatted = formatErrorDetail(detail) ?? formatErrorDetail(errJson?.message);
+      const code =
+        extractErrorCode(detail) ??
+        (typeof errJson?.code === "string" && errJson.code.trim() ? errJson.code.trim() : undefined);
+      if (formatted) return { message: formatted, code, detail };
     } catch {
       // Fallback to status string
     }
-    return fallback;
+    return { message: fallback };
   }
 
   try {
     const text = (await res.text()).trim();
-    if (!text) return fallback;
+    if (!text) return { message: fallback };
     try {
-      const errJson = JSON.parse(text) as { detail?: unknown; message?: unknown };
-      const formatted =
-        formatErrorDetail(errJson?.detail) ?? formatErrorDetail(errJson?.message);
-      if (formatted) return formatted;
+      const errJson = JSON.parse(text) as { detail?: unknown; message?: unknown; code?: unknown };
+      const detail = errJson?.detail;
+      const formatted = formatErrorDetail(detail) ?? formatErrorDetail(errJson?.message);
+      const code =
+        extractErrorCode(detail) ??
+        (typeof errJson?.code === "string" && errJson.code.trim() ? errJson.code.trim() : undefined);
+      if (formatted) return { message: formatted, code, detail };
     } catch {
-      if (!text.startsWith("<")) return text.slice(0, 300);
+      if (!text.startsWith("<")) return { message: text.slice(0, 300) };
     }
   } catch {
     // Fallback to status string
   }
-  return fallback;
+  return { message: fallback };
 }
 
 function parseContentDispositionFilename(header: string | null): string | null {
@@ -182,7 +206,8 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
   });
 
   if (!res.ok) {
-    throw new ApiError(await extractErrorMessage(res), res.status);
+    const info = await extractErrorInfo(res);
+    throw new ApiError(info.message, res.status, { code: info.code, detail: info.detail });
   }
 
   if (res.status === 204) return undefined as T;
@@ -207,7 +232,8 @@ export async function apiDownloadBlob(
   });
 
   if (!res.ok) {
-    throw new ApiError(await extractErrorMessage(res), res.status);
+    const info = await extractErrorInfo(res);
+    throw new ApiError(info.message, res.status, { code: info.code, detail: info.detail });
   }
 
   const filename =
@@ -250,7 +276,8 @@ export async function apiStreamSse(
   });
 
   if (!res.ok) {
-    throw new ApiError(await extractErrorMessage(res), res.status);
+    const info = await extractErrorInfo(res);
+    throw new ApiError(info.message, res.status, { code: info.code, detail: info.detail });
   }
   if (!res.body) {
     throw new ApiError(`HTTP ${res.status}`, res.status);

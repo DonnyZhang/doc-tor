@@ -11,7 +11,12 @@ from pathlib import Path
 from typing import Any
 
 from doc_tor.models.document import Chunk, ChunkMetadata, Document, DocumentFormat
-from doc_tor.models.drive import DriveSyncItem, DriveSyncJob, DriveWatchConfig
+from doc_tor.models.drive import (
+    DriveSyncCounts,
+    DriveSyncItem,
+    DriveSyncJob,
+    DriveWatchConfig,
+)
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS documents (
@@ -25,6 +30,8 @@ CREATE TABLE IF NOT EXISTS documents (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_documents_content_hash ON documents(content_hash);
 
 CREATE TABLE IF NOT EXISTS chunks (
     id TEXT PRIMARY KEY,
@@ -90,6 +97,9 @@ CREATE TABLE IF NOT EXISTS entities (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_entities_canonical_type
+    ON entities(canonical_key, entity_type);
 
 CREATE TABLE IF NOT EXISTS entity_links (
     id TEXT PRIMARY KEY,
@@ -386,6 +396,12 @@ CREATE TABLE IF NOT EXISTS drive_sync_items (
     export_extension TEXT NOT NULL DEFAULT '',
     subfolder_tags_json TEXT NOT NULL DEFAULT '[]',
     sync_status TEXT NOT NULL DEFAULT 'pending_new',
+    file_role TEXT NOT NULL DEFAULT 'source',
+    linkml_artifact_detected INTEGER NOT NULL DEFAULT 0,
+    linkml_artifact_files_json TEXT NOT NULL DEFAULT '[]',
+    linkml_artifact_remote_ids_json TEXT NOT NULL DEFAULT '[]',
+    linkml_completion_source TEXT,
+    linkml_artifact_kind TEXT,
     current_stage TEXT NOT NULL DEFAULT '',
     document_id TEXT,
     last_run_id TEXT,
@@ -407,6 +423,8 @@ CREATE INDEX IF NOT EXISTS idx_drive_items_status_updated
     ON drive_sync_items(sync_status, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_drive_items_document_id
     ON drive_sync_items(document_id);
+CREATE INDEX IF NOT EXISTS idx_drive_items_file_role
+    ON drive_sync_items(watch_id, file_role, sync_status);
 
 CREATE TABLE IF NOT EXISTS drive_sync_jobs (
     id TEXT PRIMARY KEY,
@@ -521,6 +539,30 @@ def _row_to_drive_sync_item(row: sqlite3.Row) -> DriveSyncItem:
         export_extension=str(row["export_extension"]),
         subfolder_tags=list(json.loads(row["subfolder_tags_json"])),
         sync_status=str(row["sync_status"]),
+        file_role=str(row["file_role"]) if "file_role" in keys and row["file_role"] else "source",
+        linkml_artifact_detected=(
+            bool(row["linkml_artifact_detected"]) if "linkml_artifact_detected" in keys else False
+        ),
+        linkml_artifact_files=(
+            list(json.loads(row["linkml_artifact_files_json"]))
+            if "linkml_artifact_files_json" in keys and row["linkml_artifact_files_json"]
+            else []
+        ),
+        linkml_artifact_remote_ids=(
+            list(json.loads(row["linkml_artifact_remote_ids_json"]))
+            if "linkml_artifact_remote_ids_json" in keys and row["linkml_artifact_remote_ids_json"]
+            else []
+        ),
+        linkml_completion_source=(
+            str(row["linkml_completion_source"])
+            if "linkml_completion_source" in keys and row["linkml_completion_source"]
+            else None
+        ),
+        linkml_artifact_kind=(
+            str(row["linkml_artifact_kind"])
+            if "linkml_artifact_kind" in keys and row["linkml_artifact_kind"]
+            else None
+        ),
         current_stage=str(row["current_stage"]),
         document_id=str(row["document_id"]) if row["document_id"] is not None else None,
         last_run_id=str(row["last_run_id"]) if row["last_run_id"] is not None else None,
@@ -557,7 +599,7 @@ def _row_to_drive_sync_job(row: sqlite3.Row) -> DriveSyncJob:
     )
 
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 
 class Database:
@@ -1171,12 +1213,183 @@ class Database:
                 ON drive_sync_jobs(status)
             """
         )
+        self.conn.execute("PRAGMA user_version = 9;")
+
+    def _migrate_to_v10(self) -> None:
+        """Migrate databases below v10 for LinkML artifact fields and uniqueness indexes."""
+        item_cols = {
+            str(r["name"])
+            for r in self.conn.execute("PRAGMA table_info(drive_sync_items)").fetchall()
+        }
+        if item_cols:
+            for col_name, col_ddl in (
+                ("file_role", "TEXT NOT NULL DEFAULT 'source'"),
+                ("linkml_artifact_detected", "INTEGER NOT NULL DEFAULT 0"),
+                ("linkml_artifact_files_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("linkml_artifact_remote_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("linkml_completion_source", "TEXT"),
+                ("linkml_artifact_kind", "TEXT"),
+            ):
+                if col_name not in item_cols:
+                    self.conn.execute(
+                        f"ALTER TABLE drive_sync_items ADD COLUMN {col_name} {col_ddl}"
+                    )
+            self.conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_drive_items_file_role
+                    ON drive_sync_items(watch_id, file_role, sync_status)
+                """
+            )
+
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_documents_content_hash ON documents(content_hash)"
+        )
+
+        # Ensure entities canonical uniqueness index exists
+        self.conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_entities_canonical_type
+                ON entities(canonical_key, entity_type)
+            """
+        )
+
+        # Deduplicate drive_watch_configs sharing a non-empty resolved_folder_id safely
+        # (keep enabled / most recently synced / latest row; migrate non-conflicting sync items
+        # and clear resolved_folder_id + disable superseded duplicates without dropping history).
+        dup_folders = self.conn.execute(
+            """
+            SELECT resolved_folder_id
+            FROM drive_watch_configs
+            WHERE resolved_folder_id != ''
+            GROUP BY resolved_folder_id
+            HAVING COUNT(*) > 1
+            """
+        ).fetchall()
+        for dup in dup_folders:
+            folder_id = str(dup["resolved_folder_id"])
+            rows = self.conn.execute(
+                """
+                SELECT id FROM drive_watch_configs
+                WHERE resolved_folder_id = ?
+                ORDER BY
+                    enabled DESC,
+                    (last_synced_at IS NOT NULL) DESC,
+                    updated_at DESC,
+                    rowid DESC
+                """,
+                (folder_id,),
+            ).fetchall()
+            keeper_id = str(rows[0]["id"])
+            for loser in rows[1:]:
+                loser_id = str(loser["id"])
+                self.conn.execute(
+                    """
+                    UPDATE OR IGNORE drive_sync_items
+                    SET watch_id = ?
+                    WHERE watch_id = ?
+                    """,
+                    (keeper_id, loser_id),
+                )
+                self.conn.execute(
+                    """
+                    UPDATE drive_watch_configs
+                    SET resolved_folder_id = '', enabled = 0
+                    WHERE id = ?
+                    """,
+                    (loser_id,),
+                )
+        self.conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_drive_watch_resolved_folder_id
+                ON drive_watch_configs(resolved_folder_id)
+                WHERE resolved_folder_id != ''
+            """
+        )
+
+        # Deduplicate entity_links before enforcing unique triple index
+        self.conn.execute(
+            """
+            DELETE FROM entity_links
+            WHERE rowid NOT IN (
+                SELECT rowid FROM (
+                    SELECT
+                        rowid,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY source_entity_id, relation_type, target_entity_id
+                            ORDER BY
+                                weight DESC,
+                                (evidence_chunk_id IS NOT NULL) DESC,
+                                (source_doc_id != '') DESC,
+                                created_at DESC,
+                                rowid DESC
+                        ) AS rn
+                    FROM entity_links
+                )
+                WHERE rn = 1
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_links_unique_triple
+                ON entity_links(source_entity_id, relation_type, target_entity_id)
+            """
+        )
+
+        # Deduplicate entity_property_facts before enforcing unique key index
+        self.conn.execute(
+            """
+            DELETE FROM entity_property_facts
+            WHERE rowid NOT IN (
+                SELECT rowid FROM (
+                    SELECT
+                        rowid,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY entity_id, normalized_key, source_doc_id, effective_period
+                            ORDER BY
+                                as_of DESC,
+                                created_at DESC,
+                                confidence DESC,
+                                rowid DESC
+                        ) AS rn
+                    FROM entity_property_facts
+                )
+                WHERE rn = 1
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_entity_facts_unique_key
+                ON entity_property_facts(
+                    entity_id, normalized_key, source_doc_id, effective_period
+                )
+            """
+        )
+
         self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
     def initialize(self) -> None:
         """Create schema tables and apply pending migrations idempotently."""
         with self._lock:
             current_version = self.schema_version()
+            existing_entity_cols = {
+                str(r["name"])
+                for r in self.conn.execute("PRAGMA table_info(entities)").fetchall()
+            }
+            if existing_entity_cols:
+                if "canonical_key" not in existing_entity_cols:
+                    self.conn.execute(
+                        "ALTER TABLE entities ADD COLUMN canonical_key TEXT NOT NULL DEFAULT ''"
+                    )
+                    self.conn.execute(
+                        "UPDATE entities SET canonical_key = normalized_name "
+                        "WHERE canonical_key = ''"
+                    )
+                if "scope" not in existing_entity_cols:
+                    self.conn.execute(
+                        "ALTER TABLE entities ADD COLUMN scope TEXT NOT NULL DEFAULT 'global'"
+                    )
             existing_link_cols = {
                 str(r["name"])
                 for r in self.conn.execute("PRAGMA table_info(entity_links)").fetchall()
@@ -1191,6 +1404,23 @@ class Database:
                 for col, col_spec in link_col_ddls:
                     if col not in existing_link_cols:
                         self.conn.execute(f"ALTER TABLE entity_links ADD COLUMN {col} {col_spec}")
+            existing_drive_item_cols = {
+                str(r["name"])
+                for r in self.conn.execute("PRAGMA table_info(drive_sync_items)").fetchall()
+            }
+            if existing_drive_item_cols:
+                for col, col_spec in (
+                    ("file_role", "TEXT NOT NULL DEFAULT 'source'"),
+                    ("linkml_artifact_detected", "INTEGER NOT NULL DEFAULT 0"),
+                    ("linkml_artifact_files_json", "TEXT NOT NULL DEFAULT '[]'"),
+                    ("linkml_artifact_remote_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
+                    ("linkml_completion_source", "TEXT"),
+                    ("linkml_artifact_kind", "TEXT"),
+                ):
+                    if col not in existing_drive_item_cols:
+                        self.conn.execute(
+                            f"ALTER TABLE drive_sync_items ADD COLUMN {col} {col_spec}"
+                        )
             self.conn.executescript(_SCHEMA_SQL)
             with self.conn:
                 if current_version < 2:
@@ -1243,6 +1473,26 @@ class Database:
                         or "drive_sync_jobs" not in tables
                     ):
                         self._migrate_to_v9()
+                if current_version < 10:
+                    self._migrate_to_v10()
+                elif current_version == 10:
+                    item_cols = {
+                        str(r["name"])
+                        for r in self.conn.execute("PRAGMA table_info(drive_sync_items)").fetchall()
+                    }
+                    indexes = {
+                        str(r["name"])
+                        for r in self.conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type = 'index'"
+                        ).fetchall()
+                    }
+                    if (
+                        "file_role" not in item_cols
+                        or "idx_drive_watch_resolved_folder_id" not in indexes
+                        or "idx_links_unique_triple" not in indexes
+                        or "idx_entity_facts_unique_key" not in indexes
+                    ):
+                        self._migrate_to_v10()
                 elif current_version < SCHEMA_VERSION:
                     self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
@@ -1923,13 +2173,16 @@ class Database:
                     detected_format, size_bytes, remote_checksum, remote_modified_at,
                     remote_version, web_view_link, is_google_workspace_doc,
                     export_mime_type, export_extension, subfolder_tags_json,
-                    sync_status, current_stage, document_id, last_run_id,
+                    sync_status, file_role, linkml_artifact_detected,
+                    linkml_artifact_files_json, linkml_artifact_remote_ids_json,
+                    linkml_completion_source, linkml_artifact_kind,
+                    current_stage, document_id, last_run_id,
                     last_processed_checksum, last_processed_modified_at,
                     last_processed_at, extracted_summary_json, last_error,
                     retry_count, discovered_at, updated_at
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     watch_id=excluded.watch_id,
@@ -1948,6 +2201,12 @@ class Database:
                     export_extension=excluded.export_extension,
                     subfolder_tags_json=excluded.subfolder_tags_json,
                     sync_status=excluded.sync_status,
+                    file_role=excluded.file_role,
+                    linkml_artifact_detected=excluded.linkml_artifact_detected,
+                    linkml_artifact_files_json=excluded.linkml_artifact_files_json,
+                    linkml_artifact_remote_ids_json=excluded.linkml_artifact_remote_ids_json,
+                    linkml_completion_source=excluded.linkml_completion_source,
+                    linkml_artifact_kind=excluded.linkml_artifact_kind,
                     current_stage=excluded.current_stage,
                     document_id=excluded.document_id,
                     last_run_id=excluded.last_run_id,
@@ -1977,6 +2236,12 @@ class Database:
                     item.export_extension,
                     json.dumps(item.subfolder_tags, ensure_ascii=False),
                     item.sync_status,
+                    item.file_role,
+                    int(item.linkml_artifact_detected),
+                    json.dumps(item.linkml_artifact_files, ensure_ascii=False),
+                    json.dumps(item.linkml_artifact_remote_ids, ensure_ascii=False),
+                    item.linkml_completion_source,
+                    item.linkml_artifact_kind,
                     item.current_stage,
                     item.document_id,
                     item.last_run_id,
@@ -2028,6 +2293,7 @@ class Database:
         watch_id: str | None = None,
         statuses: list[str] | None = None,
         query: str | None = None,
+        include_artifacts: bool = False,
         limit: int = 500,
     ) -> list[DriveSyncItem]:
         clauses: list[str] = []
@@ -2035,11 +2301,46 @@ class Database:
         if watch_id is not None and watch_id.strip():
             clauses.append("i.watch_id = ?")
             params.append(watch_id.strip())
-        cleaned_statuses = [s.strip() for s in (statuses or []) if s and s.strip()]
-        if cleaned_statuses:
+
+        raw_statuses = [s.strip() for s in (statuses or []) if s and s.strip()]
+        wants_all_with_artifacts = "all_with_artifacts" in raw_statuses
+        wants_all_sources = "all" in raw_statuses
+        expanded_statuses: list[str] = []
+        for status_val in raw_statuses:
+            if status_val in {"all", "all_with_artifacts"}:
+                continue
+            if status_val == "pending":
+                expanded_statuses.extend(["pending_new", "pending_updated"])
+            else:
+                expanded_statuses.append(status_val)
+        # Preserve order while deduplicating
+        cleaned_statuses = list(dict.fromkeys(expanded_statuses))
+        explicit_artifact_request = (
+            include_artifacts
+            or wants_all_with_artifacts
+            or ("linkml_artifact" in cleaned_statuses)
+        )
+
+        if cleaned_statuses and not (wants_all_sources or wants_all_with_artifacts):
             placeholders = ",".join("?" for _ in cleaned_statuses)
-            clauses.append(f"i.sync_status IN ({placeholders})")
-            params.extend(cleaned_statuses)
+            if cleaned_statuses == ["linkml_artifact"]:
+                clauses.append(
+                    "(i.sync_status = 'linkml_artifact' OR i.file_role = 'linkml_artifact')"
+                )
+            elif "linkml_artifact" in cleaned_statuses:
+                clauses.append(
+                    f"(i.sync_status IN ({placeholders}) OR i.file_role = 'linkml_artifact')"
+                )
+                params.extend(cleaned_statuses)
+            else:
+                clauses.append(f"i.sync_status IN ({placeholders})")
+                params.extend(cleaned_statuses)
+
+        if not explicit_artifact_request:
+            clauses.append(
+                "(i.file_role != 'linkml_artifact' AND i.sync_status != 'linkml_artifact')"
+            )
+
         if query is not None and query.strip():
             like_val = f"%{query.strip().lower()}%"
             clauses.append(
@@ -2066,10 +2367,12 @@ class Database:
                         WHEN 'pending_updated' THEN 2
                         WHEN 'pending_new' THEN 3
                         WHEN 'failed' THEN 4
-                        WHEN 'processed' THEN 5
-                        WHEN 'missing_remote' THEN 6
-                        WHEN 'ignored' THEN 7
-                        ELSE 8
+                        WHEN 'linkml_completed' THEN 5
+                        WHEN 'processed' THEN 6
+                        WHEN 'missing_remote' THEN 7
+                        WHEN 'ignored' THEN 8
+                        WHEN 'linkml_artifact' THEN 9
+                        ELSE 10
                     END ASC,
                     i.updated_at DESC,
                     i.rel_path ASC
@@ -2090,14 +2393,58 @@ class Database:
         with self._lock:
             rows = self.conn.execute(
                 f"""
-                SELECT sync_status, COUNT(*) AS cnt
+                SELECT
+                    CASE
+                        WHEN file_role = 'linkml_artifact' THEN 'linkml_artifact'
+                        ELSE sync_status
+                    END AS effective_status,
+                    COUNT(*) AS cnt
                 FROM drive_sync_items
                 {where_sql}
-                GROUP BY sync_status
+                GROUP BY effective_status
                 """,
                 tuple(params),
             ).fetchall()
-        return {str(r["sync_status"]): int(r["cnt"]) for r in rows}
+        return {str(r["effective_status"]): int(r["cnt"]) for r in rows}
+
+    def get_drive_sync_counts(self, watch_id: str | None = None) -> DriveSyncCounts:
+        """Compute aggregated DriveSyncCounts where pending_total excludes artifacts/completed."""
+        raw = self.count_drive_sync_items_by_status(watch_id=watch_id)
+        pending_new = int(raw.get("pending_new", 0))
+        pending_updated = int(raw.get("pending_updated", 0))
+        queued = int(raw.get("queued", 0))
+        processing = int(raw.get("processing", 0))
+        linkml_completed = int(raw.get("linkml_completed", 0))
+        linkml_artifacts = int(raw.get("linkml_artifact", 0))
+        processed = int(raw.get("processed", 0))
+        failed = int(raw.get("failed", 0))
+        ignored = int(raw.get("ignored", 0))
+        missing_remote = int(raw.get("missing_remote", 0))
+        total_sources = (
+            pending_new
+            + pending_updated
+            + queued
+            + processing
+            + linkml_completed
+            + processed
+            + failed
+            + ignored
+            + missing_remote
+        )
+        return DriveSyncCounts(
+            total=total_sources,
+            pending_new=pending_new,
+            pending_updated=pending_updated,
+            queued=queued,
+            processing=processing,
+            linkml_completed=linkml_completed,
+            linkml_artifacts=linkml_artifacts,
+            processed=processed,
+            failed=failed,
+            ignored=ignored,
+            missing_remote=missing_remote,
+            pending_total=pending_new + pending_updated,
+        )
 
     def detach_deleted_document_from_drive_items(self, doc_id: str) -> int:
         now = datetime.now(UTC).isoformat()
@@ -2114,6 +2461,7 @@ class Database:
                     extracted_summary_json = '{}',
                     updated_at = ?
                 WHERE document_id = ?
+                  AND file_role != 'linkml_artifact'
                 """,
                 (now, doc_id),
             )

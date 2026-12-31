@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { driveApi } from "@/api/modules/drive";
-import LinkMLImportDrawer from "@/components/documents/LinkMLImportDrawer.vue";
 import FluentBadge, { type BadgeTone } from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
 import FluentCard from "@/components/ui/FluentCard.vue";
@@ -39,6 +38,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: "dissect", target: { id: string; title: string }): void;
   (e: "imported"): void;
+  (e: "openLinkmlImport", target?: { docId?: string; title?: string; watchId?: string; tab?: "import" | "protocol" }): void;
 }>();
 
 const { pick } = useI18n();
@@ -52,7 +52,7 @@ function readAutoCheckPref(): boolean {
     if (raw === "false" || raw === "0") return false;
     if (raw === "true" || raw === "1") return true;
   } catch {
-    // Ignore restricted storage environments
+    // 忽略受限存储环境错误
   }
   return true;
 }
@@ -61,69 +61,77 @@ function writeAutoCheckPref(enabled: boolean): void {
   try {
     localStorage.setItem(AUTO_CHECK_STORAGE_KEY, enabled ? "true" : "false");
   } catch {
-    // Ignore restricted storage environments
+    // 忽略受限存储环境错误
   }
 }
 
 const manifest = ref<AgentManifestResponse | null>(null);
+const expanded = ref(false);
+const showAllItems = ref(false);
 const autoCheckEnabled = ref<boolean>(readAutoCheckPref());
 const importingDocId = ref<string | null>(null);
-
-const drawerOpen = ref(false);
-const drawerInitialTab = ref<"import" | "protocol">("import");
-const drawerDocId = ref("");
-const drawerDocTitle = ref("");
+const globalImporting = ref(false);
 
 let autoCheckTimer: ReturnType<typeof setInterval> | null = null;
-let lastNotifiedCompletedSignature = "";
+let manifestRequestSeq = 0;
+
+/**
+ * 统一目录上下文：优先跟随 DriveSyncPanel 当前选中的 watchId，
+ * 仅在未选择具体目录且账号已绑定云盘存储时使用账号绑定目录，
+ * 严禁静默回退到其他无关目录的 manifest.json。
+ */
+const selectedWatchId = computed(() => props.watchId || driveStore.activeWatchId || "");
 
 const activeDriveFolderId = computed(() =>
-  authStore.isDriveStorageActive ? authStore.storageProfile?.driveFolderId || "" : "",
+  !selectedWatchId.value && authStore.isDriveStorageActive
+    ? authStore.storageProfile?.driveFolderId || ""
+    : "",
 );
 
 const activeDriveFolderName = computed(() =>
-  authStore.isDriveStorageActive ? authStore.storageProfile?.driveFolderName || "" : "",
+  !selectedWatchId.value && authStore.isDriveStorageActive
+    ? authStore.storageProfile?.driveFolderName || ""
+    : "",
 );
 
-const fallbackWatchId = computed(() => {
-  if (props.watchId) return props.watchId;
-  if (driveStore.activeWatchId) return driveStore.activeWatchId;
-  return (
-    driveStore.watches.find((w) => w.enabled)?.id ||
-    driveStore.watches[0]?.id ||
-    ""
-  );
-});
-
 const hasManifestSource = computed(() =>
-  Boolean(activeDriveFolderId.value || fallbackWatchId.value),
+  Boolean(selectedWatchId.value || activeDriveFolderId.value),
+);
+
+const isImportBusy = computed(
+  () => globalImporting.value || Boolean(importingDocId.value) || driveStore.actionBusy,
 );
 
 const counts = computed<AgentManifestCounts>(
   () => manifest.value?.counts ?? EMPTY_COUNTS,
 );
 
-const manifestItems = computed<AgentManifestItem[]>(
-  () => manifest.value?.items ?? [],
-);
+const actionableCount = computed(() => counts.value.completed + counts.value.failed);
+
+const displayedItems = computed<AgentManifestItem[]>(() => {
+  const all = manifest.value?.items ?? [];
+  if (showAllItems.value) return all;
+  // 默认收敛为待导入/异常条目，避免与主同步表格重叠
+  return all.filter((it) => it.status === "completed" || it.status === "failed");
+});
 
 const columns = computed<DataListColumn[]>(() => [
   { key: "doc", label: pick("文档与来源", "Document & Source"), width: "minmax(210px, 1.85fr)" },
   { key: "status", label: pick("状态", "Status"), width: "minmax(130px, 0.95fr)" },
-  { key: "artifacts", label: pick("回传产物", "Return Artifacts"), width: "minmax(185px, 1.4fr)" },
+  { key: "artifacts", label: pick("回传产物", "Return Artifacts"), width: "minmax(200px, 1.5fr)" },
   { key: "time", label: pick("时间", "Time"), width: "144px", nowrap: true },
-  { key: "actions", label: pick("操作", "Actions"), width: "180px", align: "right", nowrap: true },
+  { key: "actions", label: pick("操作", "Actions"), width: "184px", align: "right", nowrap: true },
 ]);
 
 function resolveContext(): { folder_id?: string; folder_name?: string; watch_id?: string } | null {
+  if (selectedWatchId.value) {
+    return { watch_id: selectedWatchId.value };
+  }
   if (activeDriveFolderId.value) {
     return {
       folder_id: activeDriveFolderId.value,
       folder_name: activeDriveFolderName.value || undefined,
     };
-  }
-  if (fallbackWatchId.value) {
-    return { watch_id: fallbackWatchId.value };
   }
   return null;
 }
@@ -135,8 +143,8 @@ async function ensureInteractiveDriveAuth(): Promise<boolean> {
   if (!ok) {
     toast.warning(
       pick(
-        "请先完成 Google Drive 授权后再访问离线 Agent 队列",
-        "Please authorize Google Drive to access the offline Agent queue.",
+        "请先完成 Google Drive 授权后再访问离线助手交接清单",
+        "Please authorize Google Drive to access the offline assistant manifest.",
       ),
     );
     return false;
@@ -149,11 +157,11 @@ function itemStatusBadge(status: string): { tone: BadgeTone; label: string } {
     case "pending":
       return { tone: "warning", label: pick("待认领", "Pending") };
     case "processing":
-      return { tone: "info", label: pick("剖析中", "Processing") };
+      return { tone: "info", label: pick("处理中", "Processing") };
     case "completed":
       return { tone: "brand", label: pick("已回传 · 待导入", "Completed · Ready") };
     case "imported":
-      return { tone: "success", label: pick("已入本体库", "Imported") };
+      return { tone: "success", label: pick("已入库", "Imported") };
     case "failed":
       return { tone: "danger", label: pick("失败", "Failed") };
     default:
@@ -171,34 +179,18 @@ function itemTimestamp(item: AgentManifestItem): { label: string; value: string 
   return { label: pick("入队于", "Queued"), value: formatDateTime(item.created_at) };
 }
 
-function notifyCompletedIfNeeded(res: AgentManifestResponse) {
-  if (res.counts.completed <= 0) {
-    lastNotifiedCompletedSignature = "";
-    return;
-  }
-  const sig = `${res.folder_id}:${res.counts.completed}:${res.updated_at}`;
-  if (sig === lastNotifiedCompletedSignature) return;
-  lastNotifiedCompletedSignature = sig;
-  toast.info(
-    pick(
-      `发现 ${res.counts.completed} 份离线 Agent 回传的 LinkML 模型待导入，点击「扫描并导入 LinkML 结果」即可合并入本体库`,
-      `${res.counts.completed} offline Agent LinkML result(s) ready — click 'Scan & Import LinkML' to merge.`,
-    ),
-  );
-}
-
 function summarizeImportToast(res: DriveLinkMLImportResponse) {
   if (res.imported_count > 0 && res.failed_count === 0) {
     toast.success(
       pick(
-        `LinkML 导入完成：成功导入 ${res.imported_count} 篇（扫描 ${res.scanned} 条，跳过 ${res.skipped_count} 条）`,
+        `LinkML 导入完成：成功 ${res.imported_count} 篇（扫描 ${res.scanned} 条，跳过 ${res.skipped_count} 条）`,
         `Imported ${res.imported_count} LinkML package(s) (scanned ${res.scanned}, skipped ${res.skipped_count}).`,
       ),
     );
   } else if (res.imported_count > 0 && res.failed_count > 0) {
     toast.warning(
       pick(
-        `部分导入完成：成功 ${res.imported_count} 篇，失败 ${res.failed_count} 篇，请查看失败条目详情`,
+        `部分导入完成：成功 ${res.imported_count} 篇，失败 ${res.failed_count} 篇`,
         `Partial import: ${res.imported_count} imported, ${res.failed_count} failed.`,
       ),
     );
@@ -213,8 +205,8 @@ function summarizeImportToast(res: DriveLinkMLImportResponse) {
   } else {
     toast.info(
       pick(
-        `扫描 ${res.scanned} 条清单项，暂无新的待导入 LinkML 结果`,
-        `Scanned ${res.scanned} manifest item(s); no new LinkML results ready to import.`,
+        `已扫描 ${res.scanned} 条清单项，暂无新的待导入 LinkML 结果`,
+        `Scanned ${res.scanned} manifest item(s); no new LinkML results ready.`,
       ),
     );
   }
@@ -223,14 +215,21 @@ function summarizeImportToast(res: DriveLinkMLImportResponse) {
 const silentFetchManifestAction = useAsyncAction(
   async () => {
     const ctx = resolveContext();
-    if (!ctx) return null;
+    if (!ctx) {
+      manifest.value = null;
+      return null;
+    }
     if (ctx.folder_id && !authStore.hasValidDriveToken) return null;
+    const seq = ++manifestRequestSeq;
     const res = await driveApi.getAgentManifest({
       folder_id: ctx.folder_id,
       watch_id: ctx.watch_id,
     });
+    if (seq !== manifestRequestSeq) return null;
     manifest.value = res;
-    notifyCompletedIfNeeded(res);
+    if (res.counts.completed > 0 || res.counts.failed > 0) {
+      expanded.value = true;
+    }
     return res;
   },
   { silentError: true },
@@ -241,22 +240,24 @@ const refreshManifestAction = useAsyncAction(async () => {
   if (!ctx) {
     toast.warning(
       pick(
-        "请先绑定 Google Drive 存储目录或配置本地同步目录",
-        "Please bind a Google Drive folder or configure a sync watch first.",
+        "请在上方选择具体同步目录或绑定 Google Drive 存储目录",
+        "Select a specific sync folder above or bind a Google Drive folder first.",
       ),
     );
     return;
   }
   if (!(await ensureInteractiveDriveAuth())) return;
+  const seq = ++manifestRequestSeq;
   const res = await driveApi.getAgentManifest({
     folder_id: ctx.folder_id,
     watch_id: ctx.watch_id,
   });
+  if (seq !== manifestRequestSeq) return;
   manifest.value = res;
   toast.success(
     pick(
-      `清单已刷新：共 ${res.counts.total} 项（待认领 ${res.counts.pending} · 待导入 ${res.counts.completed} · 已导入 ${res.counts.imported}）`,
-      `Manifest refreshed: ${res.counts.total} total (${res.counts.pending} pending, ${res.counts.completed} ready, ${res.counts.imported} imported).`,
+      `交接清单已刷新：待导入 ${res.counts.completed} · 失败 ${res.counts.failed} · 共 ${res.counts.total} 项`,
+      `Manifest refreshed: ${res.counts.completed} ready, ${res.counts.failed} failed, ${res.counts.total} total.`,
     ),
   );
 });
@@ -266,8 +267,8 @@ const syncProtocolAction = useAsyncAction(async () => {
   if (!ctx) {
     toast.warning(
       pick(
-        "请先绑定 Google Drive 存储目录或配置同步目录后再同步协议",
-        "Please bind a Google Drive folder or sync watch before syncing protocol.",
+        "请先选择具体同步目录或绑定 Google Drive 存储目录后再同步协议",
+        "Please select a sync folder or bind Google Drive before syncing protocol.",
       ),
     );
     return;
@@ -280,54 +281,70 @@ const syncProtocolAction = useAsyncAction(async () => {
   });
   toast.success(
     res.unchanged
-      ? pick(
-          `${res.filename} 已是最新版本`,
-          `${res.filename} is already up to date.`,
-        )
-      : pick(
-          `已将 ${res.filename} 同步至 Google Drive 根目录`,
-          `Synced ${res.filename} to Google Drive root.`,
-        ),
+      ? pick(`${res.filename} 已是最新版本`, `${res.filename} is already up to date.`)
+      : pick(`已将 ${res.filename} 同步至 Google Drive 根目录`, `Synced ${res.filename} to Drive root.`),
   );
   await silentFetchManifestAction.run();
 });
 
 const importAllAction = useAsyncAction(async () => {
+  if (isImportBusy.value) return;
   const ctx = resolveContext();
   if (!ctx) {
     toast.warning(
       pick(
-        "请先绑定 Google Drive 存储目录或配置同步目录",
-        "Please bind a Google Drive folder or configure a sync watch first.",
+        "请先选择具体同步目录或绑定 Google Drive 存储目录",
+        "Please select a sync folder or bind a Google Drive folder first.",
       ),
     );
     return;
   }
   if (!(await ensureInteractiveDriveAuth())) return;
-  const res = await driveApi.importDriveLinkML({
-    folder_id: ctx.folder_id,
-    watch_id: ctx.watch_id,
-  });
-  summarizeImportToast(res);
-  await silentFetchManifestAction.run();
-  if (res.imported_count > 0) {
-    emit("imported");
+  globalImporting.value = true;
+  try {
+    const res = await driveStore.withActionLock(() =>
+      driveApi.importDriveLinkML({
+        folder_id: ctx.folder_id,
+        watch_id: ctx.watch_id,
+      }),
+    );
+    if (!res) return;
+    summarizeImportToast(res);
+    await silentFetchManifestAction.run();
+    if (res.imported_count > 0) {
+      emit("imported");
+    }
+  } finally {
+    globalImporting.value = false;
   }
 });
 
 const importSingleAction = useAsyncAction(
   async (item: AgentManifestItem, forceReimport: boolean = false) => {
+    if (isImportBusy.value) return;
+    if (item.status === "imported" && forceReimport) {
+      const confirmed = window.confirm(
+        pick(
+          `文档「${item.title || item.doc_id}」已导入本体库，确认重新导入吗？`,
+          `'${item.title || item.doc_id}' is already imported. Re-import it?`,
+        ),
+      );
+      if (!confirmed) return;
+    }
     const ctx = resolveContext();
     if (!ctx) return;
     if (!(await ensureInteractiveDriveAuth())) return;
     importingDocId.value = item.doc_id;
     try {
-      const res = await driveApi.importDriveLinkML({
-        folder_id: ctx.folder_id,
-        watch_id: ctx.watch_id,
-        doc_ids: [item.doc_id],
-        force_reimport: forceReimport,
-      });
+      const res = await driveStore.withActionLock(() =>
+        driveApi.importDriveLinkML({
+          folder_id: ctx.folder_id,
+          watch_id: ctx.watch_id,
+          doc_ids: [item.doc_id],
+          force_reimport: forceReimport,
+        }),
+      );
+      if (!res) return;
       summarizeImportToast(res);
       await silentFetchManifestAction.run();
       if (res.imported_count > 0) {
@@ -339,11 +356,13 @@ const importSingleAction = useAsyncAction(
   },
 );
 
-function openDrawer(tab: "import" | "protocol", item?: AgentManifestItem) {
-  drawerInitialTab.value = tab;
-  drawerDocId.value = item?.doc_id ?? "";
-  drawerDocTitle.value = item?.title ?? "";
-  drawerOpen.value = true;
+function openManualDrawer(tab: "import" | "protocol", item?: AgentManifestItem) {
+  emit("openLinkmlImport", {
+    tab,
+    docId: item?.doc_id,
+    title: item?.title,
+    watchId: selectedWatchId.value || undefined,
+  });
 }
 
 function onOfflineQueueModeToggle(checked: boolean) {
@@ -355,17 +374,6 @@ function onAutoCheckToggle(checked: boolean) {
   writeAutoCheckPref(checked);
 }
 
-async function handleDrawerImported() {
-  emit("imported");
-  if (authStore.isDriveStorageReady || (!activeDriveFolderId.value && fallbackWatchId.value)) {
-    await silentFetchManifestAction.run();
-  }
-}
-
-async function handleProtocolSynced() {
-  await silentFetchManifestAction.run();
-}
-
 function stopAutoCheckInterval() {
   if (autoCheckTimer !== null) {
     clearInterval(autoCheckTimer);
@@ -375,40 +383,42 @@ function stopAutoCheckInterval() {
 
 function syncAutoCheckInterval() {
   stopAutoCheckInterval();
-  if (!autoCheckEnabled.value || !authStore.isDriveStorageReady) return;
+  if (!autoCheckEnabled.value || !hasManifestSource.value) return;
   autoCheckTimer = setInterval(() => {
     if (document.visibilityState === "hidden") return;
-    if (!authStore.isDriveStorageReady || silentFetchManifestAction.loading.value) return;
+    if (!hasManifestSource.value || silentFetchManifestAction.loading.value) return;
+    if (activeDriveFolderId.value && !authStore.hasValidDriveToken) return;
     void silentFetchManifestAction.run();
   }, AUTO_CHECK_INTERVAL_MS);
 }
 
 watch(
-  () => [autoCheckEnabled.value, authStore.isDriveStorageReady] as const,
-  ([enabled, driveReady], prev) => {
-    syncAutoCheckInterval();
-    const wasReady = prev?.[1] ?? false;
-    if (enabled && driveReady && (!wasReady || !manifest.value)) {
-      void silentFetchManifestAction.run();
+  () => [selectedWatchId.value, activeDriveFolderId.value] as const,
+  ([nextWatch, nextFolder], prev) => {
+    const changed = nextWatch !== prev?.[0] || nextFolder !== prev?.[1];
+    if (changed) {
+      manifest.value = null;
+      if (hasManifestSource.value) {
+        void silentFetchManifestAction.run();
+      }
+      syncAutoCheckInterval();
     }
   },
 );
 
 watch(
-  () => fallbackWatchId.value,
-  (nextWatch, prevWatch) => {
-    if (!activeDriveFolderId.value && nextWatch && nextWatch !== prevWatch) {
-      void silentFetchManifestAction.run();
-    }
+  () => [autoCheckEnabled.value, authStore.isDriveStorageReady] as const,
+  () => {
+    syncAutoCheckInterval();
   },
 );
 
 onMounted(() => {
-  if (autoCheckEnabled.value && authStore.isDriveStorageReady) {
-    void silentFetchManifestAction.run();
+  if (hasManifestSource.value) {
+    if (!activeDriveFolderId.value || authStore.hasValidDriveToken) {
+      void silentFetchManifestAction.run();
+    }
     syncAutoCheckInterval();
-  } else if (!activeDriveFolderId.value && fallbackWatchId.value) {
-    void silentFetchManifestAction.run();
   }
 });
 
@@ -420,297 +430,270 @@ onBeforeUnmount(() => {
 <template>
   <FluentCard padding="md" class="f-agent-card">
     <div class="f-agent-head">
-      <div class="f-agent-title-block">
-        <div class="f-agent-title-row">
-          <h2 class="f-agent-title">
-            {{ pick("离线 Agent 队列与 LinkML 回传", "Offline Agent Queue & LinkML Return") }}
-          </h2>
-          <FluentBadge v-if="manifest?.folder_name" tone="neutral" shape="rounded">
-            {{ manifest.folder_name }}
-          </FluentBadge>
-          <FluentBadge
-            v-if="manifest"
-            :tone="manifest.protocol_exists ? 'neutral' : 'warning'"
-            shape="rounded"
-          >
-            {{
-              manifest.protocol_exists
-                ? "AGENT_PROTOCOL.md ✓"
-                : pick("未同步 AGENT_PROTOCOL.md", "Protocol missing")
-            }}
-          </FluentBadge>
-        </div>
-
-        <div class="f-agent-badges">
-          <FluentBadge :tone="counts.pending > 0 ? 'warning' : 'neutral'">
-            {{ pick(`待认领 ${counts.pending}`, `${counts.pending} pending`) }}
-          </FluentBadge>
-          <FluentBadge v-if="counts.processing > 0" tone="info">
-            {{ pick(`剖析中 ${counts.processing}`, `${counts.processing} processing`) }}
-          </FluentBadge>
-          <FluentBadge :tone="counts.completed > 0 ? 'brand' : 'neutral'">
-            {{ pick(`待导入 ${counts.completed}`, `${counts.completed} completed`) }}
-          </FluentBadge>
-          <FluentBadge tone="success">
-            {{ pick(`已导入 ${counts.imported}`, `${counts.imported} imported`) }}
-          </FluentBadge>
-          <FluentBadge v-if="counts.failed > 0" tone="danger">
-            {{ pick(`失败 ${counts.failed}`, `${counts.failed} failed`) }}
-          </FluentBadge>
-        </div>
-      </div>
+      <button
+        type="button"
+        class="f-agent-toggle"
+        :aria-expanded="expanded"
+        @click="expanded = !expanded"
+      >
+        <span class="f-caret" :class="{ 'is-open': expanded }" aria-hidden="true">▸</span>
+        <span class="f-agent-title">
+          {{ pick("离线助手交接", "Offline Assistant Handoff") }}
+        </span>
+        <FluentBadge v-if="manifest?.folder_name" tone="neutral" shape="rounded">
+          {{ manifest.folder_name }}
+        </FluentBadge>
+        <FluentBadge v-if="counts.completed > 0" tone="brand">
+          {{ pick(`待导入 ${counts.completed}`, `${counts.completed} ready`) }}
+        </FluentBadge>
+        <FluentBadge v-if="counts.failed > 0" tone="danger">
+          {{ pick(`失败 ${counts.failed}`, `${counts.failed} failed`) }}
+        </FluentBadge>
+        <FluentBadge v-if="manifest && counts.completed === 0 && counts.failed === 0" tone="neutral">
+          {{ pick(`共 ${counts.total} 项`, `${counts.total} items`) }}
+        </FluentBadge>
+      </button>
 
       <div class="f-agent-actions">
         <FluentButton
           id="btn-agent-import-linkml"
           type="button"
           appearance="primary"
-          :loading="importAllAction.loading.value"
-          :disabled="!hasManifestSource"
+          size="sm"
+          :loading="globalImporting"
+          :disabled="!hasManifestSource || isImportBusy"
           @click="importAllAction.run()"
         >
           {{
             counts.completed > 0
-              ? pick(`扫描并导入 LinkML 结果 (${counts.completed})`, `Scan & Import LinkML (${counts.completed})`)
-              : pick("扫描并导入 LinkML 结果", "Scan & Import LinkML")
+              ? pick(`导入已回传结果 (${counts.completed})`, `Import Ready (${counts.completed})`)
+              : pick("扫描并导入 LinkML", "Scan & Import LinkML")
           }}
-        </FluentButton>
-        <FluentButton
-          id="btn-agent-refresh-manifest"
-          type="button"
-          appearance="secondary"
-          :loading="refreshManifestAction.loading.value || silentFetchManifestAction.loading.value"
-          :disabled="!hasManifestSource"
-          @click="refreshManifestAction.run()"
-        >
-          {{ pick("刷新清单", "Refresh Manifest") }}
-        </FluentButton>
-        <FluentButton
-          id="btn-agent-sync-protocol"
-          type="button"
-          appearance="subtle"
-          :loading="syncProtocolAction.loading.value"
-          :disabled="!hasManifestSource"
-          @click="syncProtocolAction.run()"
-        >
-          {{ pick("同步 AGENT_PROTOCOL.md", "Sync Protocol") }}
         </FluentButton>
         <FluentButton
           id="btn-agent-open-drawer"
           type="button"
-          appearance="subtle"
-          @click="openDrawer('import')"
+          appearance="secondary"
+          size="sm"
+          @click="openManualDrawer('import')"
         >
           {{ pick("协议 / 手动导入", "Protocol & Manual Import") }}
         </FluentButton>
       </div>
     </div>
 
-    <div class="f-agent-prefs">
-      <label class="f-agent-check">
-        <input
-          type="checkbox"
-          :checked="authStore.offlineAgentQueueMode"
-          @change="onOfflineQueueModeToggle(($event.target as HTMLInputElement).checked)"
-        />
-        <span>{{
-          pick(
-            "分享/收录默认仅存入 Drive 队列（不调在线 LLM，交由离线 Agent 建模）",
-            "Queue shares & ingests to Drive by default (skip online LLM, hand off to offline Agent)",
-          )
-        }}</span>
-      </label>
-      <label class="f-agent-check">
-        <input
-          type="checkbox"
-          :checked="autoCheckEnabled"
-          @change="onAutoCheckToggle(($event.target as HTMLInputElement).checked)"
-        />
-        <span>{{
-          pick(
-            "已授权 Drive 时自动检查待导入结果",
-            "Auto-check pending LinkML results when Drive is authorized",
-          )
-        }}</span>
-      </label>
-    </div>
-
-    <FluentDataList
-      :items="manifestItems"
-      :columns="columns"
-      row-key="doc_id"
-      dense
-      :aria-label="pick('离线 Agent 队列清单', 'Offline Agent manifest queue')"
-    >
-      <template #cell-doc="{ item }">
-        <div class="f-doc-cell">
-          <div class="f-doc-title-row">
-            <span class="f-doc-title">{{ item.title || item.doc_id }}</span>
-            <FluentBadge v-if="item.source_type" tone="neutral" shape="rounded">
-              {{ item.source_type }}
-            </FluentBadge>
-          </div>
-          <div class="f-doc-sub">
-            <code v-if="item.source_file" class="f-code-mini">{{ item.source_file }}</code>
-            <a
-              v-if="item.source_url"
-              :href="item.source_url"
-              target="_blank"
-              rel="noopener noreferrer"
-              class="f-source-link"
-            >
-              {{ pick("原文链接", "Source") }}
-            </a>
-          </div>
-          <div v-if="(item.tags || []).length" class="f-tag-row">
-            <span v-for="tg in item.tags" :key="tg" class="f-tag-item">#{{ tg }}</span>
-          </div>
-        </div>
-      </template>
-
-      <template #cell-status="{ item }">
-        <div class="f-status-cell">
-          <FluentBadge :tone="itemStatusBadge(item.status).tone">
-            {{ itemStatusBadge(item.status).label }}
-          </FluentBadge>
-          <span v-if="item.ontology_revision" class="f-muted f-num">
-            Rev #{{ item.ontology_revision }}
-          </span>
-          <span v-if="item.error" class="f-error-hint">{{ item.error }}</span>
-        </div>
-      </template>
-
-      <template #cell-artifacts="{ item }">
-        <div v-if="item.result_files" class="f-artifacts-cell">
-          <code class="f-code-mini">{{ item.result_files.schema }}</code>
-          <code class="f-code-mini">{{ item.result_files.data }}</code>
-          <span v-if="item.agent_model" class="f-muted">{{ item.agent_model }}</span>
-        </div>
-        <span v-else class="f-muted">
-          {{
+    <div v-if="expanded" class="f-agent-body">
+      <div class="f-agent-prefs">
+        <label class="f-agent-check">
+          <input
+            type="checkbox"
+            :checked="authStore.offlineAgentQueueMode"
+            @change="onOfflineQueueModeToggle(($event.target as HTMLInputElement).checked)"
+          />
+          <span>{{
             pick(
-              "待离线 Agent 写回 .schema.linkml.yaml + .data.yaml",
-              "Awaiting .schema.linkml.yaml + .data.yaml",
+              "分享与收录默认仅存入 Drive 队列（跳过在线 LLM，待回传 LinkML）",
+              "Queue shares & ingests to Drive by default (skip online LLM)",
             )
-          }}
-        </span>
-      </template>
-
-      <template #cell-time="{ item }">
-        <div class="f-time-cell">
-          <span class="f-muted">{{ itemTimestamp(item).label }}</span>
-          <span class="f-num">{{ itemTimestamp(item).value }}</span>
+          }}</span>
+        </label>
+        <label class="f-agent-check">
+          <input
+            type="checkbox"
+            :checked="autoCheckEnabled"
+            @change="onAutoCheckToggle(($event.target as HTMLInputElement).checked)"
+          />
+          <span>{{
+            pick(
+              "静默定时检查待导入结果（支持 .yaml/.yml、.linkml.yaml、.schema.linkml.yaml、.data.yaml）",
+              "Auto-check results (.yaml/.yml, .linkml.yaml, .schema.linkml.yaml, .data.yaml)",
+            )
+          }}</span>
+        </label>
+        <div class="f-agent-inline-actions">
+          <FluentButton
+            id="btn-agent-refresh-manifest"
+            type="button"
+            appearance="subtle"
+            size="sm"
+            :loading="refreshManifestAction.loading.value || silentFetchManifestAction.loading.value"
+            :disabled="!hasManifestSource"
+            @click="refreshManifestAction.run()"
+          >
+            {{ pick("刷新清单", "Refresh") }}
+          </FluentButton>
+          <FluentButton
+            id="btn-agent-sync-protocol"
+            type="button"
+            appearance="subtle"
+            size="sm"
+            :loading="syncProtocolAction.loading.value"
+            :disabled="!hasManifestSource"
+            @click="syncProtocolAction.run()"
+          >
+            {{ pick("同步协议", "Sync Protocol") }}
+          </FluentButton>
+          <FluentButton
+            v-if="manifest && manifest.items.length > actionableCount"
+            type="button"
+            appearance="subtle"
+            size="sm"
+            @click="showAllItems = !showAllItems"
+          >
+            {{
+              showAllItems
+                ? pick("仅看异常与待导入", "Ready & Failed Only")
+                : pick(`查看全部 (${manifest.items.length})`, `Show All (${manifest.items.length})`)
+            }}
+          </FluentButton>
         </div>
-      </template>
+      </div>
 
-      <template #cell-actions="{ item }">
-        <div class="f-row-actions">
-          <template v-if="item.status === 'completed'">
-            <FluentButton
-              size="sm"
-              appearance="primary"
-              :loading="importingDocId === item.doc_id"
-              @click="importSingleAction.run(item, false)"
-            >
-              {{ pick("立即导入", "Import Now") }}
-            </FluentButton>
-          </template>
+      <FluentDataList
+        :items="displayedItems"
+        :columns="columns"
+        row-key="doc_id"
+        dense
+        :aria-label="pick('离线助手交接清单', 'Offline assistant handoff manifest')"
+      >
+        <template #cell-doc="{ item }">
+          <div class="f-doc-cell">
+            <div class="f-doc-title-row">
+              <span class="f-doc-title">{{ item.title || item.doc_id }}</span>
+              <FluentBadge v-if="item.source_type" tone="neutral" shape="rounded">
+                {{ item.source_type }}
+              </FluentBadge>
+            </div>
+            <div class="f-doc-sub">
+              <code v-if="item.source_file" class="f-code-mini">{{ item.source_file }}</code>
+              <a
+                v-if="item.source_url"
+                :href="item.source_url"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="f-source-link"
+              >
+                {{ pick("原文链接", "Source") }}
+              </a>
+            </div>
+          </div>
+        </template>
 
-          <template v-else-if="item.status === 'imported'">
-            <FluentButton
-              size="sm"
-              appearance="primary"
-              @click="emit('dissect', { id: item.doc_id, title: item.title || item.doc_id })"
-            >
-              {{ pick("查看剖析", "Dissect") }}
-            </FluentButton>
-            <FluentButton
-              size="sm"
-              appearance="subtle"
-              :loading="importingDocId === item.doc_id"
-              @click="importSingleAction.run(item, true)"
-            >
-              {{ pick("重导", "Re-import") }}
-            </FluentButton>
-          </template>
+        <template #cell-status="{ item }">
+          <div class="f-status-cell">
+            <FluentBadge :tone="itemStatusBadge(item.status).tone">
+              {{ itemStatusBadge(item.status).label }}
+            </FluentBadge>
+            <span v-if="item.ontology_revision" class="f-muted f-num">
+              Rev #{{ item.ontology_revision }}
+            </span>
+            <span v-if="item.error" class="f-error-hint">{{ item.error }}</span>
+          </div>
+        </template>
 
-          <template v-else-if="item.status === 'failed'">
-            <FluentButton
-              size="sm"
-              appearance="primary"
-              :loading="importingDocId === item.doc_id"
-              @click="importSingleAction.run(item, true)"
-            >
-              {{ pick("重试导入", "Retry Import") }}
-            </FluentButton>
-          </template>
+        <template #cell-artifacts="{ item }">
+          <div v-if="item.result_files" class="f-artifacts-cell">
+            <code class="f-code-mini">{{ item.result_files.schema }}</code>
+            <code class="f-code-mini">{{ item.result_files.data }}</code>
+          </div>
+          <span v-else class="f-muted">
+            {{
+              pick(
+                "待回传 .yaml/.yml、.linkml.yaml、.schema.linkml.yaml 或 .data.yaml",
+                "Awaiting .yaml/.yml, .linkml.yaml, .schema.linkml.yaml, or .data.yaml",
+              )
+            }}
+          </span>
+        </template>
 
-          <template v-else>
-            <FluentButton
-              size="sm"
-              appearance="subtle"
-              @click="openDrawer('import', item)"
-            >
-              {{ pick("手动导入", "Import YAML") }}
-            </FluentButton>
-          </template>
-        </div>
-      </template>
+        <template #cell-time="{ item }">
+          <div class="f-time-cell">
+            <span class="f-muted">{{ itemTimestamp(item).label }}</span>
+            <span class="f-num">{{ itemTimestamp(item).value }}</span>
+          </div>
+        </template>
 
-      <template #empty>
-        <FluentEmptyState
-          :title="
-            !hasManifestSource
-              ? pick('尚未连接 Google Drive 队列目录', 'No Google Drive queue folder connected')
-              : authStore.isDriveStorageActive && !authStore.hasValidDriveToken && !manifest
-                ? pick('授权 Google Drive 后即可查看离线 Agent 队列', 'Authorize Google Drive to load queue')
-                : pick('manifest.json 中暂无离线 Agent 任务', 'No items in offline Agent manifest yet')
-          "
-          :description="
-            !hasManifestSource
-              ? pick(
-                  '绑定 Google Drive 目录后，通过 Android 分享或添加文档即可免调在线 LLM 写入离线队列；也可直接打开「协议 / 手动导入」。',
-                  'Bind a Google Drive folder to queue shares for offline Agent modeling, or open Protocol & Manual Import directly.',
-                )
-              : pick(
-                  '分享 X 链接或添加文档时开启离线 Agent 队列后，原文将平铺存入 Drive 并在此追踪建模与 LinkML 回传状态。',
-                  'Documents queued in offline Agent mode appear here to track modeling and LinkML return status.',
-                )
-          "
-        >
-          <template #action>
-            <FluentButton
-              v-if="hasManifestSource"
-              type="button"
-              appearance="secondary"
-              :loading="refreshManifestAction.loading.value"
-              @click="refreshManifestAction.run()"
-            >
-              {{ pick("刷新清单", "Refresh Manifest") }}
-            </FluentButton>
-            <FluentButton
-              type="button"
-              appearance="subtle"
-              @click="openDrawer('protocol')"
-            >
-              {{ pick("查看 AGENT_PROTOCOL.md", "View AGENT_PROTOCOL.md") }}
-            </FluentButton>
-          </template>
-        </FluentEmptyState>
-      </template>
-    </FluentDataList>
+        <template #cell-actions="{ item }">
+          <div class="f-row-actions">
+            <template v-if="item.status === 'completed'">
+              <FluentButton
+                size="sm"
+                appearance="primary"
+                :loading="importingDocId === item.doc_id"
+                :disabled="isImportBusy"
+                @click="importSingleAction.run(item, false)"
+              >
+                {{ pick("立即导入", "Import Now") }}
+              </FluentButton>
+            </template>
 
-    <LinkMLImportDrawer
-      v-model:open="drawerOpen"
-      :initial-tab="drawerInitialTab"
-      :initial-document-id="drawerDocId"
-      :initial-document-title="drawerDocTitle"
-      :folder-id="activeDriveFolderId"
-      :folder-name="activeDriveFolderName"
-      :watch-id="fallbackWatchId"
-      @imported="handleDrawerImported"
-      @protocol-synced="handleProtocolSynced"
-    />
+            <template v-else-if="item.status === 'imported'">
+              <FluentButton
+                size="sm"
+                appearance="primary"
+                @click="emit('dissect', { id: item.doc_id, title: item.title || item.doc_id })"
+              >
+                {{ pick("查看剖析", "Dissect") }}
+              </FluentButton>
+              <FluentButton
+                size="sm"
+                appearance="subtle"
+                :loading="importingDocId === item.doc_id"
+                :disabled="isImportBusy"
+                @click="importSingleAction.run(item, true)"
+              >
+                {{ pick("重导", "Re-import") }}
+              </FluentButton>
+            </template>
+
+            <template v-else-if="item.status === 'failed'">
+              <FluentButton
+                size="sm"
+                appearance="primary"
+                :loading="importingDocId === item.doc_id"
+                :disabled="isImportBusy"
+                @click="importSingleAction.run(item, true)"
+              >
+                {{ pick("重试导入", "Retry Import") }}
+              </FluentButton>
+            </template>
+
+            <template v-else>
+              <FluentButton
+                size="sm"
+                appearance="subtle"
+                @click="openManualDrawer('import', item)"
+              >
+                {{ pick("手动导入", "Import YAML") }}
+              </FluentButton>
+            </template>
+          </div>
+        </template>
+
+        <template #empty>
+          <FluentEmptyState
+            :title="
+              !hasManifestSource
+                ? pick('请在上方选择具体同步目录', 'Select a sync folder above')
+                : authStore.isDriveStorageActive && !authStore.hasValidDriveToken && !manifest
+                  ? pick('授权 Google Drive 后可查看交接清单', 'Authorize Google Drive to load manifest')
+                  : pick('当前暂无待导入或异常的交接条目', 'No ready or failed handoff items')
+            "
+            :description="
+              !hasManifestSource
+                ? pick(
+                    '为避免混淆不同目录，交接清单仅随上方选中的目录或已绑定云盘根目录加载。',
+                    'To avoid mixing directories, the manifest follows the selected sync folder or bound Drive root.',
+                  )
+                : pick(
+                    '待离线助手生成 .yaml/.yml、.linkml.yaml、.schema.linkml.yaml 或 .data.yaml 后，将在此自动汇总。',
+                    'Results returned as .yaml/.yml, .linkml.yaml, .schema.linkml.yaml, or .data.yaml appear here.',
+                  )
+            "
+          />
+        </template>
+      </FluentDataList>
+    </div>
   </FluentCard>
 </template>
 
@@ -724,40 +707,62 @@ onBeforeUnmount(() => {
 
 .f-agent-head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: var(--space-m);
   flex-wrap: wrap;
 }
 
-.f-agent-title-block {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-s);
-  min-width: 0;
+.f-agent-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--color-neutral-foreground-1);
+  font: inherit;
+  cursor: pointer;
 }
 
-.f-agent-title-row,
-.f-agent-badges,
-.f-agent-actions {
+.f-caret {
+  display: inline-block;
+  font-size: 12px;
+  color: var(--color-neutral-foreground-3);
+  transition: transform 0.15s ease;
+}
+
+.f-caret.is-open {
+  transform: rotate(90deg);
+}
+
+.f-agent-title {
+  font-size: var(--font-size-300);
+  font-weight: var(--font-weight-semibold);
+}
+
+.f-agent-actions,
+.f-agent-inline-actions {
   display: flex;
   align-items: center;
   gap: var(--space-s);
   flex-wrap: wrap;
 }
 
-.f-agent-title {
-  margin: 0;
-  font-size: var(--font-size-400);
-  line-height: var(--line-height-400);
-  font-weight: var(--font-weight-semibold);
-  color: var(--color-neutral-foreground-1);
+.f-agent-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-m);
+  padding-top: var(--space-s);
+  border-top: 1px solid var(--color-neutral-stroke-3);
 }
 
 .f-agent-prefs {
   display: flex;
   align-items: center;
-  gap: var(--space-s) var(--space-xl);
+  justify-content: space-between;
+  gap: var(--space-s) var(--space-l);
   flex-wrap: wrap;
   padding: var(--space-s) var(--space-m);
   border-radius: var(--radius-large);
@@ -791,8 +796,7 @@ onBeforeUnmount(() => {
 }
 
 .f-doc-title-row,
-.f-doc-sub,
-.f-tag-row {
+.f-doc-sub {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -814,11 +818,6 @@ onBeforeUnmount(() => {
 
 .f-source-link {
   font-size: var(--font-size-200);
-}
-
-.f-tag-item {
-  font-size: 11px;
-  color: var(--color-neutral-foreground-3);
 }
 
 .f-muted {

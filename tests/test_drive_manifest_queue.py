@@ -42,19 +42,29 @@ def _extract_fenced_blocks(markdown: str, lang: str) -> list[str]:
 
 
 def test_is_agent_handoff_artifact_and_local_list_files_exclusion(tmp_path: Path) -> None:
-    for ignored_name in (
+    for control_name in (
         "manifest.json",
         "MANIFEST.JSON",
         "AGENT_PROTOCOL.md",
         "agent_protocol.md",
+    ):
+        assert is_agent_handoff_artifact(control_name) is True
+        assert is_ignored_drive_entry(Path(control_name).name, is_dir=False) is True
+
+    # LinkML YAML artifacts are recognized as handoff artifacts, yet remain visible to
+    # list_files/is_ignored_drive_entry so DriveSyncService.scan() can classify and pair them.
+    for artifact_name in (
         "doc_01.schema.linkml.yaml",
         "DOC_01.SCHEMA.LINKML.YAML",
+        "doc_01.schema.linkml.yml",
         "doc_01.linkml.yaml",
+        "doc_01.linkml.yml",
         "doc_01.data.yaml",
+        "doc_01.data.yml",
         "nested/path/foo.DATA.YAML",
     ):
-        assert is_agent_handoff_artifact(ignored_name) is True
-        assert is_ignored_drive_entry(Path(ignored_name).name, is_dir=False) is True
+        assert is_agent_handoff_artifact(artifact_name) is True
+        assert is_ignored_drive_entry(Path(artifact_name).name, is_dir=False) is False
 
     for normal_name in (
         "doc_01.md",
@@ -69,7 +79,8 @@ def test_is_agent_handoff_artifact_and_local_list_files_exclusion(tmp_path: Path
     # Directories named like artifacts are not treated as handoff files by is_ignored_drive_entry
     assert is_ignored_drive_entry("manifest.json", is_dir=True) is False
 
-    # LocalMirrorDriveProvider.list_files excludes handoff artifacts and keeps normal docs
+    # LocalMirrorDriveProvider.list_files excludes control files (manifest/protocol) while
+    # retaining LinkML YAML artifacts for two-stage classification and pairing in scan().
     root = tmp_path / "flat_drive"
     root.mkdir()
     (root / "manifest.json").write_text('{"version": "1.0", "items": []}', encoding="utf-8")
@@ -83,7 +94,13 @@ def test_is_agent_handoff_artifact_and_local_list_files_exclusion(tmp_path: Path
     provider = LocalMirrorDriveProvider()
     _, _, discovered = provider.list_files(str(root), include_subfolders=True)
     names = [item.name for item in discovered]
-    assert names == ["business_rules.yaml", "doc_a.md"]
+    assert names == [
+        "business_rules.yaml",
+        "doc_a.data.yaml",
+        "doc_a.linkml.yaml",
+        "doc_a.md",
+        "doc_a.schema.linkml.yaml",
+    ]
 
 
 def test_render_agent_protocol_markdown_has_valid_embedded_examples() -> None:
@@ -721,8 +738,13 @@ def test_google_drive_rest_provider_root_file_helpers_create_and_patch() -> None
         assert all_names.count(AGENT_PROTOCOL_FILENAME) == 1
         assert all_names.count("doc_rest_1.md") == 1
 
-        # Regular list_files only discovers doc_rest_1.md, ignoring manifest/protocol/linkml/data
+        # list_files excludes manifest/protocol control files while exposing LinkML YAML
+        # artifacts so DriveSyncService.scan() can classify and match them.
         _, _, listed = provider.list_files(ROOT_FOLDER_ID, include_subfolders=False)
-        assert [item.name for item in listed] == ["doc_rest_1.md"]
+        assert [item.name for item in listed] == [
+            "doc_rest_1.data.yaml",
+            "doc_rest_1.md",
+            "doc_rest_1.schema.linkml.yaml",
+        ]
     finally:
         provider.close()

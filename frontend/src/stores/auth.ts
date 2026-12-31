@@ -651,7 +651,7 @@ export const useAuthStore = defineStore("auth", () => {
     }
   }
 
-  async function syncFromDrive(autoProcess = true): Promise<DriveStorageSyncResponse> {
+  async function syncFromDrive(autoProcess?: boolean): Promise<DriveStorageSyncResponse> {
     const profile = storageProfile.value;
     if (!profile?.driveFolderId) {
       throw new Error("尚未绑定 Google Drive 存储目录。");
@@ -666,7 +666,7 @@ export const useAuthStore = defineStore("auth", () => {
       folder_id: profile.driveFolderId,
       folder_name: profile.driveFolderName,
       folder_url: profile.driveFolderUrl,
-      auto_process: autoProcess,
+      ...(autoProcess !== undefined ? { auto_process: autoProcess } : {}),
       wait: false,
     });
   }

@@ -14,7 +14,7 @@ const props = withDefaults(
     notifyAlerts?: boolean;
   }>(),
   {
-    notifyAlerts: true,
+    notifyAlerts: false,
   },
 );
 

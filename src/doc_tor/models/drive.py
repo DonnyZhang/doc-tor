@@ -7,7 +7,7 @@ import re
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import parse_qs, unquote, urlparse
 
 from pydantic import BaseModel, Field
@@ -17,6 +17,28 @@ from doc_tor.models.document import utc_now
 _DRIVE_FOLDER_PATH_RE = re.compile(r"/folders/([A-Za-z0-9_-]+)")
 _BARE_DRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{18,}$")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_WINDOWS_FILE_URL_PATH_RE = re.compile(r"^/[A-Za-z]:(?:[\\/]|$)")
+
+DriveSyncStatus = Literal[
+    "pending_new",
+    "pending_updated",
+    "queued",
+    "processing",
+    "linkml_completed",
+    "linkml_artifact",
+    "processed",
+    "failed",
+    "ignored",
+    "missing_remote",
+]
+DriveFileRole = Literal["source", "linkml_artifact"]
+LinkMLCompletionSource = Literal[
+    "linkml_subdir",
+    "manifest_flat",
+    "manual_import",
+    "llm_pipeline",
+]
+LinkMLArtifactKind = Literal["linkml_schema", "linkml_data", "linkml_bundle"]
 
 
 class DriveProviderKind(StrEnum):
@@ -43,10 +65,29 @@ class DriveItemStatus(StrEnum):
     PENDING_UPDATED = "pending_updated"
     QUEUED = "queued"
     PROCESSING = "processing"
+    LINKML_COMPLETED = "linkml_completed"
+    LINKML_ARTIFACT = "linkml_artifact"
     PROCESSED = "processed"
     FAILED = "failed"
     IGNORED = "ignored"
     MISSING_REMOTE = "missing_remote"
+
+
+class DriveSyncCounts(BaseModel):
+    """Aggregated status counts for Drive sync items (pending_total excludes artifacts)."""
+
+    total: int = 0
+    pending_new: int = 0
+    pending_updated: int = 0
+    queued: int = 0
+    processing: int = 0
+    linkml_completed: int = 0
+    linkml_artifacts: int = 0
+    processed: int = 0
+    failed: int = 0
+    ignored: int = 0
+    missing_remote: int = 0
+    pending_total: int = 0
 
 
 class DriveRemoteFile(BaseModel):
@@ -60,6 +101,7 @@ class DriveRemoteFile(BaseModel):
     checksum: str = ""
     modified_at: str = ""
     version: str = ""
+    head_revision_id: str = ""
     web_view_link: str = ""
     is_google_workspace_doc: bool = False
     export_mime_type: str = ""
@@ -113,6 +155,12 @@ class DriveSyncItem(BaseModel):
     export_extension: str = ""
     subfolder_tags: list[str] = Field(default_factory=list)
     sync_status: str = "pending_new"
+    file_role: DriveFileRole = "source"
+    linkml_artifact_detected: bool = False
+    linkml_artifact_files: list[str] = Field(default_factory=list)
+    linkml_artifact_remote_ids: list[str] = Field(default_factory=list)
+    linkml_completion_source: LinkMLCompletionSource | None = None
+    linkml_artifact_kind: LinkMLArtifactKind | None = None
     current_stage: str = ""
     document_id: str | None = None
     last_run_id: str | None = None
@@ -196,9 +244,14 @@ def parse_drive_folder_ref(folder_ref: str) -> dict[str, str]:
         if parsed.netloc == "~":
             local_raw = "~" + unquote(parsed.path)
         elif parsed.netloc and parsed.netloc != "localhost":
-            local_raw = f"/{parsed.netloc}{unquote(parsed.path)}"
+            if re.fullmatch(r"[A-Za-z]:", parsed.netloc):
+                local_raw = f"{parsed.netloc}{unquote(parsed.path)}"
+            else:
+                local_raw = f"/{parsed.netloc}{unquote(parsed.path)}"
         else:
             local_raw = unquote(parsed.path)
+            if _WINDOWS_FILE_URL_PATH_RE.match(local_raw):
+                local_raw = local_raw[1:]
         return {
             "kind": "local_path",
             "value": os.path.expanduser(local_raw),

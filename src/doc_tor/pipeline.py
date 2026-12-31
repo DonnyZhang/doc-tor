@@ -260,6 +260,7 @@ class KnowledgeBase:
         trigger: str = "ingest",
         defer_ontology: bool = False,
         forced_doc_id: str | None = None,
+        force_reprocess: bool = False,
     ) -> dict[str, Any]:
         collector = log_collector or ProcessingLogCollector(
             self.db,
@@ -283,6 +284,95 @@ class KnowledgeBase:
                 updated = existing is None and existing_by_path is not None
                 prior = existing or existing_by_path
                 doc_id = prior.id if prior else str(uuid.uuid4())
+
+            # Short-circuit on exact content_hash deduplication unless forced to reprocess.
+            if existing is not None and not clean_forced_id and not force_reprocess:
+                collector.bind_document(existing.id)
+                collector.log(
+                    "dedup",
+                    "info",
+                    (
+                        f"Matched existing document by content hash ({existing.id}); "
+                        "skipped redundant chunking, embedding, ontology extraction, "
+                        "and Wiki compilation."
+                    ),
+                    {
+                        "mode": "deduplicated",
+                        "document_id": existing.id,
+                        "content_hash": existing.content_hash,
+                        "source_path": existing.source_path,
+                    },
+                )
+                existing_chunks = self.db.get_chunks_by_document(existing.id)
+                existing_entities = [
+                    e
+                    for e in self.graph_store.list_entities()
+                    if existing.id in e.source_doc_ids
+                ]
+                existing_ent_ids = {e.id for e in existing_entities}
+                existing_links = [
+                    lk
+                    for lk in self.graph_store.list_links()
+                    if lk.source_doc_id == existing.id
+                    or (
+                        not lk.source_doc_id
+                        and lk.source_entity_id in existing_ent_ids
+                    )
+                ]
+                existing_rules = self.graph_store.list_rules(document_id=existing.id)
+                existing_constraints = self.graph_store.list_constraints(document_id=existing.id)
+                existing_domains = [
+                    d.domain_api_name
+                    for d in self.graph_store.get_document_domains(existing.id)
+                ]
+                ontology_revision = self.graph_store.get_ontology_revision()
+                ontology_deferred = (
+                    existing.metadata.get("ontology_status") == "pending_agent"
+                )
+                summary = {
+                    "document_id": existing.id,
+                    "title": existing.title,
+                    "format": existing.format.value,
+                    "chunks": len(existing_chunks),
+                    "entities": len(existing_entities),
+                    "links": len(existing_links),
+                    "rules": len(existing_rules),
+                    "constraints": len(existing_constraints),
+                    "domains": existing_domains,
+                    "ontology_revision": ontology_revision,
+                    "ontology_deferred": ontology_deferred,
+                    "wiki_pages": 0,
+                    "deduplicated": True,
+                    "updated": False,
+                    "ontology_error": None,
+                }
+                collector.log(
+                    "complete",
+                    "info",
+                    (
+                        f"Deduplicated '{existing.title}' ({existing.id}) "
+                        f"in {collector.elapsed_ms()} ms."
+                    ),
+                    summary,
+                )
+                collector.finish(status="completed", summary=summary)
+                return {
+                    "document_id": existing.id,
+                    "title": existing.title,
+                    "format": existing.format.value,
+                    "chunks": len(existing_chunks),
+                    "entities": len(existing_entities),
+                    "links": len(existing_links),
+                    "rules": len(existing_rules),
+                    "constraints": len(existing_constraints),
+                    "domains": existing_domains,
+                    "ontology_revision": ontology_revision,
+                    "ontology_deferred": ontology_deferred,
+                    "wiki_pages": [],
+                    "deduplicated": True,
+                    "updated": False,
+                    "run_id": collector.run_id,
+                }
 
             now = utc_now()
             doc_metadata = dict(parsed.metadata)
@@ -1750,7 +1840,7 @@ class KnowledgeBase:
         importer = LinkMLImporter(self.graph_store)
         try:
             schema_dict, data_dict = importer.parse_yaml_pair(schema_yaml, data_yaml)
-            importer.validate_package(schema_dict, data_dict)
+            validation_warnings = importer.validate_package(schema_dict, data_dict)
 
             schema_id = str(schema_dict.get("id") or "").strip()
             schema_name = str(schema_dict.get("name") or "").strip()
@@ -1812,6 +1902,10 @@ class KnowledgeBase:
                     )
 
             t0 = time.monotonic()
+            prior_doc = self.db.get_document(target_doc_id)
+            prior_ontology_status = (
+                str(prior_doc.metadata.get("ontology_status") or "") if prior_doc else ""
+            )
             result = importer.import_package(
                 schema_yaml=schema_yaml,
                 data_yaml=data_yaml,
@@ -1819,12 +1913,23 @@ class KnowledgeBase:
                 document_title=document_title,
                 source_url=source_url,
                 trigger=trigger,
+                parsed_schema=schema_dict,
+                parsed_data=data_dict,
+                validation_result=validation_warnings,
             )
             collector.bind_document(result.document_id)
 
             now = utc_now()
             doc = self.db.get_document(result.document_id)
-            if doc is not None:
+            is_placeholder_doc = bool(
+                doc is not None and doc.metadata.get("imported_from") == "linkml_package"
+            )
+            has_ontology_change = bool(result.event_ids)
+            if doc is not None and (
+                has_ontology_change
+                or prior_ontology_status != "imported_linkml"
+                or document_restored
+            ):
                 updated_meta = dict(doc.metadata)
                 updated_meta["ontology_status"] = "imported_linkml"
                 updated_meta["linkml_schema_id"] = result.schema_id
@@ -1849,15 +1954,23 @@ class KnowledgeBase:
                 for ent in self.graph_store.list_entities()
                 if result.document_id in ent.source_doc_ids
             ]
-            embedded_entities = self._embed_and_store_entities(doc_entities)
-            self._refresh_constraint_evaluations()
+            embedded_entities = (
+                self._embed_and_store_entities(doc_entities)
+                if (has_ontology_change or document_restored)
+                else 0
+            )
+            if has_ontology_change:
+                self._refresh_constraint_evaluations()
 
             wiki_pages: list[str] = []
-            if (
+            should_compile_wiki = (
                 compile_wiki
                 and getattr(self.settings, "enable_wiki", True)
                 and doc is not None
-            ):
+                and (has_ontology_change or document_restored)
+                and not (is_placeholder_doc and not document_restored and not has_ontology_change)
+            )
+            if should_compile_wiki:
                 source_page = self.wiki.compile_document(result.document_id)
                 wiki_pages.append(source_page.slug)
                 for ent in doc_entities:

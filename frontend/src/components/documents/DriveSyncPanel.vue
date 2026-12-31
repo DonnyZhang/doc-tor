@@ -14,10 +14,12 @@ import { useAuthStore } from "@/stores/auth";
 import { useDriveStore } from "@/stores/drive";
 import type { DriveSyncItem } from "@/types/api";
 import { formatDateTime } from "@/utils/format";
+import { getLinkMLArtifactKindLabel } from "@/utils/linkmlDetect";
 
 const emit = defineEmits<{
   (e: "dissect", target: { id: string; title: string }): void;
   (e: "logs", target: { docId?: string; runId?: string; title: string }): void;
+  (e: "openLinkmlImport", target?: { docId?: string; title?: string; watchId?: string }): void;
 }>();
 
 const { pick } = useI18n();
@@ -30,8 +32,40 @@ const selectedIds = ref<string[]>([]);
 
 const ACTIONABLE_STATUSES = new Set(["pending_new", "pending_updated", "failed"]);
 
+function isLinkMLArtifactItem(item: DriveSyncItem): boolean {
+  return item.file_role === "linkml_artifact" || item.sync_status === "linkml_artifact";
+}
+
+function isLinkMLCompletedItem(item: DriveSyncItem): boolean {
+  return item.sync_status === "linkml_completed" || Boolean(item.linkml_artifact_detected);
+}
+
+function isPendingAgentHandoff(item: DriveSyncItem): boolean {
+  return Boolean(
+    item.extracted_summary?.handed_off_to_agent ||
+      item.extracted_summary?.ontology_status === "pending_agent",
+  );
+}
+
+function isOntologyIngested(item: DriveSyncItem): boolean {
+  return (
+    item.sync_status === "processed" &&
+    Boolean(item.document_id) &&
+    !isPendingAgentHandoff(item)
+  );
+}
+
+/**
+ * 仅允许原文档中「待处理 / 失败」且未检测到 LinkML 产物的条目被勾选并触发 LLM 处理。
+ */
+function isItemSelectableForProcess(item: DriveSyncItem): boolean {
+  if (isLinkMLArtifactItem(item)) return false;
+  if (isLinkMLCompletedItem(item)) return false;
+  return ACTIONABLE_STATUSES.has(item.sync_status);
+}
+
 const visibleActionableItems = computed(() =>
-  driveStore.items.filter((it) => ACTIONABLE_STATUSES.has(it.sync_status)),
+  driveStore.items.filter((it) => isItemSelectableForProcess(it)),
 );
 
 const allVisibleActionableSelected = computed(
@@ -50,66 +84,86 @@ const visiblePendingTotal = computed(() => driveStore.counts.pending_total);
 const canStartAutoProcess = computed(
   () =>
     !driveStore.isJobRunning &&
+    !driveStore.isAnyActionBusy &&
     (selectedActionableIds.value.length > 0 || visiblePendingTotal.value > 0),
 );
 
 const processButtonLabel = computed(() => {
   if (selectedActionableIds.value.length > 0) {
     return pick(
-      `启动自动处理 (${selectedActionableIds.value.length})`,
-      `Auto-Process Selected (${selectedActionableIds.value.length})`,
+      `批量处理所选 (${selectedActionableIds.value.length})`,
+      `Process Selected (${selectedActionableIds.value.length})`,
     );
   }
   if (visiblePendingTotal.value > 0) {
     return pick(
-      `启动自动处理 (${visiblePendingTotal.value})`,
-      `Auto-Process Pending (${visiblePendingTotal.value})`,
+      `批量处理待处理 (${visiblePendingTotal.value})`,
+      `Process Pending (${visiblePendingTotal.value})`,
     );
   }
-  return pick("启动自动处理", "Start Auto-Processing");
+  return pick("批量处理待处理", "Process Pending");
 });
 
 const filterChips = computed(() => {
   const c = driveStore.counts;
-  const base = [
-    { id: "all", label: pick("全部", "All"), count: c.total },
+  const sourceTotal =
+    c.pending_new +
+    c.pending_updated +
+    c.queued +
+    c.processing +
+    c.linkml_completed +
+    c.processed +
+    c.failed +
+    c.ignored +
+    c.missing_remote;
+  const inProgressCount = c.queued + c.processing;
+  return [
+    { id: "all", label: pick("全部原文档", "All Sources"), count: sourceTotal },
     { id: "pending", label: pick("待处理", "Pending"), count: c.pending_total },
-    { id: "pending_new", label: pick("新发现", "New"), count: c.pending_new },
-    { id: "pending_updated", label: pick("云端已更新", "Updated"), count: c.pending_updated },
-    { id: "processed", label: pick("已处理", "Processed"), count: c.processed },
+    { id: "in_progress", label: pick("队列与处理中", "Queued / Processing"), count: inProgressCount },
+    { id: "linkml_completed", label: pick("已完成(LinkML)", "Completed (LinkML)"), count: c.linkml_completed },
+    { id: "processed", label: pick("已入库", "Ingested"), count: c.processed },
+    { id: "linkml_artifact", label: pick("处理后的文件(LinkML)", "LinkML Artifacts"), count: c.linkml_artifacts },
+    { id: "failed", label: pick("失败", "Failed"), count: c.failed },
+    { id: "ignored", label: pick("已忽略", "Ignored"), count: c.ignored },
+    { id: "missing_remote", label: pick("云端已移除", "Removed"), count: c.missing_remote },
   ];
-  if (c.failed > 0 || driveStore.statusFilter === "failed") {
-    base.push({ id: "failed", label: pick("失败", "Failed"), count: c.failed });
-  }
-  if (c.missing_remote > 0 || driveStore.statusFilter === "missing_remote") {
-    base.push({ id: "missing_remote", label: pick("云端已移除", "Removed"), count: c.missing_remote });
-  }
-  if (c.ignored > 0 || driveStore.statusFilter === "ignored") {
-    base.push({ id: "ignored", label: pick("已忽略", "Ignored"), count: c.ignored });
-  }
-  return base;
 });
 
 const columns = computed<DataListColumn[]>(() => [
-  { key: "file", label: pick("云端文档与路径", "Drive File & Path"), width: "minmax(220px, 1.9fr)" },
-  { key: "status", label: pick("同步状态", "Sync Status"), width: "minmax(150px, 1.05fr)" },
-  { key: "ontology", label: pick("动态本体产出", "Ontology Output"), width: "minmax(180px, 1.35fr)" },
-  { key: "meta", label: pick("大小 / 变更时间", "Size / Modified"), width: "138px" },
+  { key: "file", label: pick("云端文件与路径", "Drive File & Path"), width: "minmax(230px, 2fr)" },
+  { key: "status", label: pick("状态与产物", "Status & Artifacts"), width: "minmax(180px, 1.3fr)" },
+  { key: "ontology", label: pick("本体结果", "Ontology Output"), width: "minmax(160px, 1.15fr)" },
+  { key: "meta", label: pick("大小 / 变更时间", "Size / Modified"), width: "136px" },
   { key: "actions", label: pick("操作", "Actions"), width: "228px", align: "right", nowrap: true },
 ]);
 
+function artifactKindBadgeText(item: DriveSyncItem): string {
+  const kindLabel = getLinkMLArtifactKindLabel(item.linkml_artifact_kind, pick);
+  return pick(`处理后的文件 · ${kindLabel}`, `Processed Artifact · ${kindLabel}`);
+}
+
 function statusBadge(item: DriveSyncItem): { tone: BadgeTone; label: string } {
+  if (isLinkMLArtifactItem(item)) {
+    return { tone: "neutral", label: artifactKindBadgeText(item) };
+  }
+  if (item.sync_status === "linkml_completed") {
+    return {
+      tone: "brand",
+      label: pick("已完成 · 已检测到 LinkML 产物", "Completed · LinkML Detected"),
+    };
+  }
   switch (item.sync_status) {
     case "pending_new":
-      return { tone: "warning", label: pick("新发现 · 未处理", "New · Unprocessed") };
+      return { tone: "warning", label: pick("待处理 · 新发现", "Pending · New") };
     case "pending_updated":
-      return { tone: "info", label: pick("云端已更新 · 待重处理", "Updated · Pending") };
+      return { tone: "info", label: pick("待处理 · 云端已更新", "Pending · Updated") };
     case "queued":
       return { tone: "brand", label: pick("队列等待中", "Queued") };
     case "processing":
-      return { tone: "brand", label: pick("自动处理中...", "Processing...") };
+      return { tone: "brand", label: pick("正在处理...", "Processing...") };
     case "processed":
-      return { tone: "success", label: pick("已处理", "Processed") };
+      return { tone: "success", label: pick("已入库", "Ingested") };
     case "failed":
       return { tone: "danger", label: pick("处理失败", "Failed") };
     case "missing_remote":
@@ -123,7 +177,7 @@ function statusBadge(item: DriveSyncItem): { tone: BadgeTone; label: string } {
 
 function stageLabel(stage: string): string {
   if (stage === "downloading") return pick("正在拉取云端文档", "Downloading file");
-  if (stage === "dissecting_ontology") return pick("正在向量化与剖析本体", "Dissecting ontology");
+  if (stage === "dissecting_ontology") return pick("正在切块向量化与剖析本体", "Dissecting ontology");
   return stage;
 }
 
@@ -135,13 +189,14 @@ function formatBytes(bytes: number, isWorkspaceDoc: boolean): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-function toggleRowSelect(itemId: string, checked: boolean) {
+function toggleRowSelect(item: DriveSyncItem, checked: boolean) {
+  if (!isItemSelectableForProcess(item)) return;
   if (checked) {
-    if (!selectedIds.value.includes(itemId)) {
-      selectedIds.value = [...selectedIds.value, itemId];
+    if (!selectedIds.value.includes(item.id)) {
+      selectedIds.value = [...selectedIds.value, item.id];
     }
   } else {
-    selectedIds.value = selectedIds.value.filter((id) => id !== itemId);
+    selectedIds.value = selectedIds.value.filter((id) => id !== item.id);
   }
 }
 
@@ -151,6 +206,10 @@ function toggleSelectAllActionable(checked: boolean) {
   } else {
     selectedIds.value = [];
   }
+}
+
+function isRowActionDisabled(item: DriveSyncItem): boolean {
+  return driveStore.isJobRunning || driveStore.isAnyActionBusy || driveStore.isRowBusy(item.id);
 }
 
 const needsFullDriveScope = computed(
@@ -165,7 +224,9 @@ const upgradeScopeAndScanAction = useAsyncAction(async () => {
     if (authStore.authError) toast.error(authStore.authError);
     return;
   }
-  toast.success(pick("已升级完整 Google Drive 权限，正在重新扫描...", "Full Drive scope granted, rescanning..."));
+  toast.success(
+    pick("已升级完整 Google Drive 权限，正在重新扫描...", "Full Drive scope granted, rescanning..."),
+  );
   if (driveStore.watches.length) {
     await scanAction.run();
   }
@@ -176,6 +237,7 @@ const scanAction = useAsyncAction(async () => {
     configDrawerOpen.value = true;
     return;
   }
+  // 默认不强制覆盖 auto_process，遵循目录配置策略
   const res = await driveStore.scanNow();
   if (res.errors.length) {
     toast.error(res.errors.map((e) => `${e.watch_name}: ${e.error}`).join("; "));
@@ -184,38 +246,110 @@ const scanAction = useAsyncAction(async () => {
   if (res.total_discovered === 0 && authStore.isSignedIn && authStore.driveScopeMode !== "drive") {
     toast.warning(
       pick(
-        "发现 0 篇文档：当前授权为 drive.file（仅可见本应用上传的文件），无法读取您在云盘手动放入的文件。请点击「授权完整 Drive」后重扫。",
-        "0 files found: current drive.file scope cannot see files manually added in Google Drive. Click 'Grant Full Drive' to rescan.",
+        "发现 0 篇文档：当前授权范围仅为 drive.file，无法读取在云盘手动放入的文件。请点击「授权完整 Drive」后重新扫描。",
+        "0 files found: current drive.file scope cannot see manually added files in Google Drive.",
       ),
     );
     return;
   }
   toast.success(
     pick(
-      `扫描完成：发现 ${res.total_discovered} 篇云端文档（新文档 ${res.pending_new} · 已更新 ${res.pending_updated} · 已移除 ${res.missing_remote}）`,
-      `Scanned ${res.total_discovered} files (${res.pending_new} new, ${res.pending_updated} updated, ${res.missing_remote} removed)`,
+      `扫描完成：共发现 ${res.total_discovered} 项（待处理新文档 ${res.pending_new} · 已更新 ${res.pending_updated} · 已移除 ${res.missing_remote}）`,
+      `Scanned ${res.total_discovered} items (${res.pending_new} new, ${res.pending_updated} updated, ${res.missing_remote} removed)`,
     ),
   );
 });
 
 const startProcessAction = useAsyncAction(async () => {
   const ids = selectedActionableIds.value.length ? [...selectedActionableIds.value] : undefined;
-  selectedIds.value = [];
+  const retryFailed = ids
+    ? visibleActionableItems.value.some((it) => ids.includes(it.id) && it.sync_status === "failed")
+    : false;
   await driveStore.startProcessing({
     itemIds: ids,
-    retryFailed: Boolean(ids?.length),
+    retryFailed,
   });
+  // 仅在请求成功发起后清空勾选，避免失败时丢失选择
+  selectedIds.value = [];
 });
 
 const retryFailedAction = useAsyncAction(async () => {
-  selectedIds.value = [];
   await driveStore.startProcessing({ retryFailed: true });
+  selectedIds.value = [];
 });
 
 const processSingleAction = useAsyncAction(async (item: DriveSyncItem) => {
-  await driveStore.startProcessing({
-    itemIds: [item.id],
-    retryFailed: item.sync_status === "failed",
+  if (isLinkMLArtifactItem(item) || isLinkMLCompletedItem(item)) return;
+  if (item.sync_status === "processed") {
+    const confirmed = window.confirm(
+      pick(
+        `文档「${item.name}」已入库，确认重新执行解析与本体抽取吗？`,
+        `'${item.name}' is already ingested. Reprocess it?`,
+      ),
+    );
+    if (!confirmed) return;
+  }
+  await driveStore.withRowBusy(item.id, async () => {
+    await driveStore.startProcessing({
+      itemIds: [item.id],
+      retryFailed: item.sync_status === "failed",
+    });
+    selectedIds.value = selectedIds.value.filter((id) => id !== item.id);
+  });
+});
+
+const importLinkMLForItemAction = useAsyncAction(async (item: DriveSyncItem) => {
+  const docId = item.document_id || undefined;
+  const targetWatchId = item.watch_id || driveStore.activeWatchId || undefined;
+  await driveStore.withRowBusy(item.id, async () => {
+    // 若已关联文档 ID，则尝试直接通过后端导入该条目的 LinkML 产物，失败则引导至手动导入抽屉
+    if (docId && targetWatchId) {
+      try {
+        const res = await driveStore.withActionLock(() =>
+          driveApi.importDriveLinkML({
+            watch_id: targetWatchId,
+            doc_ids: [docId],
+            force_reimport: false,
+          }),
+        );
+        if (res && res.imported_count > 0) {
+          toast.success(
+            pick(
+              `已导入「${item.name}」对应的 LinkML 结果`,
+              `Imported LinkML result for '${item.name}'.`,
+            ),
+          );
+          await Promise.all([
+            driveStore.fetchStatus(),
+            driveStore.fetchItems(),
+            driveStore.refreshLinkedStores(),
+          ]);
+          return;
+        }
+        if (res && res.failed_count > 0) {
+          const firstErr = res.results.find((r) => r.error)?.error || "";
+          toast.warning(
+            pick(
+              `自动导入「${item.name}」失败${firstErr ? `：${firstErr}` : ""}，请手动核对并导入`,
+              `Auto-import failed for '${item.name}'${firstErr ? `: ${firstErr}` : ""}; opening manual import.`,
+            ),
+          );
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        toast.warning(
+          pick(
+            `未能自动导入「${item.name}」：${msg}，已为您打开手动导入`,
+            `Could not auto-import '${item.name}': ${msg}`,
+          ),
+        );
+      }
+    }
+    emit("openLinkmlImport", {
+      docId,
+      title: item.name,
+      watchId: targetWatchId,
+    });
   });
 });
 
@@ -256,31 +390,39 @@ function handleCancelJob() {
 }
 
 const ignoreAction = useAsyncAction(async (item: DriveSyncItem) => {
-  await driveApi.ignoreItem(item.id);
-  selectedIds.value = selectedIds.value.filter((id) => id !== item.id);
-  await Promise.all([driveStore.fetchStatus(), driveStore.fetchItems()]);
-  toast.info(pick(`已忽略「${item.name}」`, `Ignored '${item.name}'`));
+  if (isLinkMLArtifactItem(item)) return;
+  await driveStore.withRowBusy(item.id, async () => {
+    await driveApi.ignoreItem(item.id);
+    selectedIds.value = selectedIds.value.filter((id) => id !== item.id);
+    await Promise.all([driveStore.fetchStatus(), driveStore.fetchItems()]);
+    toast.info(pick(`已忽略「${item.name}」`, `Ignored '${item.name}'`));
+  });
 });
 
 const unignoreAction = useAsyncAction(async (item: DriveSyncItem) => {
-  await driveApi.unignoreItem(item.id);
-  await Promise.all([driveStore.fetchStatus(), driveStore.fetchItems()]);
-  toast.success(pick(`已恢复「${item.name}」为待处理`, `Restored '${item.name}'`));
+  if (isLinkMLArtifactItem(item)) return;
+  await driveStore.withRowBusy(item.id, async () => {
+    await driveApi.unignoreItem(item.id);
+    await Promise.all([driveStore.fetchStatus(), driveStore.fetchItems()]);
+    toast.success(pick(`已恢复「${item.name}」为待处理`, `Restored '${item.name}'`));
+  });
 });
 
 const retractAction = useAsyncAction(async (item: DriveSyncItem) => {
-  await driveApi.retractItem(item.id, true);
-  await Promise.all([
-    driveStore.fetchStatus(),
-    driveStore.fetchItems(),
-    driveStore.refreshLinkedStores(),
-  ]);
-  toast.success(
-    pick(
-      `已回收「${item.name}」关联的知识库文档与动态本体事实`,
-      `Retracted '${item.name}' document and ontology facts`,
-    ),
-  );
+  await driveStore.withRowBusy(item.id, async () => {
+    await driveApi.retractItem(item.id, true);
+    await Promise.all([
+      driveStore.fetchStatus(),
+      driveStore.fetchItems(),
+      driveStore.refreshLinkedStores(),
+    ]);
+    toast.success(
+      pick(
+        `已回收「${item.name}」关联的知识库文档与本体数据`,
+        `Retracted '${item.name}' document and ontology facts`,
+      ),
+    );
+  });
 });
 
 watch(
@@ -317,28 +459,29 @@ function handleAgentImported() {
   void refreshOnAgentImportAction.run();
 }
 
+function handleVisibilityChange() {
+  if (document.visibilityState === "visible" && driveStore.pollingViewActive) {
+    void driveStore.fetchStatus();
+    void driveStore.fetchItems();
+  }
+}
+
 onMounted(() => {
+  driveStore.setPollingViewActive(true);
+  document.addEventListener("visibilitychange", handleVisibilityChange);
   refreshAllAction.run();
 });
 
 onBeforeUnmount(() => {
   if (searchDebounce) clearTimeout(searchDebounce);
-  if (!driveStore.isJobRunning) {
-    driveStore.stopPolling();
-  }
+  document.removeEventListener("visibilitychange", handleVisibilityChange);
+  driveStore.setPollingViewActive(false);
 });
 </script>
 
 <template>
   <div class="f-drive-panel">
-    <!-- Offline Agent Manifest Queue & LinkML Return Panel -->
-    <AgentQueuePanel
-      :watch-id="driveStore.activeWatchId || undefined"
-      @dissect="emit('dissect', $event)"
-      @imported="handleAgentImported"
-    />
-
-    <!-- Top Tonal Sync Control Strip -->
+    <!-- 单行简洁工具条：目录选择 | 操作按钮 -->
     <div class="f-drive-bar">
       <div class="f-drive-bar-left">
         <select
@@ -346,7 +489,7 @@ onBeforeUnmount(() => {
           id="drive-watch-filter"
           v-model="driveStore.activeWatchId"
           class="f-select f-watch-select"
-          :aria-label="pick('选择 Google Drive 监控目录', 'Select Google Drive watched folder')"
+          :aria-label="pick('选择 Google Drive 同步目录', 'Select Google Drive watched folder')"
         >
           <option value="">
             {{ pick(`全部同步目录 (${driveStore.watches.length})`, `All Sync Folders (${driveStore.watches.length})`) }}
@@ -356,23 +499,6 @@ onBeforeUnmount(() => {
           </option>
         </select>
 
-        <div class="f-drive-kpis">
-          <FluentBadge v-if="driveStore.counts.pending_new > 0" tone="warning">
-            {{ pick(`新文档 ${driveStore.counts.pending_new}`, `${driveStore.counts.pending_new} new`) }}
-          </FluentBadge>
-          <FluentBadge v-if="driveStore.counts.pending_updated > 0" tone="info">
-            {{ pick(`待更新 ${driveStore.counts.pending_updated}`, `${driveStore.counts.pending_updated} updated`) }}
-          </FluentBadge>
-          <FluentBadge tone="success">
-            {{ pick(`已处理 ${driveStore.counts.processed}`, `${driveStore.counts.processed} processed`) }}
-          </FluentBadge>
-          <FluentBadge v-if="driveStore.counts.missing_remote > 0" tone="danger">
-            {{ pick(`云端已移除 ${driveStore.counts.missing_remote}`, `${driveStore.counts.missing_remote} removed`) }}
-          </FluentBadge>
-        </div>
-      </div>
-
-      <div class="f-drive-bar-actions">
         <FluentButton
           id="btn-open-drive-config"
           type="button"
@@ -381,6 +507,9 @@ onBeforeUnmount(() => {
         >
           {{ pick("配置同步目录", "Configure Folders") }}
         </FluentButton>
+      </div>
+
+      <div class="f-drive-bar-actions">
         <FluentButton
           v-if="needsFullDriveScope"
           id="btn-drive-upgrade-scope"
@@ -400,10 +529,10 @@ onBeforeUnmount(() => {
           type="button"
           appearance="secondary"
           :loading="driveStore.scanning"
-          :disabled="!driveStore.watches.length"
+          :disabled="!driveStore.watches.length || driveStore.actionBusy"
           @click="handleScan"
         >
-          {{ pick("扫描云端变更", "Scan Drive") }}
+          {{ pick("扫描变更", "Scan Changes") }}
         </FluentButton>
         <FluentButton
           v-if="driveStore.counts.failed > 0 && !driveStore.isJobRunning"
@@ -411,9 +540,10 @@ onBeforeUnmount(() => {
           type="button"
           appearance="secondary"
           :loading="driveStore.startingJob"
+          :disabled="driveStore.isAnyActionBusy"
           @click="handleRetryFailed"
         >
-          {{ pick(`重试失败项 (${driveStore.counts.failed})`, `Retry Failed (${driveStore.counts.failed})`) }}
+          {{ pick(`重试失败 (${driveStore.counts.failed})`, `Retry Failed (${driveStore.counts.failed})`) }}
         </FluentButton>
         <FluentButton
           id="btn-drive-process"
@@ -428,7 +558,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Live Batch Auto-Processing Progress Strip (Native <progress> + polite live status) -->
+    <!-- 批量处理实时进度条 -->
     <div
       v-if="driveStore.activeJob"
       class="f-job-strip"
@@ -441,8 +571,8 @@ onBeforeUnmount(() => {
           <strong>
             {{
               pick(
-                `正在自动处理云端文档 (${driveStore.activeJob.completed_items}/${driveStore.activeJob.total_items})`,
-                `Auto-processing Drive documents (${driveStore.activeJob.completed_items}/${driveStore.activeJob.total_items})`,
+                `正在处理云端文档 (${driveStore.activeJob.completed_items}/${driveStore.activeJob.total_items})`,
+                `Processing Drive documents (${driveStore.activeJob.completed_items}/${driveStore.activeJob.total_items})`,
               )
             }}
           </strong>
@@ -477,11 +607,11 @@ onBeforeUnmount(() => {
       />
     </div>
 
-    <!-- Empty State when no Drive watched folder is configured yet -->
+    <!-- 未配置目录时的空状态 -->
     <FluentEmptyState
       v-if="!driveStore.watches.length"
       :title="pick('尚未绑定 Google Drive 同步目录', 'No Google Drive Sync Folder Configured')"
-      :description="pick('绑定 Google Drive 目录链接、Folder ID 或本地云盘同步目录后，系统会自动发现未处理的新文档与版本变更，支持一键或定时剖析入库。', 'Connect a Google Drive folder URL, Folder ID, or synced directory to discover new unprocessed documents and launch automated ontology extraction.')"
+      :description="pick('绑定 Google Drive 目录链接、目录 ID 或本地镜像目录后，系统将自动区分原文档与 LinkML 处理产物，并支持按需扫描与批量处理。', 'Connect a Google Drive folder URL, Folder ID, or local mirror to discover source documents and LinkML artifacts.')"
     >
       <template #action>
         <FluentButton
@@ -496,7 +626,7 @@ onBeforeUnmount(() => {
     </FluentEmptyState>
 
     <template v-else>
-      <!-- Status Filter Chips & Search Bar -->
+      <!-- 统一状态筛选 Chips 与搜索 -->
       <div class="f-drive-toolbar">
         <div class="f-chip-row">
           <button
@@ -522,9 +652,10 @@ onBeforeUnmount(() => {
               id="drive-select-all-pending"
               type="checkbox"
               :checked="allVisibleActionableSelected"
+              :disabled="driveStore.isJobRunning || driveStore.isAnyActionBusy"
               @change="toggleSelectAllActionable(($event.target as HTMLInputElement).checked)"
             />
-            <span>{{ pick("全选待处理", "Select pending") }}</span>
+            <span>{{ pick("全选可处理项", "Select actionable") }}</span>
           </label>
           <input
             id="drive-item-search"
@@ -536,22 +667,23 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- Discovered Drive Documents Fluent Data List -->
+      <!-- 同步文档列表 -->
       <FluentDataList
         :items="driveStore.items"
         :columns="columns"
         row-key="id"
-        :aria-label="pick('Google Drive 同步文档收件箱', 'Google Drive sync inbox list')"
+        :aria-label="pick('Google Drive 同步文档列表', 'Google Drive sync items list')"
       >
         <template #cell-file="{ item }">
           <div class="f-file-lead">
             <input
-              v-if="ACTIONABLE_STATUSES.has(item.sync_status)"
+              v-if="isItemSelectableForProcess(item)"
               type="checkbox"
               class="f-row-checkbox"
               :checked="selectedIds.includes(item.id)"
+              :disabled="isRowActionDisabled(item)"
               :aria-label="pick(`选择 ${item.name}`, `Select ${item.name}`)"
-              @change="toggleRowSelect(item.id, ($event.target as HTMLInputElement).checked)"
+              @change="toggleRowSelect(item, ($event.target as HTMLInputElement).checked)"
             />
             <div class="f-file-info">
               <div class="f-file-title-row">
@@ -565,7 +697,7 @@ onBeforeUnmount(() => {
                   {{ item.name }}
                 </a>
                 <span v-else class="f-file-name">{{ item.name }}</span>
-                <FluentBadge v-if="item.detected_format" tone="neutral" shape="rounded">
+                <FluentBadge v-if="item.detected_format && !isLinkMLArtifactItem(item)" tone="neutral" shape="rounded">
                   {{ item.detected_format }}
                 </FluentBadge>
               </div>
@@ -587,6 +719,33 @@ onBeforeUnmount(() => {
             <FluentBadge :tone="statusBadge(item).tone">
               {{ statusBadge(item).label }}
             </FluentBadge>
+
+            <span v-if="isLinkMLArtifactItem(item)" class="f-muted-note">
+              {{ pick("不可作为待处理文件处理", "Cannot be processed as source") }}
+            </span>
+
+            <template v-else-if="isLinkMLCompletedItem(item)">
+              <FluentBadge
+                v-if="item.sync_status !== 'linkml_completed' && !isOntologyIngested(item)"
+                tone="brand"
+                shape="rounded"
+              >
+                {{ pick("已完成 · 已检测到 LinkML 产物", "Completed · LinkML Detected") }}
+              </FluentBadge>
+              <div
+                v-if="(item.linkml_artifact_files || []).length"
+                class="f-artifact-list"
+              >
+                <code
+                  v-for="af in item.linkml_artifact_files"
+                  :key="af"
+                  class="f-artifact-chip"
+                >
+                  {{ af }}
+                </code>
+              </div>
+            </template>
+
             <span v-if="item.current_stage" class="f-stage-hint">
               {{ stageLabel(item.current_stage) }}
             </span>
@@ -597,10 +756,13 @@ onBeforeUnmount(() => {
         </template>
 
         <template #cell-ontology="{ item }">
-          <div v-if="item.document_id && item.extracted_summary" class="f-ont-summary">
+          <span v-if="isLinkMLArtifactItem(item)" class="f-muted">
+            {{ pick("处理后的 LinkML 文件", "Processed LinkML file") }}
+          </span>
+          <div v-else-if="isOntologyIngested(item) && item.extracted_summary" class="f-ont-summary">
             <div class="f-ont-counts">
               {{ item.extracted_summary.entities ?? 0 }} {{ pick("实体", "entities") }} ·
-              {{ item.extracted_summary.links ?? 0 }} {{ pick("边", "links") }} ·
+              {{ item.extracted_summary.links ?? 0 }} {{ pick("关系", "links") }} ·
               {{ item.extracted_summary.constraints ?? 0 }} {{ pick("约束", "constraints") }}
             </div>
             <div v-if="(item.extracted_summary.domains || []).length" class="f-domain-tags">
@@ -614,11 +776,14 @@ onBeforeUnmount(() => {
               </FluentBadge>
             </div>
           </div>
+          <span v-else-if="isLinkMLCompletedItem(item)" class="f-muted">
+            {{ pick("已由外部助手生成，等待导入本体库", "Generated externally; ready to import") }}
+          </span>
           <span v-else-if="item.sync_status === 'pending_new'" class="f-muted">
-            {{ pick("等待入库与动态本体剖析", "Ready for ingestion & dissection") }}
+            {{ pick("等待入库与本体剖析", "Ready for ingestion & dissection") }}
           </span>
           <span v-else-if="item.sync_status === 'pending_updated'" class="f-muted">
-            {{ pick("云端内容已修改，重跑后原地演进本体", "Modified on Drive; re-process to evolve facts") }}
+            {{ pick("云端内容已修改，重新处理后更新本体", "Modified on Drive; reprocess to update") }}
           </span>
           <span v-else class="f-muted">-</span>
         </template>
@@ -634,14 +799,73 @@ onBeforeUnmount(() => {
 
         <template #cell-actions="{ item }">
           <div class="f-row-actions">
-            <template v-if="item.sync_status === 'pending_new' || item.sync_status === 'pending_updated'">
+            <!-- 需求一：LinkML 产物文件仅允许在 Drive 查看 / 用于手动导入 -->
+            <template v-if="isLinkMLArtifactItem(item)">
+              <a
+                v-if="item.web_view_link"
+                :href="item.web_view_link"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="f-btn f-btn--subtle f-btn--sm"
+              >
+                {{ pick("在 Drive 查看", "Open Drive") }}
+              </a>
+              <FluentButton
+                size="sm"
+                appearance="secondary"
+                :disabled="driveStore.isAnyActionBusy"
+                @click="
+                  emit('openLinkmlImport', {
+                    title: item.name,
+                    watchId: item.watch_id || driveStore.activeWatchId || undefined,
+                  })
+                "
+              >
+                {{ pick("用于手动导入", "Manual Import") }}
+              </FluentButton>
+            </template>
+
+            <!-- 需求二：已检测到 LinkML 产物的原文档禁止再触发 LLM 处理，主操作收敛为导入结果或查看剖析 -->
+            <template v-else-if="isLinkMLCompletedItem(item)">
+              <FluentButton
+                v-if="isOntologyIngested(item) && item.document_id"
+                size="sm"
+                appearance="primary"
+                @click="emit('dissect', { id: item.document_id, title: item.name })"
+              >
+                {{ pick("查看剖析", "View Dissection") }}
+              </FluentButton>
+              <FluentButton
+                v-else
+                size="sm"
+                appearance="primary"
+                :loading="driveStore.isRowBusy(item.id)"
+                :disabled="driveStore.isAnyActionBusy || driveStore.isRowBusy(item.id)"
+                @click="importLinkMLForItemAction.run(item)"
+              >
+                {{ pick("导入 LinkML 结果", "Import LinkML") }}
+              </FluentButton>
+              <a
+                v-if="item.web_view_link"
+                :href="item.web_view_link"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="f-btn f-btn--subtle f-btn--sm"
+              >
+                {{ pick("在 Drive 查看", "Open Drive") }}
+              </a>
+            </template>
+
+            <!-- 待处理原文档 -->
+            <template v-else-if="item.sync_status === 'pending_new' || item.sync_status === 'pending_updated'">
               <FluentButton
                 size="sm"
                 appearance="primary"
-                :disabled="driveStore.isJobRunning"
+                :loading="driveStore.isRowBusy(item.id)"
+                :disabled="isRowActionDisabled(item)"
                 @click="processSingle(item)"
               >
-                {{ item.sync_status === "pending_updated" ? pick("重跑", "Reprocess") : pick("处理", "Process") }}
+                {{ item.sync_status === "pending_updated" ? pick("重新处理", "Reprocess") : pick("处理", "Process") }}
               </FluentButton>
               <FluentButton
                 v-if="item.document_id"
@@ -649,20 +873,27 @@ onBeforeUnmount(() => {
                 appearance="subtle"
                 @click="emit('dissect', { id: item.document_id, title: item.name })"
               >
-                {{ pick("剖析", "Dissect") }}
+                {{ pick("查看剖析", "Dissect") }}
               </FluentButton>
-              <FluentButton size="sm" appearance="subtle" @click="ignoreAction.run(item)">
+              <FluentButton
+                size="sm"
+                appearance="subtle"
+                :loading="driveStore.isRowBusy(item.id)"
+                :disabled="isRowActionDisabled(item)"
+                @click="ignoreAction.run(item)"
+              >
                 {{ pick("忽略", "Ignore") }}
               </FluentButton>
             </template>
 
+            <!-- 已入库原文档 -->
             <template v-else-if="item.sync_status === 'processed' && item.document_id">
               <FluentButton
                 size="sm"
                 appearance="primary"
                 @click="emit('dissect', { id: item.document_id, title: item.name })"
               >
-                {{ pick("剖析", "Dissect") }}
+                {{ pick("查看剖析", "Dissect") }}
               </FluentButton>
               <FluentButton
                 size="sm"
@@ -674,39 +905,58 @@ onBeforeUnmount(() => {
               <FluentButton
                 size="sm"
                 appearance="subtle"
-                :disabled="driveStore.isJobRunning"
+                :loading="driveStore.isRowBusy(item.id)"
+                :disabled="isRowActionDisabled(item)"
                 @click="processSingle(item)"
               >
                 {{ pick("重跑", "Reprocess") }}
               </FluentButton>
             </template>
 
+            <!-- 失败项 -->
             <template v-else-if="item.sync_status === 'failed'">
               <FluentButton
                 size="sm"
                 appearance="primary"
-                :disabled="driveStore.isJobRunning"
+                :loading="driveStore.isRowBusy(item.id)"
+                :disabled="isRowActionDisabled(item)"
                 @click="processSingle(item)"
               >
                 {{ pick("重试", "Retry") }}
               </FluentButton>
-              <FluentButton size="sm" appearance="subtle" @click="ignoreAction.run(item)">
+              <FluentButton
+                size="sm"
+                appearance="subtle"
+                :loading="driveStore.isRowBusy(item.id)"
+                :disabled="isRowActionDisabled(item)"
+                @click="ignoreAction.run(item)"
+              >
                 {{ pick("忽略", "Ignore") }}
               </FluentButton>
             </template>
 
+            <!-- 云端已移除 -->
             <template v-else-if="item.sync_status === 'missing_remote'">
               <FluentButton
                 size="sm"
                 :appearance="item.document_id ? 'primary' : 'subtle'"
+                :loading="driveStore.isRowBusy(item.id)"
+                :disabled="isRowActionDisabled(item)"
                 @click="retractAction.run(item)"
               >
                 {{ item.document_id ? pick("回收本体", "Retract Ontology") : pick("清理记录", "Clear") }}
               </FluentButton>
             </template>
 
+            <!-- 已忽略 -->
             <template v-else-if="item.sync_status === 'ignored'">
-              <FluentButton size="sm" appearance="secondary" @click="unignoreAction.run(item)">
+              <FluentButton
+                size="sm"
+                appearance="secondary"
+                :loading="driveStore.isRowBusy(item.id)"
+                :disabled="isRowActionDisabled(item)"
+                @click="unignoreAction.run(item)"
+              >
                 {{ pick("恢复待处理", "Restore") }}
               </FluentButton>
             </template>
@@ -715,18 +965,26 @@ onBeforeUnmount(() => {
 
         <template #empty>
           <FluentEmptyState
-            :title="pick('当前筛选条件下暂无云端文档', 'No Drive documents match this filter')"
-            :description="pick('往 Google Drive 同步目录放入新文档后，点击「扫描云端变更」即可在此查看未处理新文档。', 'Drop new files into your Google Drive folder and click Scan Drive to discover them.')"
+            :title="pick('当前筛选条件下暂无文件', 'No Drive items match this filter')"
+            :description="pick('将文档放入 Google Drive 同步目录后，点击「扫描变更」即可发现待处理文档与 LinkML 处理产物。', 'Drop files into your Google Drive folder and click Scan Changes to discover them.')"
           >
             <template #action>
               <FluentButton type="button" appearance="primary" @click="handleScan">
-                {{ pick("立即扫描云端变更", "Scan Drive Now") }}
+                {{ pick("立即扫描变更", "Scan Changes Now") }}
               </FluentButton>
             </template>
           </FluentEmptyState>
         </template>
       </FluentDataList>
     </template>
+
+    <!-- 可折叠离线助手交接工具条（减少与上方表格的视觉重叠） -->
+    <AgentQueuePanel
+      :watch-id="driveStore.activeWatchId || undefined"
+      @dissect="emit('dissect', $event)"
+      @imported="handleAgentImported"
+      @open-linkml-import="emit('openLinkmlImport', $event)"
+    />
 
     <DriveWatchConfigDrawer v-model:open="configDrawerOpen" />
   </div>
@@ -752,8 +1010,7 @@ onBeforeUnmount(() => {
 }
 
 .f-drive-bar-left,
-.f-drive-bar-actions,
-.f-drive-kpis {
+.f-drive-bar-actions {
   display: flex;
   align-items: center;
   gap: var(--space-s);
@@ -796,7 +1053,6 @@ onBeforeUnmount(() => {
   color: var(--color-neutral-foreground-2);
 }
 
-/* Modern Web Guidance custom <progress> styling (separate WebKit & Firefox pseudo rules) */
 .f-drive-progress {
   --progress-bar-radius: 999px;
   appearance: none;
@@ -850,7 +1106,7 @@ onBeforeUnmount(() => {
 }
 
 .f-drive-search {
-  width: 250px;
+  width: 240px;
   max-width: 100%;
 }
 
@@ -892,6 +1148,27 @@ onBeforeUnmount(() => {
   font-size: var(--font-size-200);
   color: var(--color-neutral-foreground-3);
   word-break: break-word;
+}
+
+.f-muted-note {
+  font-size: 11px;
+  color: var(--color-neutral-foreground-3);
+}
+
+.f-artifact-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.f-artifact-chip {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: var(--radius-small);
+  background: var(--color-neutral-background-3);
+  color: var(--color-neutral-foreground-2);
+  word-break: break-all;
 }
 
 .f-subfolder-tags,
@@ -937,7 +1214,7 @@ onBeforeUnmount(() => {
 .f-row-actions {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   flex-wrap: wrap;
 }
 

@@ -126,12 +126,29 @@ class _MockGoogleDriveV3:
             else:
                 parent_match = re.search(r"'([^']+)' in parents", q)
                 parent_id = parent_match.group(1) if parent_match else ""
+                name_match = re.search(r"name = '([^']+)'", q)
+                target_name = name_match.group(1) if name_match else None
                 for f in self.files.values():
                     if f.get("trashed"):
                         continue
                     if parent_id in (f.get("parents") or []):
+                        if target_name is not None and f["name"] != target_name:
+                            continue
                         results.append({k: v for k, v in f.items() if k != "_bytes"})
             return httpx.Response(200, json={"files": results})
+
+        # PATCH /upload/drive/v3/files/{file_id} (in-place media update)
+        upload_patch_match = re.search(r"/upload/drive/v3/files/([^/]+)$", path)
+        if request.method == "PATCH" and upload_patch_match:
+            fid = upload_patch_match.group(1)
+            if fid not in self.files:
+                return httpx.Response(404, json={"error": {"message": "Not found"}})
+            entry = self.files[fid]
+            entry["_bytes"] = request.content
+            entry["size"] = str(len(request.content))
+            entry["md5Checksum"] = f"md5-{fid}-{len(request.content)}"
+            entry["modifiedTime"] = "2026-12-30T10:05:00Z"
+            return httpx.Response(200, json={k: v for k, v in entry.items() if k != "_bytes"})
 
         # /drive/v3/files/{file_id}
         file_match = re.search(r"/drive/v3/files/([^/]+)$", path)

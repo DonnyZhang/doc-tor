@@ -154,9 +154,11 @@ def is_ignored_drive_entry(
         )
 
     # Lazy import avoids circular initialization via doc_tor.drive.__init__ -> service.py.
-    from doc_tor.drive.protocol import is_agent_handoff_artifact
+    from doc_tor.drive.protocol import is_handoff_control_file
 
-    if is_agent_handoff_artifact(cleaned):
+    # Keep LinkML/ subdirectories and LinkML YAML artifacts visible to list_files() so
+    # DriveSyncService.scan() can pair LinkML/<stem>.(yaml|yml) outputs and classify them.
+    if is_handoff_control_file(cleaned):
         return True
 
     if cleaned in JUNK_FILE_NAMES:
@@ -383,6 +385,7 @@ class DriveFolderProvider(ABC):
         data: bytes,
         *,
         rel_subdir: str = "",
+        overwrite_existing: bool = True,
     ) -> DriveRemoteFile:
         """Upload or write ``data`` into ``folder_ref`` (optionally under ``rel_subdir``)."""
 
@@ -769,7 +772,7 @@ class GoogleDriveRestProvider(DriveFolderProvider):
                 "fields": (
                     "nextPageToken,"
                     "files(id,name,mimeType,size,md5Checksum,"
-                    "sha256Checksum,modifiedTime,version,webViewLink)"
+                    "sha256Checksum,modifiedTime,headRevisionId,version,webViewLink)"
                 ),
                 "pageSize": str(self.page_size),
                 "supportsAllDrives": "true",
@@ -826,6 +829,7 @@ class GoogleDriveRestProvider(DriveFolderProvider):
 
         modified_at = str(raw.get("modifiedTime") or "")
         version = str(raw.get("version") or "")
+        head_revision_id = str(raw.get("headRevisionId") or "")
         md5_checksum = str(raw.get("md5Checksum") or "").strip()
         sha256_checksum = str(raw.get("sha256Checksum") or "").strip()
         if md5_checksum:
@@ -851,6 +855,7 @@ class GoogleDriveRestProvider(DriveFolderProvider):
             checksum=checksum,
             modified_at=modified_at,
             version=version,
+            head_revision_id=head_revision_id,
             web_view_link=web_view_link,
             is_google_workspace_doc=is_ws,
             export_mime_type=ws_spec["export_mime_type"] if ws_spec else "",
@@ -1108,6 +1113,87 @@ class GoogleDriveRestProvider(DriveFolderProvider):
             raise DriveSyncError(f"Google Drive upload for '{clean_name}' returned no file ID.")
         return meta
 
+    def _find_file_in_parent(self, parent_id: str, clean_name: str) -> dict[str, Any] | None:
+        escaped = clean_name.replace("\\", "\\\\").replace("'", "\\'")
+        resp = self._request(
+            "GET",
+            f"{self.api_base_url}/files",
+            params={
+                "q": f"'{parent_id}' in parents and name = '{escaped}' and trashed = false",
+                "fields": (
+                    "files(id,name,mimeType,size,md5Checksum,"
+                    "modifiedTime,headRevisionId,version,webViewLink)"
+                ),
+                "orderBy": "modifiedTime desc",
+                "pageSize": "5",
+                "supportsAllDrives": "true",
+                "includeItemsFromAllDrives": "true",
+            },
+        )
+        if resp.status_code != 200:
+            raise DriveSyncError(
+                f"Failed to search Google Drive file '{clean_name}' ({_extract_http_error(resp)})"
+            )
+        files = resp.json().get("files") or []
+        for raw in files:
+            if not isinstance(raw, dict):
+                continue
+            if str(raw.get("mimeType") or "") == FOLDER_MIME:
+                continue
+            fid = str(raw.get("id") or "").strip()
+            if not fid:
+                continue
+            return {
+                "file_id": fid,
+                "id": fid,
+                "name": str(raw.get("name") or clean_name),
+                "size": raw.get("size"),
+                "md5Checksum": str(raw.get("md5Checksum") or ""),
+                "modified_time": str(raw.get("modifiedTime") or ""),
+                "modifiedTime": str(raw.get("modifiedTime") or ""),
+                "head_revision_id": str(raw.get("headRevisionId") or ""),
+                "headRevisionId": str(raw.get("headRevisionId") or ""),
+                "version": str(raw.get("version") or ""),
+                "web_view_link": str(raw.get("webViewLink") or _drive_file_url(fid)),
+                "webViewLink": str(raw.get("webViewLink") or _drive_file_url(fid)),
+                "mime_type": str(raw.get("mimeType") or ""),
+                "mimeType": str(raw.get("mimeType") or ""),
+            }
+        return None
+
+    def _update_file_media_raw(
+        self,
+        file_id: str,
+        clean_name: str,
+        data: bytes,
+        *,
+        content_mime: str,
+    ) -> dict[str, Any]:
+        resp = self._request(
+            "PATCH",
+            f"{self.upload_base_url}/files/{file_id}",
+            params={
+                "uploadType": "media",
+                "supportsAllDrives": "true",
+                "fields": (
+                    "id,name,mimeType,size,md5Checksum,"
+                    "modifiedTime,headRevisionId,version,webViewLink"
+                ),
+            },
+            content=data,
+            extra_headers={"Content-Type": content_mime},
+            require_write=True,
+        )
+        if resp.status_code not in {200, 201}:
+            raise DriveSyncError(
+                f"Failed to update Google Drive file '{clean_name}' ({file_id}): "
+                f"{_extract_http_error(resp)}"
+            )
+        meta = resp.json() if resp.content else {}
+        if not str(meta.get("id") or "").strip():
+            meta["id"] = file_id
+        return meta
+
     def upload_file(
         self,
         folder_ref: str,
@@ -1115,6 +1201,7 @@ class GoogleDriveRestProvider(DriveFolderProvider):
         data: bytes,
         *,
         rel_subdir: str = "",
+        overwrite_existing: bool = True,
     ) -> DriveRemoteFile:
         self._get_auth(require_write=True)
         clean_name = _sanitize_filename(filename)
@@ -1126,12 +1213,23 @@ class GoogleDriveRestProvider(DriveFolderProvider):
             target_parent_id = self._ensure_remote_subfolder(target_parent_id, seg)
 
         content_mime = mimetypes.guess_type(clean_name)[0] or "application/octet-stream"
-        meta = self._upload_multipart_raw(
-            target_parent_id,
-            clean_name,
-            data,
-            content_mime=content_mime,
-        )
+        meta: dict[str, Any] | None = None
+        if overwrite_existing:
+            existing = self._find_file_in_parent(target_parent_id, clean_name)
+            if existing is not None:
+                meta = self._update_file_media_raw(
+                    str(existing["file_id"]),
+                    clean_name,
+                    data,
+                    content_mime=content_mime,
+                )
+        if meta is None:
+            meta = self._upload_multipart_raw(
+                target_parent_id,
+                clean_name,
+                data,
+                content_mime=content_mime,
+            )
         file_id = str(meta["id"]).strip()
 
         uploaded_name = str(meta.get("name") or clean_name)
@@ -1140,6 +1238,7 @@ class GoogleDriveRestProvider(DriveFolderProvider):
         checksum = str(meta.get("md5Checksum") or hashlib.md5(data).hexdigest())
         modified_at = str(meta.get("modifiedTime") or datetime.now(UTC).isoformat())
         version = str(meta.get("version") or "")
+        head_revision_id = str(meta.get("headRevisionId") or "")
         web_view_link = str(meta.get("webViewLink") or _drive_file_url(file_id))
 
         return DriveRemoteFile(
@@ -1151,6 +1250,7 @@ class GoogleDriveRestProvider(DriveFolderProvider):
             checksum=checksum,
             modified_at=modified_at,
             version=version,
+            head_revision_id=head_revision_id,
             web_view_link=web_view_link,
             is_google_workspace_doc=False,
             export_mime_type="",
@@ -1374,45 +1474,18 @@ class GoogleDriveRestProvider(DriveFolderProvider):
         """Locate a non-folder file by exact name in the flat root of ``folder_ref``."""
         clean_name = _sanitize_filename(filename)
         root_id, _, _ = self._resolve_folder(folder_ref, fetch_metadata=False)
-        escaped = clean_name.replace("\\", "\\\\").replace("'", "\\'")
-        resp = self._request(
-            "GET",
-            f"{self.api_base_url}/files",
-            params={
-                "q": f"'{root_id}' in parents and name = '{escaped}' and trashed = false",
-                "fields": (
-                    "files(id,name,mimeType,modifiedTime,headRevisionId,version,webViewLink)"
-                ),
-                "orderBy": "modifiedTime desc",
-                "pageSize": "5",
-                "supportsAllDrives": "true",
-                "includeItemsFromAllDrives": "true",
-            },
-        )
-        if resp.status_code != 200:
-            raise DriveSyncError(
-                f"Failed to search Google Drive root file '{clean_name}' "
-                f"({_extract_http_error(resp)})"
-            )
-        files = resp.json().get("files") or []
-        for raw in files:
-            if not isinstance(raw, dict):
-                continue
-            if str(raw.get("mimeType") or "") == FOLDER_MIME:
-                continue
-            fid = str(raw.get("id") or "").strip()
-            if not fid:
-                continue
-            return {
-                "file_id": fid,
-                "name": str(raw.get("name") or clean_name),
-                "modified_time": str(raw.get("modifiedTime") or ""),
-                "head_revision_id": str(raw.get("headRevisionId") or ""),
-                "version": str(raw.get("version") or ""),
-                "web_view_link": str(raw.get("webViewLink") or _drive_file_url(fid)),
-                "mime_type": str(raw.get("mimeType") or ""),
-            }
-        return None
+        found = self._find_file_in_parent(root_id, clean_name)
+        if found is None:
+            return None
+        return {
+            "file_id": found["file_id"],
+            "name": found["name"],
+            "modified_time": found["modified_time"],
+            "head_revision_id": found["head_revision_id"],
+            "version": found["version"],
+            "web_view_link": found["web_view_link"],
+            "mime_type": found["mime_type"],
+        }
 
     def read_root_file(self, folder_ref: str, filename: str) -> tuple[bytes, dict[str, Any]] | None:
         """Download raw bytes and metadata for an exact filename in the flat Drive root."""
@@ -1457,24 +1530,12 @@ class GoogleDriveRestProvider(DriveFolderProvider):
                 target_id = str(existing.get("file_id") or "").strip()
 
         if target_id:
-            resp = self._request(
-                "PATCH",
-                f"{self.upload_base_url}/files/{target_id}",
-                params={
-                    "uploadType": "media",
-                    "supportsAllDrives": "true",
-                    "fields": "id,name,mimeType,modifiedTime,headRevisionId,version,webViewLink",
-                },
-                content=data,
-                extra_headers={"Content-Type": effective_ct},
-                require_write=True,
+            meta = self._update_file_media_raw(
+                target_id,
+                clean_name,
+                data,
+                content_mime=effective_ct,
             )
-            if resp.status_code not in {200, 201}:
-                raise DriveSyncError(
-                    f"Failed to update Google Drive root file '{clean_name}' ({target_id}): "
-                    f"{_extract_http_error(resp)}"
-                )
-            meta = resp.json() if resp.content else {}
             fid = str(meta.get("id") or target_id).strip()
             return {
                 "file_id": fid,
@@ -1554,6 +1615,7 @@ class LocalMirrorDriveProvider(DriveFolderProvider):
             checksum=_sha256_file(fp),
             modified_at=modified_at,
             version=str(st.st_mtime_ns),
+            head_revision_id=str(st.st_mtime_ns),
             web_view_link=fp.resolve().as_uri(),
             is_google_workspace_doc=False,
             export_mime_type="",
@@ -1653,7 +1715,9 @@ class LocalMirrorDriveProvider(DriveFolderProvider):
         data: bytes,
         *,
         rel_subdir: str = "",
+        overwrite_existing: bool = True,
     ) -> DriveRemoteFile:
+        del overwrite_existing
         root = self._resolve_local_root(folder_ref, create_if_missing=True)
         clean_name = _sanitize_filename(filename)
         rel_parts = _sanitize_rel_subdir(rel_subdir)
@@ -1896,6 +1960,7 @@ class GDriveCliFolderProvider(DriveFolderProvider):
             checksum=checksum,
             modified_at=modified_at,
             version=version,
+            head_revision_id=str(raw.get("headRevisionId") or ""),
             web_view_link=str(raw.get("webViewLink") or _drive_file_url(item_id)),
             is_google_workspace_doc=is_ws,
             export_mime_type=ws_spec["export_mime_type"] if ws_spec else "",
@@ -2022,7 +2087,9 @@ class GDriveCliFolderProvider(DriveFolderProvider):
         data: bytes,
         *,
         rel_subdir: str = "",
+        overwrite_existing: bool = True,
     ) -> DriveRemoteFile:
+        del overwrite_existing
         clean_name = _sanitize_filename(filename)
         rel_parts = _sanitize_rel_subdir(rel_subdir)
         root_id, _, _ = self._resolve_folder(folder_ref)

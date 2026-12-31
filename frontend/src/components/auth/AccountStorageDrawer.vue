@@ -56,11 +56,12 @@ const reconnectAction = useAsyncAction(async (scopeMode?: "drive.file" | "drive"
 });
 
 const syncAction = useAsyncAction(async () => {
-  const res = await authStore.syncFromDrive(true);
+  // 不强制传 true，遵循同步目录的处理策略
+  const res = await authStore.syncFromDrive();
   toast.success(
     pick(
-      `已从 Google Drive 扫描 ${res.total_discovered} 篇文档（新增 ${res.pending_new} · 更新 ${res.pending_updated}）`,
-      `Scanned ${res.total_discovered} Drive files (${res.pending_new} new, ${res.pending_updated} updated).`,
+      `已从 Google Drive 扫描 ${res.total_discovered} 项（待处理新文档 ${res.pending_new} · 已更新 ${res.pending_updated}）`,
+      `Scanned ${res.total_discovered} Drive items (${res.pending_new} new, ${res.pending_updated} updated).`,
     ),
   );
   emit("synced");

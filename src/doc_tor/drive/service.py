@@ -4,14 +4,23 @@ from __future__ import annotations
 
 import logging
 import threading
+import unicodedata
 import uuid
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from doc_tor.drive.manifest import DriveManifestManager
-from doc_tor.drive.protocol import AGENT_PROTOCOL_FILENAME
+from doc_tor.drive.manifest import DriveManifestManager, ManifestItem
+from doc_tor.drive.protocol import (
+    AGENT_PROTOCOL_FILENAME,
+    classify_yaml_artifact,
+    extract_linkml_artifact_stem,
+    extract_source_stem_for_linkml,
+    is_agent_handoff_artifact,
+    is_linkml_artifact_kind,
+    is_linkml_output_dir,
+)
 from doc_tor.models.document import utc_now
 from doc_tor.models.drive import (
     AutoProcessMode,
@@ -23,20 +32,19 @@ from doc_tor.models.drive import (
     DriveWatchConfig,
     parse_drive_folder_ref,
 )
-from doc_tor.storage.drive_providers import (
-    DriveFolderProvider,
-    GoogleDriveRestProvider,
-    resolve_drive_provider,
-)
 from doc_tor.storage.gdrive import DriveSyncError
 
 if TYPE_CHECKING:
     from doc_tor.pipeline import KnowledgeBase
+    from doc_tor.storage.drive_providers import (
+        DriveFolderProvider,
+        GoogleDriveRestProvider,
+    )
 
 logger = logging.getLogger(__name__)
 
-ProviderResolver = Callable[..., DriveFolderProvider]
-UserRestProviderFactory = Callable[[str], GoogleDriveRestProvider]
+ProviderResolver = Callable[..., "DriveFolderProvider"]
+UserRestProviderFactory = Callable[[str], "GoogleDriveRestProvider"]
 
 _VALID_PROVIDERS = {k.value for k in DriveProviderKind}
 _VALID_AUTO_MODES = {m.value for m in AutoProcessMode}
@@ -69,6 +77,115 @@ def _detect_format_label(name: str, export_extension: str = "", mime_type: str =
     return "file"
 
 
+def _nfc_lower(value: str) -> str:
+    return unicodedata.normalize("NFC", (value or "").strip()).lower()
+
+
+def _split_rel_path(rel_path: str) -> tuple[list[str], str]:
+    """Return ``(dir_segments, filename)`` from a slash-normalized relative path."""
+    norm = (rel_path or "").replace("\\", "/").strip("/")
+    if not norm:
+        return [], ""
+    parts = [p for p in norm.split("/") if p]
+    if not parts:
+        return [], ""
+    return parts[:-1], parts[-1]
+
+
+def _is_yaml_filename(name: str) -> bool:
+    low = (name or "").strip().lower()
+    return low.endswith((".yaml", ".yml"))
+
+
+def _artifact_owner_dir(rel_path: str) -> tuple[str | None, bool]:
+    """Return ``(normalized_source_dir_key, is_in_linkml_subdir)`` for an artifact path."""
+    dir_segs, _ = _split_rel_path(rel_path)
+    if dir_segs and is_linkml_output_dir(dir_segs[-1]):
+        owner = "/".join(_nfc_lower(seg) for seg in dir_segs[:-1])
+        return owner, True
+    if any(is_linkml_output_dir(seg) for seg in dir_segs):
+        return None, True
+    owner = "/".join(_nfc_lower(seg) for seg in dir_segs)
+    return owner, False
+
+
+def _source_dir_key(rel_path: str) -> str:
+    dir_segs, _ = _split_rel_path(rel_path)
+    return "/".join(_nfc_lower(seg) for seg in dir_segs)
+
+
+def _merge_unique_str(existing: list[str], additions: list[str]) -> list[str]:
+    seen = set(existing)
+    out = list(existing)
+    for val in additions:
+        cleaned = str(val or "").strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return out
+
+
+def _match_artifacts_for_source(
+    src_rf: DriveRemoteFile,
+    prev_item: DriveSyncItem | None,
+    *,
+    subdir_art_map: dict[tuple[str, str], list[DriveRemoteFile]],
+    flat_art_map: dict[tuple[str, str], list[DriveRemoteFile]],
+    stem_sources_in_dir: dict[tuple[str, str], list[DriveRemoteFile]],
+) -> tuple[list[DriveRemoteFile], str | None, str]:
+    """Match same-dir ``LinkML/`` or flat handoff artifacts to a source file."""
+    src_dir = _source_dir_key(src_rf.rel_path)
+    full_name_key = _nfc_lower(src_rf.name)
+    src_stem = extract_source_stem_for_linkml(src_rf.name)
+
+    # 1. Priority: LinkML/ artifact matching full source filename + extension.
+    exact_hits = subdir_art_map.get((src_dir, full_name_key), [])
+    if exact_hits:
+        return exact_hits, "linkml_subdir", ""
+
+    # 2. LinkML/ artifact matching stem (guarded against multi-extension ambiguity).
+    if src_stem:
+        stem_hits = subdir_art_map.get((src_dir, src_stem), [])
+        if stem_hits:
+            siblings = stem_sources_in_dir.get((src_dir, src_stem), [])
+            if len(siblings) > 1:
+                sibling_names = ", ".join(sorted(s.name for s in siblings))
+                art_names = ", ".join(sorted(a.rel_path for a in stem_hits))
+                msg = (
+                    f"{_AMBIGUITY_ERROR_PREFIX} '{src_stem}'"
+                    f"（源文件：{sibling_names}），"
+                    f"且产物 {art_names} 未包含完整原文件名，已暂缓自动配对；"
+                    "请将产物重命名为包含完整原文件名的形式（例如 "
+                    f"LinkML/{src_rf.name}.yaml）以消除歧义。"
+                )
+                return [], None, msg
+            return stem_hits, "linkml_subdir", ""
+
+    # 3. Fallback: flat directory handoff artifacts matching stem or document_id.
+    flat_hits: list[DriveRemoteFile] = []
+    if src_stem:
+        flat_hits.extend(flat_art_map.get((src_dir, src_stem), []))
+        if src_dir != "":
+            flat_hits.extend(flat_art_map.get(("", src_stem), []))
+    if prev_item is not None and prev_item.document_id:
+        doc_id_key = _nfc_lower(prev_item.document_id)
+        flat_hits.extend(flat_art_map.get(("", doc_id_key), []))
+        if src_dir != "":
+            flat_hits.extend(flat_art_map.get((src_dir, doc_id_key), []))
+    if flat_hits:
+        deduped = list({a.remote_file_id: a for a in flat_hits}.values())
+        return deduped, "manifest_flat", ""
+
+    return [], None, ""
+
+
+_AMBIGUITY_ERROR_PREFIX = "检测到同名不同后缀文件共享词干"
+
+
+def _is_ambiguity_error(msg: str) -> bool:
+    return (msg or "").startswith(_AMBIGUITY_ERROR_PREFIX)
+
+
 class DriveSyncService:
     """Coordinates watched Google Drive directories, pending discovery, and automated processing."""
 
@@ -80,17 +197,73 @@ class DriveSyncService:
         user_rest_provider_factory: UserRestProviderFactory | None = None,
     ) -> None:
         self.kb = kb
-        self._resolve_provider: ProviderResolver = provider_resolver or resolve_drive_provider
-        self._user_rest_factory: UserRestProviderFactory = (
-            user_rest_provider_factory or (lambda tok: GoogleDriveRestProvider(access_token=tok))
-        )
+        self._resolve_provider: ProviderResolver | None = provider_resolver
+        self._user_rest_factory: UserRestProviderFactory | None = user_rest_provider_factory
         self._job_lock = threading.RLock()
-        self._active_job_id: str | None = None
-        self._active_thread: threading.Thread | None = None
+        self._active_jobs: dict[str, dict[str, Any]] = {}
         self._cancelled_jobs: set[str] = set()
         self._scheduler_stop = threading.Event()
         self._scheduler_thread: threading.Thread | None = None
         self.manifest_manager = DriveManifestManager()
+
+    def _cleanup_finished_jobs_unlocked(self) -> None:
+        stale_ids: list[str] = []
+        for jid, entry in self._active_jobs.items():
+            job_obj = self.kb.db.get_drive_sync_job(jid)
+            thread: threading.Thread | None = entry.get("thread")
+            if (job_obj is None or job_obj.status != "running") and (
+                thread is None or not thread.is_alive()
+            ):
+                stale_ids.append(jid)
+        for jid in stale_ids:
+            self._active_jobs.pop(jid, None)
+
+    def _is_item_active(self, watch_id: str, item_id: str) -> bool:
+        with self._job_lock:
+            self._cleanup_finished_jobs_unlocked()
+            for entry in self._active_jobs.values():
+                entry_watch = entry.get("watch_id")
+                entry_items: set[str] = entry.get("item_ids") or set()
+                if item_id in entry_items:
+                    return True
+                if entry_watch is not None and entry_watch == watch_id and not entry_items:
+                    return True
+            return False
+
+    def _has_any_active_job(self) -> bool:
+        with self._job_lock:
+            self._cleanup_finished_jobs_unlocked()
+            return bool(self._active_jobs)
+
+    def _reserved_item_ids_unlocked(self) -> set[str]:
+        self._cleanup_finished_jobs_unlocked()
+        reserved: set[str] = set()
+        for entry in self._active_jobs.values():
+            reserved.update(entry.get("item_ids") or set())
+        return reserved
+
+    def _pick_active_job_for_scope_unlocked(
+        self,
+        *,
+        watch_id: str | None = None,
+        item_ids: set[str] | None = None,
+    ) -> tuple[DriveSyncJob | None, threading.Thread | None]:
+        self._cleanup_finished_jobs_unlocked()
+        for jid, entry in self._active_jobs.items():
+            entry_watch = entry.get("watch_id")
+            entry_items: set[str] = entry.get("item_ids") or set()
+            overlaps = False
+            if item_ids:
+                overlaps = bool(item_ids & entry_items)
+            elif watch_id is None:
+                overlaps = True
+            else:
+                overlaps = entry_watch is None or entry_watch == watch_id
+            if overlaps:
+                job_obj = self.kb.db.get_drive_sync_job(jid)
+                if job_obj is not None and job_obj.status == "running":
+                    return job_obj, entry.get("thread")
+        return None, None
 
     def _provider_for(
         self,
@@ -99,8 +272,10 @@ class DriveSyncService:
         *,
         access_token: str | None = None,
     ) -> DriveFolderProvider:
+        from doc_tor.storage.drive_providers import resolve_drive_provider
+
         token = (access_token or "").strip() or None
-        if self._resolve_provider is resolve_drive_provider:
+        if self._resolve_provider is None or self._resolve_provider is resolve_drive_provider:
             return resolve_drive_provider(
                 provider or "auto",
                 self.kb.settings,
@@ -114,13 +289,17 @@ class DriveSyncService:
         )
 
     def _rest_provider_for_token(self, access_token: str) -> GoogleDriveRestProvider:
+        from doc_tor.storage.drive_providers import GoogleDriveRestProvider
+
         cleaned = (access_token or "").strip()
         if not cleaned:
             raise DriveSyncError(
                 "Missing Google Drive OAuth access token "
                 "(缺少 Google Drive 访问令牌，请先使用 Google 账号登录并授权 Drive 权限)."
             )
-        return self._user_rest_factory(cleaned)
+        if self._user_rest_factory is not None:
+            return self._user_rest_factory(cleaned)
+        return GoogleDriveRestProvider(access_token=cleaned)
 
     # ------------------------------------------------------------------
     # Watch Folder Configuration & Connection Validation
@@ -372,17 +551,216 @@ class DriveSyncService:
             total_discovered += len(remote_files)
             existing_items = {
                 it.remote_file_id: it
-                for it in self.kb.db.list_drive_sync_items(watch_id=watch.id, limit=10000)
+                for it in self.kb.db.list_drive_sync_items(
+                    watch_id=watch.id,
+                    include_artifacts=True,
+                    limit=10000,
+                )
             }
             seen_remote_ids: set[str] = set()
             watch_has_actionable = False
 
+            # Stage 1: Classify LinkML YAML artifacts without queuing or counting as pending.
+            artifact_entries: list[tuple[DriveRemoteFile, str]] = []
+            source_candidates: list[DriveRemoteFile] = []
+
             for rf in remote_files:
                 seen_remote_ids.add(rf.remote_file_id)
                 prev = existing_items.get(rf.remote_file_id)
+                dir_segs, _ = _split_rel_path(rf.rel_path)
+                parent_dir_name = dir_segs[-1] if dir_segs else ""
+                in_linkml_dir = any(is_linkml_output_dir(seg) for seg in dir_segs)
+
+                artifact_kind: str | None = None
+                if _is_yaml_filename(rf.name):
+                    if in_linkml_dir or is_agent_handoff_artifact(rf.name):
+                        classified = classify_yaml_artifact(
+                            rf.name,
+                            raw_bytes=None,
+                            parent_dir_name=parent_dir_name or None,
+                            rel_path=rf.rel_path,
+                        )
+                        if is_linkml_artifact_kind(classified):
+                            artifact_kind = classified
+                        else:
+                            artifact_kind = (
+                                "linkml_data"
+                                if ".data." in rf.name.lower()
+                                else "linkml_schema"
+                            )
+                    else:
+                        # On-demand sniffing: only download on first discovery or change.
+                        unchanged_yaml = (
+                            prev is not None
+                            and (
+                                (rf.checksum and prev.remote_checksum == rf.checksum)
+                                or (
+                                    not rf.checksum
+                                    and rf.modified_at
+                                    and prev.remote_modified_at == rf.modified_at
+                                )
+                            )
+                        )
+                        if unchanged_yaml and prev is not None:
+                            if prev.file_role == "linkml_artifact":
+                                artifact_kind = prev.linkml_artifact_kind or "linkml_schema"
+                        else:
+                            sniff_bytes: bytes | None = None
+                            try:
+                                raw_b, _ = prov.download_file(rf, folder_ref=watch.folder_ref)
+                                sniff_bytes = raw_b
+                            except Exception as exc:
+                                logger.debug(
+                                    "Skipped content sniff for YAML '%s': %s", rf.rel_path, exc
+                                )
+                            classified = classify_yaml_artifact(
+                                rf.name,
+                                raw_bytes=sniff_bytes,
+                                parent_dir_name=parent_dir_name or None,
+                                rel_path=rf.rel_path,
+                            )
+                            if is_linkml_artifact_kind(classified):
+                                artifact_kind = classified
+
+                if artifact_kind is not None:
+                    fmt_label = _detect_format_label(rf.name, rf.export_extension, rf.mime_type)
+                    if prev is None:
+                        art_item = DriveSyncItem(
+                            id=str(uuid.uuid4()),
+                            watch_id=watch.id,
+                            watch_name=watch.name,
+                            remote_file_id=rf.remote_file_id,
+                            name=rf.name,
+                            rel_path=rf.rel_path,
+                            mime_type=rf.mime_type,
+                            detected_format=fmt_label,
+                            size_bytes=rf.size_bytes,
+                            remote_checksum=rf.checksum,
+                            remote_modified_at=rf.modified_at,
+                            remote_version=rf.version,
+                            web_view_link=rf.web_view_link,
+                            is_google_workspace_doc=rf.is_google_workspace_doc,
+                            export_mime_type=rf.export_mime_type,
+                            export_extension=rf.export_extension,
+                            subfolder_tags=list(rf.subfolder_tags),
+                            sync_status=DriveItemStatus.LINKML_ARTIFACT.value,
+                            file_role="linkml_artifact",
+                            linkml_artifact_detected=False,
+                            linkml_artifact_files=[],
+                            linkml_artifact_remote_ids=[],
+                            linkml_completion_source=None,
+                            linkml_artifact_kind=artifact_kind,  # type: ignore[arg-type]
+                            current_stage="",
+                            last_processed_checksum=rf.checksum,
+                            last_processed_modified_at=rf.modified_at,
+                            last_error="",
+                            discovered_at=now,
+                            updated_at=now,
+                        )
+                    else:
+                        art_item = prev.model_copy(
+                            update={
+                                "name": rf.name,
+                                "rel_path": rf.rel_path,
+                                "mime_type": rf.mime_type,
+                                "detected_format": fmt_label,
+                                "size_bytes": rf.size_bytes,
+                                "remote_checksum": rf.checksum,
+                                "remote_modified_at": rf.modified_at,
+                                "remote_version": rf.version,
+                                "web_view_link": rf.web_view_link,
+                                "is_google_workspace_doc": rf.is_google_workspace_doc,
+                                "export_mime_type": rf.export_mime_type,
+                                "export_extension": rf.export_extension,
+                                "subfolder_tags": list(rf.subfolder_tags),
+                                "sync_status": DriveItemStatus.LINKML_ARTIFACT.value,
+                                "file_role": "linkml_artifact",
+                                "linkml_artifact_kind": artifact_kind,
+                                "current_stage": "",
+                                "last_processed_checksum": rf.checksum,
+                                "last_processed_modified_at": rf.modified_at,
+                                "last_error": "",
+                                "updated_at": now,
+                            }
+                        )
+                    self.kb.db.upsert_drive_sync_item(art_item)
+                    artifact_entries.append((rf, artifact_kind))
+                    unchanged += 1
+                    continue
+
+                source_candidates.append(rf)
+
+            # Stage 2: Build artifact indexes and match same-dir LinkML/ or flat handoff outputs.
+            subdir_art_map: dict[tuple[str, str], list[DriveRemoteFile]] = {}
+            flat_art_map: dict[tuple[str, str], list[DriveRemoteFile]] = {}
+            for art_rf, _ in artifact_entries:
+                owner_dir, in_subdir = _artifact_owner_dir(art_rf.rel_path)
+                if owner_dir is None:
+                    continue
+                art_stem = extract_linkml_artifact_stem(art_rf.name)
+                if not art_stem:
+                    continue
+                if in_subdir:
+                    subdir_art_map.setdefault((owner_dir, art_stem), []).append(art_rf)
+                elif is_agent_handoff_artifact(art_rf.name):
+                    flat_art_map.setdefault((owner_dir, art_stem), []).append(art_rf)
+
+            # Count non-ignored source files sharing the same (dir, stem) for ambiguity guard.
+            stem_sources_in_dir: dict[tuple[str, str], list[DriveRemoteFile]] = {}
+            for src_rf in source_candidates:
+                prev_src = existing_items.get(src_rf.remote_file_id)
+                if prev_src is not None and prev_src.sync_status == DriveItemStatus.IGNORED.value:
+                    continue
+                src_dir = _source_dir_key(src_rf.rel_path)
+                src_stem = extract_source_stem_for_linkml(src_rf.name)
+                if src_stem:
+                    stem_sources_in_dir.setdefault((src_dir, src_stem), []).append(src_rf)
+
+            existing_handed_off_by_rel: dict[str, DriveSyncItem] = {
+                it.rel_path.replace("\\", "/").lower(): it
+                for it in existing_items.values()
+                if it.extracted_summary.get("handed_off_to_agent")
+                and it.file_role == "source"
+                and it.sync_status == DriveItemStatus.PROCESSED.value
+            }
+
+            for rf in source_candidates:
+                prev = existing_items.get(rf.remote_file_id)
+                if prev is None:
+                    rel_key = rf.rel_path.replace("\\", "/").lower()
+                    matched_handoff = existing_handed_off_by_rel.pop(rel_key, None)
+                    if matched_handoff is not None:
+                        old_rem_id = matched_handoff.remote_file_id
+                        existing_items.pop(old_rem_id, None)
+                        with self.kb.db.lock, self.kb.db.conn:
+                            self.kb.db.conn.execute(
+                                "UPDATE drive_sync_items SET remote_file_id = ? WHERE id = ?",
+                                (rf.remote_file_id, matched_handoff.id),
+                            )
+                        matched_handoff = matched_handoff.model_copy(
+                            update={"remote_file_id": rf.remote_file_id}
+                        )
+                        existing_items[rf.remote_file_id] = matched_handoff
+                        prev = matched_handoff
+                        seen_remote_ids.add(old_rem_id)
                 fmt_label = _detect_format_label(rf.name, rf.export_extension, rf.mime_type)
+                matched_arts, completion_source, ambiguity_msg = _match_artifacts_for_source(
+                    rf,
+                    prev,
+                    subdir_art_map=subdir_art_map,
+                    flat_art_map=flat_art_map,
+                    stem_sources_in_dir=stem_sources_in_dir,
+                )
+                art_files = sorted(a.rel_path for a in matched_arts)
+                art_ids = sorted(a.remote_file_id for a in matched_arts)
+                has_artifacts = bool(matched_arts)
 
                 if prev is None:
+                    next_status = (
+                        DriveItemStatus.LINKML_COMPLETED.value
+                        if has_artifacts
+                        else DriveItemStatus.PENDING_NEW.value
+                    )
                     item = DriveSyncItem(
                         id=str(uuid.uuid4()),
                         watch_id=watch.id,
@@ -401,19 +779,30 @@ class DriveSyncService:
                         export_mime_type=rf.export_mime_type,
                         export_extension=rf.export_extension,
                         subfolder_tags=list(rf.subfolder_tags),
-                        sync_status=DriveItemStatus.PENDING_NEW.value,
+                        sync_status=next_status,
+                        file_role="source",
+                        linkml_artifact_detected=has_artifacts,
+                        linkml_artifact_files=art_files,
+                        linkml_artifact_remote_ids=art_ids,
+                        linkml_completion_source=completion_source,  # type: ignore[arg-type]
+                        linkml_artifact_kind=None,
+                        last_error=ambiguity_msg,
                         discovered_at=now,
                         updated_at=now,
                     )
                     self.kb.db.upsert_drive_sync_item(item)
-                    pending_new += 1
-                    watch_has_actionable = True
+                    if next_status == DriveItemStatus.PENDING_NEW.value:
+                        pending_new += 1
+                        watch_has_actionable = True
+                    else:
+                        unchanged += 1
                     continue
 
+                # Only skip active items actually owned by a running job for this watch/item.
                 if prev.sync_status in {
                     DriveItemStatus.QUEUED.value,
                     DriveItemStatus.PROCESSING.value,
-                } and self._active_job_id is not None:
+                } and self._is_item_active(watch.id, prev.id):
                     unchanged += 1
                     continue
 
@@ -431,6 +820,20 @@ class DriveSyncService:
                                 "remote_version": rf.version,
                                 "web_view_link": rf.web_view_link,
                                 "subfolder_tags": list(rf.subfolder_tags),
+                                "file_role": "source",
+                                "linkml_artifact_detected": (
+                                    has_artifacts or prev.linkml_artifact_detected
+                                ),
+                                "linkml_artifact_files": (
+                                    art_files if has_artifacts else prev.linkml_artifact_files
+                                ),
+                                "linkml_artifact_remote_ids": (
+                                    art_ids if has_artifacts else prev.linkml_artifact_remote_ids
+                                ),
+                                "linkml_completion_source": (
+                                    completion_source or prev.linkml_completion_source
+                                ),
+                                "linkml_artifact_kind": None,
                                 "updated_at": now,
                             }
                         )
@@ -441,18 +844,87 @@ class DriveSyncService:
                 doc_exists = bool(
                     prev.document_id and self.kb.db.get_document(prev.document_id) is not None
                 )
-                if not doc_exists:
-                    next_status = (
-                        DriveItemStatus.FAILED.value
-                        if prev.sync_status == DriveItemStatus.FAILED.value
-                        and rf.checksum == prev.remote_checksum
-                        else DriveItemStatus.PENDING_NEW.value
+                is_agent_handed_off = bool(
+                    prev.extracted_summary.get("handed_off_to_agent")
+                    and prev.sync_status == DriveItemStatus.PROCESSED.value
+                )
+
+                # Clear stale ambiguity error once resolved or unmatched.
+                next_error = (
+                    ambiguity_msg
+                    if ambiguity_msg
+                    else ("" if _is_ambiguity_error(prev.last_error) else prev.last_error)
+                )
+
+                if has_artifacts:
+                    source_changed = False
+                    if rf.checksum and prev.last_processed_checksum:
+                        source_changed = rf.checksum != prev.last_processed_checksum
+                    elif rf.modified_at and prev.last_processed_modified_at:
+                        source_changed = rf.modified_at != prev.last_processed_modified_at
+
+                    pending_agent_handoff = is_agent_handed_off or (
+                        prev.extracted_summary.get("ontology_status") == "pending_agent"
                     )
-                    if next_status == DriveItemStatus.PENDING_NEW.value:
+                    if (
+                        prev.sync_status == DriveItemStatus.PROCESSED.value
+                        and doc_exists
+                        and not source_changed
+                        and not pending_agent_handoff
+                    ):
+                        # Never regress a fully imported/processed item whose source is unchanged.
+                        next_status = DriveItemStatus.PROCESSED.value
+                        unchanged += 1
+                    else:
+                        next_status = DriveItemStatus.LINKML_COMPLETED.value
+                        unchanged += 1
+
+                    self.kb.db.upsert_drive_sync_item(
+                        prev.model_copy(
+                            update={
+                                "name": rf.name,
+                                "rel_path": rf.rel_path,
+                                "mime_type": rf.mime_type,
+                                "detected_format": fmt_label,
+                                "size_bytes": rf.size_bytes,
+                                "remote_checksum": rf.checksum,
+                                "remote_modified_at": rf.modified_at,
+                                "remote_version": rf.version,
+                                "web_view_link": rf.web_view_link,
+                                "is_google_workspace_doc": rf.is_google_workspace_doc,
+                                "export_mime_type": rf.export_mime_type,
+                                "export_extension": rf.export_extension,
+                                "subfolder_tags": list(rf.subfolder_tags),
+                                "sync_status": next_status,
+                                "file_role": "source",
+                                "linkml_artifact_detected": True,
+                                "linkml_artifact_files": art_files,
+                                "linkml_artifact_remote_ids": art_ids,
+                                "linkml_completion_source": completion_source,
+                                "linkml_artifact_kind": None,
+                                "current_stage": "",
+                                "last_error": (
+                                    ""
+                                    if next_status == DriveItemStatus.LINKML_COMPLETED.value
+                                    else next_error
+                                ),
+                                "updated_at": now,
+                            }
+                        )
+                    )
+                    continue
+
+                if not doc_exists and not is_agent_handed_off:
+                    if (
+                        prev.sync_status == DriveItemStatus.FAILED.value
+                        and rf.checksum == prev.remote_checksum
+                    ):
+                        next_status = DriveItemStatus.FAILED.value
+                        unchanged += 1
+                    else:
+                        next_status = DriveItemStatus.PENDING_NEW.value
                         pending_new += 1
                         watch_has_actionable = True
-                    else:
-                        unchanged += 1
                     self.kb.db.upsert_drive_sync_item(
                         prev.model_copy(
                             update={
@@ -471,13 +943,20 @@ class DriveSyncService:
                                 "subfolder_tags": list(rf.subfolder_tags),
                                 "document_id": None,
                                 "sync_status": next_status,
+                                "file_role": "source",
+                                "linkml_artifact_detected": False,
+                                "linkml_artifact_files": [],
+                                "linkml_artifact_remote_ids": [],
+                                "linkml_completion_source": None,
+                                "linkml_artifact_kind": None,
+                                "last_error": next_error,
                                 "updated_at": now,
                             }
                         )
                     )
                     continue
 
-                # Document exists in KB: check if remote checksum or modified_at changed
+                # Document exists in KB (or is managed as handed off to offline agent).
                 if rf.checksum and prev.last_processed_checksum:
                     changed = rf.checksum != prev.last_processed_checksum
                 else:
@@ -498,6 +977,7 @@ class DriveSyncService:
                 self.kb.db.upsert_drive_sync_item(
                     prev.model_copy(
                         update={
+                            "remote_file_id": rf.remote_file_id,
                             "name": rf.name,
                             "rel_path": rf.rel_path,
                             "mime_type": rf.mime_type,
@@ -512,6 +992,9 @@ class DriveSyncService:
                             "export_extension": rf.export_extension,
                             "subfolder_tags": list(rf.subfolder_tags),
                             "sync_status": next_status,
+                            "file_role": "source",
+                            "linkml_artifact_kind": None,
+                            "last_error": next_error,
                             "updated_at": now,
                         }
                     )
@@ -593,12 +1076,19 @@ class DriveSyncService:
         watch_id: str | None = None,
         status: str | None = None,
         query: str | None = None,
+        include_artifacts: bool = False,
         limit: int = 500,
     ) -> list[DriveSyncItem]:
         statuses: list[str] | None = None
         raw = (status or "").strip().lower()
-        if raw and raw != "all":
-            if raw == "pending":
+        effective_include_artifacts = include_artifacts
+        if raw:
+            if raw == "all":
+                statuses = ["all"]
+            elif raw == "all_with_artifacts":
+                statuses = ["all_with_artifacts"]
+                effective_include_artifacts = True
+            elif raw == "pending":
                 statuses = [
                     DriveItemStatus.PENDING_NEW.value,
                     DriveItemStatus.PENDING_UPDATED.value,
@@ -608,12 +1098,18 @@ class DriveSyncService:
                     DriveItemStatus.QUEUED.value,
                     DriveItemStatus.PROCESSING.value,
                 ]
+            elif raw == DriveItemStatus.LINKML_ARTIFACT.value:
+                statuses = [DriveItemStatus.LINKML_ARTIFACT.value]
+                effective_include_artifacts = True
             else:
                 statuses = [part.strip() for part in raw.split(",") if part.strip()]
+                if DriveItemStatus.LINKML_ARTIFACT.value in statuses:
+                    effective_include_artifacts = True
         return self.kb.db.list_drive_sync_items(
             watch_id=watch_id,
             statuses=statuses,
             query=query,
+            include_artifacts=effective_include_artifacts,
             limit=limit,
         )
 
@@ -621,6 +1117,13 @@ class DriveSyncService:
         item = self.kb.db.get_drive_sync_item(item_id)
         if item is None:
             return None
+        if (
+            item.file_role == "linkml_artifact"
+            or item.sync_status == DriveItemStatus.LINKML_ARTIFACT.value
+        ):
+            raise ValueError(
+                "检测到 LinkML YAML 产物文件（处理后的文件），不能执行忽略或取消忽略操作。"
+            )
         now = utc_now()
         if ignored:
             next_status = DriveItemStatus.IGNORED.value
@@ -628,13 +1131,22 @@ class DriveSyncService:
             doc_exists = bool(
                 item.document_id and self.kb.db.get_document(item.document_id) is not None
             )
-            if not doc_exists:
-                next_status = DriveItemStatus.PENDING_NEW.value
-            elif (
+            source_unchanged = bool(
                 item.remote_checksum
                 and item.last_processed_checksum
                 and item.remote_checksum == item.last_processed_checksum
-            ):
+            )
+            is_pending_agent = bool(
+                item.extracted_summary.get("handed_off_to_agent")
+                or item.extracted_summary.get("ontology_status") == "pending_agent"
+            )
+            if doc_exists and source_unchanged and not is_pending_agent:
+                next_status = DriveItemStatus.PROCESSED.value
+            elif item.linkml_artifact_detected:
+                next_status = DriveItemStatus.LINKML_COMPLETED.value
+            elif not doc_exists and not is_pending_agent:
+                next_status = DriveItemStatus.PENDING_NEW.value
+            elif source_unchanged:
                 next_status = DriveItemStatus.PROCESSED.value
             else:
                 next_status = DriveItemStatus.PENDING_UPDATED.value
@@ -653,6 +1165,13 @@ class DriveSyncService:
         item = self.kb.db.get_drive_sync_item(item_id)
         if item is None:
             raise ValueError(f"Drive sync item '{item_id}' not found.")
+        if (
+            item.file_role == "linkml_artifact"
+            or item.sync_status == DriveItemStatus.LINKML_ARTIFACT.value
+        ):
+            raise ValueError(
+                "检测到 LinkML YAML 产物文件（处理后的文件），不能执行撤回操作。"
+            )
         old_doc_id = item.document_id
         if old_doc_id:
             self.kb.delete_document(old_doc_id)
@@ -701,23 +1220,25 @@ class DriveSyncService:
         access_token: str | None = None,
     ) -> DriveSyncJob:
         """Launch automated download, ingestion, and dynamic ontology dissection for Drive items."""
-        with self._job_lock:
-            if self._active_job_id is not None:
-                active = self.kb.db.get_drive_sync_job(self._active_job_id)
-                thread = self._active_thread
-                if active is not None and active.status == "running":
-                    if not wait:
-                        return active
-                else:
-                    self._active_job_id = None
-                    thread = None
-            else:
-                thread = None
-
-        if thread is not None and wait:
-            thread.join(timeout=300.0)
+        requested_id_set = {rid for rid in (item_ids or []) if rid} if item_ids else None
+        blocked_statuses = {
+            DriveItemStatus.LINKML_ARTIFACT.value,
+            DriveItemStatus.LINKML_COMPLETED.value,
+        }
 
         with self._job_lock:
+            active_job, active_thread = self._pick_active_job_for_scope_unlocked(
+                watch_id=watch_id,
+                item_ids=requested_id_set,
+            )
+            if active_job is not None and not wait:
+                return active_job
+
+        if active_thread is not None and wait:
+            active_thread.join(timeout=300.0)
+
+        with self._job_lock:
+            reserved_ids = self._reserved_item_ids_unlocked()
             if item_ids:
                 targets: list[DriveSyncItem] = []
                 seen_ids: set[str] = set()
@@ -725,20 +1246,37 @@ class DriveSyncService:
                     if not raw_id or raw_id in seen_ids:
                         continue
                     seen_ids.add(raw_id)
+                    if raw_id in reserved_ids:
+                        continue
                     found = self.kb.db.get_drive_sync_item(raw_id)
-                    if found is not None and (not watch_id or found.watch_id == watch_id):
-                        targets.append(found)
+                    if found is None or (watch_id and found.watch_id != watch_id):
+                        continue
+                    # Hard guard: never process LinkML artifacts or linkml_completed source items.
+                    if (
+                        found.file_role == "linkml_artifact"
+                        or found.sync_status in blocked_statuses
+                    ):
+                        continue
+                    targets.append(found)
             else:
                 target_statuses = [DriveItemStatus.PENDING_NEW.value]
                 if include_updated:
                     target_statuses.append(DriveItemStatus.PENDING_UPDATED.value)
                 if retry_failed:
                     target_statuses.append(DriveItemStatus.FAILED.value)
-                targets = self.kb.db.list_drive_sync_items(
+                candidates = self.kb.db.list_drive_sync_items(
                     watch_id=watch_id,
                     statuses=target_statuses,
+                    include_artifacts=False,
                     limit=1000,
                 )
+                targets = [
+                    it
+                    for it in candidates
+                    if it.id not in reserved_ids
+                    and it.file_role != "linkml_artifact"
+                    and it.sync_status not in blocked_statuses
+                ]
 
             rev_before = self.kb.graph_store.get_ontology_revision()
             now = utc_now()
@@ -780,7 +1318,11 @@ class DriveSyncService:
                 )
 
             target_ids = [t.id for t in targets]
-            self._active_job_id = job.id
+            self._active_jobs[job.id] = {
+                "watch_id": watch_id,
+                "item_ids": set(target_ids),
+                "thread": None,
+            }
 
             if wait:
                 self._run_job(job.id, target_ids, access_token=access_token)
@@ -792,7 +1334,7 @@ class DriveSyncService:
                 name=f"doc-tor-drive-job-{job.id[:8]}",
                 daemon=True,
             )
-            self._active_thread = worker
+            self._active_jobs[job.id]["thread"] = worker
             worker.start()
             return self.kb.db.get_drive_sync_job(job.id) or job
 
@@ -1067,9 +1609,7 @@ class DriveSyncService:
         finally:
             with self._job_lock:
                 self._cancelled_jobs.discard(job_id)
-                if self._active_job_id == job_id:
-                    self._active_job_id = None
-                    self._active_thread = None
+                self._active_jobs.pop(job_id, None)
 
     def _update_job_progress(
         self,
@@ -1125,41 +1665,20 @@ class DriveSyncService:
     def get_status(self, *, watch_id: str | None = None) -> dict[str, Any]:
         watches = self.kb.db.list_drive_watches()
         enabled_watches = [w for w in watches if w.enabled]
-        raw_counts = self.kb.db.count_drive_sync_items_by_status(watch_id=watch_id)
-        pending_new = raw_counts.get(DriveItemStatus.PENDING_NEW.value, 0)
-        pending_updated = raw_counts.get(DriveItemStatus.PENDING_UPDATED.value, 0)
-        queued = raw_counts.get(DriveItemStatus.QUEUED.value, 0)
-        processing = raw_counts.get(DriveItemStatus.PROCESSING.value, 0)
-        processed = raw_counts.get(DriveItemStatus.PROCESSED.value, 0)
-        failed = raw_counts.get(DriveItemStatus.FAILED.value, 0)
-        ignored = raw_counts.get(DriveItemStatus.IGNORED.value, 0)
-        missing_remote = raw_counts.get(DriveItemStatus.MISSING_REMOTE.value, 0)
-        total = sum(raw_counts.values())
+        counts = self.kb.db.get_drive_sync_counts(watch_id=watch_id)
 
         recent_jobs = self.kb.db.list_drive_sync_jobs(watch_id=watch_id, limit=1)
         recent_job = recent_jobs[0].model_dump(mode="json") if recent_jobs else None
         active_job: dict[str, Any] | None = None
         with self._job_lock:
-            if self._active_job_id:
-                aj = self.kb.db.get_drive_sync_job(self._active_job_id)
-                if aj is not None and aj.status == "running":
-                    active_job = aj.model_dump(mode="json")
+            aj, _ = self._pick_active_job_for_scope_unlocked(watch_id=watch_id)
+            if aj is not None:
+                active_job = aj.model_dump(mode="json")
 
         return {
             "watches_count": len(watches),
             "enabled_watches_count": len(enabled_watches),
-            "counts": {
-                "pending_new": pending_new,
-                "pending_updated": pending_updated,
-                "pending_total": pending_new + pending_updated,
-                "queued": queued,
-                "processing": processing,
-                "processed": processed,
-                "failed": failed,
-                "ignored": ignored,
-                "missing_remote": missing_remote,
-                "total": total,
-            },
+            "counts": counts.model_dump(mode="json"),
             "active_job": active_job,
             "recent_job": recent_job,
             "scheduler_running": bool(
@@ -1191,23 +1710,26 @@ class DriveSyncService:
 
     def stop_background_scheduler(self, *, timeout: float = 5.0) -> None:
         self._scheduler_stop.set()
+        active_threads: list[threading.Thread] = []
         with self._job_lock:
             sched = self._scheduler_thread
             self._scheduler_thread = None
-            active = self._active_thread
-            if self._active_job_id:
-                self._cancelled_jobs.add(self._active_job_id)
+            for jid, entry in self._active_jobs.items():
+                self._cancelled_jobs.add(jid)
+                thread = entry.get("thread")
+                if thread is not None:
+                    active_threads.append(thread)
         if sched is not None and sched.is_alive():
             sched.join(timeout=timeout)
-        if active is not None and active.is_alive():
-            active.join(timeout=timeout)
+        for active in active_threads:
+            if active.is_alive():
+                active.join(timeout=timeout)
 
     def _scheduler_loop(self, tick_seconds: float) -> None:
         while not self._scheduler_stop.wait(tick_seconds):
             try:
-                with self._job_lock:
-                    if self._active_job_id is not None:
-                        continue
+                if self._has_any_active_job():
+                    continue
                 now = utc_now()
                 watches = self.kb.db.list_drive_watches(enabled_only=True)
                 for watch in watches:
@@ -1462,6 +1984,7 @@ class DriveSyncService:
             export_extension=remote.export_extension,
             subfolder_tags=list(remote.subfolder_tags),
             sync_status=DriveItemStatus.PROCESSED.value,
+            file_role="source",
             document_id=document_id,
             last_processed_checksum=remote.checksum,
             last_processed_modified_at=remote.modified_at,
@@ -1472,6 +1995,190 @@ class DriveSyncService:
         )
         return self.kb.db.upsert_drive_sync_item(item)
 
+    def mark_agent_queued_item(
+        self,
+        *,
+        doc_id: str,
+        drive_file: dict[str, Any] | None = None,
+        source_file: str = "",
+        folder_id: str = "",
+        folder_name: str = "",
+        watch_id: str | None = None,
+        content_hash: str = "",
+    ) -> DriveSyncItem | None:
+        """Record an offline-agent handoff ``<doc_id>.md`` as a managed non-pending source item."""
+        remote_meta = drive_file or {}
+        remote_file_id = str(remote_meta.get("file_id") or "").strip()
+        if not remote_file_id:
+            return None
+
+        watch: DriveWatchConfig | None = None
+        if watch_id and watch_id.strip():
+            watch = self.kb.db.get_drive_watch(watch_id.strip())
+        if watch is None and folder_id and folder_id.strip():
+            clean_fid = folder_id.strip()
+            for candidate in self.kb.db.list_drive_watches():
+                if (
+                    candidate.resolved_folder_id == clean_fid
+                    or candidate.folder_ref.strip() == clean_fid
+                ):
+                    watch = candidate
+                    break
+        if watch is None:
+            enabled = self.kb.db.list_drive_watches(enabled_only=True)
+            local_matches = [
+                w
+                for w in enabled
+                if w.provider == DriveProviderKind.LOCAL_MIRROR.value
+                or parse_drive_folder_ref(w.folder_ref).get("kind") == "local_path"
+            ]
+            if local_matches:
+                watch = local_matches[0]
+        if watch is None:
+            return None
+
+        now = utc_now()
+        rel_path = (source_file or str(remote_meta.get("name") or f"{doc_id}.md")).strip()
+        name = Path(rel_path).name or f"{doc_id}.md"
+        checksum = str(
+            remote_meta.get("checksum")
+            or remote_meta.get("md5_checksum")
+            or content_hash
+            or ""
+        ).strip()
+        modified_at = str(remote_meta.get("modified_time") or "").strip()
+        size_bytes = int(remote_meta.get("size_bytes") or remote_meta.get("size") or 0)
+        web_link = str(remote_meta.get("web_view_link") or "").strip()
+
+        existing = self.kb.db.get_drive_sync_item_by_remote(watch.id, remote_file_id)
+        summary = {
+            "handed_off_to_agent": True,
+            "ontology_status": "pending_agent",
+            "note": "已交接至离线助手等待生成 LinkML 产物。",
+        }
+        if existing is not None:
+            merged_summary = {**existing.extracted_summary, **summary}
+            updated = existing.model_copy(
+                update={
+                    "name": name,
+                    "rel_path": rel_path,
+                    "size_bytes": size_bytes or existing.size_bytes,
+                    "remote_checksum": checksum or existing.remote_checksum,
+                    "remote_modified_at": modified_at or existing.remote_modified_at,
+                    "web_view_link": web_link or existing.web_view_link,
+                    "sync_status": DriveItemStatus.PROCESSED.value,
+                    "file_role": "source",
+                    "document_id": doc_id,
+                    "last_processed_checksum": checksum or existing.remote_checksum,
+                    "last_processed_modified_at": modified_at or existing.remote_modified_at,
+                    "last_processed_at": now,
+                    "extracted_summary": merged_summary,
+                    "current_stage": "",
+                    "last_error": "",
+                    "updated_at": now,
+                }
+            )
+            return self.kb.db.upsert_drive_sync_item(updated)
+
+        new_item = DriveSyncItem(
+            id=str(uuid.uuid4()),
+            watch_id=watch.id,
+            watch_name=folder_name or watch.name,
+            remote_file_id=remote_file_id,
+            name=name,
+            rel_path=rel_path,
+            mime_type="text/markdown",
+            detected_format="md",
+            size_bytes=size_bytes,
+            remote_checksum=checksum,
+            remote_modified_at=modified_at,
+            remote_version=str(remote_meta.get("head_revision_id") or "").strip(),
+            web_view_link=web_link,
+            sync_status=DriveItemStatus.PROCESSED.value,
+            file_role="source",
+            document_id=doc_id,
+            last_processed_checksum=checksum,
+            last_processed_modified_at=modified_at,
+            last_processed_at=now,
+            extracted_summary=summary,
+            discovered_at=now,
+            updated_at=now,
+        )
+        return self.kb.db.upsert_drive_sync_item(new_item)
+
+    def mark_linkml_imported_item(
+        self,
+        *,
+        document_id: str,
+        remote_file_id: str = "",
+        source_file: str = "",
+        artifact_files: list[str] | None = None,
+        completion_source: str = "manifest_flat",
+        import_result: dict[str, Any] | None = None,
+    ) -> int:
+        """Backfill matching ``drive_sync_items`` as ``processed`` after LinkML import."""
+        now = utc_now()
+        matched_items: dict[str, DriveSyncItem] = {}
+        all_items = self.kb.db.list_drive_sync_items(include_artifacts=False, limit=5000)
+        clean_doc_id = (document_id or "").strip()
+        clean_remote_id = (remote_file_id or "").strip()
+        clean_source_rel = (source_file or "").strip().replace("\\", "/")
+
+        for item in all_items:
+            if item.file_role == "linkml_artifact":
+                continue
+            if (
+                (clean_doc_id and item.document_id == clean_doc_id)
+                or (clean_remote_id and item.remote_file_id == clean_remote_id)
+                or (clean_source_rel and item.rel_path.replace("\\", "/") == clean_source_rel)
+            ):
+                matched_items[item.id] = item
+
+        if not matched_items:
+            return 0
+
+        res = import_result or {}
+        imp_summary: dict[str, Any] = {
+            "entities": res.get("entities_upserted", 0),
+            "links": res.get("links_upserted", 0),
+            "rules": res.get("rules_upserted", 0),
+            "constraints": res.get("constraints_upserted", 0),
+            "domains": res.get("domains", []),
+            "ontology_revision": res.get("ontology_revision", 0),
+            "ontology_status": "imported_linkml",
+        }
+        updated_count = 0
+        for item in matched_items.values():
+            merged_arts = _merge_unique_str(item.linkml_artifact_files, list(artifact_files or []))
+            resolved_source = item.linkml_completion_source or completion_source
+            merged_summary = {**item.extracted_summary, **imp_summary}
+            merged_summary.pop("handed_off_to_agent", None)
+            self.kb.db.upsert_drive_sync_item(
+                item.model_copy(
+                    update={
+                        "sync_status": DriveItemStatus.PROCESSED.value,
+                        "file_role": "source",
+                        "document_id": clean_doc_id or item.document_id,
+                        "linkml_artifact_detected": True,
+                        "linkml_artifact_files": merged_arts,
+                        "linkml_completion_source": resolved_source,
+                        "last_processed_checksum": (
+                            item.remote_checksum or item.last_processed_checksum
+                        ),
+                        "last_processed_modified_at": (
+                            item.remote_modified_at or item.last_processed_modified_at
+                        ),
+                        "last_processed_at": now,
+                        "extracted_summary": merged_summary,
+                        "current_stage": "",
+                        "last_error": "",
+                        "updated_at": now,
+                    }
+                )
+            )
+            updated_count += 1
+        return updated_count
+
     def sync_user_storage(
         self,
         *,
@@ -1479,7 +2186,7 @@ class DriveSyncService:
         folder_id: str,
         folder_name: str = "",
         folder_url: str = "",
-        auto_process: bool = True,
+        auto_process: bool | None = None,
         wait: bool = False,
     ) -> dict[str, Any]:
         """Ensure watch for user's Drive storage folder, scan via Drive API, and sync/index."""
@@ -1553,11 +2260,16 @@ class DriveSyncService:
         *,
         access_token: str | None = None,
     ) -> DriveFolderProvider:
+        from doc_tor.storage.drive_providers import resolve_drive_provider
+
         token = (access_token or "").strip() or None
         if (
             watch.provider == DriveProviderKind.DRIVE_API.value
             and token
-            and self._resolve_provider is resolve_drive_provider
+            and (
+                self._resolve_provider is None
+                or self._resolve_provider is resolve_drive_provider
+            )
         ):
             return self._rest_provider_for_token(token)
         return self._provider_for(watch.provider, watch.folder_ref, access_token=token)
@@ -1759,12 +2471,28 @@ class DriveSyncService:
             watch_id=watch_id,
         )
         try:
+            def _backfill_imported_item(
+                manifest_item: ManifestItem,
+                res_dict: dict[str, Any],
+                artifact_files: list[str],
+                completion_source: str,
+            ) -> None:
+                self.mark_linkml_imported_item(
+                    document_id=str(res_dict.get("document_id") or manifest_item.doc_id),
+                    remote_file_id=manifest_item.source_drive_file_id,
+                    source_file=manifest_item.source_file,
+                    artifact_files=artifact_files,
+                    completion_source=completion_source,
+                    import_result=res_dict,
+                )
+
             summary = self.manifest_manager.scan_and_import_completed(
                 prov,
                 resolved_folder_id,
                 import_fn=self.kb.import_linkml_package,
                 doc_ids=doc_ids,
                 force_reimport=force_reimport,
+                on_imported=_backfill_imported_item,
             )
             enriched_results: list[dict[str, Any]] = []
             for entry in summary["results"]:

@@ -47,12 +47,21 @@ export const driveApi = {
     folder_id: string;
     folder_name?: string;
     folder_url?: string;
-    auto_process?: boolean;
+    auto_process?: boolean | null;
     wait?: boolean;
   }): Promise<DriveStorageSyncResponse> {
+    const body: Record<string, unknown> = {
+      folder_id: payload.folder_id,
+      ...(payload.folder_name ? { folder_name: payload.folder_name } : {}),
+      ...(payload.folder_url ? { folder_url: payload.folder_url } : {}),
+      ...(payload.auto_process !== undefined && payload.auto_process !== null
+        ? { auto_process: payload.auto_process }
+        : {}),
+      wait: payload.wait ?? false,
+    };
     return apiRequest<DriveStorageSyncResponse>("/api/v1/drive/storage/sync", {
       method: "POST",
-      body: payload as unknown as Record<string, unknown>,
+      body,
     });
   },
 
@@ -137,13 +146,19 @@ export const driveApi = {
   listItems(params?: {
     watch_id?: string | null;
     status?: string | null;
+    include_artifacts?: boolean;
     q?: string | null;
     limit?: number;
   }): Promise<DriveItemsResponse> {
+    const includeArtifacts =
+      params?.include_artifacts === true ||
+      params?.status === "linkml_artifact" ||
+      params?.status === "all_with_artifacts";
     return apiRequest<DriveItemsResponse>("/api/v1/drive/items", {
       params: {
         watch_id: params?.watch_id || undefined,
         status: params?.status && params.status !== "all" ? params.status : undefined,
+        include_artifacts: includeArtifacts ? true : undefined,
         q: params?.q?.trim() || undefined,
         limit: params?.limit ?? 500,
       },

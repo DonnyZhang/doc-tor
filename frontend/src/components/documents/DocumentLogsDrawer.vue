@@ -25,9 +25,14 @@ const emit = defineEmits<{
 const { pick } = useI18n();
 const runs = ref<ProcessingRunSummary[]>([]);
 const filterMode = ref<"all" | "ontology" | "issues">("all");
+const collapsedRunIds = ref<string[]>([]);
 
 const loadAction = useAsyncAction(async () => {
-  if (props.runId) {
+  if (props.documentId && props.runId) {
+    // 同时提供文档 ID 与运行 ID 时调用精确查询接口
+    const res = await documentsApi.getLogs(props.documentId, props.runId);
+    runs.value = res.runs ?? [];
+  } else if (props.runId) {
     const detail = await documentsApi.getRunDetail(props.runId);
     runs.value = detail ? [detail] : [];
   } else if (props.documentId) {
@@ -42,14 +47,14 @@ watch(
     if (isOpen) {
       filterMode.value = "all";
       runs.value = [];
+      collapsedRunIds.value = [];
       loadAction.error.value = null;
       loadAction.run();
     }
   },
 );
 
-const activeLogs = computed<ProcessingLogEntry[]>(() => {
-  const list = runs.value.flatMap((r) => r.logs ?? []);
+function filterLogs(list: ProcessingLogEntry[]): ProcessingLogEntry[] {
   if (filterMode.value === "ontology") {
     return list.filter((e) => e.stage === "ontology_extract" || e.stage.includes("ontology"));
   }
@@ -57,7 +62,39 @@ const activeLogs = computed<ProcessingLogEntry[]>(() => {
     return list.filter((e) => e.level === "warning" || e.level === "error");
   }
   return list;
+}
+
+const groupedRuns = computed(() =>
+  runs.value.map((run, idx) => {
+    const key = run.id || run.run_id || `run-${idx}`;
+    const logs = filterLogs(run.logs ?? []);
+    return { key, run, logs };
+  }),
+);
+
+const totalFilteredLogs = computed(() =>
+  groupedRuns.value.reduce((acc, g) => acc + g.logs.length, 0),
+);
+
+const drawerSubtitle = computed(() => {
+  if (!runs.value.length) return undefined;
+  if (runs.value.length === 1 && runs.value[0]?.started_at) {
+    return `${pick("执行时间", "Started")}: ${formatDateTime(runs.value[0].started_at)}`;
+  }
+  return pick(`共 ${runs.value.length} 次运行记录`, `${runs.value.length} processing runs`);
 });
+
+function isRunCollapsed(key: string): boolean {
+  return collapsedRunIds.value.includes(key);
+}
+
+function toggleRunCollapse(key: string) {
+  if (isRunCollapsed(key)) {
+    collapsedRunIds.value = collapsedRunIds.value.filter((k) => k !== key);
+  } else {
+    collapsedRunIds.value = [...collapsedRunIds.value, key];
+  }
+}
 
 const columns = computed<DataListColumn[]>(() => [
   { key: "stage", label: pick("阶段", "Stage"), width: "130px", nowrap: true },
@@ -72,6 +109,13 @@ function levelTone(level: string): BadgeTone {
   return "info";
 }
 
+function runStatusTone(status?: string): BadgeTone {
+  if (status === "completed" || status === "succeeded") return "success";
+  if (status === "failed" || status === "error") return "danger";
+  if (status === "running") return "brand";
+  return "neutral";
+}
+
 function logDurationMs(item: ProcessingLogEntry): number | null {
   const raw = item.details?.duration_ms ?? item.duration_ms;
   return typeof raw === "number" ? raw : null;
@@ -83,7 +127,7 @@ function logDurationMs(item: ProcessingLogEntry): number | null {
     :open="open"
     size="md"
     :title="title || pick('处理日志', 'Processing Logs')"
-    :subtitle="runs[0]?.started_at ? `${pick('执行时间', 'Started')}: ${formatDateTime(runs[0].started_at)}` : undefined"
+    :subtitle="drawerSubtitle"
     @update:open="emit('update:open', $event)"
   >
     <div class="f-logs-body">
@@ -102,7 +146,7 @@ function logDurationMs(item: ProcessingLogEntry): number | null {
           :aria-pressed="filterMode === 'ontology'"
           @click="filterMode = 'ontology'"
         >
-          {{ pick("本体抽取 (ontology_extract)", "Ontology") }}
+          {{ pick("本体抽取", "Ontology") }}
         </button>
         <button
           type="button"
@@ -114,54 +158,146 @@ function logDurationMs(item: ProcessingLogEntry): number | null {
         </button>
       </div>
 
-      <FluentDataList
-        :items="activeLogs"
-        :columns="columns"
-        :row-key="(e, i) => e.id ?? `${e.stage}-${i}`"
-        dense
+      <FluentEmptyState
+        v-if="loadAction.error.value"
+        :title="pick('加载处理日志失败', 'Failed to load processing logs')"
+        :description="loadAction.error.value"
       >
-        <template #cell-stage="{ item }">
-          <code>{{ item.stage }}</code>
+        <template #action>
+          <FluentButton appearance="primary" @click="loadAction.run()">
+            {{ pick("重试", "Retry") }}
+          </FluentButton>
         </template>
-        <template #cell-level="{ item }">
-          <FluentBadge :tone="levelTone(item.level)">{{ item.level }}</FluentBadge>
-        </template>
-        <template #cell-message="{ item }">
-          <div>{{ item.message }}</div>
-          <code v-if="item.details && Object.keys(item.details).length" class="f-log-json">
-            {{ JSON.stringify(item.details) }}
-          </code>
-        </template>
-        <template #cell-duration="{ item }">
-          <span class="f-num">{{ formatDurationMs(logDurationMs(item)) }}</span>
-        </template>
-        <template #empty>
-          <FluentEmptyState
-            v-if="loadAction.error.value"
-            :title="pick('加载处理日志失败', 'Failed to load processing logs')"
-            :description="loadAction.error.value"
+      </FluentEmptyState>
+
+      <FluentEmptyState
+        v-else-if="loadAction.loading.value && !groupedRuns.length"
+        :title="pick('加载处理日志...', 'Loading logs...')"
+      />
+
+      <FluentEmptyState
+        v-else-if="!groupedRuns.length || totalFilteredLogs === 0"
+        :title="pick('暂无匹配的处理日志', 'No matching processing logs')"
+      />
+
+      <div v-else class="f-run-groups">
+        <section v-for="group in groupedRuns" :key="group.key" class="f-run-group">
+          <button
+            type="button"
+            class="f-run-header"
+            :aria-expanded="!isRunCollapsed(group.key)"
+            @click="toggleRunCollapse(group.key)"
           >
-            <template #action>
-              <FluentButton appearance="primary" @click="loadAction.run()">
-                {{ pick("重试", "Retry") }}
-              </FluentButton>
+            <div class="f-run-header-left">
+              <span class="f-run-caret" :class="{ 'is-open': !isRunCollapsed(group.key) }" aria-hidden="true">▸</span>
+              <code class="f-run-id">{{ group.key }}</code>
+              <FluentBadge :tone="runStatusTone(group.run.status)">
+                {{ group.run.status || "-" }}
+              </FluentBadge>
+              <span v-if="group.run.trigger || group.run.source" class="f-run-meta">
+                {{ group.run.trigger || group.run.source }}
+              </span>
+            </div>
+            <div class="f-run-header-right">
+              <span v-if="group.run.started_at" class="f-run-meta f-num">
+                {{ formatDateTime(group.run.started_at) }}
+              </span>
+              <span class="f-run-meta f-num">
+                {{ group.logs.length }} {{ pick("条", "entries") }}
+              </span>
+            </div>
+          </button>
+
+          <FluentDataList
+            v-if="!isRunCollapsed(group.key)"
+            :items="group.logs"
+            :columns="columns"
+            :row-key="(e, i) => e.id ?? `${group.key}-${e.stage}-${i}`"
+            dense
+          >
+            <template #cell-stage="{ item }">
+              <code>{{ item.stage }}</code>
             </template>
-          </FluentEmptyState>
-          <FluentEmptyState
-            v-else
-            :title="loadAction.loading.value ? pick('加载处理日志...', 'Loading logs...') : pick('暂无处理日志', 'No processing logs')"
-          />
-        </template>
-      </FluentDataList>
+            <template #cell-level="{ item }">
+              <FluentBadge :tone="levelTone(item.level)">{{ item.level }}</FluentBadge>
+            </template>
+            <template #cell-message="{ item }">
+              <div>{{ item.message }}</div>
+              <code v-if="item.details && Object.keys(item.details).length" class="f-log-json">
+                {{ JSON.stringify(item.details) }}
+              </code>
+            </template>
+            <template #cell-duration="{ item }">
+              <span class="f-num">{{ formatDurationMs(logDurationMs(item)) }}</span>
+            </template>
+            <template #empty>
+              <FluentEmptyState :title="pick('该轮次暂无符合筛选条件的日志', 'No logs match filter for this run')" />
+            </template>
+          </FluentDataList>
+        </section>
+      </div>
     </div>
   </FluentDrawer>
 </template>
 
 <style scoped>
-.f-logs-body {
+.f-logs-body,
+.f-run-groups {
   display: flex;
   flex-direction: column;
   gap: var(--space-m);
+}
+
+.f-run-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-s);
+  padding: var(--space-s);
+  border-radius: var(--radius-large);
+  border: 1px solid var(--color-neutral-stroke-2);
+  background: var(--color-neutral-background-2);
+}
+
+.f-run-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-s);
+  flex-wrap: wrap;
+  padding: 4px 6px;
+  border: none;
+  background: transparent;
+  color: var(--color-neutral-foreground-1);
+  font: inherit;
+  cursor: pointer;
+}
+
+.f-run-header-left,
+.f-run-header-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.f-run-caret {
+  display: inline-block;
+  font-size: 11px;
+  color: var(--color-neutral-foreground-3);
+  transition: transform 0.15s ease;
+}
+
+.f-run-caret.is-open {
+  transform: rotate(90deg);
+}
+
+.f-run-id {
+  font-size: 12px;
+}
+
+.f-run-meta {
+  font-size: var(--font-size-200);
+  color: var(--color-neutral-foreground-3);
 }
 
 .f-log-json {

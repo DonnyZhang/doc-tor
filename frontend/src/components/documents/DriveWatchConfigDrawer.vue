@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from "vue";
+import { computed, reactive, ref, useId, watch } from "vue";
 import { driveApi } from "@/api/modules/drive";
 import FluentBadge from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
@@ -25,7 +25,10 @@ const { pick } = useI18n();
 const toast = useToast();
 const driveStore = useDriveStore();
 
+const uid = useId();
+const formId = `drive-watch-form-${uid}`;
 const editingId = ref<string>("");
+const pendingScanAfterSave = ref(false);
 
 const form = reactive({
   name: "",
@@ -109,7 +112,7 @@ const testConnAction = useAsyncAction(async () => {
   }
 });
 
-const saveWatchAction = useAsyncAction(async () => {
+const saveWatchAction = useAsyncAction(async (shouldScan = false) => {
   const refVal = form.folder_ref.trim();
   if (!refVal) {
     toast.error(pick("请填写 Google Drive 目录链接、Folder ID 或同步路径", "Folder URL, ID, or path is required"));
@@ -136,6 +139,15 @@ const saveWatchAction = useAsyncAction(async () => {
       )
     : await driveApi.createWatch({ ...basePayload, name: trimmedName });
 
+  if (!shouldScan) {
+    await Promise.all([driveStore.fetchWatches(), driveStore.fetchStatus()]);
+    toast.success(pick(`已保存同步目录「${saved.name}」配置`, `Saved configuration for '${saved.name}'`));
+    resetForm();
+    emit("saved");
+    emit("update:open", false);
+    return;
+  }
+
   const scanRes = await driveStore.scanNow(saved.id);
   if (scanRes.errors?.length) {
     editingId.value = saved.id;
@@ -154,6 +166,16 @@ const saveWatchAction = useAsyncAction(async () => {
   resetForm();
   emit("saved");
   emit("update:open", false);
+});
+
+function handleFormSubmit() {
+  const shouldScan = pendingScanAfterSave.value;
+  pendingScanAfterSave.value = false;
+  return saveWatchAction.run(shouldScan);
+}
+
+const loadWatchesAction = useAsyncAction(async () => {
+  await driveStore.fetchWatches();
 });
 
 const toggleWatchAction = useAsyncAction(async (w: DriveWatchConfig) => {
@@ -180,7 +202,8 @@ watch(
   () => props.open,
   (isOpen) => {
     if (isOpen) {
-      driveStore.fetchWatches();
+      pendingScanAfterSave.value = false;
+      void loadWatchesAction.run();
     }
   },
 );
@@ -254,7 +277,7 @@ watch(
         </FluentDataList>
       </section>
 
-      <form class="f-form-stack" @submit.prevent="saveWatchAction.run()">
+      <form :id="formId" class="f-form-stack" @submit.prevent="handleFormSubmit">
         <h3 class="f-section-title">
           {{
             editingId
@@ -322,7 +345,7 @@ watch(
             </select>
           </div>
 
-          <div class="f-field">
+          <div v-if="form.auto_process_mode === 'scheduled_background'" class="f-field">
             <label class="f-label" for="drive-watch-poll">
               {{ pick("后台轮询间隔（秒）", "Poll Interval (seconds)") }}
             </label>
@@ -332,6 +355,7 @@ watch(
               type="number"
               min="10"
               step="10"
+              required
               class="f-input"
             />
           </div>
@@ -393,13 +417,24 @@ watch(
         {{ pick("测试连接", "Test Connection") }}
       </FluentButton>
       <FluentButton
+        id="btn-drive-save-scan-watch"
+        type="submit"
+        :form="formId"
+        appearance="secondary"
+        :loading="saveWatchAction.loading.value"
+        @click="pendingScanAfterSave = true"
+      >
+        {{ pick("保存并扫描变更", "Save & Scan") }}
+      </FluentButton>
+      <FluentButton
         id="btn-drive-save-watch"
-        type="button"
+        type="submit"
+        :form="formId"
         appearance="primary"
         :loading="saveWatchAction.loading.value"
-        @click="saveWatchAction.run()"
+        @click="pendingScanAfterSave = false"
       >
-        {{ editingId ? pick("保存并重新扫描", "Save & Rescan") : pick("保存同步目录", "Save Sync Folder") }}
+        {{ pick("保存配置", "Save Config") }}
       </FluentButton>
     </template>
   </FluentDrawer>

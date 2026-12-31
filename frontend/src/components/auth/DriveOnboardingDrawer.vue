@@ -120,11 +120,12 @@ const confirmSetupAction = useAsyncAction(async () => {
 });
 
 const syncExistingAction = useAsyncAction(async () => {
-  const res = await authStore.syncFromDrive(true);
+  // 不强制传 true，遵循同步目录的处理策略
+  const res = await authStore.syncFromDrive();
   toast.success(
     pick(
-      `已扫描 ${res.total_discovered} 份云端文档（新发现 ${res.pending_new} 篇）`,
-      `Scanned ${res.total_discovered} Drive files (${res.pending_new} new).`,
+      `已扫描 ${res.total_discovered} 项云端文件（待处理新文档 ${res.pending_new} 项）`,
+      `Scanned ${res.total_discovered} Drive items (${res.pending_new} new).`,
     ),
   );
   emit("configured");

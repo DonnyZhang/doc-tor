@@ -173,8 +173,11 @@ export const documentsApi = {
       body,
     });
   },
-  getLogs(docId: string): Promise<DocumentLogsResponse> {
-    return apiRequest<DocumentLogsResponse>(`/api/v1/documents/${encodeURIComponent(docId)}/logs`);
+  getLogs(docId: string, runId?: string | null): Promise<DocumentLogsResponse> {
+    return apiRequest<DocumentLogsResponse>(
+      `/api/v1/documents/${encodeURIComponent(docId)}/logs`,
+      { params: runId ? { run_id: runId } : undefined },
+    );
   },
   getRecentRuns(limit = 50): Promise<ProcessingRunSummary[]> {
     return apiRequest<ProcessingRunSummary[]>("/api/v1/documents/runs/recent", {

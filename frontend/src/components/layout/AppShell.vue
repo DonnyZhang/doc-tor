@@ -5,6 +5,7 @@ import AccountMenuTrigger from "@/components/auth/AccountMenuTrigger.vue";
 import AccountStorageDrawer from "@/components/auth/AccountStorageDrawer.vue";
 import DriveOnboardingDrawer from "@/components/auth/DriveOnboardingDrawer.vue";
 import DocumentIngestDrawer from "@/components/documents/DocumentIngestDrawer.vue";
+import LinkMLImportDrawer from "@/components/documents/LinkMLImportDrawer.vue";
 import GlobalSearchDrawer from "@/components/layout/GlobalSearchDrawer.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
 import FluentToastHost from "@/components/ui/FluentToastHost.vue";
@@ -31,6 +32,7 @@ const convStore = useConversationsStore();
 
 const searchOpen = ref(false);
 const ingestOpen = ref(false);
+const linkmlDrawerOpen = ref(false);
 const mobileNavOpen = ref(false);
 const isMobileViewport = ref(false);
 const mainRef = ref<HTMLElement | null>(null);
@@ -41,7 +43,7 @@ const navPrimary = computed(() => [
   { id: "ontology", to: "/ontology", label: t("nav_ontology"), count: ontologyStore.entities.length },
   {
     id: "documents",
-    to: driveStore.pendingCount > 0 ? "/documents?tab=drive" : "/documents",
+    to: "/documents",
     label: t("nav_documents"),
     count: docsStore.items.length,
     pendingCount: driveStore.pendingCount,
@@ -104,6 +106,8 @@ async function refreshWorkspace() {
     appStore.refreshSystem(),
     docsStore.fetchAll(),
     driveStore.fetchStatus(),
+    driveStore.fetchWatches(),
+    driveStore.fetchItems(),
     ontologyStore.fetchAll(),
     wikiStore.fetchAll(),
     convStore.fetchAll(),
@@ -315,7 +319,16 @@ onBeforeUnmount(() => {
       </main>
     </div>
 
-    <DocumentIngestDrawer v-model:open="ingestOpen" @ingested="refreshWorkspace" />
+    <DocumentIngestDrawer
+      v-model:open="ingestOpen"
+      @ingested="refreshWorkspace"
+      @open-linkml-import="linkmlDrawerOpen = true"
+    />
+    <LinkMLImportDrawer
+      v-model:open="linkmlDrawerOpen"
+      initial-tab="import"
+      @imported="refreshWorkspace"
+    />
     <GlobalSearchDrawer v-model:open="searchOpen" />
     <DriveOnboardingDrawer @configured="refreshWorkspace" />
     <AccountStorageDrawer @synced="refreshWorkspace" />

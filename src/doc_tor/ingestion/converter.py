@@ -12,6 +12,11 @@ from typing import Any, Protocol
 import yaml
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
+from doc_tor.drive.protocol import (
+    LINKML_ARTIFACT_REJECT_MESSAGE,
+    classify_yaml_artifact,
+    is_linkml_artifact_kind,
+)
 from doc_tor.ingestion.markdown_normalizer import safe_http_url
 from doc_tor.ingestion.markitdown_converter import MarkItDownConverter, supports_markitdown
 from doc_tor.models.document import DocumentFormat
@@ -537,6 +542,12 @@ class ConverterRegistry:
         filename: str | None = None,
         fmt: DocumentFormat | None = None,
     ) -> tuple[DocumentFormat, str, dict[str, Any]]:
+        if filename and Path(filename).suffix.lower() in {".yaml", ".yml"}:
+            artifact_kind = classify_yaml_artifact(filename, data)
+            if is_linkml_artifact_kind(artifact_kind):
+                raise ValueError(
+                    f"{LINKML_ARTIFACT_REJECT_MESSAGE} (artifact_kind={artifact_kind})"
+                )
         detected = fmt or (self.detect_format(filename) if filename else DocumentFormat.TEXT)
         if detected == DocumentFormat.UNKNOWN:
             detected = DocumentFormat.TEXT
