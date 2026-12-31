@@ -23,7 +23,6 @@ import {
   redirect127ToLocalhostIfNeeded,
 } from "@/firebase";
 import type {
-  DriveEnqueuePendingResponse,
   DriveStorageAboutResponse,
   DriveStorageSetupResponse,
   DriveStorageSyncResponse,
@@ -32,7 +31,6 @@ import type {
 
 const DRIVE_TOKEN_SESSION_KEY = "doc-tor-gdrive-oauth-session";
 const DRIVE_FOLDER_CACHE_KEY = "doc_tor_drive_folder_cache_v1";
-const OFFLINE_AGENT_QUEUE_KEY = "doc-tor-offline-agent-queue-mode";
 const TOKEN_TTL_MS = 50 * 60 * 1000; // 50 minutes conservative window for Google OAuth access tokens
 
 interface CachedDriveToken {
@@ -90,25 +88,6 @@ function writeCachedDriveFolder(entry: CachedDriveFolderBinding | null): void {
     localStorage.setItem(DRIVE_FOLDER_CACHE_KEY, JSON.stringify(entry));
   } catch {
     // Ignore storage access errors in restricted browsers
-  }
-}
-
-function readOfflineAgentQueuePref(): boolean | null {
-  try {
-    const raw = localStorage.getItem(OFFLINE_AGENT_QUEUE_KEY);
-    if (raw === "true" || raw === "1") return true;
-    if (raw === "false" || raw === "0") return false;
-  } catch {
-    // Ignore storage access errors in restricted browsers
-  }
-  return null;
-}
-
-function writeOfflineAgentQueuePref(enabled: boolean): void {
-  try {
-    localStorage.setItem(OFFLINE_AGENT_QUEUE_KEY, enabled ? "true" : "false");
-  } catch {
-    // Ignore storage access errors
   }
 }
 
@@ -297,7 +276,6 @@ export const useAuthStore = defineStore("auth", () => {
   const accountDrawerOpen = ref(false);
   const popupFallbackUrl = ref<string | null>(null);
   const authError = ref<string | null>(null);
-  const offlineAgentQueuePref = ref<boolean | null>(readOfflineAgentQueuePref());
 
   let initialized = false;
   let unsubscribeAuth: (() => void) | null = null;
@@ -319,24 +297,6 @@ export const useAuthStore = defineStore("auth", () => {
   const isDriveStorageReady = computed(
     () => isDriveStorageActive.value && hasValidDriveToken.value,
   );
-
-  function setOfflineAgentQueueMode(enabled: boolean): void {
-    const next = Boolean(enabled);
-    offlineAgentQueuePref.value = next;
-    writeOfflineAgentQueuePref(next);
-  }
-
-  const offlineAgentQueueMode = computed<boolean>({
-    get() {
-      if (offlineAgentQueuePref.value !== null) {
-        return offlineAgentQueuePref.value;
-      }
-      return true;
-    },
-    set(val: boolean) {
-      setOfflineAgentQueueMode(val);
-    },
-  });
 
   // Register centralized Drive OAuth header provider for all backend API requests
   // Note: Use X-DocTor-Drive-* (not X-Google-*) because Google Frontend (GFE) on Cloud Run strips X-Google-* headers.
@@ -525,29 +485,6 @@ export const useAuthStore = defineStore("auth", () => {
     }
   }
 
-  let pendingFlushPromise: Promise<DriveEnqueuePendingResponse | null> | null = null;
-
-  async function flushPendingDriveQueue(): Promise<DriveEnqueuePendingResponse | null> {
-    if (!isDriveStorageReady.value || !storageProfile.value?.driveFolderId) {
-      return null;
-    }
-    if (pendingFlushPromise) {
-      return pendingFlushPromise;
-    }
-    const folderId = storageProfile.value.driveFolderId;
-    const folderName = storageProfile.value.driveFolderName || undefined;
-    pendingFlushPromise = driveApi
-      .enqueuePending({
-        folder_id: folderId,
-        folder_name: folderName,
-      })
-      .catch(() => null)
-      .finally(() => {
-        pendingFlushPromise = null;
-      });
-    return pendingFlushPromise;
-  }
-
   function init(): void {
     if (initialized) return;
     initialized = true;
@@ -668,7 +605,6 @@ export const useAuthStore = defineStore("auth", () => {
 
   async function reconnectDrive(
     scopeMode: DriveScopeMode = "drive",
-    options?: { autoFlushPending?: boolean },
   ): Promise<boolean> {
     if (redirect127ToLocalhostIfNeeded()) {
       return false;
@@ -695,9 +631,6 @@ export const useAuthStore = defineStore("auth", () => {
         await persistProfilePatch({ driveScopeMode: targetScope });
       }
       await fetchDriveAbout();
-      if (options?.autoFlushPending !== false) {
-        void flushPendingDriveQueue();
-      }
       return true;
     } catch (err) {
       const code = extractFirebaseAuthErrorCode(err);
@@ -784,7 +717,6 @@ export const useAuthStore = defineStore("auth", () => {
       folderUrl: res.folder_url,
       autoSync: true,
     });
-    void flushPendingDriveQueue();
     return res;
   }
 
@@ -859,7 +791,6 @@ export const useAuthStore = defineStore("auth", () => {
     isDriveStorageBound,
     isDriveStorageActive,
     isDriveStorageReady,
-    offlineAgentQueueMode,
     init,
     dispose,
     signInWithGoogle,
@@ -867,11 +798,9 @@ export const useAuthStore = defineStore("auth", () => {
     bindDriveFolderSelection,
     setupDriveStorage,
     setDriveStorageEnabled,
-    setOfflineAgentQueueMode,
     skipOnboarding,
     syncFromDrive,
     fetchDriveAbout,
-    flushPendingDriveQueue,
     signOutUser,
     openOnboarding,
   };

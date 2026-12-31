@@ -5,48 +5,34 @@ import FluentButton from "@/components/ui/FluentButton.vue";
 import { useI18n } from "@/composables/useI18n";
 import type { ShareCaptureState } from "@/composables/useShareIngest";
 
-const props = withDefaults(
-  defineProps<{
-    state: ShareCaptureState;
-    pendingDriveDocsCount: number;
-    pushing?: boolean;
-  }>(),
-  {
-    pushing: false,
-  },
-);
+const props = defineProps<{
+  state: ShareCaptureState;
+}>();
 
 const emit = defineEmits<{
   (e: "view-doc", target: { id: string; title: string }): void;
   (e: "retry"): void;
   (e: "dismiss"): void;
   (e: "manual-paste"): void;
-  (e: "push-drive"): void;
 }>();
 
 const { pick } = useI18n();
 
-const visible = computed(
-  () => props.state.status !== "idle" || props.pendingDriveDocsCount > 0,
-);
+const visible = computed(() => props.state.status !== "idle");
 
-const mode = computed<"capturing" | "success" | "pending_drive" | "error">(() =>
-  props.state.status !== "idle" ? props.state.status : "pending_drive",
-);
-
-const effectivePendingCount = computed(() =>
-  Math.max(props.pendingDriveDocsCount, props.state.status === "pending_drive" ? 1 : 0),
+const mode = computed<"capturing" | "success" | "error">(() =>
+  props.state.status !== "idle" ? props.state.status : "success",
 );
 
 const liveRole = computed(() => {
   if (mode.value === "error") return "alert";
-  if (mode.value === "success" || mode.value === "pending_drive") return "status";
+  if (mode.value === "success") return "status";
   return undefined;
 });
 
 const livePoliteness = computed(() => {
   if (mode.value === "error") return "assertive";
-  if (mode.value === "success" || mode.value === "pending_drive") return "polite";
+  if (mode.value === "success") return "polite";
   return undefined;
 });
 
@@ -84,9 +70,9 @@ const sourcePreview = computed(() => props.state.url || props.state.text || "");
       <template v-else-if="mode === 'success'">
         <div class="f-share-copy">
           <div class="f-share-lead">
-            <FluentBadge tone="success" shape="rounded">{{ pick("已入队", "Queued") }}</FluentBadge>
+            <FluentBadge tone="success" shape="rounded">{{ pick("已收录", "Captured") }}</FluentBadge>
             <span class="f-share-headline">{{
-              pick("已收录并加入 Drive 离线队列", "Captured and queued to Google Drive")
+              state.stage || pick("已收录到文档源", "Ingested to Sources")
             }}</span>
           </div>
           <p v-if="state.title" class="f-share-sub f-truncate" :title="state.title">
@@ -106,52 +92,6 @@ const sourcePreview = computed(() => props.state.url || props.state.text || "");
             size="sm"
             appearance="subtle"
             :aria-label="pick('关闭提示', 'Dismiss banner')"
-            @click="emit('dismiss')"
-          >
-            {{ pick("关闭", "Dismiss") }}
-          </FluentButton>
-        </div>
-      </template>
-
-      <template v-else-if="mode === 'pending_drive'">
-        <div class="f-share-copy">
-          <div class="f-share-lead">
-            <FluentBadge tone="warning" shape="rounded">{{ pick("待推 Drive", "Pending Drive") }}</FluentBadge>
-            <span class="f-share-headline">
-              {{
-                pick(
-                  `全文已安全保存在文档源 · ${effectivePendingCount} 篇待推送到 Drive 离线队列`,
-                  `Full text saved in Sources · ${effectivePendingCount} pending push to Drive queue`,
-                )
-              }}
-            </span>
-          </div>
-          <p v-if="state.status === 'pending_drive' && state.title" class="f-share-sub f-truncate" :title="state.title">
-            {{ state.title }}
-          </p>
-        </div>
-        <div class="f-share-actions">
-          <FluentButton
-            size="sm"
-            appearance="primary"
-            :loading="pushing"
-            @click="emit('push-drive')"
-          >
-            {{ pick("授权并推送到 Drive 队列", "Authorize & Push to Drive Queue") }}
-          </FluentButton>
-          <FluentButton
-            v-if="state.docId"
-            size="sm"
-            appearance="secondary"
-            @click="emit('view-doc', { id: state.docId, title: state.title || state.docId })"
-          >
-            {{ pick("查看全文", "View Full Text") }}
-          </FluentButton>
-          <FluentButton
-            v-if="state.status === 'pending_drive'"
-            size="sm"
-            appearance="subtle"
-            :aria-label="pick('稍后处理', 'Dismiss banner')"
             @click="emit('dismiss')"
           >
             {{ pick("关闭", "Dismiss") }}
@@ -252,11 +192,6 @@ const sourcePreview = computed(() => props.state.url || props.state.text || "");
 .f-share-banner.is-success {
   background: var(--color-status-success-bg);
   border-color: var(--color-status-success-border);
-}
-
-.f-share-banner.is-pending_drive {
-  background: var(--color-status-warning-bg);
-  border-color: var(--color-status-warning-border);
 }
 
 .f-share-banner.is-error {

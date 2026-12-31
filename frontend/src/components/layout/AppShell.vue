@@ -349,7 +349,6 @@ onBeforeUnmount(() => {
     />
     <LinkMLImportDrawer
       v-model:open="linkmlDrawerOpen"
-      initial-tab="import"
       @imported="refreshWorkspace"
     />
     <GlobalSearchDrawer v-model:open="searchOpen" />

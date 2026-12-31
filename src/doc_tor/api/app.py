@@ -24,7 +24,6 @@ from fastapi.staticfiles import StaticFiles
 
 from doc_tor import __version__
 from doc_tor.api.routes import (
-    code,
     conversations,
     documents,
     drive,
@@ -239,7 +238,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(ontology.router, prefix="/api/v1")
     application.include_router(wiki.router, prefix="/api/v1")
     application.include_router(conversations.router, prefix="/api/v1")
-    application.include_router(code.router, prefix="/api/v1")
 
     _share_zero_width_re = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
     _share_trailing_punct = ".,;:!?)]}>）】》。，、！？；：\"'”’》〉」』"

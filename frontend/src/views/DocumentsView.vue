@@ -52,7 +52,6 @@ const editTarget = ref<DocumentItem | null>(null);
 const logsOpen = ref(false);
 const logsTarget = ref<{ docId?: string; runId?: string; title: string }>({ title: "" });
 const linkmlDrawerOpen = ref(false);
-const linkmlDrawerTab = ref<"import" | "protocol">("import");
 const linkmlDocId = ref("");
 const linkmlDocTitle = ref("");
 const linkmlWatchId = ref("");
@@ -73,10 +72,6 @@ const tabs = computed<PivotTab[]>(() => [
   { id: "diff", label: pick("跨期对比", "Cross-Period Diff") },
   { id: "runs", label: pick("处理日志", "Processing Logs"), count: recentRuns.value.length || undefined },
 ]);
-
-const pendingDriveDocsCount = computed(
-  () => visibleSourceDocs.value.filter((d) => Boolean(d.metadata?.pending_drive_queue)).length,
-);
 
 const filteredDocs = computed(() => {
   const q = filterQuery.value.trim().toLowerCase();
@@ -150,9 +145,7 @@ function openLinkMLImport(target?: {
   docId?: string;
   title?: string;
   watchId?: string;
-  tab?: "import" | "protocol";
 }) {
-  linkmlDrawerTab.value = target?.tab ?? "import";
   linkmlDocId.value = target?.docId ?? "";
   linkmlDocTitle.value = target?.title ?? "";
   linkmlWatchId.value = target?.watchId ?? driveStore.activeWatchId ?? "";
@@ -209,7 +202,7 @@ watch(() => route.query.tab, (qTab) => {
 });
 watch(() => route.query.doc, (qDoc) => { if (qDoc) openDocFromRouteQuery(qDoc); });
 
-const { shareState, pushingToDrive, consumeShareQuery, retryShare, dismissShare, pushPendingToDrive } = useShareIngest(handleShareIngested);
+const { shareState, consumeShareQuery, retryShare, dismissShare } = useShareIngest(handleShareIngested);
 function triggerShareConsume() {
   if (route.query.share_url || route.query.share_text) activeTab.value = "list";
   void consumeShareQuery();
@@ -275,13 +268,10 @@ onMounted(() => {
 
       <ShareCaptureBanner
         :state="shareState"
-        :pending-drive-docs-count="pendingDriveDocsCount"
-        :pushing="pushingToDrive"
         @view-doc="openDissect"
         @retry="retryShare"
         @dismiss="dismissShare"
         @manual-paste="ingestOpen = true"
-        @push-drive="pushPendingToDrive"
       />
 
       <FluentDataList :items="filteredDocs" :columns="docColumns" :aria-label="pick('文档数据列表', 'Documents data list')">
@@ -289,7 +279,6 @@ onMounted(() => {
           <div class="f-doc-title">
             <button type="button" class="f-doc-title-btn" @click="openDissect(item)">{{ item.title }}</button>
             <FluentBadge v-if="item.metadata?.drive_file_id" tone="success" shape="rounded">Drive</FluentBadge>
-            <FluentBadge v-if="item.metadata?.pending_drive_queue" tone="warning" shape="rounded">{{ pick("待推 Drive", "Pending Drive") }}</FluentBadge>
             <FluentBadge v-if="item.metadata?.ontology_status === 'pending_agent'" tone="info" shape="rounded">{{ pick("待离线剖析", "Pending Agent") }}</FluentBadge>
           </div>
           <div class="f-doc-path f-truncate" :title="item.source_path || item.id">{{ item.source_path || item.id }}</div>
@@ -354,11 +343,10 @@ onMounted(() => {
     <DocumentIngestDrawer
       v-model:open="ingestOpen"
       @ingested="refreshAll"
-      @open-linkml-import="openLinkMLImport({ tab: 'import' })"
+      @open-linkml-import="openLinkMLImport()"
     />
     <LinkMLImportDrawer
       v-model:open="linkmlDrawerOpen"
-      :initial-tab="linkmlDrawerTab"
       :initial-document-id="linkmlDocId"
       :initial-document-title="linkmlDocTitle"
       :watch-id="linkmlWatchId"

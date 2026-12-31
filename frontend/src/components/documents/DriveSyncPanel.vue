@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { driveApi } from "@/api/modules/drive";
-import AgentQueuePanel from "@/components/documents/AgentQueuePanel.vue";
 import DriveWatchConfigDrawer from "@/components/documents/DriveWatchConfigDrawer.vue";
 import LinkMLPreviewDrawer from "@/components/documents/LinkMLPreviewDrawer.vue";
 import FluentBadge, { type BadgeTone } from "@/components/ui/FluentBadge.vue";
@@ -469,57 +468,11 @@ const processSingleAction = useAsyncAction(async (item: DriveSyncItem) => {
 const importLinkMLForItemAction = useAsyncAction(async (item: DriveSyncItem) => {
   const docId = item.document_id || undefined;
   const targetWatchId = item.watch_id || driveStore.activeWatchId || undefined;
-  await driveStore.withRowBusy(item.id, async () => {
-    // 若已关联文档 ID，则尝试直接通过后端导入该条目的 LinkML 产物，失败则引导至手动导入抽屉
-    if (docId && targetWatchId) {
-      try {
-        const res = await driveStore.withActionLock(() =>
-          driveApi.importDriveLinkML({
-            watch_id: targetWatchId,
-            doc_ids: [docId],
-            force_reimport: false,
-          }),
-        );
-        if (res && res.imported_count > 0) {
-          toast.success(
-            pick(
-              `已导入「${item.name}」对应的 LinkML 结果`,
-              `Imported LinkML result for '${item.name}'.`,
-            ),
-          );
-          previewOpen.value = false;
-          await Promise.all([
-            driveStore.fetchStatus(),
-            driveStore.fetchItems(),
-            driveStore.refreshLinkedStores(),
-          ]);
-          return;
-        }
-        if (res && res.failed_count > 0) {
-          const firstErr = res.results.find((r) => r.error)?.error || "";
-          toast.warning(
-            pick(
-              `自动导入「${item.name}」失败${firstErr ? `：${firstErr}` : ""}，请手动核对并导入`,
-              `Auto-import failed for '${item.name}'${firstErr ? `: ${firstErr}` : ""}; opening manual import.`,
-            ),
-          );
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        toast.warning(
-          pick(
-            `未能自动导入「${item.name}」：${msg}，已为您打开手动导入`,
-            `Could not auto-import '${item.name}': ${msg}`,
-          ),
-        );
-      }
-    }
-    previewOpen.value = false;
-    emit("openLinkmlImport", {
-      docId,
-      title: item.name,
-      watchId: targetWatchId,
-    });
+  previewOpen.value = false;
+  emit("openLinkmlImport", {
+    docId,
+    title: item.name,
+    watchId: targetWatchId,
   });
 });
 
@@ -640,21 +593,6 @@ watch(
   },
 );
 
-const refreshOnAgentImportAction = useAsyncAction(
-  async () => {
-    await Promise.all([
-      driveStore.refreshLinkedStores(),
-      driveStore.fetchStatus(),
-      driveStore.fetchItems(),
-    ]);
-  },
-  { silentError: true },
-);
-
-function handleAgentImported() {
-  void refreshOnAgentImportAction.run();
-}
-
 function handleVisibilityChange() {
   if (document.visibilityState === "visible" && driveStore.pollingViewActive) {
     void driveStore.fetchStatus();
@@ -719,6 +657,14 @@ onBeforeUnmount(() => {
               ? pick("授权完整 Drive", "Grant Full Drive")
               : pick("重新授权 Drive", "Reconnect Drive")
           }}
+        </FluentButton>
+        <FluentButton
+          id="btn-drive-import-linkml"
+          type="button"
+          appearance="secondary"
+          @click="emit('openLinkmlImport', { watchId: driveStore.activeWatchId || undefined })"
+        >
+          {{ pick("导入 LinkML 结果", "Import LinkML") }}
         </FluentButton>
         <FluentButton
           id="btn-drive-scan"
@@ -1272,14 +1218,6 @@ onBeforeUnmount(() => {
         </template>
       </FluentDataList>
     </template>
-
-    <!-- 可折叠离线助手交接工具条（减少与上方表格的视觉重叠） -->
-    <AgentQueuePanel
-      :watch-id="driveStore.activeWatchId || undefined"
-      @dissect="emit('dissect', $event)"
-      @imported="handleAgentImported"
-      @open-linkml-import="emit('openLinkmlImport', $event)"
-    />
 
     <DriveWatchConfigDrawer v-model:open="configDrawerOpen" />
     <LinkMLPreviewDrawer

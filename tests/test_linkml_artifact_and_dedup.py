@@ -18,7 +18,6 @@ from doc_tor.cli.main import sync_directory_once
 from doc_tor.config import Settings
 from doc_tor.drive.protocol import (
     LINKML_ARTIFACT_REJECT_MESSAGE,
-    MANIFEST_FILENAME,
     classify_yaml_artifact,
     extract_linkml_artifact_stem,
     extract_source_stem_for_linkml,
@@ -521,58 +520,6 @@ def test_processed_item_does_not_regress_and_import_backfills_processed(tmp_path
 # ---------------------------------------------------------------------------
 
 
-def test_queue_for_agent_followed_by_scan_does_not_rediscover_or_call_llm(tmp_path: Path) -> None:
-    mirror_dir = tmp_path / "agent_mirror"
-    mirror_dir.mkdir()
-    spy = _SpyFailLLM()
-    app = _make_client_app(tmp_path)
-
-    with TestClient(app) as client:
-        kb = app.state.kb
-        kb.llm._default = spy  # noqa: SLF001
-
-        watch = client.post(
-            "/api/v1/drive/watches",
-            json={
-                "name": "离线助手目录",
-                "folder_ref": str(mirror_dir),
-                "provider": "local_mirror",
-            },
-        ).json()
-        watch_id = watch["id"]
-
-        r_q = client.post(
-            "/api/v1/documents/ingest",
-            json={
-                "title": "交接文档",
-                "content": "# 交接文档\n\nOrderService 延迟 <= 100ms。\n",
-                "compile_wiki": False,
-                "queue_for_agent": True,
-            },
-        )
-        assert r_q.status_code == 200, r_q.text
-        doc_id = r_q.json()["document_id"]
-        assert (mirror_dir / f"{doc_id}.md").is_file()
-        assert (mirror_dir / MANIFEST_FILENAME).is_file()
-
-        # 扫描目录并检查不得将 <doc_id>.md 再次发现为 pending_new
-        scan_resp = client.post("/api/v1/drive/scan", json={"watch_id": watch_id})
-        assert scan_resp.status_code == 200
-        assert scan_resp.json()["pending_new"] == 0
-
-        status = client.get("/api/v1/drive/status", params={"watch_id": watch_id}).json()
-        assert status["counts"]["pending_total"] == 0
-
-        # 尝试触发处理也不会调用 LLM
-        proc_resp = client.post(
-            "/api/v1/drive/process",
-            json={"watch_id": watch_id, "wait": True},
-        )
-        assert proc_resp.status_code == 200
-        assert proc_resp.json()["completed_items"] == 0
-        assert spy.calls == []
-
-
 def test_content_hash_dedup_short_circuits_pipeline(tmp_path: Path) -> None:
     kb = _make_kb(tmp_path)
     extract_calls = 0
@@ -617,94 +564,6 @@ def test_linkml_reimport_identical_skips_revision_bump_and_events(tmp_path: Path
         assert len(events_after_2) == 1
     finally:
         db.close()
-
-
-def test_upload_fallback_local_and_enqueue_pending_aborts_on_401(tmp_path: Path) -> None:
-    app = _make_client_app(tmp_path)
-    folder_id = "1EnqueueAbortFolder001"
-    valid_token = "ya29.valid-for-first-only"
-    upload_call_count = 0
-
-    def _mock_handle(request: httpx.Request) -> httpx.Response:
-        nonlocal upload_call_count
-        parsed = urlparse(str(request.url))
-        path = parsed.path
-        qs = parse_qs(parsed.query)
-        if request.headers.get("authorization") != f"Bearer {valid_token}":
-            return httpx.Response(401, json={"error": {"message": "Invalid Credentials"}})
-        if request.method == "POST" and "/upload/drive/v3/files" in path:
-            upload_call_count += 1
-            if upload_call_count >= 2:
-                return httpx.Response(401, json={"error": {"message": "Token expired mid-batch"}})
-            return httpx.Response(
-                200,
-                json={
-                    "id": f"drv_file_{upload_call_count}",
-                    "name": "doc.md",
-                    "mimeType": "text/markdown",
-                    "size": "12",
-                    "md5Checksum": "md5-1",
-                    "modifiedTime": "2026-12-30T10:00:00Z",
-                    "headRevisionId": "rev-1",
-                    "version": "1",
-                    "webViewLink": f"https://drive.google.com/file/d/drv_file_{upload_call_count}/view",
-                },
-            )
-        if request.method == "GET" and path.endswith("/drive/v3/files"):
-            return httpx.Response(200, json={"files": []})
-        if request.method == "GET" and path.endswith(f"/{folder_id}"):
-            if (qs.get("alt") or [""])[0] == "media":
-                return httpx.Response(404)
-            return httpx.Response(
-                200,
-                json={"id": folder_id, "name": "doc-tor-storage", "mimeType": FOLDER_MIME},
-            )
-        return httpx.Response(200, json={})
-
-    with TestClient(app) as client:
-        kb = app.state.kb
-        kb.drive._user_rest_factory = lambda tok: GoogleDriveRestProvider(
-            access_token=tok,
-            transport=httpx.MockTransport(_mock_handle),
-        )
-
-        # 1. 无 Drive token 上传 + fallback_local_if_no_drive_token=true -> 本地暂存成功
-        r1 = client.post(
-            "/api/v1/documents/upload",
-            files={"file": ("local_fb_1.md", b"# FB1\n\nContent one.\n", "text/markdown")},
-            data={
-                "compile_wiki": "false",
-                "queue_for_agent": "true",
-                "fallback_local_if_no_drive_token": "true",
-            },
-        )
-        assert r1.status_code == 200, r1.text
-        d1 = r1.json()["document_id"]
-        doc1 = client.get(f"/api/v1/documents/{d1}").json()
-        assert doc1["metadata"]["pending_drive_queue"] is True
-
-        r2 = client.post(
-            "/api/v1/documents/upload",
-            files={"file": ("local_fb_2.md", b"# FB2\n\nContent two.\n", "text/markdown")},
-            data={
-                "compile_wiki": "false",
-                "queue_for_agent": "true",
-                "fallback_local_if_no_drive_token": "true",
-            },
-        )
-        assert r2.status_code == 200, r2.text
-
-        # 2. enqueue-pending 中途遇到 401 必须立即中止并返回 401（不得吞掉继续失败循环）
-        r_flush = client.post(
-            "/api/v1/drive/enqueue-pending",
-            headers={
-                "X-DocTor-Drive-Token": valid_token,
-                "X-DocTor-Drive-Folder-Id": folder_id,
-                "X-DocTor-Drive-Folder-Name": "doc-tor-storage",
-            },
-            json={},
-        )
-        assert r_flush.status_code == 401, r_flush.text
 
 
 def test_storage_sync_auto_process_none_follows_watch_policy(tmp_path: Path) -> None:
@@ -978,17 +837,26 @@ def test_queued_handoff_detects_linkml_subdir_and_backfill_stays_processed(tmp_p
         ).json()
         watch_id = watch["id"]
 
+        md_text = "# 待外部建模文档\n\nPaymentGateway 延迟 <= 200ms。\n"
         r_q = client.post(
             "/api/v1/documents/ingest",
             json={
                 "title": "待外部建模文档",
-                "content": "# 待外部建模文档\n\nPaymentGateway 延迟 <= 200ms。\n",
+                "content": md_text,
                 "compile_wiki": False,
-                "queue_for_agent": True,
+                "defer_ontology": True,
             },
         )
         assert r_q.status_code == 200, r_q.text
         doc_id = r_q.json()["document_id"]
+        doc_path = mirror_dir / f"{doc_id}.md"
+        doc_path.write_text(md_text, encoding="utf-8")
+        kb.drive.mark_agent_queued_item(
+            doc_id=doc_id,
+            drive_file={"file_id": f"local:{doc_id}.md", "name": f"{doc_id}.md"},
+            source_file=f"{doc_id}.md",
+            watch_id=watch_id,
+        )
 
         # 外部助手尚未生成产物前，托管项保持 processed 且标记 pending_agent
         client.post("/api/v1/drive/scan", json={"watch_id": watch_id})
@@ -1016,7 +884,7 @@ def test_queued_handoff_detects_linkml_subdir_and_backfill_stays_processed(tmp_p
             data_yaml=data_yaml,
             document_id=doc_id,
             document_title="待外部建模文档",
-            source_markdown="# 待外部建模文档\n\nPaymentGateway 延迟 <= 200ms。\n",
+            source_markdown=md_text,
             compile_wiki=False,
         )
         updated_cnt = kb.drive.mark_linkml_imported_item(
@@ -1095,56 +963,3 @@ def test_artifact_ignore_unignore_retract_guards_and_linkml_completed_unignore(
         assert r_unign.status_code == 200
         assert r_unign.json()["sync_status"] == DriveItemStatus.LINKML_COMPLETED.value
         assert r_unign.json()["linkml_artifact_detected"] is True
-
-
-def test_manifest_subdir_discovery_does_not_cross_match_nested_dirs(tmp_path: Path) -> None:
-    """P2-1: 嵌套子目录 LinkML/ 产物不得跨目录误配对给另一目录的同名源文件。"""
-    from doc_tor.drive.manifest import DriveManifestManager, ManifestItem
-    from doc_tor.storage.drive_providers import LocalMirrorDriveProvider
-
-    root = tmp_path / "nested_manifest"
-    (root / "dir_a" / "LinkML").mkdir(parents=True)
-    (root / "dir_b").mkdir(parents=True)
-    schema_yaml, data_yaml = _schema_and_data("doc_nested_1")
-    (root / "report.md").write_text("# 根目录报告\n", encoding="utf-8")
-    (root / "dir_a" / "LinkML" / "report.schema.linkml.yaml").write_text(
-        schema_yaml,
-        encoding="utf-8",
-    )
-    (root / "dir_a" / "LinkML" / "report.data.yaml").write_text(
-        data_yaml,
-        encoding="utf-8",
-    )
-
-    mgr = DriveManifestManager()
-    provider = LocalMirrorDriveProvider()
-
-    # 根目录源文件不应匹配到 dir_a/LinkML/ 下的同名产物
-    root_item = ManifestItem(
-        doc_id="doc_nested_1",
-        title="根目录报告",
-        source_file="report.md",
-    )
-    s_root, d_root = mgr._discover_linkml_subdir_files(provider, str(root), root_item)  # noqa: SLF001
-    assert s_root is None
-    assert d_root is None
-
-    # 兄弟目录 dir_b/report.md 同样不应跨目录误配对
-    other_item = ManifestItem(
-        doc_id="doc_nested_1",
-        title="B目录报告",
-        source_file="dir_b/report.md",
-    )
-    s_other, d_other = mgr._discover_linkml_subdir_files(provider, str(root), other_item)  # noqa: SLF001
-    assert s_other is None
-    assert d_other is None
-
-    # 仅同级 dir_a/report.md 才应准确命中 dir_a/LinkML/ 产物
-    same_dir_item = ManifestItem(
-        doc_id="doc_nested_1",
-        title="A目录报告",
-        source_file="dir_a/report.md",
-    )
-    s_same, d_same = mgr._discover_linkml_subdir_files(provider, str(root), same_dir_item)  # noqa: SLF001
-    assert s_same is not None and s_same.rel_path == "dir_a/LinkML/report.schema.linkml.yaml"
-    assert d_same is not None and d_same.rel_path == "dir_a/LinkML/report.data.yaml"

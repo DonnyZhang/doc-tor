@@ -1030,13 +1030,6 @@ def _get_seed_type_specs() -> tuple[
 ]:
     """Return starter seed OntologyTypes, normalized seed property sets, and seed relations."""
     seed_types: dict[str, OntologyType] = {t.name: t for t in DEFAULT_ONTOLOGY_TYPES}
-    try:
-        from doc_tor.code.schema import CODE_ONTOLOGY_TYPES
-
-        for ct in CODE_ONTOLOGY_TYPES:
-            seed_types.setdefault(ct.name, ct)
-    except Exception:
-        pass
 
     seed_props: dict[str, set[str]] = {}
     seed_rels: dict[str, set[str]] = {}

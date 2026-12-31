@@ -13,12 +13,8 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from doc_tor.api.drive_helpers import (
-    attach_queued_drive_metadata,
     extract_drive_headers,
-    format_content_hash,
-    has_agent_drive_context,
     map_drive_http_error,
-    mark_pending_drive_queue,
     reject_linkml_artifact_if_needed,
 )
 from doc_tor.ingestion.markdown_normalizer import build_document_markdown_export
@@ -53,39 +49,6 @@ def _map_drive_http_error(exc: DriveSyncError) -> HTTPException:
     return map_drive_http_error(exc)
 
 
-def _has_agent_drive_context(
-    kb: KnowledgeBase,
-    token: str | None,
-    folder_id: str,
-) -> bool:
-    return has_agent_drive_context(kb, token, folder_id)
-
-
-def _format_content_hash(raw_hash: str) -> str:
-    return format_content_hash(raw_hash)
-
-
-def _attach_queued_drive_metadata(
-    kb: KnowledgeBase,
-    doc_id: str,
-    queue_res: dict[str, Any],
-    *,
-    fallback_folder_id: str = "",
-    fallback_folder_name: str = "",
-) -> None:
-    attach_queued_drive_metadata(
-        kb,
-        doc_id,
-        queue_res,
-        fallback_folder_id=fallback_folder_id,
-        fallback_folder_name=fallback_folder_name,
-    )
-
-
-def _mark_pending_drive_queue(kb: KnowledgeBase, doc_id: str) -> None:
-    mark_pending_drive_queue(kb, doc_id)
-
-
 def _safe_text_filename(title: str, fmt: DocumentFormat) -> str:
     cleaned = re.sub(r'[\\/:*?"<>|\r\n]+', "_", (title or "").strip()).strip(" ._")
     if not cleaned:
@@ -107,8 +70,6 @@ class TextIngestRequest(BaseModel):
     drive_folder_id: str | None = None
     drive_folder_name: str | None = None
     defer_ontology: bool = False
-    queue_for_agent: bool = False
-    fallback_local_if_no_drive_token: bool = False
 
 
 class UrlIngestRequest(BaseModel):
@@ -121,13 +82,6 @@ class UrlIngestRequest(BaseModel):
     drive_folder_id: str | None = None
     drive_folder_name: str | None = None
     defer_ontology: bool = False
-    queue_for_agent: bool = False
-    fallback_local_if_no_drive_token: bool = False
-
-
-class QueueDriveRequest(BaseModel):
-    drive_folder_id: str | None = None
-    drive_folder_name: str | None = None
 
 
 class ImportLinkMLRequest(BaseModel):
@@ -189,93 +143,6 @@ async def ingest_text(payload: TextIngestRequest, request: Request) -> dict[str,
     hdr_token, hdr_folder_id, hdr_folder_name = _drive_headers(request)
     target_folder_id = (payload.drive_folder_id or hdr_folder_id or "").strip()
     target_folder_name = (payload.drive_folder_name or hdr_folder_name or "").strip()
-
-    if payload.queue_for_agent:
-        has_explicit_drive = bool(hdr_token and target_folder_id)
-        if payload.fallback_local_if_no_drive_token and not has_explicit_drive:
-            merged_metadata["pending_drive_queue"] = True
-            merged_metadata["ontology_status"] = "pending_agent"
-            res = await run_in_threadpool(
-                kb.ingest_text,
-                content=payload.content,
-                title=payload.title,
-                fmt=payload.format,
-                metadata=merged_metadata,
-                compile_wiki=payload.compile_wiki,
-                defer_ontology=True,
-            )
-            res["ontology_deferred"] = True
-            res["drive_queued"] = False
-            res["pending_drive_queue"] = True
-            res["drive_queue_reason"] = "missing_drive_token"
-            return res
-
-        if not _has_agent_drive_context(kb, hdr_token, target_folder_id):
-            raise HTTPException(
-                status_code=401,
-                detail=(
-                    "Google Drive OAuth token and folder ID are required to queue documents "
-                    "for offline Agent analysis "
-                    "(请先授权并绑定 Google Drive 目录后再加入离线 Agent 队列)."
-                ),
-            )
-        merged_metadata["ontology_status"] = "pending_agent"
-        res = await run_in_threadpool(
-            kb.ingest_text,
-            content=payload.content,
-            title=payload.title,
-            fmt=payload.format,
-            metadata=merged_metadata,
-            compile_wiki=payload.compile_wiki,
-            defer_ontology=True,
-        )
-        doc_id = str(res.get("document_id") or "")
-        doc = kb.db.get_document(doc_id) if doc_id else None
-        doc_tags = (
-            list(merged_metadata.get("tags") or [])
-            if isinstance(merged_metadata.get("tags"), list)
-            else []
-        )
-        try:
-            queue_res = await run_in_threadpool(
-                kb.drive.enqueue_agent_document,
-                doc_id=doc_id,
-                title=doc.title if doc else payload.title,
-                markdown=doc.markdown if doc else payload.content,
-                source_type=str(merged_metadata.get("source_type") or "document"),
-                source_url=str(merged_metadata.get("source_url") or ""),
-                content_hash=_format_content_hash(doc.content_hash if doc else ""),
-                tags=doc_tags,
-                access_token=hdr_token,
-                folder_id=target_folder_id or None,
-                folder_name=target_folder_name,
-                ensure_protocol=True,
-            )
-        except DriveSyncError as exc:
-            if payload.fallback_local_if_no_drive_token:
-                await run_in_threadpool(_mark_pending_drive_queue, kb, doc_id)
-                res["ontology_deferred"] = True
-                res["drive_queued"] = False
-                res["pending_drive_queue"] = True
-                res["drive_queue_reason"] = "drive_auth_expired"
-                return res
-            raise _map_drive_http_error(exc) from exc
-
-        await run_in_threadpool(
-            _attach_queued_drive_metadata,
-            kb,
-            doc_id,
-            queue_res,
-            fallback_folder_id=target_folder_id,
-            fallback_folder_name=target_folder_name,
-        )
-        res["ontology_deferred"] = True
-        res["drive_queued"] = True
-        res["pending_drive_queue"] = False
-        res["drive_file"] = queue_res["drive_file"]
-        res["manifest_item"] = queue_res["manifest_item"]
-        res["protocol_synced"] = queue_res["protocol_synced"]
-        return res
 
     should_save_drive = (
         payload.save_to_drive
@@ -362,123 +229,6 @@ async def ingest_url(payload: UrlIngestRequest, request: Request) -> dict[str, A
     hdr_token, hdr_folder_id, hdr_folder_name = _drive_headers(request)
     target_folder_id = (payload.drive_folder_id or hdr_folder_id or "").strip()
     target_folder_name = (payload.drive_folder_name or hdr_folder_name or "").strip()
-
-    if payload.queue_for_agent:
-        has_explicit_drive = bool(hdr_token and target_folder_id)
-        if not payload.fallback_local_if_no_drive_token and not _has_agent_drive_context(
-            kb, hdr_token, target_folder_id
-        ):
-            raise HTTPException(
-                status_code=401,
-                detail=(
-                    "Google Drive OAuth token and folder ID are required to queue URLs "
-                    "for offline Agent analysis "
-                    "(请先授权并绑定 Google Drive 目录后再加入离线 Agent 队列)."
-                ),
-            )
-        try:
-            fetched_title, markdown, fetch_meta = await run_in_threadpool(
-                kb.url_loader.fetch, payload.url
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except UrlFetchError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-        url_lower = payload.url.lower()
-        is_x_url = (
-            fetch_meta.get("source") == "x"
-            or str(fetch_meta.get("content_kind") or "").startswith("x_")
-            or "x.com" in url_lower
-            or "twitter.com" in url_lower
-        )
-        source_type = "x_post" if is_x_url else "url"
-
-        combined_meta = {**fetch_meta, **merged_metadata}
-        fetch_tags = fetch_meta.get("tags") if isinstance(fetch_meta.get("tags"), list) else []
-        user_tags = (
-            merged_metadata.get("tags") if isinstance(merged_metadata.get("tags"), list) else []
-        )
-        all_tags = _normalize_tags([*fetch_tags, *user_tags])
-        if all_tags:
-            combined_meta["tags"] = all_tags
-        combined_meta["source_type"] = source_type
-        combined_meta.setdefault("source_url", payload.url)
-        combined_meta["ontology_status"] = "pending_agent"
-
-        resolved_title = (payload.title or "").strip() or fetched_title
-        resolved_source_url = str(combined_meta.get("source_url") or payload.url)
-
-        if payload.fallback_local_if_no_drive_token and not has_explicit_drive:
-            combined_meta["pending_drive_queue"] = True
-            res = await run_in_threadpool(
-                kb.ingest_text,
-                content=markdown,
-                title=resolved_title,
-                fmt=DocumentFormat.MARKDOWN,
-                source_path=resolved_source_url,
-                metadata=combined_meta,
-                compile_wiki=payload.compile_wiki,
-                defer_ontology=True,
-            )
-            res["ontology_deferred"] = True
-            res["drive_queued"] = False
-            res["pending_drive_queue"] = True
-            res["drive_queue_reason"] = "missing_drive_token"
-            return res
-
-        res = await run_in_threadpool(
-            kb.ingest_text,
-            content=markdown,
-            title=resolved_title,
-            fmt=DocumentFormat.MARKDOWN,
-            source_path=resolved_source_url,
-            metadata=combined_meta,
-            compile_wiki=payload.compile_wiki,
-            defer_ontology=True,
-        )
-        doc_id = str(res.get("document_id") or "")
-        doc = kb.db.get_document(doc_id) if doc_id else None
-        try:
-            queue_res = await run_in_threadpool(
-                kb.drive.enqueue_agent_document,
-                doc_id=doc_id,
-                title=doc.title if doc else resolved_title,
-                markdown=doc.markdown if doc else markdown,
-                source_type=source_type,
-                source_url=resolved_source_url,
-                content_hash=_format_content_hash(doc.content_hash if doc else ""),
-                tags=all_tags,
-                access_token=hdr_token,
-                folder_id=target_folder_id or None,
-                folder_name=target_folder_name,
-                ensure_protocol=True,
-            )
-        except DriveSyncError as exc:
-            if payload.fallback_local_if_no_drive_token:
-                await run_in_threadpool(_mark_pending_drive_queue, kb, doc_id)
-                res["ontology_deferred"] = True
-                res["drive_queued"] = False
-                res["pending_drive_queue"] = True
-                res["drive_queue_reason"] = "drive_auth_expired"
-                return res
-            raise _map_drive_http_error(exc) from exc
-
-        await run_in_threadpool(
-            _attach_queued_drive_metadata,
-            kb,
-            doc_id,
-            queue_res,
-            fallback_folder_id=target_folder_id,
-            fallback_folder_name=target_folder_name,
-        )
-        res["ontology_deferred"] = True
-        res["drive_queued"] = True
-        res["pending_drive_queue"] = False
-        res["drive_file"] = queue_res["drive_file"]
-        res["manifest_item"] = queue_res["manifest_item"]
-        res["protocol_synced"] = queue_res["protocol_synced"]
-        return res
 
     should_save_drive = (
         payload.save_to_drive
@@ -594,8 +344,6 @@ async def upload_document(
     drive_folder_id: str = Form(""),
     drive_folder_name: str = Form(""),
     defer_ontology: bool = Form(False),
-    queue_for_agent: bool = Form(False),
-    fallback_local_if_no_drive_token: bool = Form(False),
 ) -> dict[str, Any]:
     kb = _kb(request)
     max_bytes = kb.settings.max_upload_bytes
@@ -624,95 +372,6 @@ async def upload_document(
     hdr_token, hdr_folder_id, hdr_folder_name = _drive_headers(request)
     target_folder_id = (drive_folder_id or hdr_folder_id or "").strip()
     target_folder_name = (drive_folder_name or hdr_folder_name or "").strip()
-
-    if queue_for_agent:
-        has_explicit_drive = bool(hdr_token and target_folder_id)
-        if fallback_local_if_no_drive_token and not has_explicit_drive:
-            extra_metadata["pending_drive_queue"] = True
-            extra_metadata["ontology_status"] = "pending_agent"
-            try:
-                res = await run_in_threadpool(
-                    kb.ingest_bytes,
-                    data=data,
-                    filename=filename,
-                    compile_wiki=compile_wiki,
-                    metadata=extra_metadata,
-                    defer_ontology=True,
-                )
-            except ImportError as exc:
-                raise HTTPException(status_code=501, detail=str(exc)) from exc
-            res["ontology_deferred"] = True
-            res["drive_queued"] = False
-            res["pending_drive_queue"] = True
-            res["drive_queue_reason"] = "missing_drive_token"
-            return res
-
-        if not _has_agent_drive_context(kb, hdr_token, target_folder_id):
-            raise HTTPException(
-                status_code=401,
-                detail=(
-                    "Google Drive OAuth token and folder ID are required to queue uploaded "
-                    "files for offline Agent analysis "
-                    "(请先授权并绑定 Google Drive 目录后再加入离线 Agent 队列)."
-                ),
-            )
-        extra_metadata["ontology_status"] = "pending_agent"
-        try:
-            res = await run_in_threadpool(
-                kb.ingest_bytes,
-                data=data,
-                filename=filename,
-                compile_wiki=compile_wiki,
-                metadata=extra_metadata,
-                defer_ontology=True,
-            )
-        except ImportError as exc:
-            raise HTTPException(status_code=501, detail=str(exc)) from exc
-
-        doc_id = str(res.get("document_id") or "")
-        doc = kb.db.get_document(doc_id) if doc_id else None
-        try:
-            queue_res = await run_in_threadpool(
-                kb.drive.enqueue_agent_document,
-                doc_id=doc_id,
-                title=doc.title if doc else Path(filename).stem,
-                markdown=(
-                    doc.markdown if doc else data.decode("utf-8", errors="replace")
-                ),
-                source_type="upload",
-                source_url="",
-                content_hash=_format_content_hash(doc.content_hash if doc else ""),
-                tags=parsed_tags,
-                access_token=hdr_token,
-                folder_id=target_folder_id or None,
-                folder_name=target_folder_name,
-                ensure_protocol=True,
-            )
-        except DriveSyncError as exc:
-            if fallback_local_if_no_drive_token:
-                await run_in_threadpool(_mark_pending_drive_queue, kb, doc_id)
-                res["ontology_deferred"] = True
-                res["drive_queued"] = False
-                res["pending_drive_queue"] = True
-                res["drive_queue_reason"] = "drive_auth_expired"
-                return res
-            raise _map_drive_http_error(exc) from exc
-
-        await run_in_threadpool(
-            _attach_queued_drive_metadata,
-            kb,
-            doc_id,
-            queue_res,
-            fallback_folder_id=target_folder_id,
-            fallback_folder_name=target_folder_name,
-        )
-        res["ontology_deferred"] = True
-        res["drive_queued"] = True
-        res["pending_drive_queue"] = False
-        res["drive_file"] = queue_res["drive_file"]
-        res["manifest_item"] = queue_res["manifest_item"]
-        res["protocol_synced"] = queue_res["protocol_synced"]
-        return res
 
     should_save_drive = (
         save_to_drive
@@ -1079,79 +738,6 @@ async def download_document_from_drive(doc_id: str, request: Request) -> Respons
             "Content-Disposition": f"attachment; filename*=UTF-8''{encoded}",
         },
     )
-
-
-@router.post("/{doc_id}/queue-drive")
-async def queue_document_to_drive(
-    doc_id: str,
-    request: Request,
-    payload: QueueDriveRequest | None = None,
-) -> dict[str, Any]:
-    """Push an already-captured local document into the Google Drive offline Agent queue."""
-    kb = _kb(request)
-    body = payload or QueueDriveRequest()
-    hdr_token, hdr_folder_id, hdr_folder_name = _drive_headers(request)
-    if not hdr_token:
-        raise HTTPException(
-            status_code=401,
-            detail=(
-                "Google Drive OAuth token required to queue document to Drive "
-                "(请先授权 Google Drive 后再推送到离线 Agent 队列)."
-            ),
-        )
-    target_folder_id = ((body.drive_folder_id or "") or hdr_folder_id or "").strip()
-    target_folder_name = ((body.drive_folder_name or "") or hdr_folder_name or "").strip()
-
-    doc = kb.db.get_document(doc_id)
-    if doc is None:
-        raise HTTPException(status_code=404, detail="Document not found")
-
-    doc_tags = (
-        list(doc.metadata.get("tags") or [])
-        if isinstance(doc.metadata.get("tags"), list)
-        else []
-    )
-    source_type = str(
-        doc.metadata.get("content_kind")
-        or doc.metadata.get("source_type")
-        or "document"
-    )
-    source_url = str(doc.metadata.get("source_url") or doc.source_path or "")
-
-    try:
-        enq = await run_in_threadpool(
-            kb.drive.enqueue_agent_document,
-            doc_id=doc.id,
-            title=doc.title,
-            markdown=doc.markdown,
-            source_type=source_type,
-            source_url=source_url,
-            content_hash=_format_content_hash(doc.content_hash),
-            tags=doc_tags,
-            access_token=hdr_token,
-            folder_id=target_folder_id or None,
-            folder_name=target_folder_name,
-            ensure_protocol=True,
-        )
-    except DriveSyncError as exc:
-        raise _map_drive_http_error(exc) from exc
-
-    await run_in_threadpool(
-        _attach_queued_drive_metadata,
-        kb,
-        doc.id,
-        enq,
-        fallback_folder_id=target_folder_id,
-        fallback_folder_name=target_folder_name,
-    )
-    return {
-        "ok": True,
-        "document_id": doc.id,
-        "title": doc.title,
-        "drive_file": enq["drive_file"],
-        "manifest_item": enq["manifest_item"],
-        "protocol_synced": enq["protocol_synced"],
-    }
 
 
 @router.patch("/{doc_id}", response_model=Document)

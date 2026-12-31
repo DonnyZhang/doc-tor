@@ -21,9 +21,7 @@ export interface IngestTextPayload {
   content: string;
   tags?: string[];
   saveToDrive?: boolean;
-  queueForAgent?: boolean;
   deferOntology?: boolean;
-  fallbackLocalIfNoDriveToken?: boolean;
 }
 
 export interface IngestUrlPayload {
@@ -31,9 +29,7 @@ export interface IngestUrlPayload {
   title?: string;
   tags?: string[];
   saveToDrive?: boolean;
-  queueForAgent?: boolean;
   deferOntology?: boolean;
-  fallbackLocalIfNoDriveToken?: boolean;
 }
 
 export interface ImportLinkMLPayload {
@@ -86,7 +82,6 @@ export const documentsApi = {
     tags: string[],
     options?: {
       saveToDrive?: boolean;
-      queueForAgent?: boolean;
       deferOntology?: boolean;
     },
   ): Promise<IngestDocumentResult> {
@@ -95,9 +90,6 @@ export const documentsApi = {
     if (tags.length) fd.append("tags", tags.join(","));
     if (options?.saveToDrive !== undefined) {
       fd.append("save_to_drive", String(options.saveToDrive));
-    }
-    if (options?.queueForAgent !== undefined) {
-      fd.append("queue_for_agent", String(options.queueForAgent));
     }
     if (options?.deferOntology !== undefined) {
       fd.append("defer_ontology", String(options.deferOntology));
@@ -114,11 +106,7 @@ export const documentsApi = {
       metadata: payload.tags?.length ? { tags: payload.tags } : {},
       ...(payload.tags?.length ? { tags: payload.tags } : {}),
       ...(payload.saveToDrive !== undefined ? { save_to_drive: payload.saveToDrive } : {}),
-      ...(payload.queueForAgent !== undefined ? { queue_for_agent: payload.queueForAgent } : {}),
       ...(payload.deferOntology !== undefined ? { defer_ontology: payload.deferOntology } : {}),
-      ...(payload.fallbackLocalIfNoDriveToken !== undefined
-        ? { fallback_local_if_no_drive_token: payload.fallbackLocalIfNoDriveToken }
-        : {}),
     };
     return apiRequest<IngestDocumentResult>("/api/v1/documents/ingest-url", {
       method: "POST",
@@ -132,11 +120,7 @@ export const documentsApi = {
       metadata: payload.tags?.length ? { tags: payload.tags } : {},
       ...(payload.tags?.length ? { tags: payload.tags } : {}),
       ...(payload.saveToDrive !== undefined ? { save_to_drive: payload.saveToDrive } : {}),
-      ...(payload.queueForAgent !== undefined ? { queue_for_agent: payload.queueForAgent } : {}),
       ...(payload.deferOntology !== undefined ? { defer_ontology: payload.deferOntology } : {}),
-      ...(payload.fallbackLocalIfNoDriveToken !== undefined
-        ? { fallback_local_if_no_drive_token: payload.fallbackLocalIfNoDriveToken }
-        : {}),
     };
     return apiRequest<IngestDocumentResult>("/api/v1/documents/ingest", {
       method: "POST",

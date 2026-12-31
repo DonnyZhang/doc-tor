@@ -1216,24 +1216,3 @@ def test_map_drive_http_error_returns_401_for_auth_and_missing_creds() -> None:
     assert err_other.status_code == 502
 
 
-def test_manifest_endpoint_restores_stale_watch_id_from_headers(tmp_path: Path) -> None:
-    mock = _MockDriveTransport(root_id="1ManifestRootFolder_0001")
-    app = _make_app(tmp_path)
-    with TestClient(app) as client:
-        kb = app.state.kb
-        kb.drive._user_rest_factory = lambda tok: GoogleDriveRestProvider(
-            access_token=tok,
-            transport=mock.transport(),
-        )
-        headers = {
-            "X-DocTor-Drive-Token": mock.token,
-            "X-DocTor-Drive-Folder-Id": mock.root_id,
-            "X-DocTor-Drive-Folder-Name": "doc-tor-inbox",
-        }
-        r = client.get("/api/v1/drive/manifest?watch_id=stale-deleted-watch-id", headers=headers)
-        assert r.status_code == 200
-        body = r.json()
-        assert body["folder_id"] == mock.root_id
-        assert body["folder_name"] == "doc-tor-inbox"
-
-

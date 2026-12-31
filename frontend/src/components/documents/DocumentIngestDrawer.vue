@@ -39,7 +39,6 @@ const title = ref("");
 const text = ref("");
 const tagsInput = ref("");
 const saveToDrive = ref(true);
-const queueForAgent = ref(false);
 const linkmlBlockedReason = ref("");
 const inspectingFile = ref(false);
 let fileCheckSeq = 0;
@@ -50,25 +49,12 @@ const tabs = computed<PivotTab[]>(() => [
   { id: "text", label: pick("文本内容", "Paste Text") },
 ]);
 
-const willQueueForAgent = computed(
-  () => authStore.isDriveStorageActive && queueForAgent.value,
-);
 const willUploadToDrive = computed(
-  () => authStore.isDriveStorageActive && (saveToDrive.value || queueForAgent.value),
+  () => authStore.isDriveStorageActive && saveToDrive.value,
 );
 
 function onSaveToDriveChange(checked: boolean) {
   saveToDrive.value = checked;
-  if (!checked) {
-    queueForAgent.value = false;
-  }
-}
-
-function onQueueForAgentChange(checked: boolean) {
-  queueForAgent.value = checked;
-  if (checked) {
-    saveToDrive.value = true;
-  }
 }
 
 function clearFileInput() {
@@ -123,7 +109,6 @@ watch(
   (isOpen) => {
     if (isOpen) {
       saveToDrive.value = authStore.isDriveStorageActive;
-      queueForAgent.value = authStore.isDriveStorageActive && authStore.offlineAgentQueueMode;
     } else if (!submitAction.loading.value) {
       clearFileInput();
     }
@@ -144,7 +129,6 @@ const signInAction = useAsyncAction(async () => {
   if (ok) {
     toast.success(pick("已登录 Google 账号", "Signed in with Google."));
     saveToDrive.value = authStore.isDriveStorageActive;
-    queueForAgent.value = authStore.isDriveStorageActive && authStore.offlineAgentQueueMode;
   } else if (authStore.authError) {
     toast.error(authStore.authError);
   }
@@ -162,7 +146,6 @@ const submitAction = useAsyncAction(async () => {
   }
 
   const tags = parseTagsCsv(tagsInput.value);
-  let useQueue = willQueueForAgent.value;
   let useDrive = willUploadToDrive.value;
 
   if (useDrive && !authStore.hasValidDriveToken) {
@@ -177,11 +160,9 @@ const submitAction = useAsyncAction(async () => {
       return;
     }
     useDrive = authStore.isDriveStorageReady;
-    useQueue = useQueue && authStore.isDriveStorageReady;
   }
 
   let storedInDrive = false;
-  let ontologyDeferred = false;
   try {
     if (mode.value === "file") {
       if (!selectedFile.value) {
@@ -190,11 +171,8 @@ const submitAction = useAsyncAction(async () => {
       }
       const res = await documentsApi.uploadFile(selectedFile.value, tags, {
         saveToDrive: useDrive,
-        queueForAgent: useQueue,
-        deferOntology: useQueue,
       });
       storedInDrive = Boolean(res.drive_file);
-      ontologyDeferred = Boolean(res.ontology_deferred);
     } else if (mode.value === "url") {
       if (!url.value.trim()) {
         toast.warning(pick("请输入有效的网页地址", "Please enter a valid URL."));
@@ -205,11 +183,8 @@ const submitAction = useAsyncAction(async () => {
         title: title.value.trim() || undefined,
         tags,
         saveToDrive: useDrive,
-        queueForAgent: useQueue,
-        deferOntology: useQueue,
       });
       storedInDrive = Boolean(res.drive_file);
-      ontologyDeferred = Boolean(res.ontology_deferred);
     } else {
       if (!title.value.trim() || !text.value.trim()) {
         toast.warning(pick("请填写标题和正文内容", "Title and content are required."));
@@ -220,11 +195,8 @@ const submitAction = useAsyncAction(async () => {
         content: text.value,
         tags,
         saveToDrive: useDrive,
-        queueForAgent: useQueue,
-        deferOntology: useQueue,
       });
       storedInDrive = Boolean(res.drive_file);
-      ontologyDeferred = Boolean(res.ontology_deferred);
     }
   } catch (err) {
     if (err instanceof ApiError && err.status === 400 && err.code === "linkml_artifact_not_ingestible") {
@@ -235,14 +207,7 @@ const submitAction = useAsyncAction(async () => {
     throw err;
   }
 
-  if (ontologyDeferred || useQueue) {
-    toast.success(
-      pick(
-        `已存入 Google Drive「${authStore.storageProfile?.driveFolderName}」离线 Agent 队列（跳过在线 LLM，待 LinkML 回传）`,
-        `Queued in Google Drive '${authStore.storageProfile?.driveFolderName}' for offline Agent (LLM skipped, awaiting LinkML return).`,
-      ),
-    );
-  } else if (storedInDrive) {
+  if (storedInDrive) {
     toast.success(
       pick(
         `文档已存入 Google Drive「${authStore.storageProfile?.driveFolderName}」并完成剖析`,
@@ -269,7 +234,7 @@ const submitAction = useAsyncAction(async () => {
     <div class="f-form-stack">
       <FluentPivot v-model="mode" :tabs="tabs" :aria-label="pick('导入方式', 'Ingest mode')" />
 
-      <!-- Google Drive Persistent Storage & Offline Agent Queue Target Strip -->
+      <!-- Google Drive Persistent Storage Target Strip -->
       <div class="f-drive-dest">
         <template v-if="authStore.isDriveStorageActive">
           <div class="f-drive-dest-head">
@@ -289,20 +254,6 @@ const submitAction = useAsyncAction(async () => {
               @change="onSaveToDriveChange(($event.target as HTMLInputElement).checked)"
             />
             <span>{{ pick("通过 Google Drive API 持久保存原件", "Store original file in Google Drive via API") }}</span>
-          </label>
-          <label class="f-drive-check">
-            <input
-              type="checkbox"
-              name="queue_for_agent"
-              :checked="queueForAgent"
-              @change="onQueueForAgentChange(($event.target as HTMLInputElement).checked)"
-            />
-            <span>{{
-              pick(
-                "存入 Drive 离线 Agent 队列（跳过在线 LLM，待 LinkML 回传）",
-                "Queue to Drive offline Agent (skip online LLM, await LinkML return)",
-              )
-            }}</span>
           </label>
           <FluentButton
             v-if="willUploadToDrive && !authStore.hasValidDriveToken"
@@ -428,11 +379,9 @@ const submitAction = useAsyncAction(async () => {
         :disabled="mode === 'file' && Boolean(linkmlBlockedReason)"
       >
         {{
-          willQueueForAgent
-            ? pick("存入 Drive 离线队列", "Queue to Drive for Agent")
-            : willUploadToDrive
-              ? pick("存入 Google Drive 并摄取", "Save to Drive & Ingest")
-              : pick("开始添加", "Ingest")
+          willUploadToDrive
+            ? pick("存入 Google Drive 并摄取", "Save to Drive & Ingest")
+            : pick("开始添加", "Ingest")
         }}
       </FluentButton>
     </template>

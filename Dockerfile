@@ -13,7 +13,6 @@ WORKDIR /app
 COPY pyproject.toml uv.lock README.md ./
 COPY src/ ./src/
 COPY docs/ ./docs/
-COPY evals/ ./evals/
 
 RUN set -eux; \
     if [ -n "$INSTALL_EXTRAS" ]; then \
