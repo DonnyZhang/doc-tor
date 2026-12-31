@@ -44,6 +44,9 @@ export interface IngestDocumentResult {
   drive_file?: Record<string, unknown>;
   manifest_item?: AgentManifestItem;
   protocol_synced?: boolean;
+  drive_queued?: boolean;
+  pending_drive_queue?: boolean;
+  drive_queue_reason?: string;
 }
 
 export interface DocumentTagCount {
@@ -1316,6 +1319,30 @@ export interface DriveLinkMLImportResponse {
   skipped_count: number;
   results: DriveLinkMLImportItemResult[];
   counts: AgentManifestCounts;
+}
+
+export interface DocumentQueueDriveResponse {
+  ok: boolean;
+  document_id: string;
+  title: string;
+  drive_file: Record<string, unknown>;
+  manifest_item: AgentManifestItem;
+  protocol_synced: boolean;
+}
+
+export interface DriveEnqueuePendingItemResult {
+  doc_id: string;
+  title: string;
+  status: string;
+  error?: string | null;
+}
+
+export interface DriveEnqueuePendingResponse {
+  ok: boolean;
+  total_pending: number;
+  enqueued_count: number;
+  failed_count: number;
+  results: DriveEnqueuePendingItemResult[];
 }
 
 

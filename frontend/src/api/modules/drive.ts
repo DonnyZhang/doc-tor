@@ -5,6 +5,7 @@ import type {
   AgentProtocolSyncResponse,
   CreateDriveWatchPayload,
   DriveConnectionTestResult,
+  DriveEnqueuePendingResponse,
   DriveItemsResponse,
   DriveLinkMLImportResponse,
   DriveScanResponse,
@@ -241,6 +242,18 @@ export const driveApi = {
     force_reimport?: boolean;
   }): Promise<DriveLinkMLImportResponse> {
     return apiRequest<DriveLinkMLImportResponse>("/api/v1/drive/import-linkml", {
+      method: "POST",
+      body: (payload ?? {}) as Record<string, unknown>,
+    });
+  },
+
+  enqueuePending(payload?: {
+    folder_id?: string;
+    folder_name?: string;
+    watch_id?: string;
+    doc_ids?: string[];
+  }): Promise<DriveEnqueuePendingResponse> {
+    return apiRequest<DriveEnqueuePendingResponse>("/api/v1/drive/enqueue-pending", {
       method: "POST",
       body: (payload ?? {}) as Record<string, unknown>,
     });
