@@ -11,13 +11,17 @@ import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
 import { useAuthStore } from "@/stores/auth";
 import { useDriveStore } from "@/stores/drive";
+import LinkMLPreviewDrawer from "@/components/documents/LinkMLPreviewDrawer.vue";
 import type {
   AgentManifestCounts,
   AgentManifestItem,
   AgentManifestResponse,
   DriveLinkMLImportResponse,
+  DriveSyncItem,
+  LinkMLArtifactRef,
 } from "@/types/api";
 import { formatDateTime } from "@/utils/format";
+import { isInsideLinkMLDir, isTaskListFile } from "@/utils/linkmlDetect";
 
 const AUTO_CHECK_STORAGE_KEY = "doc-tor-agent-queue-auto-check";
 const AUTO_CHECK_INTERVAL_MS = 60_000;
@@ -71,6 +75,10 @@ const showAllItems = ref(false);
 const autoCheckEnabled = ref<boolean>(readAutoCheckPref());
 const importingDocId = ref<string | null>(null);
 const globalImporting = ref(false);
+const previewOpen = ref(false);
+const previewItem = ref<DriveSyncItem | null>(null);
+const previewArtifact = ref<LinkMLArtifactRef | null>(null);
+const downloadingKey = ref("");
 
 let autoCheckTimer: ReturnType<typeof setInterval> | null = null;
 let manifestRequestSeq = 0;
@@ -109,11 +117,104 @@ const counts = computed<AgentManifestCounts>(
 const actionableCount = computed(() => counts.value.completed + counts.value.failed);
 
 const displayedItems = computed<AgentManifestItem[]>(() => {
-  const all = manifest.value?.items ?? [];
+  const all = (manifest.value?.items ?? []).filter((it) => {
+    const src = it.source_file || "";
+    if (isTaskListFile(src) || isTaskListFile(it.title || "")) return false;
+    if (isInsideLinkMLDir(src)) return false;
+    return true;
+  });
   if (showAllItems.value) return all;
   // 默认收敛为待导入/异常条目，避免与主同步表格重叠
   return all.filter((it) => it.status === "completed" || it.status === "failed");
 });
+
+function findMatchingDriveItem(agentItem: AgentManifestItem): DriveSyncItem | null {
+  if (agentItem.source_drive_file_id) {
+    const byRemote = driveStore.items.find(
+      (d) => d.remote_file_id === agentItem.source_drive_file_id,
+    );
+    if (byRemote) return byRemote;
+  }
+  if (agentItem.doc_id) {
+    const byDoc = driveStore.items.find((d) => d.document_id === agentItem.doc_id);
+    if (byDoc) return byDoc;
+  }
+  return null;
+}
+
+function resolveBackedArtifact(
+  agentItem: AgentManifestItem,
+  relPath: string,
+): { driveItem: DriveSyncItem; artifact: LinkMLArtifactRef } | null {
+  const cleanTarget = (relPath || "").replace(/\\/g, "/").trim().toLowerCase();
+  if (!cleanTarget) return null;
+  const driveItem = findMatchingDriveItem(agentItem);
+  if (!driveItem) return null;
+  const baseTarget = cleanTarget.split("/").filter(Boolean).pop() ?? cleanTarget;
+
+  const structured = driveItem.linkml_artifacts ?? [];
+  const exactStructured = structured.find((a) => {
+    const p = (a.rel_path || "").replace(/\\/g, "/").trim().toLowerCase();
+    const n = (a.name || "").trim().toLowerCase();
+    return p === cleanTarget || n === baseTarget || p.endsWith(`/${baseTarget}`);
+  });
+  if (exactStructured) {
+    return { driveItem, artifact: exactStructured };
+  }
+
+  const files = driveItem.linkml_artifact_files ?? [];
+  const ids = driveItem.linkml_artifact_remote_ids ?? [];
+  const idx = files.findIndex((f) => {
+    const p = f.replace(/\\/g, "/").trim().toLowerCase();
+    const n = p.split("/").filter(Boolean).pop() ?? p;
+    return p === cleanTarget || n === baseTarget;
+  });
+  if (idx >= 0) {
+    const matchedRel = files[idx] ?? relPath;
+    const matchedName = matchedRel.replace(/\\/g, "/").split("/").filter(Boolean).pop() ?? matchedRel;
+    return {
+      driveItem,
+      artifact: {
+        remote_file_id: ids[idx] ?? "",
+        name: matchedName,
+        rel_path: matchedRel,
+        kind: matchedName.toLowerCase().includes("schema") ? "schema" : "data",
+      },
+    };
+  }
+  return null;
+}
+
+function getAgentResultPaths(agentItem: AgentManifestItem): string[] {
+  if (!agentItem.result_files) return [];
+  const paths: string[] = [];
+  if (agentItem.result_files.schema?.trim()) paths.push(agentItem.result_files.schema.trim());
+  if (agentItem.result_files.data?.trim()) paths.push(agentItem.result_files.data.trim());
+  return paths;
+}
+
+function openBackedPreview(driveItem: DriveSyncItem, artifact: LinkMLArtifactRef) {
+  previewItem.value = driveItem;
+  previewArtifact.value = artifact;
+  previewOpen.value = true;
+}
+
+async function downloadBackedArtifact(driveItem: DriveSyncItem, artifact: LinkMLArtifactRef) {
+  const refKey = (artifact.remote_file_id || artifact.rel_path || artifact.name || "").trim();
+  if (!refKey) return;
+  const busyKey = `${driveItem.id}:${refKey}`;
+  if (downloadingKey.value === busyKey) return;
+  downloadingKey.value = busyKey;
+  try {
+    await driveApi.downloadDriveItemArtifact(driveItem.id, refKey, artifact.name);
+    toast.success(pick(`已开始下载「${artifact.name}」`, `Downloading '${artifact.name}'`));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    toast.error(pick(`下载失败：${msg}`, `Download failed: ${msg}`));
+  } finally {
+    downloadingKey.value = "";
+  }
+}
 
 const columns = computed<DataListColumn[]>(() => [
   { key: "doc", label: pick("文档与来源", "Document & Source"), width: "minmax(210px, 1.85fr)" },
@@ -592,9 +693,48 @@ onBeforeUnmount(() => {
         </template>
 
         <template #cell-artifacts="{ item }">
-          <div v-if="item.result_files" class="f-artifacts-cell">
-            <code class="f-code-mini">{{ item.result_files.schema }}</code>
-            <code class="f-code-mini">{{ item.result_files.data }}</code>
+          <div v-if="getAgentResultPaths(item).length" class="f-artifacts-cell">
+            <div
+              v-for="relPath in getAgentResultPaths(item)"
+              :key="relPath"
+              class="f-artifact-inline-row"
+            >
+              <code class="f-code-mini" :title="relPath">{{ relPath }}</code>
+              <template v-if="resolveBackedArtifact(item, relPath)">
+                <button
+                  type="button"
+                  class="f-artifact-link-btn"
+                  @click="
+                    openBackedPreview(
+                      resolveBackedArtifact(item, relPath)!.driveItem,
+                      resolveBackedArtifact(item, relPath)!.artifact,
+                    )
+                  "
+                >
+                  {{ pick("查看", "View") }}
+                </button>
+                <button
+                  type="button"
+                  class="f-artifact-link-btn"
+                  :disabled="
+                    downloadingKey ===
+                    `${resolveBackedArtifact(item, relPath)!.driveItem.id}:${
+                      resolveBackedArtifact(item, relPath)!.artifact.remote_file_id ||
+                      resolveBackedArtifact(item, relPath)!.artifact.rel_path ||
+                      resolveBackedArtifact(item, relPath)!.artifact.name
+                    }`
+                  "
+                  @click="
+                    downloadBackedArtifact(
+                      resolveBackedArtifact(item, relPath)!.driveItem,
+                      resolveBackedArtifact(item, relPath)!.artifact,
+                    )
+                  "
+                >
+                  {{ pick("下载", "Download") }}
+                </button>
+              </template>
+            </div>
           </div>
           <span v-else class="f-muted">
             {{
@@ -695,6 +835,13 @@ onBeforeUnmount(() => {
       </FluentDataList>
     </div>
   </FluentCard>
+
+  <LinkMLPreviewDrawer
+    v-model:open="previewOpen"
+    :item="previewItem"
+    :artifact="previewArtifact"
+    :can-import="false"
+  />
 </template>
 
 <style scoped>
@@ -793,6 +940,36 @@ onBeforeUnmount(() => {
   align-items: flex-start;
   gap: 3px;
   min-width: 0;
+}
+
+.f-artifact-inline-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.f-artifact-link-btn {
+  padding: 1px 6px;
+  border: 1px solid var(--color-neutral-stroke-2);
+  border-radius: var(--radius-small);
+  background: var(--color-neutral-background-1);
+  color: var(--color-brand-foreground-link);
+  font-size: 11px;
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.f-artifact-link-btn:hover:not(:disabled) {
+  background: var(--color-neutral-background-subtle-hover);
+  border-color: var(--color-brand-stroke-1);
+}
+
+.f-artifact-link-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .f-doc-title-row,

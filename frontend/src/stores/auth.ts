@@ -32,6 +32,7 @@ import type {
 } from "@/types/api";
 
 const DRIVE_TOKEN_SESSION_KEY = "doc-tor-gdrive-oauth-session";
+const DRIVE_FOLDER_CACHE_KEY = "doc_tor_drive_folder_cache_v1";
 const OFFLINE_AGENT_QUEUE_KEY = "doc-tor-offline-agent-queue-mode";
 const TOKEN_TTL_MS = 50 * 60 * 1000; // 50 minutes conservative window for Google OAuth access tokens
 
@@ -40,6 +41,57 @@ interface CachedDriveToken {
   token: string;
   scopeMode: DriveScopeMode;
   expiresAt: number;
+}
+
+interface CachedDriveFolderBinding {
+  uid: string;
+  driveStorageConfigured: boolean;
+  driveStorageEnabled: boolean;
+  driveOnboardingSkipped: boolean;
+  driveFolderId: string;
+  driveFolderName: string;
+  driveFolderUrl: string;
+  driveAutoSync: boolean;
+  driveScopeMode?: DriveScopeMode;
+  updatedAt: number;
+}
+
+function readCachedDriveFolder(uid: string): CachedDriveFolderBinding | null {
+  if (!uid) return null;
+  try {
+    const raw = localStorage.getItem(DRIVE_FOLDER_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedDriveFolderBinding>;
+    if (parsed.uid !== uid || typeof parsed.driveFolderId !== "string" || !parsed.driveFolderId.trim()) {
+      return null;
+    }
+    return {
+      uid: parsed.uid,
+      driveStorageConfigured: parsed.driveStorageConfigured !== false,
+      driveStorageEnabled: parsed.driveStorageEnabled !== false,
+      driveOnboardingSkipped: Boolean(parsed.driveOnboardingSkipped),
+      driveFolderId: parsed.driveFolderId.trim(),
+      driveFolderName: typeof parsed.driveFolderName === "string" ? parsed.driveFolderName : "",
+      driveFolderUrl: typeof parsed.driveFolderUrl === "string" ? parsed.driveFolderUrl : "",
+      driveAutoSync: parsed.driveAutoSync !== false,
+      driveScopeMode: parsed.driveScopeMode === "drive.file" ? "drive.file" : parsed.driveScopeMode === "drive" ? "drive" : undefined,
+      updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedDriveFolder(entry: CachedDriveFolderBinding | null): void {
+  try {
+    if (!entry || !entry.driveFolderId.trim()) {
+      localStorage.removeItem(DRIVE_FOLDER_CACHE_KEY);
+      return;
+    }
+    localStorage.setItem(DRIVE_FOLDER_CACHE_KEY, JSON.stringify(entry));
+  } catch {
+    // Ignore storage access errors in restricted browsers
+  }
 }
 
 function readOfflineAgentQueuePref(): boolean | null {
@@ -334,6 +386,22 @@ export const useAuthStore = defineStore("auth", () => {
         const parsed = parseProfileData(summary, snap.data() as Record<string, unknown>);
         storageProfile.value = parsed;
         driveScopeMode.value = parsed.driveScopeMode;
+        if (parsed.driveStorageConfigured && parsed.driveFolderId) {
+          writeCachedDriveFolder({
+            uid: summary.uid,
+            driveStorageConfigured: parsed.driveStorageConfigured,
+            driveStorageEnabled: parsed.driveStorageEnabled,
+            driveOnboardingSkipped: parsed.driveOnboardingSkipped,
+            driveFolderId: parsed.driveFolderId,
+            driveFolderName: parsed.driveFolderName,
+            driveFolderUrl: parsed.driveFolderUrl,
+            driveAutoSync: parsed.driveAutoSync,
+            driveScopeMode: parsed.driveScopeMode,
+            updatedAt: Date.now(),
+          });
+        } else if (!parsed.driveStorageConfigured && !parsed.driveFolderId) {
+          writeCachedDriveFolder(null);
+        }
         return parsed;
       }
       // First-time sign-in: create owner-only Firestore user profile
@@ -350,7 +418,7 @@ export const useAuthStore = defineStore("auth", () => {
         driveFolderName: "",
         driveFolderUrl: "",
         driveAutoSync: true,
-        driveScopeMode: "drive.file",
+        driveScopeMode: "drive",
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -362,8 +430,23 @@ export const useAuthStore = defineStore("auth", () => {
       if (msg.toLowerCase().includes("missing or insufficient permissions")) {
         handleFirestoreError(err, FirestoreOperationType.GET, path);
       }
-      // Offline / network fallback keeps profile usable without breaking sign-in
-      const fallback = storageProfile.value ?? defaultProfile(summary);
+      // Offline / network fallback keeps profile usable (preferring localStorage cache)
+      const cached = readCachedDriveFolder(summary.uid);
+      const fallback = storageProfile.value ?? {
+        ...defaultProfile(summary),
+        ...(cached
+          ? {
+              driveStorageConfigured: cached.driveStorageConfigured,
+              driveStorageEnabled: cached.driveStorageEnabled,
+              driveOnboardingSkipped: cached.driveOnboardingSkipped,
+              driveFolderId: cached.driveFolderId,
+              driveFolderName: cached.driveFolderName,
+              driveFolderUrl: cached.driveFolderUrl,
+              driveAutoSync: cached.driveAutoSync,
+              driveScopeMode: cached.driveScopeMode ?? "drive",
+            }
+          : {}),
+      };
       storageProfile.value = fallback;
       return fallback;
     } finally {
@@ -382,6 +465,23 @@ export const useAuthStore = defineStore("auth", () => {
       photoURL: u.photoURL || "",
     };
     storageProfile.value = merged;
+
+    if (merged.driveStorageConfigured && merged.driveFolderId) {
+      writeCachedDriveFolder({
+        uid: u.uid,
+        driveStorageConfigured: merged.driveStorageConfigured,
+        driveStorageEnabled: merged.driveStorageEnabled,
+        driveOnboardingSkipped: merged.driveOnboardingSkipped,
+        driveFolderId: merged.driveFolderId,
+        driveFolderName: merged.driveFolderName,
+        driveFolderUrl: merged.driveFolderUrl,
+        driveAutoSync: merged.driveAutoSync,
+        driveScopeMode: merged.driveScopeMode,
+        updatedAt: Date.now(),
+      });
+    } else if (!merged.driveStorageConfigured && !merged.driveFolderId) {
+      writeCachedDriveFolder(null);
+    }
 
     const path = `users/${u.uid}`;
     const refDoc = doc(db, "users", u.uid);
@@ -480,6 +580,24 @@ export const useAuthStore = defineStore("auth", () => {
         }
       }
 
+      // Immediately hydrate cached Drive folder binding on cold load before Firestore finishes
+      if (!storageProfile.value?.driveFolderId) {
+        const cachedFolder = readCachedDriveFolder(summary.uid);
+        if (cachedFolder) {
+          storageProfile.value = {
+            ...defaultProfile(summary),
+            driveStorageConfigured: cachedFolder.driveStorageConfigured,
+            driveStorageEnabled: cachedFolder.driveStorageEnabled,
+            driveOnboardingSkipped: cachedFolder.driveOnboardingSkipped,
+            driveFolderId: cachedFolder.driveFolderId,
+            driveFolderName: cachedFolder.driveFolderName,
+            driveFolderUrl: cachedFolder.driveFolderUrl,
+            driveAutoSync: cachedFolder.driveAutoSync,
+            driveScopeMode: cachedFolder.driveScopeMode ?? driveScopeMode.value,
+          };
+        }
+      }
+
       const profile = await loadUserProfile(summary);
       authReady.value = true;
 
@@ -529,7 +647,7 @@ export const useAuthStore = defineStore("auth", () => {
       if (accessToken) {
         await fetchDriveAbout();
       }
-      if (!profile.driveStorageConfigured) {
+      if (!profile.driveStorageConfigured && !profile.driveOnboardingSkipped) {
         onboardingOpen.value = true;
       } else if (profile.driveScopeMode !== scopeMode && accessToken) {
         await persistProfilePatch({ driveScopeMode: scopeMode });
@@ -602,6 +720,48 @@ export const useAuthStore = defineStore("auth", () => {
     }
   }
 
+  async function bindDriveFolderSelection(options: {
+    folderId: string;
+    folderName?: string;
+    folderUrl?: string;
+    autoSync?: boolean;
+  }): Promise<void> {
+    const folderId = options.folderId.trim();
+    if (!folderId) return;
+    const folderName = (options.folderName ?? "").trim() || folderId;
+    const folderUrl =
+      (options.folderUrl ?? "").trim() ||
+      `https://drive.google.com/drive/folders/${encodeURIComponent(folderId)}`;
+    const autoSync = options.autoSync ?? storageProfile.value?.driveAutoSync ?? true;
+
+    const u = user.value;
+    if (!u) {
+      return;
+    }
+    writeCachedDriveFolder({
+      uid: u.uid,
+      driveStorageConfigured: true,
+      driveStorageEnabled: true,
+      driveOnboardingSkipped: false,
+      driveFolderId: folderId,
+      driveFolderName: folderName,
+      driveFolderUrl: folderUrl,
+      driveAutoSync: autoSync,
+      driveScopeMode: storageProfile.value?.driveScopeMode ?? driveScopeMode.value,
+      updatedAt: Date.now(),
+    });
+    await persistProfilePatch({
+      driveStorageConfigured: true,
+      driveStorageEnabled: true,
+      driveOnboardingSkipped: false,
+      driveFolderId: folderId,
+      driveFolderName: folderName,
+      driveFolderUrl: folderUrl,
+      driveAutoSync: autoSync,
+      driveScopeMode: storageProfile.value?.driveScopeMode ?? driveScopeMode.value,
+    });
+  }
+
   async function setupDriveStorage(options: {
     mode: "create" | "bind";
     folderName?: string;
@@ -622,15 +782,11 @@ export const useAuthStore = defineStore("auth", () => {
     if (res.about) {
       driveAbout.value = res.about;
     }
-    await persistProfilePatch({
-      driveStorageConfigured: true,
-      driveStorageEnabled: true,
-      driveOnboardingSkipped: false,
-      driveFolderId: res.folder_id,
-      driveFolderName: res.folder_name,
-      driveFolderUrl: res.folder_url,
-      driveAutoSync: true,
-      driveScopeMode: driveScopeMode.value,
+    await bindDriveFolderSelection({
+      folderId: res.folder_id,
+      folderName: res.folder_name,
+      folderUrl: res.folder_url,
+      autoSync: true,
     });
     void flushPendingDriveQueue();
     return res;
@@ -677,6 +833,7 @@ export const useAuthStore = defineStore("auth", () => {
     storageProfile.value = null;
     driveAbout.value = null;
     setDriveToken("", null);
+    writeCachedDriveFolder(null);
     useByokStore().clearOnSignOut();
     accountDrawerOpen.value = false;
     onboardingOpen.value = false;
@@ -712,6 +869,7 @@ export const useAuthStore = defineStore("auth", () => {
     dispose,
     signInWithGoogle,
     reconnectDrive,
+    bindDriveFolderSelection,
     setupDriveStorage,
     setDriveStorageEnabled,
     setOfflineAgentQueueMode,

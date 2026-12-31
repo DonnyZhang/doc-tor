@@ -8,6 +8,7 @@ import FluentDrawer from "@/components/ui/FluentDrawer.vue";
 import { useAsyncAction } from "@/composables/useAsyncAction";
 import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
+import { useAuthStore } from "@/stores/auth";
 import { useDriveStore } from "@/stores/drive";
 import type { DriveWatchConfig } from "@/types/api";
 import { parseTagsCsv } from "@/utils/format";
@@ -23,6 +24,7 @@ const emit = defineEmits<{
 
 const { pick } = useI18n();
 const toast = useToast();
+const authStore = useAuthStore();
 const driveStore = useDriveStore();
 
 const uid = useId();
@@ -138,6 +140,27 @@ const saveWatchAction = useAsyncAction(async (shouldScan = false) => {
         trimmedName ? { ...basePayload, name: trimmedName } : basePayload,
       )
     : await driveApi.createWatch({ ...basePayload, name: trimmedName });
+
+  driveStore.activeWatchId = saved.id;
+
+  const resolvedId = (saved.resolved_folder_id || "").trim();
+  const isDriveApiWatch =
+    saved.provider === "drive_api" ||
+    (form.provider === "drive_api" && Boolean(resolvedId));
+  if (isDriveApiWatch && resolvedId && authStore.isSignedIn) {
+    try {
+      await authStore.bindDriveFolderSelection({
+        folderId: resolvedId,
+        folderName: saved.name || authStore.storageProfile?.driveFolderName || resolvedId,
+        folderUrl:
+          saved.folder_url ||
+          `https://drive.google.com/drive/folders/${encodeURIComponent(resolvedId)}`,
+        autoSync: saved.enabled,
+      });
+    } catch {
+      // Keep saved watch usable even if Firestore profile sync fails temporarily offline
+    }
+  }
 
   if (!shouldScan) {
     await Promise.all([driveStore.fetchWatches(), driveStore.fetchStatus()]);

@@ -16,6 +16,7 @@ from doc_tor.models.drive import (
     DriveSyncItem,
     DriveSyncJob,
     DriveWatchConfig,
+    LinkMLArtifactRef,
 )
 
 _SCHEMA_SQL = """
@@ -520,6 +521,36 @@ def _row_to_drive_watch(row: sqlite3.Row) -> DriveWatchConfig:
 def _row_to_drive_sync_item(row: sqlite3.Row) -> DriveSyncItem:
     keys = row.keys()
     watch_name = str(row["watch_name"]) if "watch_name" in keys and row["watch_name"] else ""
+    raw_summary = dict(json.loads(row["extracted_summary_json"]))
+    raw_artifacts = raw_summary.pop("_linkml_artifacts", None)
+    task_list_status = str(raw_summary.pop("_task_list_status", "") or "")
+    raw_progress = raw_summary.pop("_task_list_progress", None)
+    task_list_error = str(raw_summary.pop("_task_list_error", "") or "")
+    raw_complete = raw_summary.pop("_is_processed_complete", None)
+
+    linkml_artifacts: list[LinkMLArtifactRef] = []
+    if isinstance(raw_artifacts, list):
+        for entry in raw_artifacts:
+            if isinstance(entry, dict):
+                try:
+                    linkml_artifacts.append(LinkMLArtifactRef.model_validate(entry))
+                except Exception:
+                    continue
+
+    task_list_progress: float | None = None
+    if isinstance(raw_progress, (int, float)) and not isinstance(raw_progress, bool):
+        task_list_progress = float(raw_progress)
+
+    sync_status_val = str(row["sync_status"])
+    if raw_complete is not None:
+        is_processed_complete = bool(raw_complete)
+    else:
+        is_processed_complete = sync_status_val == "linkml_completed" or (
+            sync_status_val == "processed"
+            and not bool(raw_summary.get("handed_off_to_agent"))
+            and raw_summary.get("ontology_status") != "pending_agent"
+        )
+
     return DriveSyncItem(
         id=str(row["id"]),
         watch_id=str(row["watch_id"]),
@@ -538,7 +569,7 @@ def _row_to_drive_sync_item(row: sqlite3.Row) -> DriveSyncItem:
         export_mime_type=str(row["export_mime_type"]),
         export_extension=str(row["export_extension"]),
         subfolder_tags=list(json.loads(row["subfolder_tags_json"])),
-        sync_status=str(row["sync_status"]),
+        sync_status=sync_status_val,
         file_role=str(row["file_role"]) if "file_role" in keys and row["file_role"] else "source",
         linkml_artifact_detected=(
             bool(row["linkml_artifact_detected"]) if "linkml_artifact_detected" in keys else False
@@ -553,6 +584,7 @@ def _row_to_drive_sync_item(row: sqlite3.Row) -> DriveSyncItem:
             if "linkml_artifact_remote_ids_json" in keys and row["linkml_artifact_remote_ids_json"]
             else []
         ),
+        linkml_artifacts=linkml_artifacts,
         linkml_completion_source=(
             str(row["linkml_completion_source"])
             if "linkml_completion_source" in keys and row["linkml_completion_source"]
@@ -563,13 +595,17 @@ def _row_to_drive_sync_item(row: sqlite3.Row) -> DriveSyncItem:
             if "linkml_artifact_kind" in keys and row["linkml_artifact_kind"]
             else None
         ),
+        task_list_status=task_list_status,
+        task_list_progress=task_list_progress,
+        task_list_error=task_list_error,
+        is_processed_complete=is_processed_complete,
         current_stage=str(row["current_stage"]),
         document_id=str(row["document_id"]) if row["document_id"] is not None else None,
         last_run_id=str(row["last_run_id"]) if row["last_run_id"] is not None else None,
         last_processed_checksum=str(row["last_processed_checksum"]),
         last_processed_modified_at=str(row["last_processed_modified_at"]),
         last_processed_at=_parse_optional_dt(row["last_processed_at"]),
-        extracted_summary=dict(json.loads(row["extracted_summary_json"])),
+        extracted_summary=raw_summary,
         last_error=str(row["last_error"]),
         retry_count=int(row["retry_count"]),
         discovered_at=_parse_dt(str(row["discovered_at"])),
@@ -2157,6 +2193,20 @@ class Database:
         return cur.rowcount > 0
 
     def upsert_drive_sync_item(self, item: DriveSyncItem) -> DriveSyncItem:
+        summary_payload = dict(item.extracted_summary)
+        if item.linkml_artifacts:
+            summary_payload["_linkml_artifacts"] = [
+                a.model_dump(mode="json") for a in item.linkml_artifacts
+            ]
+        if item.task_list_status:
+            summary_payload["_task_list_status"] = item.task_list_status
+        if item.task_list_progress is not None:
+            summary_payload["_task_list_progress"] = item.task_list_progress
+        if item.task_list_error:
+            summary_payload["_task_list_error"] = item.task_list_error
+        if item.is_processed_complete or item.task_list_status == "completed":
+            summary_payload["_is_processed_complete"] = bool(item.is_processed_complete)
+
         with self._lock, self.conn:
             existing = self.conn.execute(
                 """
@@ -2248,7 +2298,7 @@ class Database:
                     item.last_processed_checksum,
                     item.last_processed_modified_at,
                     item.last_processed_at.isoformat() if item.last_processed_at else None,
-                    json.dumps(item.extracted_summary, ensure_ascii=False, default=str),
+                    json.dumps(summary_payload, ensure_ascii=False, default=str),
                     item.last_error,
                     item.retry_count,
                     item.discovered_at.isoformat(),

@@ -48,6 +48,10 @@ DEFAULT_DRIVE_UPLOAD_BASE_URL = "https://www.googleapis.com/upload/drive/v3"
 DEFAULT_GOOGLE_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 DRIVE_OAUTH_SCOPE = "https://www.googleapis.com/auth/drive"
 
+
+class DriveAuthError(DriveSyncError):
+    """Raised when Google Drive rejects credentials with HTTP 401 or 403."""
+
 SUPPORTED_DRIVE_EXTENSIONS: frozenset[str] = frozenset(
     {
         *EXTENSION_TO_FORMAT.keys(),
@@ -1006,7 +1010,8 @@ class GoogleDriveRestProvider(DriveFolderProvider):
                     params={"mimeType": fallback_mime},
                 )
             if resp.status_code != 200:
-                raise DriveSyncError(
+                err_cls = DriveAuthError if resp.status_code in {401, 403} else DriveSyncError
+                raise err_cls(
                     f"Failed to export Google Workspace document '{item.name}' "
                     f"({item.remote_file_id}): {_extract_http_error(resp)}"
                 )
@@ -1018,7 +1023,8 @@ class GoogleDriveRestProvider(DriveFolderProvider):
             params={"alt": "media", "supportsAllDrives": "true"},
         )
         if resp.status_code != 200:
-            raise DriveSyncError(
+            err_cls = DriveAuthError if resp.status_code in {401, 403} else DriveSyncError
+            raise err_cls(
                 f"Failed to download Google Drive file '{item.name}' "
                 f"({item.remote_file_id}): {_extract_http_error(resp)}"
             )
@@ -1131,7 +1137,8 @@ class GoogleDriveRestProvider(DriveFolderProvider):
             },
         )
         if resp.status_code != 200:
-            raise DriveSyncError(
+            err_cls = DriveAuthError if resp.status_code in {401, 403} else DriveSyncError
+            raise err_cls(
                 f"Failed to search Google Drive file '{clean_name}' ({_extract_http_error(resp)})"
             )
         files = resp.json().get("files") or []
@@ -1499,7 +1506,8 @@ class GoogleDriveRestProvider(DriveFolderProvider):
             params={"alt": "media", "supportsAllDrives": "true"},
         )
         if resp.status_code != 200:
-            raise DriveSyncError(
+            err_cls = DriveAuthError if resp.status_code in {401, 403} else DriveSyncError
+            raise err_cls(
                 f"Failed to download Google Drive root file '{meta['name']}' ({fid}): "
                 f"{_extract_http_error(resp)}"
             )
@@ -2140,6 +2148,43 @@ class GDriveCliFolderProvider(DriveFolderProvider):
             export_extension="",
             subfolder_tags=list(rel_parts),
         )
+
+    def find_root_file(self, folder_ref: str, filename: str) -> dict[str, Any] | None:
+        """Locate an exact filename in the flat root of a folder via ``gdrive`` CLI."""
+        clean_name = _sanitize_filename(filename)
+        root_id, _, _ = self._resolve_folder(folder_ref)
+        for item in self._list_children(root_id):
+            if str(item.get("mimeType") or "") == FOLDER_MIME:
+                continue
+            if str(item.get("name") or "").strip() != clean_name:
+                continue
+            fid = str(item.get("id") or "").strip()
+            if not fid:
+                continue
+            return {
+                "file_id": fid,
+                "name": str(item.get("name") or clean_name),
+                "modified_time": str(item.get("modifiedTime") or ""),
+                "head_revision_id": str(item.get("headRevisionId") or ""),
+                "version": str(item.get("version") or ""),
+                "web_view_link": str(item.get("webViewLink") or _drive_file_url(fid)),
+                "mime_type": str(item.get("mimeType") or ""),
+            }
+        return None
+
+    def read_root_file(self, folder_ref: str, filename: str) -> tuple[bytes, dict[str, Any]] | None:
+        """Download raw bytes and metadata for an exact filename in the flat root via CLI."""
+        meta = self.find_root_file(folder_ref, filename)
+        if meta is None:
+            return None
+        fid = str(meta["file_id"])
+        clean_name = _sanitize_filename(str(meta.get("name") or filename))
+        with tempfile.TemporaryDirectory(prefix="doc-tor-gdrive-root-") as tmp:
+            out_path = Path(tmp) / clean_name
+            stdout = self._exec(["readonly", "download", fid, "--out", str(out_path)])
+            if out_path.is_file():
+                return out_path.read_bytes(), meta
+            return stdout.encode("utf-8"), meta
 
 
 def _get_setting(settings: Any, name: str) -> Any:

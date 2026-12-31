@@ -13,6 +13,7 @@ import uvicorn
 from doc_tor.config import Settings
 from doc_tor.drive.protocol import (
     classify_yaml_artifact,
+    is_handoff_control_file,
     is_linkml_artifact_kind,
     is_linkml_output_dir,
 )
@@ -576,6 +577,8 @@ def sync_directory_once(
         except ValueError:
             rel_parts = (resolved_file.name,)
             rel_posix = resolved_file.name
+        if is_handoff_control_file(resolved_file.name):
+            continue
         if any(is_linkml_output_dir(part) for part in rel_parts[:-1]):
             typer.echo(
                 f"跳过 LinkML 子目录下的处理后文件（不作为待处理原文档入库）：{rel_posix}"

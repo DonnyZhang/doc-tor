@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+import sqlite3
 from typing import Any
 from urllib.parse import quote
 
@@ -23,10 +25,26 @@ from doc_tor.drive.protocol import (
     AGENT_PROTOCOL_FILENAME,
     render_agent_protocol_markdown,
 )
+from doc_tor.drive.service import _guess_artifact_content_type
 from doc_tor.pipeline import KnowledgeBase
 from doc_tor.storage.gdrive import DriveSyncError
 
 router = APIRouter(prefix="/drive", tags=["drive-sync"])
+
+
+def _build_content_disposition(filename: str, *, inline: bool = False) -> str:
+    disposition = "inline" if inline else "attachment"
+    clean_name = (filename or "download").replace("\r", "").replace("\n", "").strip() or "download"
+    ascii_fallback = re.sub(r'[^A-Za-z0-9._-]+', "_", clean_name).strip("._") or "download"
+    encoded = quote(clean_name, safe="")
+    return f'{disposition}; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded}'
+
+
+def _restore_watch_from_headers(request: Request) -> Any:
+    _, folder_id, folder_name = extract_drive_headers(request)
+    if not folder_id:
+        return None
+    return _kb(request).drive.ensure_watch_from_context(folder_id, folder_name=folder_name)
 
 
 def _kb(request: Request) -> KnowledgeBase:
@@ -112,7 +130,7 @@ class DriveStorageSetupRequest(BaseModel):
 
 
 class DriveStorageSyncRequest(BaseModel):
-    folder_id: str
+    folder_id: str = ""
     folder_name: str = ""
     folder_url: str = ""
     auto_process: bool | None = None
@@ -175,14 +193,24 @@ async def setup_drive_storage(
 @router.get("/storage/files")
 async def list_drive_storage_files(
     request: Request,
-    folder_id: str = Query(..., min_length=1),
+    folder_id: str | None = Query(default=None),
 ) -> dict[str, Any]:
-    token = _require_drive_token(request)
+    token, effective_folder_id, _ = resolve_drive_context(
+        request,
+        query_folder_id=folder_id,
+    )
+    if not token:
+        token = _require_drive_token(request)
+    if not effective_folder_id:
+        raise HTTPException(
+            status_code=400,
+            detail="folder_id query parameter or X-DocTor-Drive-Folder-Id header is required.",
+        )
     try:
         return await run_in_threadpool(
             _kb(request).drive.list_user_storage_files,
             access_token=token,
-            folder_id=folder_id,
+            folder_id=effective_folder_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -192,19 +220,31 @@ async def list_drive_storage_files(
 
 @router.post("/storage/sync")
 async def sync_drive_storage(
-    payload: DriveStorageSyncRequest,
     request: Request,
+    payload: DriveStorageSyncRequest | None = None,
 ) -> dict[str, Any]:
-    token = _require_drive_token(request)
+    body = payload or DriveStorageSyncRequest()
+    token, effective_folder_id, effective_folder_name = resolve_drive_context(
+        request,
+        body_folder_id=body.folder_id,
+        body_folder_name=body.folder_name,
+    )
+    if not token:
+        token = _require_drive_token(request)
+    if not effective_folder_id:
+        raise HTTPException(
+            status_code=400,
+            detail="folder_id or X-DocTor-Drive-Folder-Id header is required.",
+        )
     try:
         return await run_in_threadpool(
             _kb(request).drive.sync_user_storage,
             access_token=token,
-            folder_id=payload.folder_id,
-            folder_name=payload.folder_name,
-            folder_url=payload.folder_url,
-            auto_process=payload.auto_process,
-            wait=payload.wait,
+            folder_id=effective_folder_id,
+            folder_name=effective_folder_name,
+            folder_url=body.folder_url,
+            auto_process=body.auto_process,
+            wait=body.wait,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -213,7 +253,11 @@ async def sync_drive_storage(
 
 
 @router.get("/storage/files/{file_id}/download")
-async def download_drive_storage_file(file_id: str, request: Request) -> Response:
+async def download_drive_storage_file(
+    file_id: str,
+    request: Request,
+    inline: bool = Query(default=False),
+) -> Response:
     token = _require_drive_token(request)
     try:
         data, filename, mime_type = await run_in_threadpool(
@@ -223,12 +267,12 @@ async def download_drive_storage_file(file_id: str, request: Request) -> Respons
         )
     except DriveSyncError as exc:
         raise _map_drive_error(exc) from exc
-    encoded = quote(filename)
+    media_type = _guess_artifact_content_type(filename, fallback=mime_type) if inline else mime_type
     return Response(
         content=data,
-        media_type=mime_type,
+        media_type=media_type,
         headers={
-            "Content-Disposition": f"attachment; filename*=UTF-8''{encoded}",
+            "Content-Disposition": _build_content_disposition(filename, inline=inline),
         },
     )
 
@@ -256,7 +300,16 @@ def get_drive_status(
     request: Request,
     watch_id: str | None = Query(default=None),
 ) -> dict[str, Any]:
-    return _kb(request).drive.get_status(watch_id=watch_id)
+    kb = _kb(request)
+    restored = _restore_watch_from_headers(request)
+    effective_watch_id = watch_id
+    if (
+        effective_watch_id
+        and kb.db.get_drive_watch(effective_watch_id.strip()) is None
+        and restored is not None
+    ):
+        effective_watch_id = restored.id
+    return kb.drive.get_status(watch_id=effective_watch_id)
 
 
 @router.post("/test-connection")
@@ -277,6 +330,7 @@ def list_drive_watches(
     request: Request,
     enabled_only: bool = Query(default=False),
 ) -> dict[str, Any]:
+    _restore_watch_from_headers(request)
     watches = _kb(request).drive.list_watches(enabled_only=enabled_only)
     return {"data": [w.model_dump(mode="json") for w in watches]}
 
@@ -303,6 +357,11 @@ def create_drive_watch(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="A Drive watch for this folder already exists.",
+        ) from exc
     return watch.model_dump(mode="json")
 
 
@@ -385,10 +444,19 @@ async def scan_drive_watches(
     payload: ScanDriveRequest | None = None,
 ) -> dict[str, Any]:
     body = payload or ScanDriveRequest()
+    kb = _kb(request)
+    restored = _restore_watch_from_headers(request)
+    effective_watch_id = body.watch_id
+    if (
+        effective_watch_id
+        and kb.db.get_drive_watch(effective_watch_id.strip()) is None
+        and restored is not None
+    ):
+        effective_watch_id = restored.id
     try:
         return await run_in_threadpool(
-            _kb(request).drive.scan,
-            watch_id=body.watch_id,
+            kb.drive.scan,
+            watch_id=effective_watch_id,
             trigger="api",
             auto_process=body.auto_process,
             wait_auto=False,
@@ -408,17 +476,55 @@ def list_drive_items(
     limit: int = Query(default=500, ge=1, le=2000),
 ) -> dict[str, Any]:
     kb = _kb(request)
+    restored = _restore_watch_from_headers(request)
+    effective_watch_id = watch_id
+    if (
+        effective_watch_id
+        and kb.db.get_drive_watch(effective_watch_id.strip()) is None
+        and restored is not None
+    ):
+        effective_watch_id = restored.id
     items = kb.drive.list_items(
-        watch_id=watch_id,
+        watch_id=effective_watch_id,
         status=status,
         query=q,
         include_artifacts=include_artifacts,
         limit=limit,
     )
     return {
-        "counts": kb.drive.get_status(watch_id=watch_id)["counts"],
+        "counts": kb.drive.get_status(watch_id=effective_watch_id)["counts"],
         "data": [i.model_dump(mode="json") for i in items],
     }
+
+
+@router.get("/items/{item_id}/artifacts/{artifact_ref:path}")
+async def get_drive_item_artifact(
+    item_id: str,
+    artifact_ref: str,
+    request: Request,
+    inline: bool = Query(default=False),
+) -> Response:
+    """View or download a LinkML artifact strictly owned by ``item_id`` across providers."""
+    try:
+        filename, content_type, data = await run_in_threadpool(
+            _kb(request).drive.read_drive_item_artifact,
+            item_id,
+            artifact_ref,
+            access_token=_drive_token(request),
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except DriveSyncError as exc:
+        raise _map_drive_error(exc) from exc
+    return Response(
+        content=data,
+        media_type=content_type,
+        headers={
+            "Content-Disposition": _build_content_disposition(filename, inline=inline),
+        },
+    )
 
 
 @router.post("/items/{item_id}/ignore")

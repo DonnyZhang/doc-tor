@@ -1,4 +1,4 @@
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { defineStore } from "pinia";
 import { driveApi } from "@/api/modules/drive";
 import { useI18n } from "@/composables/useI18n";
@@ -13,9 +13,74 @@ import type {
   DriveSyncItem,
   DriveSyncJob,
   DriveWatchConfig,
+  UserDriveStorageProfile,
 } from "@/types/api";
+import { isInsideLinkMLDir, isTaskListFile } from "@/utils/linkmlDetect";
 
 const POLL_INTERVAL_MS = 1800;
+const ACTIVE_WATCH_STORAGE_KEY = "doc_tor_active_drive_watch_v1";
+
+interface CachedActiveWatch {
+  watchId: string;
+  folderId: string;
+  folderName: string;
+}
+
+interface AuthStoreLike {
+  authReady: boolean;
+  isDriveStorageActive: boolean;
+  isDriveStorageBound: boolean;
+  hasValidDriveToken: boolean;
+  storageProfile: UserDriveStorageProfile | null;
+}
+
+function readCachedActiveWatch(): CachedActiveWatch | null {
+  try {
+    const raw = localStorage.getItem(ACTIVE_WATCH_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedActiveWatch>;
+    return {
+      watchId: typeof parsed.watchId === "string" ? parsed.watchId : "",
+      folderId: typeof parsed.folderId === "string" ? parsed.folderId : "",
+      folderName: typeof parsed.folderName === "string" ? parsed.folderName : "",
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedActiveWatch(entry: CachedActiveWatch | null): void {
+  try {
+    if (!entry || (!entry.watchId && !entry.folderId)) {
+      localStorage.removeItem(ACTIVE_WATCH_STORAGE_KEY);
+      return;
+    }
+    localStorage.setItem(ACTIVE_WATCH_STORAGE_KEY, JSON.stringify(entry));
+  } catch {
+    // Ignore storage access errors in restricted browsers
+  }
+}
+
+function isVisibleSourceItem(item: DriveSyncItem): boolean {
+  if (item.file_role === "linkml_artifact" || item.sync_status === "linkml_artifact") {
+    return false;
+  }
+  if (isTaskListFile(item.rel_path) || isTaskListFile(item.name)) {
+    return false;
+  }
+  if (isInsideLinkMLDir(item.rel_path)) {
+    return false;
+  }
+  return true;
+}
+
+function matchesWatchFolder(w: DriveWatchConfig, folderId: string): boolean {
+  const target = folderId.trim();
+  if (!target) return false;
+  if (w.resolved_folder_id && w.resolved_folder_id.trim() === target) return true;
+  if (w.folder_ref && w.folder_ref.includes(target)) return true;
+  return false;
+}
 
 function normalizeCounts(raw?: Partial<DriveStatusCounts> | null): DriveStatusCounts {
   const pendingNew = raw?.pending_new ?? 0;
@@ -59,15 +124,96 @@ function normalizeCounts(raw?: Partial<DriveStatusCounts> | null): DriveStatusCo
   };
 }
 
+function subtractHiddenFromCounts(
+  base: DriveStatusCounts,
+  hiddenItems: DriveSyncItem[],
+): DriveStatusCounts {
+  if (!hiddenItems.length) return base;
+  let pendingNew = base.pending_new;
+  let pendingUpdated = base.pending_updated;
+  let queued = base.queued;
+  let processing = base.processing;
+  let linkmlCompleted = base.linkml_completed;
+  let processed = base.processed;
+  let failed = base.failed;
+  let ignored = base.ignored;
+  let missingRemote = base.missing_remote;
+
+  for (const it of hiddenItems) {
+    switch (it.sync_status) {
+      case "pending_new":
+        pendingNew = Math.max(0, pendingNew - 1);
+        break;
+      case "pending_updated":
+        pendingUpdated = Math.max(0, pendingUpdated - 1);
+        break;
+      case "queued":
+        queued = Math.max(0, queued - 1);
+        break;
+      case "processing":
+        processing = Math.max(0, processing - 1);
+        break;
+      case "linkml_completed":
+        linkmlCompleted = Math.max(0, linkmlCompleted - 1);
+        break;
+      case "processed":
+        processed = Math.max(0, processed - 1);
+        break;
+      case "failed":
+        failed = Math.max(0, failed - 1);
+        break;
+      case "ignored":
+        ignored = Math.max(0, ignored - 1);
+        break;
+      case "missing_remote":
+        missingRemote = Math.max(0, missingRemote - 1);
+        break;
+      default:
+        break;
+    }
+  }
+  const pendingTotal = pendingNew + pendingUpdated;
+  const total =
+    pendingNew +
+    pendingUpdated +
+    queued +
+    processing +
+    linkmlCompleted +
+    processed +
+    failed +
+    ignored +
+    missingRemote;
+  return {
+    ...base,
+    pending_new: pendingNew,
+    pending_updated: pendingUpdated,
+    pending_total: pendingTotal,
+    queued,
+    processing,
+    linkml_completed: linkmlCompleted,
+    processed,
+    failed,
+    ignored,
+    missing_remote: missingRemote,
+    total,
+  };
+}
+
 export const useDriveStore = defineStore("drive", () => {
   const { pick } = useI18n();
   const toast = useToast();
+
+  const initialWatchCache = readCachedActiveWatch();
 
   const status = ref<DriveStatusResponse | null>(null);
   const watches = ref<DriveWatchConfig[]>([]);
   const items = ref<DriveSyncItem[]>([]);
 
-  const activeWatchId = ref<string>("");
+  const activeWatchId = ref<string>(initialWatchCache?.watchId ?? "");
+  const lastWatchMeta = ref<{ folderId: string; folderName: string }>({
+    folderId: initialWatchCache?.folderId ?? "",
+    folderName: initialWatchCache?.folderName ?? "",
+  });
   const statusFilter = ref<string>("all");
   const searchQuery = ref<string>("");
 
@@ -84,11 +230,40 @@ export const useDriveStore = defineStore("drive", () => {
   let statusRequestSeq = 0;
   let watchesRequestSeq = 0;
   let itemsRequestSeq = 0;
+  let ensureWatchPromise: Promise<DriveWatchConfig | null> | null = null;
 
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let pollingJobId: string | null = null;
   let pollingInFlight = false;
   let pollErrorCount = 0;
+
+  watch(activeWatchId, (nextId) => {
+    const matched = nextId ? watches.value.find((w) => w.id === nextId) : undefined;
+    if (matched) {
+      lastWatchMeta.value = {
+        folderId: matched.resolved_folder_id || lastWatchMeta.value.folderId,
+        folderName: matched.name || lastWatchMeta.value.folderName,
+      };
+      writeCachedActiveWatch({
+        watchId: matched.id,
+        folderId: lastWatchMeta.value.folderId,
+        folderName: lastWatchMeta.value.folderName,
+      });
+    } else if (!nextId) {
+      // User explicitly switched to "All Sync Folders"
+      writeCachedActiveWatch({
+        watchId: "",
+        folderId: lastWatchMeta.value.folderId,
+        folderName: lastWatchMeta.value.folderName,
+      });
+    } else {
+      writeCachedActiveWatch({
+        watchId: nextId,
+        folderId: lastWatchMeta.value.folderId,
+        folderName: lastWatchMeta.value.folderName,
+      });
+    }
+  });
 
   const counts = computed<DriveStatusCounts>(() => normalizeCounts(status.value?.counts));
   const pendingCount = computed<number>(() => globalPendingCount.value);
@@ -210,10 +385,100 @@ export const useDriveStore = defineStore("drive", () => {
       return watches.value;
     }
     watches.value = list;
-    if (activeWatchId.value && !watches.value.some((w) => w.id === activeWatchId.value)) {
-      activeWatchId.value = "";
+    if (activeWatchId.value) {
+      const exact = watches.value.find((w) => w.id === activeWatchId.value);
+      if (exact) {
+        lastWatchMeta.value = {
+          folderId: exact.resolved_folder_id || lastWatchMeta.value.folderId,
+          folderName: exact.name || lastWatchMeta.value.folderName,
+        };
+        writeCachedActiveWatch({
+          watchId: exact.id,
+          folderId: lastWatchMeta.value.folderId,
+          folderName: lastWatchMeta.value.folderName,
+        });
+      } else if (lastWatchMeta.value.folderId) {
+        const byFolder = watches.value.find((w) =>
+          matchesWatchFolder(w, lastWatchMeta.value.folderId),
+        );
+        if (byFolder) {
+          activeWatchId.value = byFolder.id;
+        } else if (watches.value.length > 0) {
+          activeWatchId.value = "";
+        }
+      } else if (watches.value.length > 0) {
+        activeWatchId.value = "";
+      }
+    } else if (lastWatchMeta.value.folderId && watches.value.length > 0) {
+      const cached = readCachedActiveWatch();
+      if (cached && cached.watchId) {
+        const byFolder = watches.value.find((w) =>
+          matchesWatchFolder(w, lastWatchMeta.value.folderId),
+        );
+        if (byFolder) {
+          activeWatchId.value = byFolder.id;
+        }
+      }
     }
     return watches.value;
+  }
+
+  async function ensureBoundFolderWatch(authStore: AuthStoreLike): Promise<DriveWatchConfig | null> {
+    if (!authStore.authReady) return null;
+    const folderId = (authStore.storageProfile?.driveFolderId ?? "").trim();
+    const folderName = (authStore.storageProfile?.driveFolderName ?? "").trim();
+    const folderUrl = (authStore.storageProfile?.driveFolderUrl ?? "").trim();
+    if (!authStore.isDriveStorageActive || !folderId) return null;
+
+    const existingLocal = watches.value.find((w) => matchesWatchFolder(w, folderId));
+    if (existingLocal) {
+      if (!activeWatchId.value || !watches.value.some((w) => w.id === activeWatchId.value)) {
+        activeWatchId.value = existingLocal.id;
+      }
+      return existingLocal;
+    }
+
+    if (ensureWatchPromise) {
+      return ensureWatchPromise;
+    }
+
+    ensureWatchPromise = (async () => {
+      try {
+        // First fetch watches; X-DocTor-Drive-Folder-Id header triggers backend auto-restore on cold start
+        await fetchWatches();
+        let matched = watches.value.find((w) => matchesWatchFolder(w, folderId));
+        if (matched) {
+          if (!activeWatchId.value || !watches.value.some((w) => w.id === activeWatchId.value)) {
+            activeWatchId.value = matched.id;
+          }
+          return matched;
+        }
+
+        // Only trigger remote sync if we currently hold a valid OAuth Drive token
+        if (!authStore.hasValidDriveToken) {
+          return null;
+        }
+
+        await driveApi.syncUserStorage({
+          folder_id: folderId,
+          folder_name: folderName || undefined,
+          folder_url: folderUrl || undefined,
+          wait: false,
+        });
+        await fetchWatches();
+        matched = watches.value.find((w) => matchesWatchFolder(w, folderId));
+        if (matched) {
+          activeWatchId.value = matched.id;
+        }
+        return matched ?? null;
+      } catch {
+        return null;
+      } finally {
+        ensureWatchPromise = null;
+      }
+    })();
+
+    return ensureWatchPromise;
   }
 
   async function fetchItems(options?: {
@@ -222,13 +487,10 @@ export const useDriveStore = defineStore("drive", () => {
   }): Promise<DriveSyncItem[]> {
     const seq = ++itemsRequestSeq;
     const watchId = activeWatchId.value || null;
-    const effectiveStatus = options?.status ?? statusFilter.value;
-    const includeArtifacts =
-      options?.include_artifacts === true ||
-      effectiveStatus === "linkml_artifact" ||
-      effectiveStatus === "all_with_artifacts";
+    const rawStatus = options?.status ?? statusFilter.value;
+    const effectiveStatus = rawStatus === "linkml_artifact" ? "all" : rawStatus;
 
-    let nextItems: DriveSyncItem[];
+    let rawItems: DriveSyncItem[];
     let nextCounts: DriveStatusCounts;
 
     if (effectiveStatus === "in_progress") {
@@ -256,29 +518,33 @@ export const useDriveStore = defineStore("drive", () => {
       for (const it of [...processingRes.data, ...queuedRes.data]) {
         dedup.set(it.id, it);
       }
-      nextItems = Array.from(dedup.values());
+      rawItems = Array.from(dedup.values());
       nextCounts = normalizeCounts(processingRes.counts ?? queuedRes.counts);
     } else {
       const res = await driveApi.listItems({
         watch_id: watchId,
         status: effectiveStatus,
-        include_artifacts: includeArtifacts,
+        include_artifacts: false,
         q: searchQuery.value,
         limit: 500,
       });
       if (seq !== itemsRequestSeq) {
         return items.value;
       }
-      nextItems = res.data;
+      rawItems = res.data;
       nextCounts = normalizeCounts(res.counts);
     }
 
+    const nextItems = rawItems.filter(isVisibleSourceItem);
+    const hiddenItems = rawItems.filter((it) => !isVisibleSourceItem(it));
+    const adjustedCounts = subtractHiddenFromCounts(nextCounts, hiddenItems);
+
     items.value = nextItems;
     if (status.value) {
-      status.value = { ...status.value, counts: nextCounts };
+      status.value = { ...status.value, counts: adjustedCounts };
     }
     if (!watchId) {
-      globalPendingCount.value = nextCounts.pending_total;
+      globalPendingCount.value = adjustedCounts.pending_total;
     }
     return nextItems;
   }
@@ -483,6 +749,7 @@ export const useDriveStore = defineStore("drive", () => {
     watches,
     items,
     activeWatchId,
+    lastWatchMeta,
     statusFilter,
     searchQuery,
     loading,
@@ -504,6 +771,7 @@ export const useDriveStore = defineStore("drive", () => {
     setPollingViewActive,
     fetchStatus,
     fetchWatches,
+    ensureBoundFolderWatch,
     fetchItems,
     refreshAll,
     refreshLinkedStores,

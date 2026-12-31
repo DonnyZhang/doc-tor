@@ -134,6 +134,18 @@ class DriveWatchConfig(BaseModel):
     updated_at: datetime = Field(default_factory=utc_now)
 
 
+class LinkMLArtifactRef(BaseModel):
+    """Structured descriptor for a paired LinkML artifact attached to a Drive source document."""
+
+    remote_file_id: str = ""
+    name: str
+    rel_path: str
+    kind: str = "yaml"
+    web_view_link: str = ""
+    size_bytes: int = 0
+    modified_at: str = ""
+
+
 class DriveSyncItem(BaseModel):
     """Persisted sync state linking a Drive file to doc-tor ingestion and ontology extraction."""
 
@@ -159,8 +171,13 @@ class DriveSyncItem(BaseModel):
     linkml_artifact_detected: bool = False
     linkml_artifact_files: list[str] = Field(default_factory=list)
     linkml_artifact_remote_ids: list[str] = Field(default_factory=list)
+    linkml_artifacts: list[LinkMLArtifactRef] = Field(default_factory=list)
     linkml_completion_source: LinkMLCompletionSource | None = None
     linkml_artifact_kind: LinkMLArtifactKind | None = None
+    task_list_status: str = ""
+    task_list_progress: float | None = None
+    task_list_error: str = ""
+    is_processed_complete: bool = False
     current_stage: str = ""
     document_id: str | None = None
     last_run_id: str | None = None

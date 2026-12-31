@@ -27,6 +27,7 @@ import { useOntologyStore } from "@/stores/ontology";
 import { useWikiStore } from "@/stores/wiki";
 import type { DocumentItem, ProcessingRunSummary } from "@/types/api";
 import { formatDateTime, getDocTags } from "@/utils/format";
+import { isInsideLinkMLDir, isTaskListFile } from "@/utils/linkmlDetect";
 
 const route = useRoute(); const router = useRouter();
 const { pick } = useI18n(); const toast = useToast();
@@ -57,21 +58,30 @@ const linkmlDocTitle = ref("");
 const linkmlWatchId = ref("");
 const deletingDocId = ref<string | null>(null);
 
+const visibleSourceDocs = computed(() =>
+  docsStore.items.filter((doc) => {
+    const src = doc.source_path ?? "";
+    if (isTaskListFile(src) || isTaskListFile(doc.title)) return false;
+    if (isInsideLinkMLDir(src)) return false;
+    return true;
+  }),
+);
+
 const tabs = computed<PivotTab[]>(() => [
-  { id: "list", label: pick("文档列表", "Documents"), count: docsStore.items.length },
+  { id: "list", label: pick("文档列表", "Documents"), count: visibleSourceDocs.value.length },
   { id: "drive", label: pick("Drive 同步", "Drive Sync"), count: driveStore.pendingCount || undefined },
   { id: "diff", label: pick("跨期对比", "Cross-Period Diff") },
   { id: "runs", label: pick("处理日志", "Processing Logs"), count: recentRuns.value.length || undefined },
 ]);
 
 const pendingDriveDocsCount = computed(
-  () => docsStore.items.filter((d) => Boolean(d.metadata?.pending_drive_queue)).length,
+  () => visibleSourceDocs.value.filter((d) => Boolean(d.metadata?.pending_drive_queue)).length,
 );
 
 const filteredDocs = computed(() => {
   const q = filterQuery.value.trim().toLowerCase();
   const targetTag = selectedTag.value.trim().toLowerCase();
-  return docsStore.items.filter((doc) => {
+  return visibleSourceDocs.value.filter((doc) => {
     const docTags = getDocTags(doc);
     if (targetTag && !docTags.some((t) => t.toLowerCase() === targetTag)) return false;
     if (!q) return true;
@@ -219,7 +229,7 @@ onMounted(() => {
       <div>
         <h1 class="f-page-title">{{ pick("文档源", "Sources") }}</h1>
         <p class="f-page-subtitle">
-          {{ docsStore.items.length }} {{ pick("篇已入库", "ingested") }}
+          {{ visibleSourceDocs.length }} {{ pick("篇已入库", "ingested") }}
           <template v-if="driveStore.pendingCount > 0">
             · {{ driveStore.pendingCount }} {{ pick("篇云端新文档待处理", "pending on Drive") }}
           </template>

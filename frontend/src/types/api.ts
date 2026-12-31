@@ -1041,6 +1041,16 @@ export interface DriveWatchConfig {
   updated_at: string;
 }
 
+export interface LinkMLArtifactRef {
+  remote_file_id: string;
+  name: string;
+  rel_path: string;
+  kind: string;
+  web_view_link?: string;
+  size_bytes?: number;
+  modified_at?: string;
+}
+
 export interface DriveSyncItem {
   id: string;
   watch_id: string;
@@ -1064,8 +1074,13 @@ export interface DriveSyncItem {
   linkml_artifact_detected?: boolean;
   linkml_artifact_files?: string[];
   linkml_artifact_remote_ids?: string[];
+  linkml_artifacts?: LinkMLArtifactRef[];
   linkml_completion_source?: DriveLinkMLCompletionSource | string | null;
   linkml_artifact_kind?: DriveLinkMLArtifactKind | string | null;
+  task_list_status?: string;
+  task_list_progress?: number | null;
+  task_list_error?: string;
+  is_processed_complete?: boolean;
   current_stage: string;
   document_id: string | null;
   last_run_id: string | null;
@@ -1206,6 +1221,14 @@ export interface DriveStorageFileRecord {
   modified_at: string;
   web_view_link: string;
   indexed_document_id: string | null;
+  sync_status?: string;
+  linkml_artifacts?: LinkMLArtifactRef[];
+  linkml_artifact_files?: string[];
+  linkml_artifact_remote_ids?: string[];
+  task_list_status?: string;
+  task_list_progress?: number | null;
+  task_list_error?: string;
+  is_processed_complete?: boolean;
 }
 
 export interface DriveStorageFilesResponse {
@@ -1213,6 +1236,9 @@ export interface DriveStorageFilesResponse {
   folder_url: string;
   total: number;
   indexed_count: number;
+  task_list_found?: boolean;
+  task_list_count?: number;
+  hidden_artifact_count?: number;
   files: DriveStorageFileRecord[];
 }
 

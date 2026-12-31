@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import AccountMenuTrigger from "@/components/auth/AccountMenuTrigger.vue";
 import AccountStorageDrawer from "@/components/auth/AccountStorageDrawer.vue";
@@ -101,13 +101,22 @@ function syncMobileViewport(evt?: MediaQueryListEvent) {
   if (!matches) mobileNavOpen.value = false;
 }
 
+async function refreshDriveWorkspace() {
+  if (authStore.authReady && authStore.isDriveStorageActive) {
+    await driveStore.ensureBoundFolderWatch(authStore);
+  }
+  await Promise.all([
+    driveStore.fetchStatus(),
+    driveStore.fetchWatches(),
+    driveStore.fetchItems(),
+  ]);
+}
+
 async function refreshWorkspace() {
   await Promise.all([
     appStore.refreshSystem(),
     docsStore.fetchAll(),
-    driveStore.fetchStatus(),
-    driveStore.fetchWatches(),
-    driveStore.fetchItems(),
+    refreshDriveWorkspace(),
     ontologyStore.fetchAll(),
     wikiStore.fetchAll(),
     convStore.fetchAll(),
@@ -127,6 +136,20 @@ function onGlobalKeydown(e: KeyboardEvent) {
   }
 }
 
+watch(
+  () => [
+    authStore.authReady,
+    authStore.storageProfile?.driveFolderId ?? "",
+    authStore.storageProfile?.driveStorageEnabled ?? true,
+    authStore.hasValidDriveToken,
+  ] as const,
+  ([ready, folderId, enabled]) => {
+    if (ready && folderId && enabled) {
+      void refreshDriveWorkspace();
+    }
+  },
+);
+
 onMounted(() => {
   if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
     mobileMediaQuery = window.matchMedia("(max-width: 880px)");
@@ -134,7 +157,7 @@ onMounted(() => {
     mobileMediaQuery.addEventListener("change", syncMobileViewport);
   }
   authStore.init();
-  refreshWorkspace();
+  void refreshWorkspace();
   window.addEventListener("keydown", onGlobalKeydown);
 });
 

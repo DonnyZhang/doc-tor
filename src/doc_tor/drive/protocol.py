@@ -10,6 +10,8 @@ import yaml
 
 MANIFEST_FILENAME = "manifest.json"
 AGENT_PROTOCOL_FILENAME = "AGENT_PROTOCOL.md"
+TASK_LIST_FILENAME = "task-list.json"
+TASK_LIST_FILENAMES: tuple[str, ...] = ("task-list.json", "task_list.json")
 MANIFEST_VERSION = "1.0"
 LINKML_ARTIFACT_REJECT_MESSAGE = (
     "检测到 LinkML YAML 格式文件，该文件属于处理后的结果文件，"
@@ -31,6 +33,8 @@ _EXACT_HANDOFF_FILENAMES: frozenset[str] = frozenset(
     {
         MANIFEST_FILENAME.lower(),
         AGENT_PROTOCOL_FILENAME.lower(),
+        "task-list.json",
+        "task_list.json",
     }
 )
 _LINKML_SCHEMA_SUFFIXES: tuple[str, ...] = (
@@ -84,8 +88,17 @@ _DATA_ITEM_HINT_KEYS: frozenset[str] = frozenset(
 )
 
 
+def is_task_list_file(name_or_path: str) -> bool:
+    """Return True if ``name_or_path`` denotes ``task-list.json`` or ``task_list.json``."""
+    raw = (name_or_path or "").strip().replace("\\", "/")
+    if not raw:
+        return False
+    base = Path(raw).name.strip().lower()
+    return base in TASK_LIST_FILENAMES
+
+
 def is_handoff_control_file(name: str) -> bool:
-    """Return True if ``name`` is a Drive handoff control file (manifest or protocol doc)."""
+    """Return True if ``name`` is a Drive handoff control file (manifest, protocol, task list)."""
     raw = (name or "").strip().replace("\\", "/")
     if not raw:
         return False

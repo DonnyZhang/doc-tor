@@ -1,4 +1,4 @@
-import { apiDownloadBlob, apiRequest } from "@/api/client";
+import { apiDownloadBlob, apiFetchText, apiRequest, type TextFetchResult } from "@/api/client";
 import type {
   AgentManifestResponse,
   AgentProtocolResponse,
@@ -20,6 +20,15 @@ import type {
   UpdateDriveWatchPayload,
 } from "@/types/api";
 
+function encodeArtifactRefPath(artifactRef: string): string {
+  const normalized = artifactRef.replace(/\\/g, "/").trim();
+  const segments = normalized.split("/").filter(Boolean);
+  if (!segments.length || segments.some((seg) => seg === "." || seg === "..")) {
+    throw new Error("Invalid artifact reference path");
+  }
+  return segments.map((seg) => encodeURIComponent(seg)).join("/");
+}
+
 export const driveApi = {
   getUserStorageAbout(): Promise<DriveStorageAboutResponse> {
     return apiRequest<DriveStorageAboutResponse>("/api/v1/drive/storage/about");
@@ -37,21 +46,21 @@ export const driveApi = {
     });
   },
 
-  listUserStorageFiles(folderId: string): Promise<DriveStorageFilesResponse> {
+  listUserStorageFiles(folderId?: string): Promise<DriveStorageFilesResponse> {
     return apiRequest<DriveStorageFilesResponse>("/api/v1/drive/storage/files", {
-      params: { folder_id: folderId },
+      params: folderId ? { folder_id: folderId } : undefined,
     });
   },
 
   syncUserStorage(payload: {
-    folder_id: string;
+    folder_id?: string;
     folder_name?: string;
     folder_url?: string;
     auto_process?: boolean | null;
     wait?: boolean;
   }): Promise<DriveStorageSyncResponse> {
     const body: Record<string, unknown> = {
-      folder_id: payload.folder_id,
+      ...(payload.folder_id ? { folder_id: payload.folder_id } : {}),
       ...(payload.folder_name ? { folder_name: payload.folder_name } : {}),
       ...(payload.folder_url ? { folder_url: payload.folder_url } : {}),
       ...(payload.auto_process !== undefined && payload.auto_process !== null
@@ -65,10 +74,39 @@ export const driveApi = {
     });
   },
 
-  downloadUserStorageFile(fileId: string, fallbackFilename: string): Promise<void> {
+  downloadUserStorageFile(
+    fileId: string,
+    fallbackFilename: string,
+    inline?: boolean,
+  ): Promise<void> {
     return apiDownloadBlob(
       `/api/v1/drive/storage/files/${encodeURIComponent(fileId)}/download`,
       fallbackFilename,
+      inline !== undefined ? { inline } : undefined,
+    );
+  },
+
+  fetchDriveItemArtifactText(
+    itemId: string,
+    artifactRef: string,
+    fallbackName = "artifact.yaml",
+  ): Promise<TextFetchResult> {
+    return apiFetchText(
+      `/api/v1/drive/items/${encodeURIComponent(itemId)}/artifacts/${encodeArtifactRefPath(artifactRef)}`,
+      fallbackName,
+      { inline: true },
+    );
+  },
+
+  downloadDriveItemArtifact(
+    itemId: string,
+    artifactRef: string,
+    fallbackName: string,
+  ): Promise<void> {
+    return apiDownloadBlob(
+      `/api/v1/drive/items/${encodeURIComponent(itemId)}/artifacts/${encodeArtifactRefPath(artifactRef)}`,
+      fallbackName,
+      { inline: false },
     );
   },
 
@@ -150,15 +188,12 @@ export const driveApi = {
     q?: string | null;
     limit?: number;
   }): Promise<DriveItemsResponse> {
-    const includeArtifacts =
-      params?.include_artifacts === true ||
-      params?.status === "linkml_artifact" ||
-      params?.status === "all_with_artifacts";
+    const includeArtifacts = params?.include_artifacts === true;
     return apiRequest<DriveItemsResponse>("/api/v1/drive/items", {
       params: {
         watch_id: params?.watch_id || undefined,
         status: params?.status && params.status !== "all" ? params.status : undefined,
-        include_artifacts: includeArtifacts ? true : undefined,
+        include_artifacts: includeArtifacts,
         q: params?.q?.trim() || undefined,
         limit: params?.limit ?? 500,
       },

@@ -43,6 +43,33 @@ export function isYamlFilename(filename: string): boolean {
 }
 
 /**
+ * 判断路径或文件名是否为离线任务控制清单 task-list.json / task_list.json（大小写不敏感）。
+ */
+export function isTaskListFile(pathOrName: string): boolean {
+  const normalized = String(pathOrName ?? "").replace(/\\/g, "/").trim();
+  if (!normalized) return false;
+  const segments = normalized.split("/").filter(Boolean);
+  if (!segments.length) return false;
+  const base = (segments[segments.length - 1] ?? "").toLowerCase();
+  return base === "task-list.json" || base === "task_list.json";
+}
+
+/**
+ * 判断路径是否位于独立的 LinkML 子目录下（大小写不敏感目录段匹配）。
+ */
+export function isInsideLinkMLDir(pathOrName: string): boolean {
+  const normalized = String(pathOrName ?? "").replace(/\\/g, "/").trim();
+  if (!normalized) return false;
+  const segments = normalized
+    .split("/")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (!segments.length) return false;
+  const dirSegments = normalized.endsWith("/") ? segments : segments.slice(0, -1);
+  return dirSegments.some((seg) => seg === "linkml");
+}
+
+/**
  * 从 LinkML 文件名推断文档 ID，支持剥离复合后缀与纯 .yaml/.yml 后缀。
  */
 export function inferDocIdFromFilename(filename: string): string {

@@ -253,6 +253,37 @@ export async function apiDownloadBlob(
   }
 }
 
+export interface TextFetchResult {
+  filename: string;
+  content: string;
+  contentType: string;
+}
+
+export async function apiFetchText(
+  path: string,
+  fallbackFilename = "artifact.yaml",
+  params?: RequestOptions["params"],
+): Promise<TextFetchResult> {
+  const url = buildUrl(path, params);
+  const res = await fetch(url, {
+    method: "GET",
+    headers: {
+      ...getAuthHeaders(),
+    },
+  });
+
+  if (!res.ok) {
+    const info = await extractErrorInfo(res);
+    throw new ApiError(info.message, res.status, { code: info.code, detail: info.detail });
+  }
+
+  const filename =
+    parseContentDispositionFilename(res.headers.get("content-disposition")) || fallbackFilename;
+  const contentType = res.headers.get("content-type") ?? "text/plain; charset=utf-8";
+  const content = await res.text();
+  return { filename, content, contentType };
+}
+
 export interface SseEvent {
   event: string;
   data: unknown;
