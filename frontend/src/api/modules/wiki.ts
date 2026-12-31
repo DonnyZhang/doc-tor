@@ -1,4 +1,4 @@
-import { apiDownloadBlob, apiRequest } from "@/api/client";
+import { apiRequest } from "@/api/client";
 import type { WikiLintIssue, WikiPageDetail, WikiPageSummary } from "@/types/api";
 
 export interface SaveWikiPagePayload {
@@ -47,8 +47,5 @@ export const wikiApi = {
     return apiRequest<{ compiled: number }>("/api/v1/wiki/compile", {
       method: "POST",
     });
-  },
-  exportZip(): Promise<void> {
-    return apiDownloadBlob("/api/v1/wiki/export", "doc-tor-wiki.zip");
   },
 };

@@ -11,7 +11,6 @@ import { defineStore } from "pinia";
 import { computed, ref } from "vue";
 import { registerDriveContextProvider } from "@/api/client";
 import { driveApi } from "@/api/modules/drive";
-import { useByokStore } from "@/stores/byok";
 import {
   auth,
   buildGoogleDriveProvider,
@@ -552,7 +551,6 @@ export const useAuthStore = defineStore("auth", () => {
   function init(): void {
     if (initialized) return;
     initialized = true;
-    const byokStore = useByokStore();
     unsubscribeAuth = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser) {
         user.value = null;
@@ -560,7 +558,6 @@ export const useAuthStore = defineStore("auth", () => {
         driveAbout.value = null;
         userDocExistsInFirestore = false;
         setDriveToken("", null);
-        byokStore.setScope(null);
         onboardingOpen.value = false;
         authReady.value = true;
         return;
@@ -568,7 +565,6 @@ export const useAuthStore = defineStore("auth", () => {
       const summary = toUserSummary(fbUser);
       user.value = summary;
       authError.value = null;
-      byokStore.setScope(summary.uid);
 
       // Restore ephemeral same-tab Drive OAuth token if still valid
       if (!hasValidDriveToken.value) {
@@ -834,7 +830,6 @@ export const useAuthStore = defineStore("auth", () => {
     driveAbout.value = null;
     setDriveToken("", null);
     writeCachedDriveFolder(null);
-    useByokStore().clearOnSignOut();
     accountDrawerOpen.value = false;
     onboardingOpen.value = false;
     popupFallbackUrl.value = null;

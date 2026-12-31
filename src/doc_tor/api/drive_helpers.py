@@ -81,13 +81,21 @@ def require_drive_token(request: Request) -> str:
 
 def map_drive_http_error(exc: DriveSyncError) -> HTTPException:
     """Translate ``DriveSyncError`` into an appropriate FastAPI ``HTTPException``."""
+    from doc_tor.storage.drive_providers import DriveAuthError
+
     msg = str(exc)
-    if "HTTP 401" in msg or "Missing Google Drive OAuth" in msg:
-        return HTTPException(status_code=401, detail=msg)
+    low = msg.lower()
     if "HTTP 403" in msg:
         return HTTPException(status_code=403, detail=msg)
     if "HTTP 404" in msg:
         return HTTPException(status_code=404, detail=msg)
+    if (
+        isinstance(exc, DriveAuthError)
+        or "HTTP 401" in msg
+        or "Missing Google Drive OAuth" in msg
+        or "credentials are not configured" in low
+    ):
+        return HTTPException(status_code=401, detail=msg)
     return HTTPException(status_code=502, detail=msg)
 
 

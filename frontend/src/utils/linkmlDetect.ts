@@ -54,8 +54,12 @@ export function isTaskListFile(pathOrName: string): boolean {
   return base === "task-list.json" || base === "task_list.json";
 }
 
+export const DEFAULT_DRIVE_FOLDER_NAME = "doc-tor-inbox";
+
+const LINKML_OUTPUT_DIR_NAMES = new Set(["linkml", "linklm"]);
+
 /**
- * 判断路径是否位于独立的 LinkML 子目录下（大小写不敏感目录段匹配）。
+ * 判断路径是否位于独立的 LinkML 子目录下（大小写不敏感目录段匹配，兼容 LinkLM 拼写）。
  */
 export function isInsideLinkMLDir(pathOrName: string): boolean {
   const normalized = String(pathOrName ?? "").replace(/\\/g, "/").trim();
@@ -66,7 +70,7 @@ export function isInsideLinkMLDir(pathOrName: string): boolean {
     .filter(Boolean);
   if (!segments.length) return false;
   const dirSegments = normalized.endsWith("/") ? segments : segments.slice(0, -1);
-  return dirSegments.some((seg) => seg === "linkml");
+  return dirSegments.some((seg) => LINKML_OUTPUT_DIR_NAMES.has(seg));
 }
 
 /**
@@ -221,20 +225,4 @@ export async function inspectFileForLinkML(
     });
   }
   return detectLinkMLYamlContent(file.name, sampleText);
-}
-
-export function getLinkMLArtifactKindLabel(
-  kind: string | null | undefined,
-  pick: (zh: string, en: string) => string,
-): string {
-  switch (kind) {
-    case "linkml_schema":
-      return pick("Schema", "Schema");
-    case "linkml_data":
-      return pick("数据", "Data");
-    case "linkml_bundle":
-      return pick("复合包", "Bundle");
-    default:
-      return "LinkML";
-  }
 }

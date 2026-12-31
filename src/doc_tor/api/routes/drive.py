@@ -23,6 +23,7 @@ from doc_tor.api.drive_helpers import (
 )
 from doc_tor.drive.protocol import (
     AGENT_PROTOCOL_FILENAME,
+    DEFAULT_DRIVE_FOLDER_NAME,
     render_agent_protocol_markdown,
 )
 from doc_tor.drive.service import _guess_artifact_content_type
@@ -124,7 +125,7 @@ class ProcessDriveRequest(BaseModel):
 
 class DriveStorageSetupRequest(BaseModel):
     mode: str = "create"
-    folder_name: str = "doc-tor-storage"
+    folder_name: str = DEFAULT_DRIVE_FOLDER_NAME
     folder_ref: str = ""
     auto_process_mode: str = "manual_confirm"
 
@@ -627,14 +628,23 @@ async def get_agent_manifest(
     watch_id: str | None = Query(default=None),
 ) -> dict[str, Any]:
     """Read the flat-root ``manifest.json`` offline-agent handoff queue."""
+    kb = _kb(request)
+    restored = _restore_watch_from_headers(request)
+    effective_watch_id = watch_id
+    if (
+        effective_watch_id
+        and kb.db.get_drive_watch(effective_watch_id.strip()) is None
+        and restored is not None
+    ):
+        effective_watch_id = restored.id
     effective_folder_id = (folder_id or "").strip() or _drive_folder_id(request)
     try:
         return await run_in_threadpool(
-            _kb(request).drive.get_agent_manifest,
+            kb.drive.get_agent_manifest,
             access_token=_drive_token(request),
             folder_id=effective_folder_id,
             folder_name=_drive_folder_name(request),
-            watch_id=watch_id,
+            watch_id=effective_watch_id,
         )
     except ValueError as exc:
         status = 404 if "not found" in str(exc).lower() else 400

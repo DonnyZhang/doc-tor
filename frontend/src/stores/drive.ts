@@ -1,5 +1,6 @@
 import { computed, ref, watch } from "vue";
 import { defineStore } from "pinia";
+import { ApiError } from "@/api/client";
 import { driveApi } from "@/api/modules/drive";
 import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
@@ -15,7 +16,7 @@ import type {
   DriveWatchConfig,
   UserDriveStorageProfile,
 } from "@/types/api";
-import { isInsideLinkMLDir, isTaskListFile } from "@/utils/linkmlDetect";
+import { DEFAULT_DRIVE_FOLDER_NAME, isInsideLinkMLDir, isTaskListFile } from "@/utils/linkmlDetect";
 
 const POLL_INTERVAL_MS = 1800;
 const ACTIVE_WATCH_STORAGE_KEY = "doc_tor_active_drive_watch_v1";
@@ -80,6 +81,16 @@ function matchesWatchFolder(w: DriveWatchConfig, folderId: string): boolean {
   if (w.resolved_folder_id && w.resolved_folder_id.trim() === target) return true;
   if (w.folder_ref && w.folder_ref.includes(target)) return true;
   return false;
+}
+
+function pickDefaultWatch(list: DriveWatchConfig[]): DriveWatchConfig | undefined {
+  if (!list.length) return undefined;
+  const preferred = DEFAULT_DRIVE_FOLDER_NAME.toLowerCase();
+  return list.find((w) => (w.name || "").trim().toLowerCase() === preferred) ?? list[0];
+}
+
+function isNotFoundError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 404;
 }
 
 function normalizeCounts(raw?: Partial<DriveStatusCounts> | null): DriveStatusCounts {
@@ -237,6 +248,16 @@ export const useDriveStore = defineStore("drive", () => {
   let pollingInFlight = false;
   let pollErrorCount = 0;
 
+  function clearStaleActiveWatch(staleWatchId?: string): void {
+    const target = staleWatchId?.trim();
+    if (target && activeWatchId.value !== target) {
+      return;
+    }
+    activeWatchId.value = "";
+    lastWatchMeta.value = { folderId: "", folderName: "" };
+    writeCachedActiveWatch(null);
+  }
+
   watch(activeWatchId, (nextId) => {
     const matched = nextId ? watches.value.find((w) => w.id === nextId) : undefined;
     if (matched) {
@@ -250,12 +271,16 @@ export const useDriveStore = defineStore("drive", () => {
         folderName: lastWatchMeta.value.folderName,
       });
     } else if (!nextId) {
-      // User explicitly switched to "All Sync Folders"
-      writeCachedActiveWatch({
-        watchId: "",
-        folderId: lastWatchMeta.value.folderId,
-        folderName: lastWatchMeta.value.folderName,
-      });
+      if (!lastWatchMeta.value.folderId && !lastWatchMeta.value.folderName) {
+        writeCachedActiveWatch(null);
+      } else {
+        // User explicitly switched to "All Sync Folders"
+        writeCachedActiveWatch({
+          watchId: "",
+          folderId: lastWatchMeta.value.folderId,
+          folderName: lastWatchMeta.value.folderName,
+        });
+      }
     } else {
       writeCachedActiveWatch({
         watchId: nextId,
@@ -339,10 +364,20 @@ export const useDriveStore = defineStore("drive", () => {
       let filteredRes: DriveStatusResponse;
       let globalRes: DriveStatusResponse;
       if (watchId) {
-        [filteredRes, globalRes] = await Promise.all([
-          driveApi.getStatus(watchId),
-          driveApi.getStatus(null),
-        ]);
+        try {
+          [filteredRes, globalRes] = await Promise.all([
+            driveApi.getStatus(watchId),
+            driveApi.getStatus(null),
+          ]);
+        } catch (err) {
+          if (isNotFoundError(err)) {
+            clearStaleActiveWatch(watchId);
+            filteredRes = await driveApi.getStatus(null);
+            globalRes = filteredRes;
+          } else {
+            throw err;
+          }
+        }
       } else {
         filteredRes = await driveApi.getStatus(null);
         globalRes = filteredRes;
@@ -385,6 +420,7 @@ export const useDriveStore = defineStore("drive", () => {
       return watches.value;
     }
     watches.value = list;
+    const cached = readCachedActiveWatch();
     if (activeWatchId.value) {
       const exact = watches.value.find((w) => w.id === activeWatchId.value);
       if (exact) {
@@ -397,28 +433,36 @@ export const useDriveStore = defineStore("drive", () => {
           folderId: lastWatchMeta.value.folderId,
           folderName: lastWatchMeta.value.folderName,
         });
-      } else if (lastWatchMeta.value.folderId) {
-        const byFolder = watches.value.find((w) =>
-          matchesWatchFolder(w, lastWatchMeta.value.folderId),
-        );
+      } else {
+        const byFolder = lastWatchMeta.value.folderId
+          ? watches.value.find((w) => matchesWatchFolder(w, lastWatchMeta.value.folderId))
+          : undefined;
         if (byFolder) {
           activeWatchId.value = byFolder.id;
-        } else if (watches.value.length > 0) {
-          activeWatchId.value = "";
+        } else {
+          // Clear stale watchId from localStorage before picking a default watch (if any)
+          clearStaleActiveWatch(activeWatchId.value);
+          const fallback = pickDefaultWatch(watches.value);
+          if (fallback) {
+            activeWatchId.value = fallback.id;
+          }
         }
-      } else if (watches.value.length > 0) {
-        activeWatchId.value = "";
       }
-    } else if (lastWatchMeta.value.folderId && watches.value.length > 0) {
-      const cached = readCachedActiveWatch();
+    } else if (watches.value.length > 0) {
       if (cached && cached.watchId) {
-        const byFolder = watches.value.find((w) =>
-          matchesWatchFolder(w, lastWatchMeta.value.folderId),
-        );
-        if (byFolder) {
-          activeWatchId.value = byFolder.id;
+        const byFolder = lastWatchMeta.value.folderId
+          ? watches.value.find((w) => matchesWatchFolder(w, lastWatchMeta.value.folderId))
+          : undefined;
+        activeWatchId.value = byFolder?.id ?? pickDefaultWatch(watches.value)?.id ?? "";
+      } else if (!cached) {
+        // No explicit selection persisted yet: prefer doc-tor-inbox, else first watch
+        const fallback = pickDefaultWatch(watches.value);
+        if (fallback) {
+          activeWatchId.value = fallback.id;
         }
       }
+    } else if (cached?.watchId) {
+      clearStaleActiveWatch(cached.watchId);
     }
     return watches.value;
   }
@@ -481,10 +525,13 @@ export const useDriveStore = defineStore("drive", () => {
     return ensureWatchPromise;
   }
 
-  async function fetchItems(options?: {
-    status?: string | null;
-    include_artifacts?: boolean;
-  }): Promise<DriveSyncItem[]> {
+  async function fetchItems(
+    options?: {
+      status?: string | null;
+      include_artifacts?: boolean;
+    },
+    allowWatchFallback = true,
+  ): Promise<DriveSyncItem[]> {
     const seq = ++itemsRequestSeq;
     const watchId = activeWatchId.value || null;
     const rawStatus = options?.status ?? statusFilter.value;
@@ -493,46 +540,54 @@ export const useDriveStore = defineStore("drive", () => {
     let rawItems: DriveSyncItem[];
     let nextCounts: DriveStatusCounts;
 
-    if (effectiveStatus === "in_progress") {
-      // 后端契约分别支持 queued 与 processing，合并去重以支持「队列与处理中」统一筛选
-      const [queuedRes, processingRes] = await Promise.all([
-        driveApi.listItems({
+    try {
+      if (effectiveStatus === "in_progress") {
+        // 后端契约分别支持 queued 与 processing，合并去重以支持「队列与处理中」统一筛选
+        const [queuedRes, processingRes] = await Promise.all([
+          driveApi.listItems({
+            watch_id: watchId,
+            status: "queued",
+            include_artifacts: false,
+            q: searchQuery.value,
+            limit: 500,
+          }),
+          driveApi.listItems({
+            watch_id: watchId,
+            status: "processing",
+            include_artifacts: false,
+            q: searchQuery.value,
+            limit: 500,
+          }),
+        ]);
+        if (seq !== itemsRequestSeq) {
+          return items.value;
+        }
+        const dedup = new Map<string, DriveSyncItem>();
+        for (const it of [...processingRes.data, ...queuedRes.data]) {
+          dedup.set(it.id, it);
+        }
+        rawItems = Array.from(dedup.values());
+        nextCounts = normalizeCounts(processingRes.counts ?? queuedRes.counts);
+      } else {
+        const res = await driveApi.listItems({
           watch_id: watchId,
-          status: "queued",
+          status: effectiveStatus,
           include_artifacts: false,
           q: searchQuery.value,
           limit: 500,
-        }),
-        driveApi.listItems({
-          watch_id: watchId,
-          status: "processing",
-          include_artifacts: false,
-          q: searchQuery.value,
-          limit: 500,
-        }),
-      ]);
-      if (seq !== itemsRequestSeq) {
-        return items.value;
+        });
+        if (seq !== itemsRequestSeq) {
+          return items.value;
+        }
+        rawItems = res.data;
+        nextCounts = normalizeCounts(res.counts);
       }
-      const dedup = new Map<string, DriveSyncItem>();
-      for (const it of [...processingRes.data, ...queuedRes.data]) {
-        dedup.set(it.id, it);
+    } catch (err) {
+      if (watchId && allowWatchFallback && isNotFoundError(err)) {
+        clearStaleActiveWatch(watchId);
+        return fetchItems(options, false);
       }
-      rawItems = Array.from(dedup.values());
-      nextCounts = normalizeCounts(processingRes.counts ?? queuedRes.counts);
-    } else {
-      const res = await driveApi.listItems({
-        watch_id: watchId,
-        status: effectiveStatus,
-        include_artifacts: false,
-        q: searchQuery.value,
-        limit: 500,
-      });
-      if (seq !== itemsRequestSeq) {
-        return items.value;
-      }
-      rawItems = res.data;
-      nextCounts = normalizeCounts(res.counts);
+      throw err;
     }
 
     const nextItems = rawItems.filter(isVisibleSourceItem);
@@ -771,6 +826,7 @@ export const useDriveStore = defineStore("drive", () => {
     setPollingViewActive,
     fetchStatus,
     fetchWatches,
+    clearStaleActiveWatch,
     ensureBoundFolderWatch,
     fetchItems,
     refreshAll,

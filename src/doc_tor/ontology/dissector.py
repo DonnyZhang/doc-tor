@@ -14,7 +14,7 @@ import uuid
 from typing import Any
 
 from doc_tor.llm.base import LLMProvider
-from doc_tor.llm.byok import is_real_llm
+from doc_tor.llm.local import HeuristicLLMProvider
 from doc_tor.models.document import Chunk, Document
 from doc_tor.models.ontology import (
     DocumentDissection,
@@ -2727,7 +2727,11 @@ class DocumentOntologyDissector:
 
         # Optional LLM enrichment when explicitly enabled with a real LLMProvider
         should_use_llm = self.enable_llm_enrichment if use_llm is None else use_llm
-        if should_use_llm and is_real_llm(self.llm):
+        if (
+            should_use_llm
+            and self.llm is not None
+            and not isinstance(self.llm, HeuristicLLMProvider)
+        ):
             self._enrich_with_llm(
                 document=document,
                 chunks=chunks,

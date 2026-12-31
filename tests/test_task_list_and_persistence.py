@@ -957,3 +957,283 @@ def test_parse_task_list_bytes_google_docs_export_quirks() -> None:
     assert entries[0].filename == "a.pdf"
     assert entries[0].is_completed is True
 
+
+def test_extract_linkml_artifact_stem_extra_suffixes() -> None:
+    from doc_tor.drive.protocol import extract_linkml_artifact_stem
+
+    cases = {
+        "report.schema.yaml": "report",
+        "report.schema.yml": "report",
+        "report_schema.yaml": "report",
+        "report_schema.yml": "report",
+        "report-schema.yaml": "report",
+        "report-schema.yml": "report",
+        "report_linkml.yaml": "report",
+        "report_linkml.yml": "report",
+        "report_data.yaml": "report",
+        "report_data.yml": "report",
+        "2026-12-31-前端架构统一.schema.linkml.yaml": "2026-12-31-前端架构统一",
+        "2026-12-31-前端架构统一.yaml": "2026-12-31-前端架构统一",
+    }
+    for filename, expected in cases.items():
+        assert extract_linkml_artifact_stem(filename) == expected, filename
+
+
+def test_live_task_list_schema_and_chinese_completed_statuses() -> None:
+    payload = {
+        "tasks": [
+            {
+                "task_id": "2026-12-31-前端架构统一与渐进式重构指南",
+                "basename": "2026-12-31-前端架构统一与渐进式重构指南",
+                "source": "Google Drive doc-tor-inbox/前端架构统一与渐进式重构指南",
+                "status": "处理完",
+                "created_at": "2026-12-31T01:00:00Z",
+                "updated_at": "2026-12-31T02:00:00Z",
+            }
+        ]
+    }
+    entries = parse_task_list_bytes(json.dumps(payload, ensure_ascii=False).encode("utf-8-sig"))
+    assert entries is not None and len(entries) == 1
+    entry = entries[0]
+    assert entry.is_completed is True
+    assert entry.normalized_status == "completed"
+    assert entry.doc_id == "2026-12-31-前端架构统一与渐进式重构指南"
+    assert entry.stem == "2026-12-31-前端架构统一与渐进式重构指南"
+    assert entry.source_stem == "前端架构统一与渐进式重构指南"
+
+    # Matches dated filename via basename stem
+    hit_full = match_task_entry(
+        "2026-12-31-前端架构统一与渐进式重构指南.md",
+        "2026-12-31-前端架构统一与渐进式重构指南.md",
+        "drive_file_1",
+        entries,
+    )
+    assert hit_full is entry
+
+    # Also matches undated filename via source trailing segment
+    hit_source = match_task_entry(
+        "前端架构统一与渐进式重构指南.md",
+        "前端架构统一与渐进式重构指南.md",
+        "drive_file_2",
+        entries,
+    )
+    assert hit_source is entry
+
+    # Extra Chinese completed statuses
+    for st in ("处理完", "完成", "处理完成", "已生成"):
+        parsed = parse_task_list_bytes(
+            json.dumps({"tasks": [{"basename": "doc_a", "status": st}]}).encode("utf-8")
+        )
+        assert parsed is not None and parsed[0].is_completed is True, st
+
+
+def test_linklm_typo_folder_hiding_pairing_and_task_list_in_scan_and_storage(
+    tmp_path: Path,
+) -> None:
+    from doc_tor.drive.protocol import is_linkml_output_dir
+
+    assert is_linkml_output_dir("LinkML") is True
+    assert is_linkml_output_dir("LinkLM") is True
+    assert is_linkml_output_dir("dir/linklm") is True
+    assert is_linkml_output_dir("other") is False
+
+    mock = _MockDriveTransport(root_id="1InboxRootFolder_000001")
+    mock.add_folder("linklm_dir", "LinkLM")
+    mock.add_file(
+        "src_arch",
+        "2026-12-31-前端架构统一与渐进式重构指南.md",
+        b"# Arch\nFrontend refactor guide.",
+        mime_type="text/markdown",
+    )
+    mock.add_file(
+        "art_arch",
+        "2026-12-31-前端架构统一与渐进式重构指南.yaml",
+        (
+            b"id: https://example.org/arch\nname: arch\n"
+            b"classes:\n  App:\n    attributes:\n      name:\n"
+        ),
+        parent_id="linklm_dir",
+        mime_type="application/x-yaml",
+    )
+    mock.add_file(
+        "tl_file",
+        "task-list.json",
+        json.dumps(
+            {
+                "tasks": [
+                    {
+                        "task_id": "2026-12-31-前端架构统一与渐进式重构指南",
+                        "basename": "2026-12-31-前端架构统一与渐进式重构指南",
+                        "source": "Google Drive doc-tor-inbox/前端架构统一与渐进式重构指南",
+                        "status": "处理完",
+                        "created_at": "2026-12-31T01:00:00Z",
+                        "updated_at": "2026-12-31T02:00:00Z",
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        ).encode("utf-8-sig"),
+        mime_type="application/json",
+    )
+
+    kb = _make_kb(tmp_path)
+    kb.drive._user_rest_factory = lambda tok: GoogleDriveRestProvider(
+        access_token=tok,
+        transport=mock.transport(),
+    )
+    kb.drive._resolve_provider = lambda provider, settings, folder_ref="": (
+        GoogleDriveRestProvider(
+            access_token=mock.token,
+            transport=mock.transport(),
+        )
+    )
+    watch = kb.drive.ensure_watch_for_folder(mock.root_id, folder_name="doc-tor-inbox")
+
+    # scan() hides LinkLM/ artifact from source list and pairs it with the .md doc
+    kb.drive.scan(watch_id=watch.id, access_token=mock.token, wait_auto=False)
+    items = kb.drive.list_items(watch_id=watch.id, include_artifacts=False)
+    assert len(items) == 1
+    item = items[0]
+    assert item.name == "2026-12-31-前端架构统一与渐进式重构指南.md"
+    assert item.sync_status == DriveItemStatus.LINKML_COMPLETED.value
+    assert item.linkml_artifact_detected is True
+    assert item.linkml_artifact_remote_ids == ["art_arch"]
+    assert item.task_list_status == "completed"
+
+    # list_user_storage_files() hides LinkLM/ artifact and sets is_processed_complete=True
+    storage_res = kb.drive.list_user_storage_files(
+        access_token=mock.token,
+        folder_id=mock.root_id,
+    )
+    assert storage_res["total"] == 1
+    assert storage_res["hidden_artifact_count"] == 1
+    f_entry = storage_res["files"][0]
+    assert f_entry["name"] == "2026-12-31-前端架构统一与渐进式重构指南.md"
+    assert f_entry["task_list_status"] == "completed"
+    assert f_entry["linkml_artifact_remote_ids"] == ["art_arch"]
+    assert f_entry["is_processed_complete"] is True
+    kb.close()
+
+
+def test_nested_linkml_subfolder_and_root_fallback_matching() -> None:
+    from doc_tor.drive.service import _artifact_owner_dir, _match_artifacts_for_source
+
+    assert _artifact_owner_dir("LinkML/sub/foo.yaml") == ("", True)
+    assert _artifact_owner_dir("dir/LinkLM/sub/foo.yaml") == ("dir", True)
+    assert _artifact_owner_dir("LinkML/foo.yaml") == ("", True)
+
+    src_in_sub = DriveRemoteFile(
+        remote_file_id="src_sub",
+        name="guide.md",
+        rel_path="notes/guide.md",
+        mime_type="text/markdown",
+    )
+    root_art = DriveRemoteFile(
+        remote_file_id="art_root",
+        name="guide_schema.yaml",
+        rel_path="LinkML/sub/guide_schema.yaml",
+        mime_type="application/x-yaml",
+    )
+    hits, source, err = _match_artifacts_for_source(
+        src_in_sub,
+        None,
+        subdir_art_map={("", "guide"): [root_art]},
+        flat_art_map={},
+        stem_sources_in_dir={("notes", "guide"): [src_in_sub]},
+    )
+    assert err == ""
+    assert source == "linkml_subdir"
+    assert [h.remote_file_id for h in hits] == ["art_root"]
+
+    # When a root source file owns the same stem/name, subfolder source must NOT steal it.
+    root_src = DriveRemoteFile(
+        remote_file_id="src_root",
+        name="guide.md",
+        rel_path="guide.md",
+        mime_type="text/markdown",
+    )
+    blocked_hits, blocked_src, blocked_err = _match_artifacts_for_source(
+        src_in_sub,
+        None,
+        subdir_art_map={("", "guide"): [root_art]},
+        flat_art_map={},
+        stem_sources_in_dir={
+            ("notes", "guide"): [src_in_sub],
+            ("", "guide"): [root_src],
+        },
+    )
+    assert blocked_err == ""
+    assert blocked_src is None
+    assert blocked_hits == []
+
+    # Exact filename match for subfolder source still works when root only has a different ext.
+    root_pdf = DriveRemoteFile(
+        remote_file_id="src_root_pdf",
+        name="guide.pdf",
+        rel_path="guide.pdf",
+        mime_type="application/pdf",
+    )
+    sub_exact_art = DriveRemoteFile(
+        remote_file_id="art_sub_exact",
+        name="guide.md.yaml",
+        rel_path="LinkML/guide.md.yaml",
+        mime_type="application/x-yaml",
+    )
+    exact_hits, exact_src, exact_err = _match_artifacts_for_source(
+        src_in_sub,
+        None,
+        subdir_art_map={("", "guide.md"): [sub_exact_art], ("", "guide"): [root_art]},
+        flat_art_map={},
+        stem_sources_in_dir={
+            ("notes", "guide"): [src_in_sub],
+            ("", "guide"): [root_pdf],
+        },
+    )
+    assert exact_err == ""
+    assert exact_src == "linkml_subdir"
+    assert [h.remote_file_id for h in exact_hits] == ["art_sub_exact"]
+
+
+def test_map_drive_http_error_returns_401_for_auth_and_missing_creds() -> None:
+    from doc_tor.api.drive_helpers import map_drive_http_error
+    from doc_tor.storage.drive_providers import DriveSyncError
+
+    err_auth = map_drive_http_error(DriveAuthError("Token expired"))
+    assert err_auth.status_code == 401
+
+    err_403 = map_drive_http_error(DriveAuthError("HTTP 403: Insufficient scope"))
+    assert err_403.status_code == 403
+
+    err_creds = map_drive_http_error(
+        DriveSyncError(
+            "Google Drive API credentials are not configured "
+            "(missing OAuth access token or refresh credentials)."
+        )
+    )
+    assert err_creds.status_code == 401
+
+    err_other = map_drive_http_error(DriveSyncError("Upstream timeout"))
+    assert err_other.status_code == 502
+
+
+def test_manifest_endpoint_restores_stale_watch_id_from_headers(tmp_path: Path) -> None:
+    mock = _MockDriveTransport(root_id="1ManifestRootFolder_0001")
+    app = _make_app(tmp_path)
+    with TestClient(app) as client:
+        kb = app.state.kb
+        kb.drive._user_rest_factory = lambda tok: GoogleDriveRestProvider(
+            access_token=tok,
+            transport=mock.transport(),
+        )
+        headers = {
+            "X-DocTor-Drive-Token": mock.token,
+            "X-DocTor-Drive-Folder-Id": mock.root_id,
+            "X-DocTor-Drive-Folder-Name": "doc-tor-inbox",
+        }
+        r = client.get("/api/v1/drive/manifest?watch_id=stale-deleted-watch-id", headers=headers)
+        assert r.status_code == 200
+        body = r.json()
+        assert body["folder_id"] == mock.root_id
+        assert body["folder_name"] == "doc-tor-inbox"
+
+

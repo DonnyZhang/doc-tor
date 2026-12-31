@@ -28,6 +28,10 @@ _COMPLETED_STATUSES: frozenset[str] = frozenset(
         "imported",
         "已处理",
         "已完成",
+        "处理完",
+        "完成",
+        "处理完成",
+        "已生成",
     }
 )
 _IN_PROGRESS_STATUSES: frozenset[str] = frozenset(
@@ -80,11 +84,19 @@ _PATH_KEYS: tuple[str, ...] = (
     "source_file",
     "file",
     "filename",
+    "basename",
     "name",
     "document",
     "title",
 )
-_FILENAME_KEYS: tuple[str, ...] = ("filename", "file_name", "name", "source_file", "file")
+_FILENAME_KEYS: tuple[str, ...] = (
+    "filename",
+    "file_name",
+    "basename",
+    "name",
+    "source_file",
+    "file",
+)
 _DOC_ID_KEYS: tuple[str, ...] = (
     "doc_id",
     "document_id",
@@ -92,6 +104,7 @@ _DOC_ID_KEYS: tuple[str, ...] = (
     "drive_file_id",
     "source_drive_file_id",
     "file_id",
+    "task_id",
     "id",
 )
 _STATUS_KEYS: tuple[str, ...] = ("status", "state", "task_status", "result")
@@ -123,6 +136,7 @@ class TaskListEntry(BaseModel):
     rel_path: str = ""
     filename: str = ""
     stem: str = ""
+    source_stem: str = ""
     doc_id: str = ""
     status_raw: str = ""
     normalized_status: NormalizedTaskStatus = ""
@@ -270,14 +284,22 @@ def _build_entry(
     if not isinstance(raw_value, dict):
         return None
 
+    raw_source = raw_value.get("source")
+    source_tail = ""
+    if isinstance(raw_source, str) and raw_source.strip():
+        cleaned_source = raw_source.strip().replace("\\", "/")
+        if "/" in cleaned_source:
+            source_tail = cleaned_source.rsplit("/", 1)[-1].strip()
+    source_stem = extract_source_stem_for_linkml(source_tail) if source_tail else ""
+
     raw_path = _first_str(raw_value, _PATH_KEYS)
     raw_filename = _first_str(raw_value, _FILENAME_KEYS)
-    candidate_path = raw_path or raw_filename or clean_key
+    candidate_path = raw_path or raw_filename or source_tail or clean_key
     rel_path = normalize_task_path(candidate_path)
     filename = _nfc(Path(raw_filename.replace("\\", "/")).name) if raw_filename else (
         Path(rel_path).name if rel_path else ""
     )
-    stem = extract_source_stem_for_linkml(filename or rel_path or clean_key)
+    stem = extract_source_stem_for_linkml(filename or rel_path or source_tail or clean_key)
     doc_id = _first_str(raw_value, _DOC_ID_KEYS)
 
     status_raw = _first_str(raw_value, _STATUS_KEYS)
@@ -315,6 +337,7 @@ def _build_entry(
         rel_path=rel_path,
         filename=filename,
         stem=stem,
+        source_stem=source_stem,
         doc_id=doc_id,
         status_raw=status_raw,
         normalized_status=norm_status,
@@ -496,6 +519,10 @@ def match_task_entry(
             )
             if entry_stem and entry_stem == src_stem:
                 stem_hits.append(entry)
+        if not stem_hits:
+            for entry in entries:
+                if entry.source_stem and entry.source_stem == src_stem:
+                    stem_hits.append(entry)
         if len(stem_hits) == 1:
             return stem_hits[0]
         if len(stem_hits) > 1 and src_dir:

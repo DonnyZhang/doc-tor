@@ -12,6 +12,7 @@ MANIFEST_FILENAME = "manifest.json"
 AGENT_PROTOCOL_FILENAME = "AGENT_PROTOCOL.md"
 TASK_LIST_FILENAME = "task-list.json"
 TASK_LIST_FILENAMES: tuple[str, ...] = ("task-list.json", "task_list.json")
+DEFAULT_DRIVE_FOLDER_NAME = "doc-tor-inbox"
 MANIFEST_VERSION = "1.0"
 LINKML_ARTIFACT_REJECT_MESSAGE = (
     "检测到 LinkML YAML 格式文件，该文件属于处理后的结果文件，"
@@ -28,6 +29,7 @@ YamlArtifactKind = Literal[
 LINKML_ARTIFACT_KINDS: frozenset[str] = frozenset(
     {"linkml_schema", "linkml_data", "linkml_bundle"}
 )
+_LINKML_OUTPUT_DIR_NAMES: frozenset[str] = frozenset({"linkml", "linklm"})
 
 _EXACT_HANDOFF_FILENAMES: frozenset[str] = frozenset(
     {
@@ -54,10 +56,22 @@ _HANDOFF_SUFFIXES: tuple[str, ...] = (
     *_LINKML_GENERIC_SUFFIXES,
     *_LINKML_DATA_SUFFIXES,
 )
+_EXTRA_LINKML_STRIP_SUFFIXES: tuple[str, ...] = (
+    ".schema.yaml",
+    ".schema.yml",
+    "_schema.yaml",
+    "_schema.yml",
+    "-schema.yaml",
+    "-schema.yml",
+    "_linkml.yaml",
+    "_linkml.yml",
+    "_data.yaml",
+    "_data.yml",
+)
 _YAML_EXTENSIONS: tuple[str, ...] = (".yaml", ".yml")
 _LINKML_STRIP_SUFFIXES: tuple[str, ...] = tuple(
     sorted(
-        (*_HANDOFF_SUFFIXES, *_YAML_EXTENSIONS),
+        (*_HANDOFF_SUFFIXES, *_EXTRA_LINKML_STRIP_SUFFIXES, *_YAML_EXTENSIONS),
         key=len,
         reverse=True,
     )
@@ -107,12 +121,12 @@ def is_handoff_control_file(name: str) -> bool:
 
 
 def is_linkml_output_dir(name: str) -> bool:
-    """Return True if ``name`` (or its final path segment) denotes a ``LinkML`` directory."""
+    """Return True if ``name`` (or its final path segment) denotes a ``LinkML``/``LinkLM`` dir."""
     raw = (name or "").strip().replace("\\", "/").strip("/")
     if not raw:
         return False
     tail = raw.rsplit("/", 1)[-1].strip().lower()
-    return tail == "linkml"
+    return tail in _LINKML_OUTPUT_DIR_NAMES
 
 
 def is_linkml_artifact_kind(kind: str) -> bool:

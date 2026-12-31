@@ -174,12 +174,6 @@ export const ontologyApi = {
   summaryV2(): Promise<OntologySummaryV2> {
     return apiRequest<OntologySummaryV2>("/api/v2/ontologies/summary");
   },
-  queryDomains(payload: Record<string, unknown> = {}): Promise<PagedOntologyResponse<BusinessDomainRecord>> {
-    return apiRequest<PagedOntologyResponse<BusinessDomainRecord>>("/api/v2/ontologies/domains/query", {
-      method: "POST",
-      body: payload,
-    });
-  },
   updateDomain(apiName: string, payload: Record<string, unknown>): Promise<BusinessDomainRecord> {
     return apiRequest<BusinessDomainRecord>(`/api/v2/ontologies/domains/${encodeURIComponent(apiName)}`, {
       method: "PATCH",

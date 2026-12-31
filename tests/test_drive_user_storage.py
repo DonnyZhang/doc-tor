@@ -230,24 +230,24 @@ def test_user_drive_storage_onboarding_upload_download_rename_trash_and_sync(dri
     assert about["user"]["email"] == "donny@example.com"
     assert about["quota"]["limit_bytes"] == 30 * 1024**4
 
-    # 3. First-time onboarding setup creates dedicated folder 'doc-tor-storage'
+    # 3. First-time onboarding setup defaults to dedicated folder 'doc-tor-inbox'
     r_setup = client.post(
         "/api/v1/drive/storage/setup",
         headers=headers,
-        json={"mode": "create", "folder_name": "doc-tor-storage"},
+        json={"mode": "create"},
     )
     assert r_setup.status_code == 200
     setup = r_setup.json()
     assert setup["created"] is True
     folder_id = setup["folder_id"]
-    assert setup["folder_name"] == "doc-tor-storage"
+    assert setup["folder_name"] == "doc-tor-inbox"
     assert setup["watch_id"]
 
     # Second setup call reuses existing folder (idempotent)
     r_setup2 = client.post(
         "/api/v1/drive/storage/setup",
         headers=headers,
-        json={"mode": "create", "folder_name": "doc-tor-storage"},
+        json={"mode": "create", "folder_name": "doc-tor-inbox"},
     )
     assert r_setup2.status_code == 200
     assert r_setup2.json()["created"] is False
@@ -257,7 +257,7 @@ def test_user_drive_storage_onboarding_upload_download_rename_trash_and_sync(dri
     drive_headers = {
         **headers,
         "X-DocTor-Drive-Folder-Id": folder_id,
-        "X-DocTor-Drive-Folder-Name": "doc-tor-storage",
+        "X-DocTor-Drive-Folder-Name": "doc-tor-inbox",
     }
     md_bytes = (
         b"# Treasury Policy 2026\n\n"

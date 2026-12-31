@@ -4,6 +4,7 @@ import FluentButton from "@/components/ui/FluentButton.vue";
 import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
 import { useAuthStore } from "@/stores/auth";
+import { DEFAULT_DRIVE_FOLDER_NAME } from "@/utils/linkmlDetect";
 
 const { pick } = useI18n();
 const toast = useToast();
@@ -26,8 +27,8 @@ const storageTooltip = computed(() => {
   }
   if (authStore.isDriveStorageReady) {
     return pick(
-      `Google Drive 已连接：${authStore.storageProfile?.driveFolderName || "doc-tor-storage"}`,
-      `Google Drive ready: ${authStore.storageProfile?.driveFolderName || "doc-tor-storage"}`,
+      `Google Drive 已连接：${authStore.storageProfile?.driveFolderName || DEFAULT_DRIVE_FOLDER_NAME}`,
+      `Google Drive ready: ${authStore.storageProfile?.driveFolderName || DEFAULT_DRIVE_FOLDER_NAME}`,
     );
   }
   if (authStore.isDriveStorageBound) {

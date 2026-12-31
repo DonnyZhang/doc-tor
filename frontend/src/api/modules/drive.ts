@@ -11,7 +11,6 @@ import type {
   DriveScanResponse,
   DriveStatusResponse,
   DriveStorageAboutResponse,
-  DriveStorageFilesResponse,
   DriveStorageSetupResponse,
   DriveStorageSyncResponse,
   DriveSyncItem,
@@ -46,12 +45,6 @@ export const driveApi = {
     });
   },
 
-  listUserStorageFiles(folderId?: string): Promise<DriveStorageFilesResponse> {
-    return apiRequest<DriveStorageFilesResponse>("/api/v1/drive/storage/files", {
-      params: folderId ? { folder_id: folderId } : undefined,
-    });
-  },
-
   syncUserStorage(payload: {
     folder_id?: string;
     folder_name?: string;
@@ -72,18 +65,6 @@ export const driveApi = {
       method: "POST",
       body,
     });
-  },
-
-  downloadUserStorageFile(
-    fileId: string,
-    fallbackFilename: string,
-    inline?: boolean,
-  ): Promise<void> {
-    return apiDownloadBlob(
-      `/api/v1/drive/storage/files/${encodeURIComponent(fileId)}/download`,
-      fallbackFilename,
-      inline !== undefined ? { inline } : undefined,
-    );
   },
 
   fetchDriveItemArtifactText(
@@ -107,16 +88,6 @@ export const driveApi = {
       `/api/v1/drive/items/${encodeURIComponent(itemId)}/artifacts/${encodeArtifactRefPath(artifactRef)}`,
       fallbackName,
       { inline: false },
-    );
-  },
-
-  trashUserStorageFile(fileId: string, permanent = false): Promise<{ file_id: string; trashed: boolean }> {
-    return apiRequest<{ file_id: string; trashed: boolean }>(
-      `/api/v1/drive/storage/files/${encodeURIComponent(fileId)}`,
-      {
-        method: "DELETE",
-        params: permanent ? { permanent: true } : undefined,
-      },
     );
   },
 
@@ -159,16 +130,6 @@ export const driveApi = {
       method: "DELETE",
       params: { retract_documents: retractDocuments || undefined },
     });
-  },
-
-  uploadToWatch(watchId: string, file: File, relSubdir = ""): Promise<Record<string, unknown>> {
-    const fd = new FormData();
-    fd.append("file", file);
-    if (relSubdir.trim()) fd.append("rel_subdir", relSubdir.trim());
-    return apiRequest<Record<string, unknown>>(
-      `/api/v1/drive/watches/${encodeURIComponent(watchId)}/upload`,
-      { method: "POST", body: fd },
-    );
   },
 
   scan(options?: { watch_id?: string | null; auto_process?: boolean | null }): Promise<DriveScanResponse> {

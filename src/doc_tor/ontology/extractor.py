@@ -10,7 +10,7 @@ from collections.abc import Callable
 from typing import Any
 
 from doc_tor.llm.base import LLMProvider
-from doc_tor.llm.byok import is_real_llm
+from doc_tor.llm.local import HeuristicLLMProvider
 from doc_tor.models.document import Chunk, Document
 from doc_tor.models.ontology import EntityInstance, ExtractionResult, OntologyType, RelationLink
 from doc_tor.processing_log import cap_log_items
@@ -339,7 +339,7 @@ class OntologyExtractor:
                 },
             )
         fallback_reason: str | None = None
-        if is_real_llm(self.llm):
+        if not isinstance(self.llm, HeuristicLLMProvider):
             try:
                 llm_result = self._extract_with_llm(
                     document,

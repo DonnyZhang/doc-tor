@@ -30,6 +30,7 @@ from typing import Any
 
 import httpx
 
+from doc_tor.drive.protocol import DEFAULT_DRIVE_FOLDER_NAME
 from doc_tor.ingestion.converter import EXTENSION_TO_FORMAT
 from doc_tor.models.drive import DriveRemoteFile, parse_drive_folder_ref
 from doc_tor.storage.gdrive import (
@@ -1345,13 +1346,13 @@ class GoogleDriveRestProvider(DriveFolderProvider):
 
     def ensure_root_folder(
         self,
-        folder_name: str = "doc-tor-storage",
+        folder_name: str = DEFAULT_DRIVE_FOLDER_NAME,
         *,
         parent_id: str | None = None,
     ) -> dict[str, Any]:
         """Find or create a dedicated Google Drive folder via Drive REST API v3."""
         self._get_auth(require_write=True)
-        clean_name = (folder_name or "doc-tor-storage").strip()
+        clean_name = (folder_name or DEFAULT_DRIVE_FOLDER_NAME).strip()
         if not clean_name or "/" in clean_name or "\\" in clean_name:
             raise DriveSyncError(
                 f"Invalid Google Drive folder name '{folder_name}' "

@@ -5,7 +5,6 @@ from __future__ import annotations
 import hmac
 import json
 import re
-import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -35,7 +34,6 @@ from doc_tor.api.routes import (
     wiki,
 )
 from doc_tor.config import Settings
-from doc_tor.llm.byok import byok_llm_context, is_byok_active, is_real_llm, unwrap_llm
 from doc_tor.mcp.server import OntologyMCPServer
 from doc_tor.pipeline import KnowledgeBase
 
@@ -98,36 +96,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
             return await call_next(request)
 
-    class _BYOKLLMMiddleware:
-        """Pure ASGI middleware keeping per-request BYOK context alive through SSE streams."""
-
-        def __init__(self, app: Any) -> None:
-            self.app = app
-
-        async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-            if scope.get("type") != "http":
-                await self.app(scope, receive, send)
-                return
-            path = str(scope.get("path") or "")
-            is_api = (
-                path == "/api/v1"
-                or path.startswith("/api/v1/")
-                or path == "/api/v2"
-                or path.startswith("/api/v2/")
-                or path == "/mcp"
-            )
-            if not is_api:
-                await self.app(scope, receive, send)
-                return
-            raw_headers = {
-                k.decode("latin-1"): v.decode("latin-1")
-                for k, v in (scope.get("headers") or [])
-            }
-            with byok_llm_context(raw_headers, timeout=resolved_settings.llm_timeout):
-                await self.app(scope, receive, send)
-
-    application.add_middleware(_BYOKLLMMiddleware)
-
     @application.get("/health", tags=["system"])
     def health() -> dict[str, str]:
         return {"status": "ok", "version": __version__}
@@ -135,57 +103,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @application.get("/api/v1/doctor", tags=["system"])
     def doctor(request: Request, check_network: bool = False) -> dict[str, Any]:
         return request.app.state.kb.doctor(check_network=check_network)
-
-    @application.post("/api/v1/llm/test", tags=["system"])
-    def test_llm_connection(request: Request) -> dict[str, Any]:
-        """Probe the active LLM (per-request BYOK override if headers set, else server default)."""
-        llm = request.app.state.kb.llm
-        source = "byok" if is_byok_active() else "server"
-        concrete = unwrap_llm(llm)
-        provider_name = type(concrete).__name__
-        model_name = str(getattr(concrete, "model", "") or "")
-        base_url = str(getattr(concrete, "base_url", "") or "")
-        if not is_real_llm(llm):
-            return {
-                "ok": False,
-                "source": source,
-                "provider": provider_name,
-                "model": model_name,
-                "base_url": base_url,
-                "latency_ms": 0,
-                "reply": "",
-                "error": "No real LLM configured (offline heuristic mode).",
-            }
-        started = time.perf_counter()
-        try:
-            reply = llm.complete(
-                "Reply with the single word OK.",
-                system="Respond concisely with OK.",
-                temperature=0.0,
-            )
-            latency_ms = int((time.perf_counter() - started) * 1000)
-            return {
-                "ok": True,
-                "source": source,
-                "provider": provider_name,
-                "model": model_name,
-                "base_url": base_url,
-                "latency_ms": latency_ms,
-                "reply": (reply or "").strip()[:120],
-                "error": None,
-            }
-        except Exception as exc:
-            latency_ms = int((time.perf_counter() - started) * 1000)
-            return {
-                "ok": False,
-                "source": source,
-                "provider": provider_name,
-                "model": model_name,
-                "base_url": base_url,
-                "latency_ms": latency_ms,
-                "reply": "",
-                "error": f"{type(exc).__name__}: {str(exc)[:240]}",
-            }
 
     @application.post("/api/v1/reindex", tags=["system"])
     def reindex(request: Request) -> dict[str, Any]:

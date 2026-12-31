@@ -4,7 +4,6 @@ import type {
   DocumentDissection,
   DocumentItem,
   DocumentLogsResponse,
-  DocumentQueueDriveResponse,
   DocumentTagCount,
   IngestDocumentResult,
   LinkMLBuildResult,
@@ -143,22 +142,6 @@ export const documentsApi = {
       method: "POST",
       body,
     });
-  },
-  queueToDrive(
-    docId: string,
-    options?: { driveFolderId?: string; driveFolderName?: string },
-  ): Promise<DocumentQueueDriveResponse> {
-    const body: Record<string, unknown> = {
-      ...(options?.driveFolderId ? { drive_folder_id: options.driveFolderId } : {}),
-      ...(options?.driveFolderName ? { drive_folder_name: options.driveFolderName } : {}),
-    };
-    return apiRequest<DocumentQueueDriveResponse>(
-      `/api/v1/documents/${encodeURIComponent(docId)}/queue-drive`,
-      {
-        method: "POST",
-        body,
-      },
-    );
   },
   importLinkML(payload: ImportLinkMLPayload): Promise<LinkMLImportResult> {
     const body: Record<string, unknown> = {

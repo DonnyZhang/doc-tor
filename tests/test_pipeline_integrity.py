@@ -207,13 +207,11 @@ def test_doctor_structure(tmp_path: Path) -> None:
         "llm_provider",
         "llm_preset",
         "llm_model",
-        "llm_source",
         "embedding_provider",
         "embedding_model",
         "reranker_provider",
         "jina_api_key_set",
     }
-    assert providers["llm_source"] == "server"
     assert providers["jina_api_key_set"] is False
     assert "network" not in report
     kb.close()

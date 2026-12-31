@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { ApiError } from "@/api/client";
 import { driveApi } from "@/api/modules/drive";
 import FluentBadge, { type BadgeTone } from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
@@ -105,6 +106,20 @@ const activeDriveFolderName = computed(() =>
 const hasManifestSource = computed(() =>
   Boolean(selectedWatchId.value || activeDriveFolderId.value),
 );
+
+const activeWatch = computed(() =>
+  selectedWatchId.value
+    ? driveStore.watches.find((w) => w.id === selectedWatchId.value) ?? null
+    : null,
+);
+
+const requiresDriveTokenForManifest = computed(() => {
+  if (activeDriveFolderId.value) return true;
+  if (!selectedWatchId.value) return false;
+  // Unknown / not-yet-loaded watch or drive_api watch requires a valid Drive OAuth token
+  if (!activeWatch.value) return true;
+  return activeWatch.value.provider === "drive_api";
+});
 
 const isImportBusy = computed(
   () => globalImporting.value || Boolean(importingDocId.value) || driveStore.actionBusy,
@@ -238,7 +253,7 @@ function resolveContext(): { folder_id?: string; folder_name?: string; watch_id?
 }
 
 async function ensureInteractiveDriveAuth(): Promise<boolean> {
-  if (!activeDriveFolderId.value) return true;
+  if (!activeDriveFolderId.value && activeWatch.value?.provider !== "drive_api") return true;
   if (authStore.hasValidDriveToken) return true;
   const ok = await authStore.reconnectDrive("drive");
   if (!ok) {
@@ -251,6 +266,16 @@ async function ensureInteractiveDriveAuth(): Promise<boolean> {
     return false;
   }
   return true;
+}
+
+async function handleManifestWatchError(err: unknown, watchId?: string): Promise<boolean> {
+  if (watchId && err instanceof ApiError && err.status === 404) {
+    driveStore.clearStaleActiveWatch(watchId);
+    manifest.value = null;
+    await driveStore.fetchWatches().catch(() => {});
+    return true;
+  }
+  return false;
 }
 
 function itemStatusBadge(status: string): { tone: BadgeTone; label: string } {
@@ -320,12 +345,20 @@ const silentFetchManifestAction = useAsyncAction(
       manifest.value = null;
       return null;
     }
-    if (ctx.folder_id && !authStore.hasValidDriveToken) return null;
+    if (requiresDriveTokenForManifest.value && !authStore.hasValidDriveToken) return null;
     const seq = ++manifestRequestSeq;
-    const res = await driveApi.getAgentManifest({
-      folder_id: ctx.folder_id,
-      watch_id: ctx.watch_id,
-    });
+    let res: AgentManifestResponse;
+    try {
+      res = await driveApi.getAgentManifest({
+        folder_id: ctx.folder_id,
+        watch_id: ctx.watch_id,
+      });
+    } catch (err) {
+      if (await handleManifestWatchError(err, ctx.watch_id)) {
+        return null;
+      }
+      throw err;
+    }
     if (seq !== manifestRequestSeq) return null;
     manifest.value = res;
     if (res.counts.completed > 0 || res.counts.failed > 0) {
@@ -349,10 +382,24 @@ const refreshManifestAction = useAsyncAction(async () => {
   }
   if (!(await ensureInteractiveDriveAuth())) return;
   const seq = ++manifestRequestSeq;
-  const res = await driveApi.getAgentManifest({
-    folder_id: ctx.folder_id,
-    watch_id: ctx.watch_id,
-  });
+  let res: AgentManifestResponse;
+  try {
+    res = await driveApi.getAgentManifest({
+      folder_id: ctx.folder_id,
+      watch_id: ctx.watch_id,
+    });
+  } catch (err) {
+    if (await handleManifestWatchError(err, ctx.watch_id)) {
+      toast.info(
+        pick(
+          "所选同步目录已不存在，已自动刷新目录列表。",
+          "Selected sync folder no longer exists; refreshed watch list.",
+        ),
+      );
+      return;
+    }
+    throw err;
+  }
   if (seq !== manifestRequestSeq) return;
   manifest.value = res;
   toast.success(
@@ -485,10 +532,11 @@ function stopAutoCheckInterval() {
 function syncAutoCheckInterval() {
   stopAutoCheckInterval();
   if (!autoCheckEnabled.value || !hasManifestSource.value) return;
+  if (requiresDriveTokenForManifest.value && !authStore.hasValidDriveToken) return;
   autoCheckTimer = setInterval(() => {
     if (document.visibilityState === "hidden") return;
     if (!hasManifestSource.value || silentFetchManifestAction.loading.value) return;
-    if (activeDriveFolderId.value && !authStore.hasValidDriveToken) return;
+    if (requiresDriveTokenForManifest.value && !authStore.hasValidDriveToken) return;
     void silentFetchManifestAction.run();
   }, AUTO_CHECK_INTERVAL_MS);
 }
@@ -508,15 +556,34 @@ watch(
 );
 
 watch(
-  () => [autoCheckEnabled.value, authStore.isDriveStorageReady] as const,
-  () => {
+  () =>
+    [
+      autoCheckEnabled.value,
+      authStore.isDriveStorageReady,
+      authStore.hasValidDriveToken,
+      activeWatch.value?.provider,
+    ] as const,
+  ([enabled, , hasToken, nextProvider], prev) => {
     syncAutoCheckInterval();
+    const tokenJustReady = hasToken && !prev?.[2];
+    const prevProvider = prev?.[3];
+    const providerJustResolvedNonDrive =
+      Boolean(nextProvider && nextProvider !== "drive_api") &&
+      (!prevProvider || prevProvider === "drive_api");
+    if (
+      hasManifestSource.value &&
+      !manifest.value &&
+      !silentFetchManifestAction.loading.value &&
+      ((enabled && tokenJustReady) || providerJustResolvedNonDrive)
+    ) {
+      void silentFetchManifestAction.run();
+    }
   },
 );
 
 onMounted(() => {
   if (hasManifestSource.value) {
-    if (!activeDriveFolderId.value || authStore.hasValidDriveToken) {
+    if (!requiresDriveTokenForManifest.value || authStore.hasValidDriveToken) {
       void silentFetchManifestAction.run();
     }
     syncAutoCheckInterval();

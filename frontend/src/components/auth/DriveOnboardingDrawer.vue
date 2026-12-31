@@ -8,6 +8,7 @@ import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
 import { useAuthStore } from "@/stores/auth";
 import type { DriveStorageSetupResponse } from "@/types/api";
+import { DEFAULT_DRIVE_FOLDER_NAME } from "@/utils/linkmlDetect";
 
 const emit = defineEmits<{
   (e: "configured"): void;
@@ -23,7 +24,7 @@ const stepHeadingRef = ref<HTMLElement | null>(null);
 
 const step = ref<1 | 2 | 3>(1);
 const setupMode = ref<"create" | "bind">("create");
-const folderName = ref("doc-tor-storage");
+const folderName = ref(DEFAULT_DRIVE_FOLDER_NAME);
 const existingFolderRef = ref("");
 const setupResult = ref<DriveStorageSetupResponse | null>(null);
 const bindError = ref<string | null>(null);
@@ -63,7 +64,7 @@ watch(
     if (isOpen) {
       step.value = authStore.hasValidDriveToken ? 2 : 1;
       setupMode.value = "create";
-      folderName.value = authStore.storageProfile?.driveFolderName || "doc-tor-storage";
+      folderName.value = authStore.storageProfile?.driveFolderName || DEFAULT_DRIVE_FOLDER_NAME;
       existingFolderRef.value = authStore.storageProfile?.driveFolderId || "";
       setupResult.value = null;
       bindError.value = null;
@@ -103,7 +104,7 @@ const confirmSetupAction = useAsyncAction(async () => {
   try {
     const res = await authStore.setupDriveStorage({
       mode: setupMode.value,
-      folderName: folderName.value.trim() || "doc-tor-storage",
+      folderName: folderName.value.trim() || DEFAULT_DRIVE_FOLDER_NAME,
       folderRef: existingFolderRef.value.trim(),
     });
     setupResult.value = res;
@@ -235,8 +236,8 @@ const syncExistingAction = useAsyncAction(async () => {
                 <span class="f-muted">
                   {{
                     pick(
-                      "粘贴已存在的 Google Drive 文件夹链接或 Folder ID（例如您之前创建的 doc-tor-inbox）。",
-                      "Paste an existing Google Drive folder URL or Folder ID.",
+                      `粘贴已存在的 Google Drive 文件夹链接或 Folder ID（自动创建模式默认使用 ${DEFAULT_DRIVE_FOLDER_NAME}）。`,
+                      `Paste an existing Google Drive folder URL or Folder ID (auto-create defaults to ${DEFAULT_DRIVE_FOLDER_NAME}).`,
                     )
                   }}
                 </span>
@@ -255,7 +256,7 @@ const syncExistingAction = useAsyncAction(async () => {
               spellcheck="false"
               maxlength="120"
               required
-              placeholder="doc-tor-storage"
+              :placeholder="DEFAULT_DRIVE_FOLDER_NAME"
             />
           </label>
 

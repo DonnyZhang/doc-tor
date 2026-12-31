@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from doc_tor.drive.manifest import DriveManifestManager, ManifestItem
 from doc_tor.drive.protocol import (
     AGENT_PROTOCOL_FILENAME,
+    DEFAULT_DRIVE_FOLDER_NAME,
     TASK_LIST_FILENAMES,
     classify_yaml_artifact,
     extract_linkml_artifact_stem,
@@ -110,11 +111,10 @@ def _is_yaml_filename(name: str) -> bool:
 def _artifact_owner_dir(rel_path: str) -> tuple[str | None, bool]:
     """Return ``(normalized_source_dir_key, is_in_linkml_subdir)`` for an artifact path."""
     dir_segs, _ = _split_rel_path(rel_path)
-    if dir_segs and is_linkml_output_dir(dir_segs[-1]):
-        owner = "/".join(_nfc_lower(seg) for seg in dir_segs[:-1])
-        return owner, True
-    if any(is_linkml_output_dir(seg) for seg in dir_segs):
-        return None, True
+    for idx, seg in enumerate(dir_segs):
+        if is_linkml_output_dir(seg):
+            owner = "/".join(_nfc_lower(s) for s in dir_segs[:idx])
+            return owner, True
     owner = "/".join(_nfc_lower(seg) for seg in dir_segs)
     return owner, False
 
@@ -143,35 +143,54 @@ def _match_artifacts_for_source(
     flat_art_map: dict[tuple[str, str], list[DriveRemoteFile]],
     stem_sources_in_dir: dict[tuple[str, str], list[DriveRemoteFile]],
 ) -> tuple[list[DriveRemoteFile], str | None, str]:
-    """Match same-dir ``LinkML/`` or flat handoff artifacts to a source file."""
+    """Match same-dir ``LinkML/`` (or root fallback) and flat handoff artifacts to a source."""
     src_dir = _source_dir_key(src_rf.rel_path)
     full_name_key = _nfc_lower(src_rf.name)
     src_stem = extract_source_stem_for_linkml(src_rf.name)
 
-    # 1. Priority: LinkML/ artifact matching full source filename + extension.
+    def _check_stem_hits(
+        stem_hits: list[DriveRemoteFile],
+    ) -> tuple[list[DriveRemoteFile], str | None, str]:
+        siblings = stem_sources_in_dir.get((src_dir, src_stem), [])
+        if len(siblings) > 1:
+            sibling_names = ", ".join(sorted(s.name for s in siblings))
+            art_names = ", ".join(sorted(a.rel_path for a in stem_hits))
+            msg = (
+                f"{_AMBIGUITY_ERROR_PREFIX} '{src_stem}'"
+                f"（源文件：{sibling_names}），"
+                f"且产物 {art_names} 未包含完整原文件名，已暂缓自动配对；"
+                "请将产物重命名为包含完整原文件名的形式（例如 "
+                f"LinkML/{src_rf.name}.yaml）以消除歧义。"
+            )
+            return [], None, msg
+        return stem_hits, "linkml_subdir", ""
+
+    # 1. Priority: same-dir LinkML/ artifact matching full source filename + extension.
     exact_hits = subdir_art_map.get((src_dir, full_name_key), [])
     if exact_hits:
         return exact_hits, "linkml_subdir", ""
 
-    # 2. LinkML/ artifact matching stem (guarded against multi-extension ambiguity).
+    # 2. Same-dir LinkML/ artifact matching stem (guarded against multi-extension ambiguity).
     if src_stem:
         stem_hits = subdir_art_map.get((src_dir, src_stem), [])
         if stem_hits:
-            siblings = stem_sources_in_dir.get((src_dir, src_stem), [])
-            if len(siblings) > 1:
-                sibling_names = ", ".join(sorted(s.name for s in siblings))
-                art_names = ", ".join(sorted(a.rel_path for a in stem_hits))
-                msg = (
-                    f"{_AMBIGUITY_ERROR_PREFIX} '{src_stem}'"
-                    f"（源文件：{sibling_names}），"
-                    f"且产物 {art_names} 未包含完整原文件名，已暂缓自动配对；"
-                    "请将产物重命名为包含完整原文件名的形式（例如 "
-                    f"LinkML/{src_rf.name}.yaml）以消除歧义。"
-                )
-                return [], None, msg
-            return stem_hits, "linkml_subdir", ""
+            return _check_stem_hits(stem_hits)
 
-    # 3. Fallback: flat directory handoff artifacts matching stem or document_id.
+    # 3. Subfolder source fallback to root LinkML/ artifact (full name, then stem),
+    # skipped when a root source file already exists for that key.
+    if src_dir != "":
+        root_siblings = stem_sources_in_dir.get(("", src_stem), []) if src_stem else []
+        has_root_exact_owner = any(_nfc_lower(s.name) == full_name_key for s in root_siblings)
+        if not has_root_exact_owner:
+            root_exact_hits = subdir_art_map.get(("", full_name_key), [])
+            if root_exact_hits:
+                return root_exact_hits, "linkml_subdir", ""
+        if src_stem and not root_siblings:
+            root_stem_hits = subdir_art_map.get(("", src_stem), [])
+            if root_stem_hits:
+                return _check_stem_hits(root_stem_hits)
+
+    # 4. Fallback: flat directory handoff artifacts matching stem or document_id.
     flat_hits: list[DriveRemoteFile] = []
     if src_stem:
         flat_hits.extend(flat_art_map.get((src_dir, src_stem), []))
@@ -699,6 +718,12 @@ class DriveSyncService:
                 _, task_entries = _read_task_list(prov, watch.folder_ref)
             except Exception as exc:
                 err_msg = str(exc)
+                logger.warning(
+                    "Drive scan failed for watch '%s' (%s): %s",
+                    watch.name,
+                    watch.id,
+                    err_msg,
+                )
                 errors.append({"watch_id": watch.id, "watch_name": watch.name, "error": err_msg})
                 self.kb.db.upsert_drive_watch(
                     watch.model_copy(
@@ -2025,7 +2050,7 @@ class DriveSyncService:
 
         resolved_url = folder_url or f"https://drive.google.com/drive/folders/{clean_id}"
         created = self.create_watch(
-            name=(folder_name or "doc-tor-storage").strip(),
+            name=(folder_name or DEFAULT_DRIVE_FOLDER_NAME).strip(),
             folder_ref=clean_id,
             provider=DriveProviderKind.DRIVE_API.value,
             auto_process_mode=auto_process_mode,
@@ -2084,7 +2109,7 @@ class DriveSyncService:
         *,
         access_token: str,
         mode: str = "create",
-        folder_name: str = "doc-tor-storage",
+        folder_name: str = DEFAULT_DRIVE_FOLDER_NAME,
         folder_ref: str = "",
         auto_process_mode: str = "manual_confirm",
     ) -> dict[str, Any]:
@@ -2101,7 +2126,7 @@ class DriveSyncService:
                 quota_info = None
 
             if clean_mode == "create":
-                folder = prov.ensure_root_folder(folder_name or "doc-tor-storage")
+                folder = prov.ensure_root_folder(folder_name or DEFAULT_DRIVE_FOLDER_NAME)
                 folder_id = folder["folder_id"]
                 resolved_name = folder["folder_name"]
                 folder_url = folder["folder_url"]
