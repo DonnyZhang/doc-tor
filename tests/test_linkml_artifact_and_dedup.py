@@ -387,7 +387,7 @@ def test_linkml_subdir_matching_cases_chinese_dots_priority_and_ambiguity(tmp_pa
             folder_ref=str(drive_dir),
             provider="local_mirror",
         )
-        kb.drive.scan(watch_id=watch.id)
+        kb.drive.scan(watch_id=watch.id, auto_import_linkml=False)
         items = {it.rel_path: it for it in kb.drive.list_items(watch_id=watch.id)}
 
         # 已检测到产物的原文件自动标记 linkml_completed
@@ -478,7 +478,7 @@ def test_processed_item_does_not_regress_and_import_backfills_processed(tmp_path
         (drive_dir / "LinkML" / "already_done.yaml").write_text(schema_a, encoding="utf-8")
         (drive_dir / "LinkML" / "waiting_import.yaml").write_text(schema_w, encoding="utf-8")
 
-        kb.drive.scan(watch_id=watch.id)
+        kb.drive.scan(watch_id=watch.id, auto_import_linkml=False)
         after_scan = {it.name: it for it in kb.drive.list_items(watch_id=watch.id)}
 
         # 已 processed 且源 checksum 未变 -> 严禁回退为 linkml_completed，仅补充产物信息
@@ -871,7 +871,10 @@ def test_queued_handoff_detects_linkml_subdir_and_backfill_stays_processed(tmp_p
         schema_yaml, data_yaml = _schema_and_data(doc_id)
         (mirror_dir / "LinkML" / f"{doc_id}.yaml").write_text(schema_yaml, encoding="utf-8")
 
-        client.post("/api/v1/drive/scan", json={"watch_id": watch_id})
+        client.post(
+            "/api/v1/drive/scan",
+            json={"watch_id": watch_id, "auto_import_linkml": False},
+        )
         after_detect = kb.db.get_drive_sync_item(src_item.id)
         assert after_detect is not None
         assert after_detect.sync_status == DriveItemStatus.LINKML_COMPLETED.value
@@ -926,7 +929,10 @@ def test_artifact_ignore_unignore_retract_guards_and_linkml_completed_unignore(
             },
         ).json()
         watch_id = watch["id"]
-        client.post("/api/v1/drive/scan", json={"watch_id": watch_id})
+        client.post(
+            "/api/v1/drive/scan",
+            json={"watch_id": watch_id, "auto_import_linkml": False},
+        )
 
         art_items = kb.drive.list_items(watch_id=watch_id, status="linkml_artifact")
         assert len(art_items) == 1

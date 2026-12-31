@@ -21,6 +21,7 @@ from doc_tor.api.drive_helpers import (
 )
 from doc_tor.drive.protocol import DEFAULT_DRIVE_FOLDER_NAME
 from doc_tor.drive.service import _guess_artifact_content_type
+from doc_tor.ontology.linkml_importer import LinkMLImportError
 from doc_tor.pipeline import KnowledgeBase
 from doc_tor.storage.gdrive import DriveSyncError
 
@@ -107,6 +108,7 @@ class UpdateDriveWatchRequest(BaseModel):
 class ScanDriveRequest(BaseModel):
     watch_id: str | None = None
     auto_process: bool | None = None
+    auto_import_linkml: bool = True
 
 
 class ProcessDriveRequest(BaseModel):
@@ -129,6 +131,7 @@ class DriveStorageSyncRequest(BaseModel):
     folder_name: str = ""
     folder_url: str = ""
     auto_process: bool | None = None
+    auto_import_linkml: bool = True
     wait: bool = False
 
 
@@ -219,6 +222,7 @@ async def sync_drive_storage(
             folder_name=effective_folder_name,
             folder_url=body.folder_url,
             auto_process=body.auto_process,
+            auto_import_linkml=body.auto_import_linkml,
             wait=body.wait,
         )
     except ValueError as exc:
@@ -434,6 +438,7 @@ async def scan_drive_watches(
             watch_id=effective_watch_id,
             trigger="api",
             auto_process=body.auto_process,
+            auto_import_linkml=body.auto_import_linkml,
             wait_auto=False,
             access_token=_drive_token(request),
         )
@@ -500,6 +505,29 @@ async def get_drive_item_artifact(
             "Content-Disposition": _build_content_disposition(filename, inline=inline),
         },
     )
+
+
+@router.post("/items/{item_id}/import-linkml")
+async def import_drive_item_linkml(item_id: str, request: Request) -> dict[str, Any]:
+    """Manually trigger or retry deterministic LinkML ontology import for a Drive item."""
+    try:
+        item, import_result = await run_in_threadpool(
+            _kb(request).drive.import_item_linkml,
+            item_id,
+            access_token=_drive_token(request),
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except LinkMLImportError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except DriveSyncError as exc:
+        raise _map_drive_error(exc) from exc
+    return {
+        "item": item.model_dump(mode="json"),
+        "import_result": import_result,
+    }
 
 
 @router.post("/items/{item_id}/ignore")

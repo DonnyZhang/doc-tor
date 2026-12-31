@@ -16,17 +16,18 @@
   --color-brand-foreground-1: #0f6cbd;
   --color-brand-foreground-2: #115ea3;
   --color-brand-foreground-link: #115ea3;
+  --color-brand-foreground-on-brand: #ffffff;
   --color-brand-stroke-1: #0f6cbd;
   --color-brand-stroke-2: #b4d6fa;
 
   /* --- Neutral Surfaces (Mica / Smoke / Elevated Card) --- */
   --color-neutral-background-1: #ffffff;
-  --color-neutral-background-1-hover: #f5f5f5;
-  --color-neutral-background-1-pressed: #e0e0e0;
-  --color-neutral-background-1-selected: #ebebeb;
-  --color-neutral-background-2: #fafafa;
-  --color-neutral-background-3: #f3f3f3;
-  --color-neutral-background-4: #f0f0f0;
+  --color-neutral-background-1-hover: #f6f6f6;
+  --color-neutral-background-1-pressed: #e6e6e6;
+  --color-neutral-background-1-selected: #ededed;
+  --color-neutral-background-2: #f9f9f9;
+  --color-neutral-background-3: #f4f4f4;
+  --color-neutral-background-4: #efefef;
   --color-neutral-background-5: #e6e6e6;
   --color-neutral-background-subtle: transparent;
   --color-neutral-background-subtle-hover: rgba(0, 0, 0, 0.04);
@@ -35,19 +36,19 @@
   --color-neutral-acrylic: rgba(255, 255, 255, 0.84);
   --color-neutral-backdrop: rgba(0, 0, 0, 0.34);
 
-  /* --- Neutral Foregrounds --- */
-  --color-neutral-foreground-1: #242424;
-  --color-neutral-foreground-2: #424242;
+  /* --- Neutral Foregrounds (3 quiet text roles >= 4.5:1 on light canvas) --- */
+  --color-neutral-foreground-1: #1f1f1f;
+  --color-neutral-foreground-2: #4a4a4a;
   --color-neutral-foreground-3: #616161;
-  --color-neutral-foreground-4: #707070;
+  --color-neutral-foreground-4: #6b6b6b;
   --color-neutral-foreground-disabled: #bdbdbd;
   --color-neutral-foreground-on-brand: #ffffff;
 
-  /* --- Neutral Strokes --- */
-  --color-neutral-stroke-1: #d1d1d1;
-  --color-neutral-stroke-1-hover: #c7c7c7;
-  --color-neutral-stroke-2: #e0e0e0;
-  --color-neutral-stroke-3: #edece9;
+  /* --- Neutral Strokes (Low-opacity hairlines) --- */
+  --color-neutral-stroke-1: #d4d4d4;
+  --color-neutral-stroke-1-hover: #bfbfbf;
+  --color-neutral-stroke-2: rgba(0, 0, 0, 0.1);
+  --color-neutral-stroke-3: rgba(0, 0, 0, 0.06);
   --color-neutral-stroke-accessible: #616161;
   --color-stroke-focus-2: #0f6cbd;
 
@@ -56,41 +57,41 @@
   --color-status-success-fg: #107c10;
   --color-status-success-border: #9fd89f;
 
-  --color-status-warning-bg: #fff9f5;
-  --color-status-warning-fg: #bc4b09;
+  --color-status-warning-bg: #fff8f3;
+  --color-status-warning-fg: #a84106;
   --color-status-warning-border: #fdcfb4;
 
   --color-status-danger-bg: #fdf3f4;
-  --color-status-danger-fg: #c50f1f;
+  --color-status-danger-fg: #b90e1c;
   --color-status-danger-border: #eeacb2;
 
-  --color-status-info-bg: #ebf3fc;
+  --color-status-info-bg: #edf4fc;
   --color-status-info-fg: #0f6cbd;
   --color-status-info-border: #b4d6fa;
 
-  --color-status-neutral-bg: #f5f5f5;
-  --color-status-neutral-fg: #616161;
-  --color-status-neutral-border: #e0e0e0;
+  --color-status-neutral-bg: #f3f3f3;
+  --color-status-neutral-fg: #5c5c5c;
+  --color-status-neutral-border: #dedede;
 
-  /* --- Fluent 2 Typography --- */
+  /* --- Fluent 2 Typography (rem scale) --- */
   --font-family-base: "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont,
     "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", sans-serif;
   --font-family-mono: "Cascadia Code", "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo,
     Consolas, monospace;
 
-  --font-size-100: 10px;
-  --font-size-200: 12px;
-  --font-size-300: 14px;
-  --font-size-400: 16px;
-  --font-size-500: 20px;
-  --font-size-600: 24px;
-  --font-size-700: 28px;
+  --font-size-100: 0.75rem;
+  --font-size-200: 0.75rem;
+  --font-size-300: 0.875rem;
+  --font-size-400: 1rem;
+  --font-size-500: 1.25rem;
+  --font-size-600: 1.5rem;
+  --font-size-700: 1.75rem;
 
-  --line-height-200: 16px;
-  --line-height-300: 20px;
-  --line-height-400: 22px;
-  --line-height-500: 28px;
-  --line-height-600: 32px;
+  --line-height-200: 1.35;
+  --line-height-300: 1.45;
+  --line-height-400: 1.4;
+  --line-height-500: 1.35;
+  --line-height-600: 1.3;
 
   --font-weight-regular: 400;
   --font-weight-medium: 500;
@@ -152,36 +153,37 @@
   --color-brand-background-2-hover: #143b5e;
   --color-brand-foreground-1: #479ef5;
   --color-brand-foreground-2: #62abf5;
-  --color-brand-foreground-link: #479ef5;
+  --color-brand-foreground-link: #5caeff;
+  --color-brand-foreground-on-brand: #ffffff;
   --color-brand-stroke-1: #479ef5;
   --color-brand-stroke-2: #1b4f7c;
 
-  --color-neutral-background-1: #292929;
-  --color-neutral-background-1-hover: #333333;
-  --color-neutral-background-1-pressed: #1f1f1f;
-  --color-neutral-background-1-selected: #383838;
-  --color-neutral-background-2: #242424;
-  --color-neutral-background-3: #1f1f1f;
-  --color-neutral-background-4: #1a1a1a;
-  --color-neutral-background-5: #141414;
+  --color-neutral-background-1: #212121;
+  --color-neutral-background-1-hover: #2b2b2b;
+  --color-neutral-background-1-pressed: #1a1a1a;
+  --color-neutral-background-1-selected: #303030;
+  --color-neutral-background-2: #1b1b1b;
+  --color-neutral-background-3: #161616;
+  --color-neutral-background-4: #121212;
+  --color-neutral-background-5: #2c2c2c;
   --color-neutral-background-subtle-hover: rgba(255, 255, 255, 0.06);
-  --color-neutral-background-subtle-pressed: rgba(255, 255, 255, 0.09);
+  --color-neutral-background-subtle-pressed: rgba(255, 255, 255, 0.1);
   --color-neutral-background-subtle-selected: rgba(71, 158, 245, 0.16);
-  --color-neutral-acrylic: rgba(36, 36, 36, 0.86);
+  --color-neutral-acrylic: rgba(27, 27, 27, 0.88);
   --color-neutral-backdrop: rgba(0, 0, 0, 0.56);
 
-  --color-neutral-foreground-1: #ffffff;
-  --color-neutral-foreground-2: #d6d6d6;
-  --color-neutral-foreground-3: #adadad;
+  --color-neutral-foreground-1: #f5f5f5;
+  --color-neutral-foreground-2: #d0d0d0;
+  --color-neutral-foreground-3: #a6a6a6;
   --color-neutral-foreground-4: #999999;
   --color-neutral-foreground-disabled: #5c5c5c;
   --color-neutral-foreground-on-brand: #ffffff;
 
-  --color-neutral-stroke-1: #525252;
-  --color-neutral-stroke-1-hover: #666666;
-  --color-neutral-stroke-2: #3d3d3d;
-  --color-neutral-stroke-3: #333333;
-  --color-neutral-stroke-accessible: #adadad;
+  --color-neutral-stroke-1: #4a4a4a;
+  --color-neutral-stroke-1-hover: #606060;
+  --color-neutral-stroke-2: rgba(255, 255, 255, 0.11);
+  --color-neutral-stroke-3: rgba(255, 255, 255, 0.07);
+  --color-neutral-stroke-accessible: #a6a6a6;
   --color-stroke-focus-2: #62abf5;
 
   --color-status-success-bg: #102a14;

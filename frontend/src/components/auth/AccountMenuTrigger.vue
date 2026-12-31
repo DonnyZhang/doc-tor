@@ -21,18 +21,36 @@ const storageDotClass = computed(() => {
   return "is-idle";
 });
 
+const folderLabel = computed(() => {
+  return (
+    authStore.storageProfile?.driveFolderName?.trim() ||
+    authStore.storageProfile?.driveFolderId?.trim() ||
+    DEFAULT_DRIVE_FOLDER_NAME
+  );
+});
+
+const accountDisplayLabel = computed(() => {
+  if (authStore.isDriveStorageBound) {
+    return folderLabel.value;
+  }
+  return authStore.user?.displayName || authStore.user?.email || "Google";
+});
+
 const storageTooltip = computed(() => {
   if (!authStore.isSignedIn) {
     return pick("使用 Google 账号登录并绑定 Google Drive 存储", "Sign in with Google to use Google Drive storage");
   }
   if (authStore.isDriveStorageReady) {
     return pick(
-      `Google Drive 已连接：${authStore.storageProfile?.driveFolderName || DEFAULT_DRIVE_FOLDER_NAME}`,
-      `Google Drive ready: ${authStore.storageProfile?.driveFolderName || DEFAULT_DRIVE_FOLDER_NAME}`,
+      `默认上传目录：${folderLabel.value}`,
+      `Default Drive folder: ${folderLabel.value}`,
     );
   }
   if (authStore.isDriveStorageBound) {
-    return pick("Google Drive 已绑定，点击重新授权访问令牌", "Drive folder bound; click to reconnect Drive token");
+    return pick(
+      `已绑定目录 ${folderLabel.value}，点击重新授权访问令牌`,
+      `Bound folder ${folderLabel.value}; click to reconnect Drive token`,
+    );
   }
   return pick("尚未配置 Google Drive 存储目录", "Google Drive storage not configured yet");
 });
@@ -108,7 +126,7 @@ async function handleSignIn() {
       <span v-else class="f-account-avatar f-account-initials" aria-hidden="true">{{ initials }}</span>
       <span class="f-account-status-dot" :class="storageDotClass" aria-hidden="true" />
       <span class="f-account-name f-truncate">
-        {{ authStore.isDriveStorageBound ? authStore.storageProfile?.driveFolderName : authStore.user?.displayName }}
+        {{ accountDisplayLabel }}
       </span>
     </button>
   </div>
@@ -176,9 +194,9 @@ async function handleSignIn() {
   align-items: center;
   justify-content: center;
   background: var(--color-brand-background);
-  color: var(--color-brand-foreground-on-brand);
-  font-size: 11px;
-  font-weight: var(--font-weight-semibold);
+  color: var(--color-neutral-foreground-on-brand);
+  font-size: var(--font-size-200);
+  font-weight: var(--font-weight-medium);
 }
 
 .f-account-status-dot {

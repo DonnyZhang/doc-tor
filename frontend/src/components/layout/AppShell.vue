@@ -205,7 +205,7 @@ onBeforeUnmount(() => {
       </button>
 
       <div class="f-topbar-right">
-        <FluentButton appearance="primary" size="sm" @click="ingestOpen = true">
+        <FluentButton appearance="secondary" size="sm" @click="ingestOpen = true">
           + {{ t("add_cta") }}
         </FluentButton>
         <FluentButton
@@ -391,9 +391,8 @@ onBeforeUnmount(() => {
   height: var(--topbar-h);
   padding: 0 var(--space-l);
   display: grid;
-  grid-template-columns: auto minmax(0, 440px) auto;
+  grid-template-columns: 1fr minmax(0, 460px) 1fr;
   align-items: center;
-  justify-content: space-between;
   gap: var(--space-l);
   background: var(--color-neutral-background-3);
 }
@@ -403,6 +402,15 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: var(--space-s);
+  min-width: 0;
+}
+
+.f-topbar-left {
+  justify-self: start;
+}
+
+.f-topbar-right {
+  justify-self: end;
 }
 
 .f-mobile-menu-btn {
@@ -482,7 +490,7 @@ onBeforeUnmount(() => {
 }
 
 .f-kbd {
-  font-size: 11px;
+  font-size: var(--font-size-200);
   padding: 1px 5px;
   border-radius: var(--radius-small);
   background: var(--color-neutral-background-3);
@@ -544,7 +552,7 @@ onBeforeUnmount(() => {
 .f-nav-item.is-active {
   background: var(--color-neutral-background-1);
   color: var(--color-neutral-foreground-1);
-  font-weight: var(--font-weight-semibold);
+  font-weight: var(--font-weight-medium);
   box-shadow: var(--shadow-2);
 }
 
@@ -573,14 +581,14 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-circular);
   background: var(--color-status-warning-bg);
   color: var(--color-status-warning-fg);
-  font-size: 11px;
-  font-weight: var(--font-weight-semibold);
+  font-size: var(--font-size-200);
+  font-weight: var(--font-weight-medium);
   font-variant-numeric: tabular-nums;
 }
 
 .f-nav-count {
-  font-size: 11px;
-  font-weight: var(--font-weight-semibold);
+  font-size: var(--font-size-200);
+  font-weight: var(--font-weight-regular);
   color: var(--color-neutral-foreground-3);
   font-variant-numeric: tabular-nums;
 }
@@ -638,12 +646,12 @@ onBeforeUnmount(() => {
   border-top: 1px solid var(--color-neutral-stroke-2);
   border-inline-start: 1px solid var(--color-neutral-stroke-2);
   border-start-start-radius: 12px;
-  padding: var(--space-xxxl) 40px;
+  padding: var(--space-xxl) 36px;
   min-height: calc(100dvh - var(--topbar-h));
 }
 
 .f-workspace {
-  max-width: 1140px;
+  max-width: 1280px;
   margin: 0 auto;
 }
 

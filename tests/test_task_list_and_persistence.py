@@ -430,7 +430,7 @@ def test_scan_task_list_alignment_and_artifact_roundtrip(tmp_path: Path) -> None
         folder_ref=str(watch_dir),
         provider="local_mirror",
     )
-    res = kb.drive.scan(watch_id=watch.id)
+    res = kb.drive.scan(watch_id=watch.id, auto_import_linkml=False)
     assert res["errors"] == []
 
     # Default list hides standalone LinkML/ artifacts and task-list.json
@@ -468,7 +468,7 @@ def test_scan_task_list_alignment_and_artifact_roundtrip(tmp_path: Path) -> None
 
     # Verify corrupt task-list.json does not crash scan
     (watch_dir / "task-list.json").write_text("{corrupt", encoding="utf-8")
-    res_corrupt = kb.drive.scan(watch_id=watch.id)
+    res_corrupt = kb.drive.scan(watch_id=watch.id, auto_import_linkml=False)
     assert res_corrupt["errors"] == []
 
     kb.close()
@@ -1090,7 +1090,12 @@ def test_linklm_typo_folder_hiding_pairing_and_task_list_in_scan_and_storage(
     watch = kb.drive.ensure_watch_for_folder(mock.root_id, folder_name="doc-tor-inbox")
 
     # scan() hides LinkLM/ artifact from source list and pairs it with the .md doc
-    kb.drive.scan(watch_id=watch.id, access_token=mock.token, wait_auto=False)
+    kb.drive.scan(
+        watch_id=watch.id,
+        access_token=mock.token,
+        auto_import_linkml=False,
+        wait_auto=False,
+    )
     items = kb.drive.list_items(watch_id=watch.id, include_artifacts=False)
     assert len(items) == 1
     item = items[0]

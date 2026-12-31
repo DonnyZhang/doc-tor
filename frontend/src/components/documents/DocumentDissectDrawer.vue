@@ -317,7 +317,7 @@ async function copyJson() {
         :href="sourceUrl"
         target="_blank"
         rel="noopener noreferrer"
-        class="f-btn f-btn--subtle f-btn--sm"
+        class="f-link-btn is-sm"
       >
         {{ pick("查看原文 ↗", "Open Source ↗") }}
       </a>
@@ -335,7 +335,7 @@ async function copyJson() {
         :href="driveWebLink"
         target="_blank"
         rel="noopener noreferrer"
-        class="f-btn f-btn--subtle f-btn--sm"
+        class="f-link-btn is-sm"
       >
         {{ pick("Drive 查看 ↗", "Open Drive ↗") }}
       </a>

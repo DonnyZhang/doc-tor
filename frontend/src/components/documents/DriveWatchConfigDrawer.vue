@@ -182,8 +182,8 @@ const saveWatchAction = useAsyncAction(async (shouldScan = false) => {
   }
   toast.success(
     pick(
-      `已保存「${saved.name}」并完成扫描：新发现 ${scanRes.pending_new} 篇，云端更新 ${scanRes.pending_updated} 篇`,
-      `Saved '${saved.name}': ${scanRes.pending_new} new, ${scanRes.pending_updated} updated`,
+      `已保存「${saved.name}」并完成扫描：${driveStore.formatScanSummary(scanRes)}`,
+      `Saved '${saved.name}': ${driveStore.formatScanSummary(scanRes)}`,
     ),
   );
   resetForm();

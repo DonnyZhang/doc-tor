@@ -233,6 +233,7 @@ export const useDriveStore = defineStore("drive", () => {
   const startingJob = ref(false);
   const actionBusy = ref(false);
   const rowBusyIds = ref<string[]>([]);
+  const retryingImportIds = ref<string[]>([]);
   const pollingViewActive = ref(false);
 
   const trackedJob = ref<DriveSyncJob | null>(null);
@@ -720,9 +721,53 @@ export const useDriveStore = defineStore("drive", () => {
     }, POLL_INTERVAL_MS);
   }
 
+  function isRetryingImport(id: string): boolean {
+    return retryingImportIds.value.includes(id);
+  }
+
+  function markRetryingImport(id: string, busy: boolean): void {
+    if (!id) return;
+    if (busy) {
+      if (!retryingImportIds.value.includes(id)) {
+        retryingImportIds.value = [...retryingImportIds.value, id];
+      }
+    } else {
+      retryingImportIds.value = retryingImportIds.value.filter((item) => item !== id);
+    }
+  }
+
+  function formatScanSummary(res: DriveScanResponse): string {
+    const zhParts = [
+      `发现 ${res.total_discovered} 项`,
+      `新文档 ${res.pending_new}`,
+      `已更新 ${res.pending_updated}`,
+    ];
+    const enParts = [
+      `${res.total_discovered} discovered`,
+      `${res.pending_new} new`,
+      `${res.pending_updated} updated`,
+    ];
+    if (res.missing_remote > 0) {
+      zhParts.push(`已移除 ${res.missing_remote}`);
+      enParts.push(`${res.missing_remote} removed`);
+    }
+    const autoImported = res.auto_imported_count ?? 0;
+    const autoFailed = res.auto_import_failed_count ?? 0;
+    if (autoImported > 0) {
+      zhParts.push(`自动导入本体 ${autoImported}`);
+      enParts.push(`${autoImported} auto-imported`);
+    }
+    if (autoFailed > 0) {
+      zhParts.push(`导入失败 ${autoFailed}`);
+      enParts.push(`${autoFailed} import failed`);
+    }
+    return pick(zhParts.join(" · "), enParts.join(" · "));
+  }
+
   async function scanNow(
     watchId?: string | null,
     autoProcess?: boolean | null,
+    autoImportLinkML?: boolean,
   ): Promise<DriveScanResponse> {
     scanning.value = true;
     try {
@@ -730,8 +775,12 @@ export const useDriveStore = defineStore("drive", () => {
       const res = await driveApi.scan({
         watch_id: targetWatch,
         auto_process: autoProcess ?? null,
+        auto_import_linkml: autoImportLinkML,
       });
       await Promise.all([fetchStatus(), fetchWatches(), fetchItems()]);
+      if ((res.auto_imported_count ?? 0) > 0) {
+        await refreshLinkedStores();
+      }
       if (res.auto_job) {
         trackedJob.value = res.auto_job;
         if (res.auto_job.status === "running") {
@@ -745,6 +794,31 @@ export const useDriveStore = defineStore("drive", () => {
     } finally {
       scanning.value = false;
     }
+  }
+
+  async function importItemLinkML(itemId: string) {
+    return withRowBusy(itemId, async () => {
+      markRetryingImport(itemId, true);
+      try {
+        const res = await driveApi.importItemLinkML(itemId);
+        await Promise.all([fetchStatus(), fetchItems(), refreshLinkedStores()]);
+        const imported = res.import_result;
+        toast.success(
+          pick(
+            `已导入「${res.item.name}」：${imported.object_types_upserted} 类 · ${imported.entities_upserted} 实体 · ${imported.links_upserted} 关系`,
+            `Imported '${res.item.name}': ${imported.object_types_upserted} types · ${imported.entities_upserted} entities · ${imported.links_upserted} links`,
+          ),
+        );
+        return res;
+      } catch (err) {
+        await Promise.all([fetchStatus(), fetchItems()]);
+        const msg = err instanceof Error ? err.message : String(err);
+        toast.error(pick(`导入失败：${msg}`, `Import failed: ${msg}`));
+        throw err;
+      } finally {
+        markRetryingImport(itemId, false);
+      }
+    });
   }
 
   async function startProcessing(options?: {
@@ -812,6 +886,7 @@ export const useDriveStore = defineStore("drive", () => {
     startingJob,
     actionBusy,
     rowBusyIds,
+    retryingImportIds,
     pollingViewActive,
     isAnyActionBusy,
     counts,
@@ -821,6 +896,7 @@ export const useDriveStore = defineStore("drive", () => {
     recentJob,
     isJobRunning,
     isRowBusy,
+    isRetryingImport,
     withActionLock,
     withRowBusy,
     setPollingViewActive,
@@ -831,7 +907,9 @@ export const useDriveStore = defineStore("drive", () => {
     fetchItems,
     refreshAll,
     refreshLinkedStores,
+    formatScanSummary,
     scanNow,
+    importItemLinkML,
     startProcessing,
     cancelActiveJob,
     stopPolling,

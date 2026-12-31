@@ -1005,12 +1005,16 @@ export interface DriveExtractedSummary {
   links?: number;
   rules?: number;
   constraints?: number;
+  object_types?: number;
   domains?: string[];
   ontology_revision?: number;
   updated?: boolean;
   deduplicated?: boolean;
   handed_off_to_agent?: boolean;
   ontology_status?: string;
+  auto_import_status?: "imported" | "failed" | string;
+  auto_import_mode?: "schema_only" | "paired" | "bundle" | string;
+  auto_import_error?: string;
 }
 
 export interface DriveWatchConfig {
@@ -1152,9 +1156,16 @@ export interface DriveScanResponse {
   pending_updated: number;
   unchanged: number;
   missing_remote: number;
+  auto_imported_count?: number;
+  auto_import_failed_count?: number;
   errors: Array<{ watch_id: string; watch_name: string; error: string }>;
   auto_job: DriveSyncJob | null;
   status_counts: DriveStatusCounts;
+}
+
+export interface DriveImportItemLinkMLResponse {
+  item: DriveSyncItem;
+  import_result: LinkMLImportResult;
 }
 
 export interface DriveItemsResponse {

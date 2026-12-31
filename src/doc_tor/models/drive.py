@@ -213,6 +213,22 @@ class DriveSyncJob(BaseModel):
     finished_at: datetime | None = None
 
 
+class DriveScanResult(BaseModel):
+    """Structured result summary returned by ``DriveSyncService.scan()``."""
+
+    scanned_watches: int = 0
+    total_discovered: int = 0
+    pending_new: int = 0
+    pending_updated: int = 0
+    unchanged: int = 0
+    missing_remote: int = 0
+    auto_imported_count: int = 0
+    auto_import_failed_count: int = 0
+    errors: list[dict[str, str]] = Field(default_factory=list)
+    auto_job: dict[str, Any] | None = None
+    status_counts: dict[str, int] = Field(default_factory=dict)
+
+
 def _drive_folder_url(folder_id: str) -> str:
     return f"https://drive.google.com/drive/folders/{folder_id}"
 

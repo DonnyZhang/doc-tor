@@ -90,11 +90,11 @@ const filteredDocs = computed(() => {
 });
 
 const docColumns = computed<DataListColumn[]>(() => [
-  { key: "title", label: pick("文档标题与来源", "Title & Source"), width: "minmax(220px, 2fr)" },
-  { key: "format", label: pick("格式", "Format"), width: "78px", nowrap: true },
+  { key: "title", label: pick("文档标题与来源", "Title & Source"), width: "minmax(260px, 2fr)" },
+  { key: "format", label: pick("格式", "Format"), width: "80px", nowrap: true },
   { key: "tags", label: pick("标签", "Tags"), width: "minmax(110px, 0.9fr)" },
-  { key: "created_at", label: pick("摄取时间", "Ingested"), width: "140px", nowrap: true },
-  { key: "actions", label: pick("操作", "Actions"), width: "268px", align: "right", nowrap: true },
+  { key: "created_at", label: pick("摄取时间", "Ingested"), width: "144px", nowrap: true },
+  { key: "actions", label: pick("操作", "Actions"), width: "196px", align: "right", nowrap: true },
 ]);
 
 const loadRunsAction = useAsyncAction(async () => { recentRuns.value = await documentsApi.getRecentRuns(50); });
@@ -221,21 +221,14 @@ onMounted(() => {
     <div class="f-page-head">
       <div>
         <h1 class="f-page-title">{{ pick("文档源", "Sources") }}</h1>
-        <p class="f-page-subtitle">
+        <p class="f-page-subtitle f-num">
           {{ visibleSourceDocs.length }} {{ pick("篇已入库", "ingested") }}
           <template v-if="driveStore.pendingCount > 0">
-            · {{ driveStore.pendingCount }} {{ pick("篇云端新文档待处理", "pending on Drive") }}
+            · {{ driveStore.pendingCount }} {{ pick("篇云端待处理", "pending on Drive") }}
           </template>
         </p>
       </div>
       <div class="f-page-actions">
-        <FluentButton v-if="activeTab !== 'drive'" appearance="secondary" @click="activeTab = 'drive'">
-          {{
-            driveStore.pendingCount > 0
-              ? pick(`Drive 待处理 (${driveStore.pendingCount})`, `Drive Pending (${driveStore.pendingCount})`)
-              : pick("Drive 同步", "Drive Sync")
-          }}
-        </FluentButton>
         <FluentButton appearance="primary" @click="ingestOpen = true">+ {{ pick("添加文档", "Add Document") }}</FluentButton>
       </div>
     </div>
@@ -278,18 +271,18 @@ onMounted(() => {
         <template #cell-title="{ item }">
           <div class="f-doc-title">
             <button type="button" class="f-doc-title-btn" @click="openDissect(item)">{{ item.title }}</button>
-            <FluentBadge v-if="item.metadata?.drive_file_id" tone="success" shape="rounded">Drive</FluentBadge>
+            <FluentBadge v-if="item.metadata?.drive_file_id" tone="neutral" shape="rounded">Drive</FluentBadge>
             <FluentBadge v-if="item.metadata?.ontology_status === 'pending_agent'" tone="info" shape="rounded">{{ pick("待离线剖析", "Pending Agent") }}</FluentBadge>
           </div>
           <div class="f-doc-path f-truncate" :title="item.source_path || item.id">{{ item.source_path || item.id }}</div>
         </template>
         <template #cell-format="{ item }">
-          <FluentBadge tone="info" shape="rounded">{{ item.format }}</FluentBadge>
+          <FluentBadge tone="neutral" shape="rounded">{{ item.format }}</FluentBadge>
         </template>
         <template #cell-tags="{ item }">
           <div class="f-tag-list">
             <FluentBadge v-for="tg in getDocTags(item)" :key="tg" tone="neutral">{{ tg }}</FluentBadge>
-            <span v-if="!getDocTags(item).length" class="f-muted">-</span>
+            <span v-if="!getDocTags(item).length" class="f-muted">—</span>
           </div>
         </template>
         <template #cell-created_at="{ item }">
@@ -297,7 +290,7 @@ onMounted(() => {
         </template>
         <template #cell-actions="{ item }">
           <div class="f-row-actions">
-            <FluentButton size="sm" appearance="primary" @click="openDissect(item)">{{ pick("查看 / 剖析", "View") }}</FluentButton>
+            <FluentButton size="sm" appearance="subtle" @click="openDissect(item)">{{ pick("剖析", "View") }}</FluentButton>
             <FluentButton size="sm" appearance="subtle" @click="openDocLogs(item)">{{ pick("日志", "Logs") }}</FluentButton>
             <FluentButton size="sm" appearance="subtle" @click="openEdit(item)">{{ pick("编辑", "Edit") }}</FluentButton>
             <FluentButton
@@ -362,14 +355,15 @@ onMounted(() => {
 .f-docs-view, .f-docs-section { display: flex; flex-direction: column; gap: var(--space-l); }
 .f-docs-toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-m); flex-wrap: wrap; }
 .f-docs-search { max-width: 340px; }
-.f-doc-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-weight: var(--font-weight-semibold); min-width: 0; overflow-wrap: anywhere; }
-.f-doc-title-btn { padding: 0; border: none; border-radius: var(--radius-small); background: transparent; color: var(--color-neutral-foreground-1); font: inherit; font-weight: var(--font-weight-semibold); text-align: left; cursor: pointer; min-width: 0; overflow-wrap: anywhere; }
+.f-doc-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-weight: var(--font-weight-medium); min-width: 0; overflow-wrap: anywhere; }
+.f-doc-title-btn { padding: 0; border: none; border-radius: var(--radius-small); background: transparent; color: var(--color-neutral-foreground-1); font: inherit; font-weight: var(--font-weight-medium); text-align: left; cursor: pointer; min-width: 0; overflow-wrap: anywhere; }
 .f-doc-title-btn:hover { color: var(--color-brand-foreground-link); text-decoration: underline; }
 .f-doc-path, .f-muted { font-size: var(--font-size-200); color: var(--color-neutral-foreground-3); }
 .f-doc-path { min-width: 0; max-width: 100%; }
 .f-tag-list { display: flex; gap: 4px; flex-wrap: wrap; }
-.f-row-actions { display: inline-flex; align-items: center; gap: 2px; flex-wrap: wrap; }
+.f-row-actions { display: inline-flex; align-items: center; gap: 2px; flex-wrap: nowrap; }
 @media (max-width: 640px) {
   .f-doc-path { white-space: normal; overflow-wrap: anywhere; word-break: break-word; min-width: 0; max-width: 100%; }
+  .f-row-actions { flex-wrap: wrap; }
 }
 </style>

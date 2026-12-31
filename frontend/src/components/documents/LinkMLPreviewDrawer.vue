@@ -270,7 +270,7 @@ watch(
             :href="artifact.web_view_link"
             target="_blank"
             rel="noopener noreferrer"
-            class="f-btn f-btn--subtle f-btn--sm"
+            class="f-link-btn is-sm"
           >
             {{ pick("在 Drive 查看", "Open Drive") }}
           </a>
@@ -279,11 +279,11 @@ watch(
           <FluentButton
             v-if="canImport && item"
             size="sm"
-            appearance="primary"
+            appearance="secondary"
             :loading="importing"
             @click="emit('import', item)"
           >
-            {{ pick("导入本体", "Import Ontology") }}
+            {{ pick("重试导入", "Retry Import") }}
           </FluentButton>
           <FluentButton size="sm" appearance="subtle" @click="emit('update:open', false)">
             {{ pick("关闭", "Close") }}
@@ -359,8 +359,8 @@ watch(
   padding: var(--space-m) var(--space-l);
   max-height: calc(100dvh - 260px);
   overflow: auto;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
-  font-size: 12.5px;
+  font-family: var(--font-family-mono);
+  font-size: 0.78125rem;
   line-height: 1.55;
   color: var(--color-neutral-foreground-1);
   white-space: pre;
@@ -390,7 +390,7 @@ watch(
 
 @media (max-width: 640px) {
   .f-preview-pre {
-    font-size: 12px;
+    font-size: var(--font-size-200);
     padding: var(--space-s) var(--space-m);
     max-height: calc(100dvh - 290px);
   }

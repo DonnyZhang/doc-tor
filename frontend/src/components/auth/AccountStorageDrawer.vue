@@ -271,8 +271,8 @@ const signOutAction = useAsyncAction(async () => {
   align-items: center;
   justify-content: center;
   background: var(--color-brand-background);
-  color: var(--color-brand-foreground-on-brand);
-  font-weight: var(--font-weight-semibold);
+  color: var(--color-neutral-foreground-on-brand);
+  font-weight: var(--font-weight-medium);
 }
 
 .f-profile-meta {

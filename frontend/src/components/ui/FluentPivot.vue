@@ -119,8 +119,8 @@ function onKeydown(e: KeyboardEvent, idx: number) {
 }
 
 .f-pivot-count {
-  font-size: 11px;
-  font-weight: var(--font-weight-semibold);
+  font-size: var(--font-size-200);
+  font-weight: var(--font-weight-medium);
   padding: 1px 6px;
   border-radius: var(--radius-circular);
   background: var(--color-neutral-background-4);
@@ -131,5 +131,26 @@ function onKeydown(e: KeyboardEvent, idx: number) {
 .f-pivot-item[aria-selected="true"] .f-pivot-count {
   background: var(--color-brand-background-2);
   color: var(--color-brand-foreground-2);
+}
+
+@media (max-width: 640px) {
+  .f-pivot {
+    gap: 2px;
+  }
+
+  .f-pivot-item {
+    gap: 4px;
+    padding: 8px 8px;
+    font-size: 0.8125rem;
+  }
+
+  .f-pivot-item[aria-selected="true"]::after {
+    inset-inline: 6px;
+  }
+
+  .f-pivot-count {
+    padding: 0 5px;
+    font-size: 0.72rem;
+  }
 }
 </style>

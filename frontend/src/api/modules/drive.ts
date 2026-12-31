@@ -2,6 +2,7 @@ import { apiDownloadBlob, apiFetchText, apiRequest, type TextFetchResult } from 
 import type {
   CreateDriveWatchPayload,
   DriveConnectionTestResult,
+  DriveImportItemLinkMLResponse,
   DriveItemsResponse,
   DriveScanResponse,
   DriveStatusResponse,
@@ -45,6 +46,7 @@ export const driveApi = {
     folder_name?: string;
     folder_url?: string;
     auto_process?: boolean | null;
+    auto_import_linkml?: boolean;
     wait?: boolean;
   }): Promise<DriveStorageSyncResponse> {
     const body: Record<string, unknown> = {
@@ -53,6 +55,9 @@ export const driveApi = {
       ...(payload.folder_url ? { folder_url: payload.folder_url } : {}),
       ...(payload.auto_process !== undefined && payload.auto_process !== null
         ? { auto_process: payload.auto_process }
+        : {}),
+      ...(payload.auto_import_linkml !== undefined
+        ? { auto_import_linkml: payload.auto_import_linkml }
         : {}),
       wait: payload.wait ?? false,
     };
@@ -127,13 +132,21 @@ export const driveApi = {
     });
   },
 
-  scan(options?: { watch_id?: string | null; auto_process?: boolean | null }): Promise<DriveScanResponse> {
+  scan(options?: {
+    watch_id?: string | null;
+    auto_process?: boolean | null;
+    auto_import_linkml?: boolean;
+  }): Promise<DriveScanResponse> {
+    const body: Record<string, unknown> = {
+      watch_id: options?.watch_id || null,
+      auto_process: options?.auto_process ?? null,
+    };
+    if (options?.auto_import_linkml !== undefined) {
+      body.auto_import_linkml = options.auto_import_linkml;
+    }
     return apiRequest<DriveScanResponse>("/api/v1/drive/scan", {
       method: "POST",
-      body: {
-        watch_id: options?.watch_id || null,
-        auto_process: options?.auto_process ?? null,
-      },
+      body,
     });
   },
 
@@ -166,6 +179,15 @@ export const driveApi = {
     return apiRequest<DriveSyncItem>(`/api/v1/drive/items/${encodeURIComponent(itemId)}/unignore`, {
       method: "POST",
     });
+  },
+
+  importItemLinkML(itemId: string): Promise<DriveImportItemLinkMLResponse> {
+    return apiRequest<DriveImportItemLinkMLResponse>(
+      `/api/v1/drive/items/${encodeURIComponent(itemId)}/import-linkml`,
+      {
+        method: "POST",
+      },
+    );
   },
 
   retractItem(itemId: string, removeRecord = true): Promise<Record<string, unknown>> {

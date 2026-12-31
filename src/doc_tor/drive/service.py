@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import sqlite3
 import threading
@@ -11,6 +12,8 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+import yaml
 
 from doc_tor.drive.protocol import (
     DEFAULT_DRIVE_FOLDER_NAME,
@@ -35,12 +38,14 @@ from doc_tor.models.drive import (
     DriveItemStatus,
     DriveProviderKind,
     DriveRemoteFile,
+    DriveScanResult,
     DriveSyncItem,
     DriveSyncJob,
     DriveWatchConfig,
     LinkMLArtifactRef,
     parse_drive_folder_ref,
 )
+from doc_tor.ontology.linkml_importer import LinkMLImportError
 from doc_tor.storage.gdrive import DriveSyncError
 
 if TYPE_CHECKING:
@@ -352,6 +357,183 @@ def _guess_artifact_content_type(filename: str, fallback: str = "") -> str:
     import mimetypes
 
     return mimetypes.guess_type(filename)[0] or "application/octet-stream"
+
+
+_BUNDLE_DATA_LIST_KEYS: tuple[str, ...] = (
+    "entities",
+    "stateful_links",
+    "links",
+    "rules",
+    "constraints",
+    "property_facts",
+    "domains",
+)
+_BUNDLE_DATA_META_KEYS: tuple[str, ...] = (
+    "schema_id",
+    "document_id",
+    "document_title",
+    "title",
+)
+
+
+def _compute_artifact_signature(artifacts: list[DriveRemoteFile]) -> str:
+    """Build a deterministic SHA-256 signature over matched artifact paths and versions."""
+    if not artifacts:
+        return ""
+    ordered = sorted(artifacts, key=lambda a: (a.rel_path.lower(), a.remote_file_id))
+    parts = [
+        "|".join(
+            [
+                normalize_task_path(a.rel_path).lower(),
+                a.remote_file_id,
+                a.checksum,
+                a.modified_at,
+                str(a.size_bytes),
+            ]
+        )
+        for a in ordered
+    ]
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+
+
+def _decode_yaml_bytes(raw_bytes: bytes, filename: str) -> str:
+    """Decode YAML bytes using UTF-8 (with BOM) or GB18030 fallback."""
+    if not raw_bytes:
+        raise LinkMLImportError(f"LinkML YAML 文件为空：{filename}")
+    text = ""
+    decoded = False
+    for encoding in ("utf-8-sig", "utf-8", "gb18030"):
+        try:
+            text = raw_bytes.decode(encoding)
+            decoded = True
+            break
+        except UnicodeDecodeError:
+            continue
+    if not decoded:
+        raise LinkMLImportError(f"无法以 UTF-8/GB18030 解码 LinkML YAML 文件：{filename}")
+    if not text.strip():
+        raise LinkMLImportError(f"LinkML YAML 文件为空：{filename}")
+    return text
+
+
+def _merge_data_dicts(dicts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Merge one or more LinkML data YAML dicts deterministically."""
+    merged: dict[str, Any] = {}
+    for d in dicts:
+        for meta_key in _BUNDLE_DATA_META_KEYS:
+            val = d.get(meta_key)
+            if meta_key not in merged and val not in (None, ""):
+                merged[meta_key] = val
+        for list_key in _BUNDLE_DATA_LIST_KEYS:
+            val = d.get(list_key)
+            if isinstance(val, list):
+                existing = merged.setdefault(list_key, [])
+                if isinstance(existing, list):
+                    existing.extend(val)
+        for k, v in d.items():
+            if k not in merged and k not in _BUNDLE_DATA_LIST_KEYS:
+                merged[k] = v
+    return merged
+
+
+def _assemble_linkml_payload(
+    downloaded: list[tuple[DriveRemoteFile, bytes]],
+) -> tuple[str, str, dict[str, Any], dict[str, Any], str]:
+    """Classify downloaded LinkML YAML artifacts and build ``(schema_yaml, data_yaml, ...)``.
+
+    Returns ``(schema_yaml, data_yaml, schema_dict, data_dict, import_mode)`` where
+    ``import_mode`` is one of ``"paired"``, ``"schema_only"``, or ``"bundle"``.
+    """
+    if not downloaded:
+        raise LinkMLImportError("未找到可用的 LinkML YAML 产物文件。")
+
+    ordered = sorted(
+        downloaded,
+        key=lambda pair: (pair[0].rel_path.lower(), pair[0].remote_file_id),
+    )
+    schemas: list[tuple[DriveRemoteFile, str, dict[str, Any]]] = []
+    datas: list[tuple[DriveRemoteFile, str, dict[str, Any]]] = []
+    bundles: list[tuple[DriveRemoteFile, str, dict[str, Any]]] = []
+    plains: list[tuple[DriveRemoteFile, str, dict[str, Any]]] = []
+
+    for rf, raw_bytes in ordered:
+        text = _decode_yaml_bytes(raw_bytes, rf.name)
+        try:
+            parsed = yaml.safe_load(text)
+        except yaml.YAMLError as exc:
+            raise LinkMLImportError(f"Invalid YAML in '{rf.name}': {exc}") from exc
+        if not isinstance(parsed, dict) or not parsed:
+            raise LinkMLImportError(f"LinkML YAML '{rf.name}' must parse to a non-empty mapping.")
+
+        dir_segs, _ = _split_rel_path(rf.rel_path)
+        parent_dir = dir_segs[-1] if dir_segs else None
+        kind = classify_yaml_artifact(
+            rf.name,
+            raw_bytes=raw_bytes,
+            parent_dir_name=parent_dir,
+            rel_path=rf.rel_path,
+        )
+        if kind == "linkml_bundle":
+            bundles.append((rf, text, parsed))
+        elif kind == "linkml_schema":
+            schemas.append((rf, text, parsed))
+        elif kind == "linkml_data":
+            datas.append((rf, text, parsed))
+        else:
+            plains.append((rf, text, parsed))
+
+    def _synthesize_schema_only_data(schema_dict: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        # Omit "rules" key so LinkMLImporter._import_rules falls back to classes[*].rules.
+        data_dict: dict[str, Any] = {
+            "entities": [],
+            "stateful_links": [],
+        }
+        schema_id = str(schema_dict.get("id") or "").strip()
+        if schema_id:
+            data_dict["schema_id"] = schema_id
+        data_yaml = yaml.safe_dump(data_dict, allow_unicode=True, sort_keys=False)
+        return data_yaml, data_dict
+
+    if schemas:
+        _, schema_yaml, schema_dict = schemas[0]
+        if datas:
+            if len(datas) == 1:
+                _, data_yaml, data_dict = datas[0]
+            else:
+                data_dict = _merge_data_dicts([d[2] for d in datas])
+                data_yaml = yaml.safe_dump(data_dict, allow_unicode=True, sort_keys=False)
+            return schema_yaml, data_yaml, schema_dict, data_dict, "paired"
+        data_yaml, data_dict = _synthesize_schema_only_data(schema_dict)
+        return schema_yaml, data_yaml, schema_dict, data_dict, "schema_only"
+
+    if bundles:
+        _, schema_yaml, bundle_dict = bundles[0]
+        extracted_data: dict[str, Any] = {}
+        for meta_key in _BUNDLE_DATA_META_KEYS:
+            if meta_key in bundle_dict and bundle_dict[meta_key] not in (None, ""):
+                extracted_data[meta_key] = bundle_dict[meta_key]
+        for list_key in _BUNDLE_DATA_LIST_KEYS:
+            if list_key in bundle_dict:
+                extracted_data[list_key] = bundle_dict[list_key]
+        if datas:
+            extracted_data = _merge_data_dicts([extracted_data, *[d[2] for d in datas]])
+        if "entities" not in extracted_data:
+            extracted_data["entities"] = []
+        if "stateful_links" not in extracted_data and "links" not in extracted_data:
+            extracted_data["stateful_links"] = []
+        data_yaml = yaml.safe_dump(extracted_data, allow_unicode=True, sort_keys=False)
+        return schema_yaml, data_yaml, bundle_dict, extracted_data, "bundle"
+
+    if datas:
+        raise LinkMLImportError(
+            "仅检测到 LinkML 数据文件（data YAML），缺少对应的 schema 定义文件，"
+            "暂无法自动导入本体；请补充 schema YAML 或手动使用 LinkML 导入。"
+        )
+
+    # Plain YAML inside LinkML/ dir: pass through importer validation for an exact error message.
+    _, schema_yaml, schema_dict = plains[0]
+    data_yaml, data_dict = _synthesize_schema_only_data(schema_dict)
+    return schema_yaml, data_yaml, schema_dict, data_dict, "schema_only"
 
 
 class DriveSyncService:
@@ -679,6 +861,7 @@ class DriveSyncService:
         watch_id: str | None = None,
         trigger: str = "manual",
         auto_process: bool | None = None,
+        auto_import_linkml: bool = True,
         wait_auto: bool = False,
         access_token: str | None = None,
     ) -> dict[str, Any]:
@@ -696,6 +879,8 @@ class DriveSyncService:
         pending_updated = 0
         unchanged = 0
         missing_remote = 0
+        auto_imported_count = 0
+        auto_import_failed_count = 0
         errors: list[dict[str, str]] = []
         auto_watch_ids: list[str] = []
 
@@ -744,6 +929,7 @@ class DriveSyncService:
             }
             seen_remote_ids: set[str] = set()
             watch_has_actionable = False
+            auto_import_candidates: list[tuple[DriveSyncItem, list[DriveRemoteFile]]] = []
 
             # Stage 1: Classify LinkML YAML artifacts without queuing or counting as pending.
             artifact_entries: list[tuple[DriveRemoteFile, str]] = []
@@ -965,11 +1151,18 @@ class DriveSyncService:
                         )
                         completion_source = "linkml_subdir" if any_subdir else "manifest_flat"
 
+                deduped_matched_arts = sorted(
+                    {a.remote_file_id: a for a in matched_arts}.values(),
+                    key=lambda a: (a.rel_path.lower(), a.remote_file_id),
+                )
                 art_files, art_ids, art_refs = _sort_and_extract_artifacts(
-                    matched_arts,
+                    deduped_matched_arts,
                     artifact_kind_by_id,
                 )
                 has_artifacts = bool(art_refs)
+                artifact_sig = (
+                    _compute_artifact_signature(deduped_matched_arts) if has_artifacts else ""
+                )
                 tl_status = task_entry.normalized_status if task_entry is not None else ""
                 tl_progress = task_entry.progress if task_entry is not None else None
                 tl_error = task_entry.error if task_entry is not None else ""
@@ -1020,10 +1213,12 @@ class DriveSyncService:
                         discovered_at=now,
                         updated_at=now,
                     )
-                    self.kb.db.upsert_drive_sync_item(item)
+                    saved_item = self.kb.db.upsert_drive_sync_item(item)
                     if next_status == DriveItemStatus.PENDING_NEW.value:
                         pending_new += 1
                         watch_has_actionable = True
+                    elif auto_import_linkml and has_artifacts:
+                        auto_import_candidates.append((saved_item, deduped_matched_arts))
                     else:
                         unchanged += 1
                     continue
@@ -1102,6 +1297,11 @@ class DriveSyncService:
                     pending_agent_handoff = is_agent_handed_off or (
                         prev.extracted_summary.get("ontology_status") == "pending_agent"
                     )
+                    prev_auto_status = str(prev.extracted_summary.get("auto_import_status") or "")
+                    prev_art_sig = str(prev.extracted_summary.get("auto_import_artifact_sig") or "")
+                    artifact_changed = bool(prev_art_sig and artifact_sig != prev_art_sig)
+                    should_try_auto_import = False
+
                     if (
                         prev.sync_status == DriveItemStatus.PROCESSED.value
                         and doc_exists
@@ -1110,12 +1310,35 @@ class DriveSyncService:
                     ):
                         # Never regress a fully imported/processed item whose source is unchanged.
                         next_status = DriveItemStatus.PROCESSED.value
-                        unchanged += 1
+                        if (
+                            auto_import_linkml
+                            and prev.extracted_summary.get("ontology_status") == "imported_linkml"
+                            and artifact_changed
+                        ):
+                            should_try_auto_import = True
+                        else:
+                            unchanged += 1
                     else:
                         next_status = DriveItemStatus.LINKML_COMPLETED.value
-                        unchanged += 1
+                        if auto_import_linkml:
+                            if (
+                                trigger == "scheduler"
+                                and prev_auto_status == "failed"
+                                and prev_art_sig == artifact_sig
+                            ):
+                                unchanged += 1
+                            else:
+                                should_try_auto_import = True
+                        else:
+                            unchanged += 1
 
-                    self.kb.db.upsert_drive_sync_item(
+                    keep_prev_error = (
+                        next_status == DriveItemStatus.LINKML_COMPLETED.value
+                        and prev_auto_status == "failed"
+                        and prev_art_sig == artifact_sig
+                        and not should_try_auto_import
+                    )
+                    saved_item = self.kb.db.upsert_drive_sync_item(
                         prev.model_copy(
                             update={
                                 "name": rf.name,
@@ -1145,14 +1368,20 @@ class DriveSyncService:
                                 "is_processed_complete": True,
                                 "current_stage": "",
                                 "last_error": (
-                                    ""
-                                    if next_status == DriveItemStatus.LINKML_COMPLETED.value
-                                    else next_error
+                                    prev.last_error
+                                    if keep_prev_error
+                                    else (
+                                        ""
+                                        if next_status == DriveItemStatus.LINKML_COMPLETED.value
+                                        else next_error
+                                    )
                                 ),
                                 "updated_at": now,
                             }
                         )
                     )
+                    if should_try_auto_import:
+                        auto_import_candidates.append((saved_item, deduped_matched_arts))
                     continue
 
                 if not doc_exists and not is_agent_handed_off:
@@ -1272,6 +1501,41 @@ class DriveSyncService:
                 if watch.retract_on_remote_delete and marked.document_id:
                     self.retract_item(marked.id, remove_record=True)
 
+            # Stage 3: Automatically import LinkML ontology packages (zero LLM calls).
+            if auto_import_linkml and auto_import_candidates:
+                for cand_item, cand_arts in auto_import_candidates:
+                    try:
+                        self._import_linkml_for_item(
+                            watch=watch,
+                            item=cand_item,
+                            artifacts=cand_arts,
+                            prov=prov,
+                            trigger="drive_auto_import",
+                        )
+                        auto_imported_count += 1
+                    except Exception as exc:
+                        if _is_drive_auth_error(exc):
+                            err_msg = str(exc)
+                            logger.warning(
+                                "Drive auth error during auto-import for watch '%s': %s",
+                                watch.name,
+                                err_msg,
+                            )
+                            errors.append(
+                                {
+                                    "watch_id": watch.id,
+                                    "watch_name": watch.name,
+                                    "error": err_msg,
+                                }
+                            )
+                            break
+                        auto_import_failed_count += 1
+                        logger.warning(
+                            "Auto-import LinkML failed for '%s': %s",
+                            cand_item.rel_path,
+                            exc,
+                        )
+
             self.kb.db.upsert_drive_watch(
                 watch.model_copy(
                     update={
@@ -1307,17 +1571,19 @@ class DriveSyncService:
                 access_token=access_token,
             )
 
-        return {
-            "scanned_watches": len(watches),
-            "total_discovered": total_discovered,
-            "pending_new": pending_new,
-            "pending_updated": pending_updated,
-            "unchanged": unchanged,
-            "missing_remote": missing_remote,
-            "errors": errors,
-            "auto_job": auto_job.model_dump(mode="json") if auto_job else None,
-            "status_counts": self.get_status()["counts"],
-        }
+        return DriveScanResult(
+            scanned_watches=len(watches),
+            total_discovered=total_discovered,
+            pending_new=pending_new,
+            pending_updated=pending_updated,
+            unchanged=unchanged,
+            missing_remote=missing_remote,
+            auto_imported_count=auto_imported_count,
+            auto_import_failed_count=auto_import_failed_count,
+            errors=errors,
+            auto_job=auto_job.model_dump(mode="json") if auto_job else None,
+            status_counts=self.get_status()["counts"],
+        ).model_dump(mode="json")
 
     # ------------------------------------------------------------------
     # Item Listing, Ignore / Unignore & Ontology Retraction
@@ -2495,6 +2761,7 @@ class DriveSyncService:
         self,
         *,
         document_id: str,
+        watch_id: str | None = None,
         remote_file_id: str = "",
         source_file: str = "",
         artifact_files: list[str] | None = None,
@@ -2502,11 +2769,16 @@ class DriveSyncService:
         artifacts: list[LinkMLArtifactRef] | None = None,
         completion_source: str = "manifest_flat",
         import_result: dict[str, Any] | None = None,
+        extra_summary: dict[str, Any] | None = None,
     ) -> int:
         """Backfill matching ``drive_sync_items`` as ``processed`` after LinkML import."""
         now = utc_now()
         matched_items: dict[str, DriveSyncItem] = {}
-        all_items = self.kb.db.list_drive_sync_items(include_artifacts=False, limit=5000)
+        all_items = self.kb.db.list_drive_sync_items(
+            watch_id=watch_id,
+            include_artifacts=False,
+            limit=5000,
+        )
         clean_doc_id = (document_id or "").strip()
         clean_remote_id = (remote_file_id or "").strip()
         clean_source_rel = (source_file or "").strip().replace("\\", "/")
@@ -2527,6 +2799,7 @@ class DriveSyncService:
         res = import_result or {}
         imp_summary: dict[str, Any] = {
             "entities": res.get("entities_upserted", 0),
+            "object_types": res.get("object_types_upserted", 0),
             "links": res.get("links_upserted", 0),
             "rules": res.get("rules_upserted", 0),
             "constraints": res.get("constraints_upserted", 0),
@@ -2534,6 +2807,8 @@ class DriveSyncService:
             "ontology_revision": res.get("ontology_revision", 0),
             "ontology_status": "imported_linkml",
         }
+        if extra_summary:
+            imp_summary.update(extra_summary)
         updated_count = 0
         # Pre-index watch artifact rows so newly added paths can resolve remote IDs cleanly.
         watch_ids = {it.watch_id for it in matched_items.values()}
@@ -2623,6 +2898,7 @@ class DriveSyncService:
             resolved_source = item.linkml_completion_source or completion_source
             merged_summary = {**item.extracted_summary, **imp_summary}
             merged_summary.pop("handed_off_to_agent", None)
+            merged_summary.pop("auto_import_error", None)
             self.kb.db.upsert_drive_sync_item(
                 item.model_copy(
                     update={
@@ -2652,6 +2928,249 @@ class DriveSyncService:
             updated_count += 1
         return updated_count
 
+    def _record_auto_import_failure(
+        self,
+        item: DriveSyncItem,
+        *,
+        error_message: str,
+        artifact_sig: str = "",
+    ) -> DriveSyncItem:
+        now = utc_now()
+        updated_summary = {
+            **item.extracted_summary,
+            "auto_import_status": "failed",
+            "auto_import_error": error_message,
+        }
+        if artifact_sig:
+            updated_summary["auto_import_artifact_sig"] = artifact_sig
+        failed_item = item.model_copy(
+            update={
+                "sync_status": DriveItemStatus.LINKML_COMPLETED.value,
+                "is_processed_complete": True,
+                "current_stage": "",
+                "last_error": error_message,
+                "extracted_summary": updated_summary,
+                "updated_at": now,
+            }
+        )
+        return self.kb.db.upsert_drive_sync_item(failed_item)
+
+    def _import_linkml_for_item(
+        self,
+        *,
+        watch: DriveWatchConfig,
+        item: DriveSyncItem,
+        artifacts: list[DriveRemoteFile],
+        prov: DriveFolderProvider,
+        trigger: str = "drive_auto_import",
+    ) -> tuple[DriveSyncItem, dict[str, Any]]:
+        """Download, classify, and deterministically import LinkML YAML(s) for a source item.
+
+        Zero LLM calls. Auth errors (401/403) are re-raised without overwriting item state.
+        All other errors record ``auto_import_status="failed"`` on ``item`` and re-raise.
+        """
+        ordered_arts = sorted(
+            {a.remote_file_id or a.rel_path: a for a in artifacts}.values(),
+            key=lambda a: (a.rel_path.lower(), a.remote_file_id),
+        )
+        artifact_sig = _compute_artifact_signature(ordered_arts)
+
+        try:
+            downloaded: list[tuple[DriveRemoteFile, bytes]] = []
+            for art_rf in ordered_arts:
+                raw_bytes, _eff_name = prov.download_file(art_rf, folder_ref=watch.folder_ref)
+                downloaded.append((art_rf, raw_bytes))
+
+            schema_yaml, data_yaml, schema_dict, data_dict, import_mode = (
+                _assemble_linkml_payload(downloaded)
+            )
+
+            existing_doc_id = (
+                item.document_id
+                if (item.document_id and self.kb.db.get_document(item.document_id) is not None)
+                else None
+            )
+            yaml_has_title = bool(
+                str(
+                    data_dict.get("document_title")
+                    or data_dict.get("title")
+                    or schema_dict.get("title")
+                    or ""
+                ).strip()
+            )
+            doc_title = "" if yaml_has_title else (Path(item.name).stem or item.name)
+            merged_tags = _dedupe_tags([*watch.default_tags, *item.subfolder_tags, "gdrive"])
+
+            imp_res = self.kb.import_linkml_package(
+                schema_yaml=schema_yaml,
+                data_yaml=data_yaml,
+                document_id=existing_doc_id,
+                document_title=doc_title,
+                source_url=item.web_view_link,
+                tags=merged_tags,
+                source_drive_file_id=item.remote_file_id,
+                compile_wiki=watch.compile_wiki,
+                trigger=trigger,
+            )
+
+            resolved_doc_id = str(imp_res.get("document_id") or existing_doc_id or "").strip()
+            if resolved_doc_id:
+                doc = self.kb.db.get_document(resolved_doc_id)
+                if doc is not None:
+                    updated_meta = dict(doc.metadata)
+                    updated_meta.setdefault("drive_file_id", item.remote_file_id)
+                    updated_meta["drive_watch_id"] = watch.id
+                    updated_meta["drive_watch_name"] = watch.name
+                    updated_meta["drive_rel_path"] = item.rel_path
+                    updated_meta["source_name"] = item.name
+                    if item.web_view_link:
+                        updated_meta["drive_web_view_link"] = item.web_view_link
+                    if item.remote_checksum:
+                        updated_meta["drive_checksum"] = item.remote_checksum
+                    updated_meta["linkml_artifact_files"] = list(item.linkml_artifact_files)
+                    updated_meta["linkml_import_mode"] = import_mode
+                    self.kb.db.update_document_metadata(resolved_doc_id, metadata=updated_meta)
+
+            self.mark_linkml_imported_item(
+                document_id=resolved_doc_id,
+                watch_id=watch.id,
+                remote_file_id=item.remote_file_id,
+                source_file=item.rel_path,
+                artifact_files=list(item.linkml_artifact_files),
+                artifact_remote_ids=list(item.linkml_artifact_remote_ids),
+                artifacts=list(item.linkml_artifacts),
+                completion_source=item.linkml_completion_source or "linkml_subdir",
+                import_result=imp_res,
+                extra_summary={
+                    "auto_import_status": "imported",
+                    "auto_import_mode": import_mode,
+                    "auto_import_artifact_sig": artifact_sig,
+                },
+            )
+            refreshed = self.kb.db.get_drive_sync_item(item.id) or item
+            return refreshed, imp_res
+        except Exception as exc:
+            if _is_drive_auth_error(exc):
+                raise
+            self._record_auto_import_failure(
+                item,
+                error_message=str(exc),
+                artifact_sig=artifact_sig,
+            )
+            raise
+
+    def import_item_linkml(
+        self,
+        item_id: str,
+        *,
+        access_token: str | None = None,
+    ) -> tuple[DriveSyncItem, dict[str, Any]]:
+        """Manually trigger or retry deterministic LinkML import for a Drive sync item."""
+        item = self.kb.db.get_drive_sync_item(item_id)
+        if item is None:
+            raise LookupError(f"Drive sync item '{item_id}' not found.")
+        if (
+            item.file_role == "linkml_artifact"
+            or item.sync_status == DriveItemStatus.LINKML_ARTIFACT.value
+        ):
+            raise ValueError("检测到 LinkML YAML 产物文件本身，请从对应的源文档条目触发导入。")
+        watch = self.kb.db.get_drive_watch(item.watch_id)
+        if watch is None:
+            raise LookupError(f"Drive watch '{item.watch_id}' not found.")
+
+        artifact_stubs = self._build_artifact_remote_files_for_item(watch, item)
+        if not artifact_stubs:
+            raise ValueError("该文档尚未关联任何 LinkML YAML 产物文件，无法执行导入。")
+
+        prov = self._provider_for_watch(watch, access_token=access_token)
+        try:
+            return self._import_linkml_for_item(
+                watch=watch,
+                item=item,
+                artifacts=artifact_stubs,
+                prov=prov,
+                trigger="manual_linkml_retry",
+            )
+        finally:
+            self._close_provider(prov)
+
+    def _build_artifact_remote_files_for_item(
+        self,
+        watch: DriveWatchConfig,
+        item: DriveSyncItem,
+    ) -> list[DriveRemoteFile]:
+        art_rows = [
+            row
+            for row in self.kb.db.list_drive_sync_items(
+                watch_id=watch.id,
+                include_artifacts=True,
+                limit=5000,
+            )
+            if row.file_role == "linkml_artifact"
+        ]
+        by_id = {row.remote_file_id: row for row in art_rows if row.remote_file_id}
+        by_rel = {normalize_task_path(row.rel_path).lower(): row for row in art_rows}
+
+        stubs: list[DriveRemoteFile] = []
+        seen: set[str] = set()
+
+        def _append_stub(
+            *,
+            remote_file_id: str,
+            name: str,
+            rel_path: str,
+            web_view_link: str = "",
+            size_bytes: int = 0,
+            modified_at: str = "",
+        ) -> None:
+            row = by_id.get(remote_file_id) or by_rel.get(normalize_task_path(rel_path).lower())
+            eff_id = remote_file_id or (row.remote_file_id if row else "")
+            eff_rel = rel_path or (row.rel_path if row else "")
+            eff_name = (
+                name
+                or (row.name if row else "")
+                or (Path(eff_rel.replace("\\", "/")).name if eff_rel else "")
+            )
+            key = eff_id or normalize_task_path(eff_rel).lower()
+            if not key or key in seen:
+                return
+            seen.add(key)
+            stubs.append(
+                DriveRemoteFile(
+                    remote_file_id=eff_id,
+                    name=eff_name,
+                    rel_path=eff_rel or eff_name,
+                    mime_type=row.mime_type if row else "",
+                    size_bytes=size_bytes or (row.size_bytes if row else 0),
+                    checksum=row.remote_checksum if row else "",
+                    modified_at=modified_at or (row.remote_modified_at if row else ""),
+                    web_view_link=web_view_link or (row.web_view_link if row else ""),
+                )
+            )
+
+        for ref in item.linkml_artifacts:
+            _append_stub(
+                remote_file_id=ref.remote_file_id,
+                name=ref.name,
+                rel_path=ref.rel_path,
+                web_view_link=ref.web_view_link,
+                size_bytes=ref.size_bytes,
+                modified_at=ref.modified_at,
+            )
+        if not stubs:
+            for idx, rel in enumerate(item.linkml_artifact_files):
+                rid = (
+                    item.linkml_artifact_remote_ids[idx]
+                    if idx < len(item.linkml_artifact_remote_ids)
+                    else ""
+                )
+                _append_stub(
+                    remote_file_id=rid,
+                    name=Path(rel.replace("\\", "/")).name,
+                    rel_path=rel,
+                )
+        return sorted(stubs, key=lambda a: (a.rel_path.lower(), a.remote_file_id))
+
     def sync_user_storage(
         self,
         *,
@@ -2660,6 +3179,7 @@ class DriveSyncService:
         folder_name: str = "",
         folder_url: str = "",
         auto_process: bool | None = None,
+        auto_import_linkml: bool = True,
         wait: bool = False,
     ) -> dict[str, Any]:
         """Ensure watch for user's Drive storage folder, scan via Drive API, and sync/index."""
@@ -2672,6 +3192,7 @@ class DriveSyncService:
             watch_id=watch.id,
             trigger="user_storage_sync",
             auto_process=auto_process,
+            auto_import_linkml=auto_import_linkml,
             wait_auto=wait,
             access_token=access_token,
         )

@@ -250,8 +250,8 @@ function onRowKeydown(e: KeyboardEvent, item: T) {
 
   .f-datalist-cell::before {
     content: attr(data-label);
-    font-size: 11px;
-    font-weight: var(--font-weight-semibold);
+    font-size: var(--font-size-200);
+    font-weight: var(--font-weight-medium);
     color: var(--color-neutral-foreground-3);
     text-align: left;
   }
