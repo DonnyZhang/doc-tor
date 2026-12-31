@@ -129,51 +129,209 @@ function decodeBasicEntities(escaped: string): string {
     .replace(/&#39;/g, "'");
 }
 
+/**
+ * Strictly validate a link or image URL.
+ * Allows only http:, https:, or relative #/ wiki hash routes (when allowed).
+ */
+export function sanitizeUrl(raw: unknown, allowRelativeHash = true): string {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return "";
+  // Reject control characters and embedded whitespace (blocks java\tscript:, etc.)
+  if (/[\u0000-\u001f\u007f\s]/.test(trimmed)) return "";
+  if (allowRelativeHash && trimmed.startsWith("#/")) {
+    return trimmed;
+  }
+  if (!/^https?:\/\//i.test(trimmed)) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return trimmed;
+    }
+  } catch {
+    return "";
+  }
+  return "";
+}
+
+function renderEmphasis(text: string): string {
+  let out = text;
+  out = out.replace(/~~([^\s~](?:.*?[^\s~])?)~~/g, "<del>$1</del>");
+  out = out.replace(/\*\*\*([^\s*](?:.*?[^\s*])?)\*\*\*/g, "<strong><em>$1</em></strong>");
+  out = out.replace(/\*\*([^\s*](?:.*?[^\s*])?)\*\*/g, "<strong>$1</strong>");
+  out = out.replace(
+    /(^|[^A-Za-z0-9_])__([^\s_](?:.*?[^\s_])?)__(?=$|[^A-Za-z0-9_])/g,
+    "$1<strong>$2</strong>",
+  );
+  out = out.replace(/\*([^\s*](?:.*?[^\s*])?)\*/g, "<em>$1</em>");
+  out = out.replace(
+    /(^|[^A-Za-z0-9_])_([^\s_](?:.*?[^\s_])?)_(?=$|[^A-Za-z0-9_])/g,
+    "$1<em>$2</em>",
+  );
+  return out;
+}
+
+function trimAutolinkTrailing(candidate: string): { url: string; trailing: string } {
+  let url = candidate;
+  let trailing = "";
+  while (url.length > 0) {
+    const ch = url[url.length - 1];
+    if (/[.,;:!?'"，。；：！？、」』）》】”’]/.test(ch)) {
+      trailing = ch + trailing;
+      url = url.slice(0, -1);
+      continue;
+    }
+    if (ch === ")") {
+      const openCount = (url.match(/\(/g) ?? []).length;
+      const closeCount = (url.match(/\)/g) ?? []).length;
+      if (closeCount > openCount) {
+        trailing = ch + trailing;
+        url = url.slice(0, -1);
+        continue;
+      }
+    }
+    break;
+  }
+  return { url, trailing };
+}
+
 function renderInlineMarkdown(text: string): string {
-  let out = escapeHtml(text);
-  const codeTokens: string[] = [];
+  // Strip private-use sentinel characters so raw input cannot forge internal tokens
+  let out = escapeHtml(text).replace(/[\uE000\uE001]/g, "");
+  const codeTokens: Array<{ html: string; raw: string }> = [];
   const linkTokens: string[] = [];
 
-  // 1. Protect inline `code` spans first so emphasis/link regexes cannot corrupt code containing `*` or `[[...]]`
-  out = out.replace(/`([^`]+)`/g, (_match, code: string) => {
+  const pushLinkToken = (html: string): string => {
+    const idx = linkTokens.length;
+    linkTokens.push(html);
+    return `\uE000L${idx}\uE001`;
+  };
+
+  const resolveAlt = (rawAlt: string): string =>
+    rawAlt.replace(/\uE000C(\d+)\uE001/g, (_m, i: string) => codeTokens[Number(i)]?.raw ?? "");
+
+  // 1. Protect inline `code` spans first so emphasis/link regexes cannot corrupt code
+  out = out.replace(/``([^`]+(?:`[^`]+)*)``|`([^`]+)`/g, (_match, dbl?: string, sng?: string) => {
+    const inner = dbl ?? sng ?? "";
     const idx = codeTokens.length;
-    codeTokens.push(`<code>${code}</code>`);
+    codeTokens.push({ html: `<code>${inner}</code>`, raw: inner });
     return `\uE000C${idx}\uE001`;
   });
 
-  // 2. Render Obsidian [[slug|Label]] and [[slug]] wikilinks into protected tokens
-  out = out.replace(/\[\[([^\]|]+?)(?:\|([^\]]+?))?\]\]/g, (_match, rawSlug: string, rawLabel?: string) => {
-    const cleanSlug = decodeBasicEntities(rawSlug.trim())
-      .split("#")[0]
-      .replace(/\.md$/i, "")
-      .trim();
-    const displayLabel = (rawLabel ?? rawSlug).trim();
-    const idx = linkTokens.length;
-    if (cleanSlug) {
-      linkTokens.push(
-        `<a class="f-wikilink" href="#/wiki?slug=${encodeURIComponent(cleanSlug)}">${displayLabel}</a>`,
+  // 2. Linked images: [![alt](img_url)](link_url)
+  out = out.replace(
+    /\[!\[([^\]]*)\]\(((?:[^\s()]+|\([^\s()]*\))+)\)\]\(((?:[^\s()]+|\([^\s()]*\))+)\)/g,
+    (_match, alt: string, rawImgUrl: string, rawLinkUrl: string) => {
+      const safeImg = sanitizeUrl(decodeBasicEntities(rawImgUrl), false);
+      const safeLink = sanitizeUrl(decodeBasicEntities(rawLinkUrl), true);
+      const cleanAlt = resolveAlt(alt);
+      if (safeImg) {
+        const imgHtml = `<img class="f-md-img" src="${escapeHtml(safeImg)}" alt="${cleanAlt}" loading="lazy" decoding="async" referrerpolicy="no-referrer" />`;
+        if (!safeLink) return pushLinkToken(imgHtml);
+        if (safeLink.startsWith("#/")) {
+          return pushLinkToken(`<a class="f-wikilink" href="${escapeHtml(safeLink)}">${imgHtml}</a>`);
+        }
+        return pushLinkToken(
+          `<a href="${escapeHtml(safeLink)}" target="_blank" rel="noopener noreferrer">${imgHtml}</a>`,
+        );
+      }
+      if (safeLink) {
+        const label = cleanAlt || escapeHtml(safeLink);
+        if (safeLink.startsWith("#/")) {
+          return pushLinkToken(`<a class="f-wikilink" href="${escapeHtml(safeLink)}">${label}</a>`);
+        }
+        return pushLinkToken(
+          `<a href="${escapeHtml(safeLink)}" target="_blank" rel="noopener noreferrer">${label}</a>`,
+        );
+      }
+      return cleanAlt;
+    },
+  );
+
+  // 3. Inline images: ![alt](img_url)
+  out = out.replace(
+    /!\[([^\]]*)\]\(((?:[^\s()]+|\([^\s()]*\))+)\)/g,
+    (_match, alt: string, rawImgUrl: string) => {
+      const safeImg = sanitizeUrl(decodeBasicEntities(rawImgUrl), false);
+      const cleanAlt = resolveAlt(alt);
+      if (!safeImg) return cleanAlt;
+      return pushLinkToken(
+        `<img class="f-md-img" src="${escapeHtml(safeImg)}" alt="${cleanAlt}" loading="lazy" decoding="async" referrerpolicy="no-referrer" />`,
       );
-    } else {
-      linkTokens.push(`<span class="f-wikilink">${displayLabel}</span>`);
-    }
-    return `\uE000L${idx}\uE001`;
-  });
+    },
+  );
 
-  // 3. Render external Markdown links into protected tokens so URLs with `*` are never corrupted
-  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (_match, label: string, url: string) => {
-    const idx = linkTokens.length;
-    linkTokens.push(`<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`);
-    return `\uE000L${idx}\uE001`;
-  });
+  // 4. Obsidian [[slug|Label]] and [[slug]] wikilinks
+  out = out.replace(
+    /\[\[([^\]|]+?)(?:\|([^\]]+?))?\]\]/g,
+    (_match, rawSlug: string, rawLabel?: string) => {
+      const cleanSlug = decodeBasicEntities(rawSlug.trim())
+        .split("#")[0]
+        .replace(/\.md$/i, "")
+        .trim();
+      const displayLabel = renderEmphasis((rawLabel ?? rawSlug).trim());
+      if (cleanSlug) {
+        return pushLinkToken(
+          `<a class="f-wikilink" href="#/wiki?slug=${escapeHtml(encodeURIComponent(cleanSlug))}">${displayLabel}</a>`,
+        );
+      }
+      return pushLinkToken(`<span class="f-wikilink">${displayLabel}</span>`);
+    },
+  );
 
-  // 4. Emphasis on prose outside code & links
-  out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-  out = out.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+  // 5. Markdown links: [label](url) with strict URL validation
+  out = out.replace(
+    /\[([^\]]+)\]\(((?:[^\s()]+|\([^\s()]*\))+)\)/g,
+    (_match, label: string, rawUrl: string) => {
+      const safeUrl = sanitizeUrl(decodeBasicEntities(rawUrl), true);
+      const renderedLabel = renderEmphasis(label);
+      if (!safeUrl) return renderedLabel;
+      if (safeUrl.startsWith("#/")) {
+        return pushLinkToken(`<a class="f-wikilink" href="${escapeHtml(safeUrl)}">${renderedLabel}</a>`);
+      }
+      return pushLinkToken(
+        `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">${renderedLabel}</a>`,
+      );
+    },
+  );
 
-  // 5. Restore protected link tokens first, then inline code tokens (supports code inside link labels)
-  out = out.replace(/\uE000L(\d+)\uE001/g, (_m, i: string) => linkTokens[Number(i)] ?? "");
-  out = out.replace(/\uE000C(\d+)\uE001/g, (_m, i: string) => codeTokens[Number(i)] ?? "");
+  // 6. Autolink bare http(s):// URLs outside code, tags, and existing links
+  out = out.replace(
+    /https?:\/\/(?:&(?!lt;|gt;|quot;|#39;)|[^\s&<>"'\uE000\uE001\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef“”‘’])+/gi,
+    (match) => {
+      const { url, trailing } = trimAutolinkTrailing(match);
+      const safeUrl = sanitizeUrl(decodeBasicEntities(url), false);
+      if (!safeUrl) return match;
+      return `${pushLinkToken(
+        `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(safeUrl)}</a>`,
+      )}${trailing}`;
+    },
+  );
+
+  // 7. Emphasis on prose outside code & links
+  out = renderEmphasis(out);
+
+  // 8. Restore protected link tokens first (bounded passes for nested image-in-link), then code tokens
+  for (let pass = 0; pass < 4 && out.includes("\uE000L"); pass += 1) {
+    out = out.replace(/\uE000L(\d+)\uE001/g, (_m, i: string) => linkTokens[Number(i)] ?? "");
+  }
+  out = out.replace(/\uE000C(\d+)\uE001/g, (_m, i: string) => codeTokens[Number(i)]?.html ?? "");
   return out;
+}
+
+function stripYamlFrontmatter(raw: string): string {
+  if (!raw.startsWith("---\n")) return raw;
+  const closeIdx = raw.indexOf("\n---", 4);
+  if (closeIdx === -1) return raw;
+  const afterClose = raw.slice(closeIdx + 4);
+  if (afterClose !== "" && !afterClose.startsWith("\n") && !/^[ \t]*\n/.test(afterClose)) {
+    return raw;
+  }
+  const block = raw.slice(4, closeIdx);
+  const firstLine = block.split("\n")[0] ?? "";
+  if (!/^[A-Za-z_][A-Za-z0-9_.-]*\s*:/.test(firstLine)) {
+    return raw;
+  }
+  return afterClose.replace(/^[ \t]*\n?/, "");
 }
 
 function splitTableCells(row: string): string[] {
@@ -221,16 +379,57 @@ function splitTableCells(row: string): string[] {
   return cells;
 }
 
-/**
- * Lightweight Markdown-to-HTML renderer.
- * Pipe tables are rendered as Fluent Data Lists (zero <table> elements).
- */
-export function renderMarkdown(md: string): string {
-  const lines = String(md ?? "").replace(/\r\n/g, "\n").split("\n");
+function renderCodeBlock(lang: string, lines: string[]): string {
+  const cleanLang = lang.trim();
+  const body = `<pre><code>${escapeHtml(lines.join("\n"))}</code></pre>`;
+  if (cleanLang) {
+    return `<div class="f-md-codeblock"><div class="f-md-code-head"><span>${escapeHtml(cleanLang)}</span></div>${body}</div>`;
+  }
+  return `<div class="f-md-codeblock">${body}</div>`;
+}
+
+function renderStandaloneImage(trimmed: string): string | null {
+  const linkedMatch = trimmed.match(
+    /^\[!\[([^\]]*)\]\(((?:[^\s()]+|\([^\s()]*\))+)\)\]\(((?:[^\s()]+|\([^\s()]*\))+)\)$/,
+  );
+  if (linkedMatch) {
+    const safeImg = sanitizeUrl(decodeBasicEntities(linkedMatch[2]), false);
+    if (!safeImg) return null;
+    const safeLink = sanitizeUrl(decodeBasicEntities(linkedMatch[3]), true);
+    const imgHtml = `<img src="${escapeHtml(safeImg)}" alt="${escapeHtml(linkedMatch[1])}" loading="lazy" decoding="async" referrerpolicy="no-referrer" />`;
+    if (!safeLink) {
+      return `<figure class="f-md-figure">${imgHtml}</figure>`;
+    }
+    const anchor = safeLink.startsWith("#/")
+      ? `<a class="f-wikilink" href="${escapeHtml(safeLink)}">${imgHtml}</a>`
+      : `<a href="${escapeHtml(safeLink)}" target="_blank" rel="noopener noreferrer">${imgHtml}</a>`;
+    return `<figure class="f-md-figure">${anchor}</figure>`;
+  }
+
+  const imgMatch = trimmed.match(/^!\[([^\]]*)\]\(((?:[^\s()]+|\([^\s()]*\))+)\)$/);
+  if (imgMatch) {
+    const safeImg = sanitizeUrl(decodeBasicEntities(imgMatch[2]), false);
+    if (!safeImg) return null;
+    return `<figure class="f-md-figure"><img src="${escapeHtml(safeImg)}" alt="${escapeHtml(imgMatch[1])}" loading="lazy" decoding="async" referrerpolicy="no-referrer" /></figure>`;
+  }
+  return null;
+}
+
+function renderMarkdownBlocks(lines: string[]): string {
   const out: string[] = [];
   let inCode = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let codeLang = "";
   let codeLines: string[] = [];
   let listType: "ul" | "ol" | null = null;
+  let paraLines: string[] = [];
+
+  const flushPara = () => {
+    if (!paraLines.length) return;
+    out.push(`<p>${paraLines.map((l) => renderInlineMarkdown(l)).join("<br />")}</p>`);
+    paraLines = [];
+  };
 
   const closeList = () => {
     if (listType) {
@@ -242,29 +441,40 @@ export function renderMarkdown(md: string): string {
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
 
-    if (line.trim().startsWith("```")) {
-      closeList();
-      if (!inCode) {
-        inCode = true;
+    if (inCode) {
+      const closeRe = new RegExp(`^\\s{0,3}${fenceChar === "`" ? "`" : "~"}{${fenceLen},}\\s*$`);
+      if (closeRe.test(line)) {
+        out.push(renderCodeBlock(codeLang, codeLines));
+        inCode = false;
+        fenceChar = "";
+        fenceLen = 0;
+        codeLang = "";
         codeLines = [];
       } else {
-        out.push(`<pre><code>${escapeHtml(codeLines.join("\n"))}</code></pre>`);
-        inCode = false;
+        codeLines.push(line);
       }
       continue;
     }
 
-    if (inCode) {
-      codeLines.push(line);
+    const fenceOpen = line.match(/^\s{0,3}(`{3,}|~{3,})\s*([^\s`~]*).*$/);
+    if (fenceOpen) {
+      flushPara();
+      closeList();
+      inCode = true;
+      fenceChar = fenceOpen[1][0];
+      fenceLen = fenceOpen[1].length;
+      codeLang = fenceOpen[2] ?? "";
+      codeLines = [];
       continue;
     }
 
-    // Markdown pipe table -> Fluent Data List (no <table>)
+    // Markdown pipe table -> Fluent Data List (zero <table>, zero inline styles)
     if (
       line.includes("|") &&
       i + 1 < lines.length &&
       /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])
     ) {
+      flushPara();
       closeList();
       const headers = splitTableCells(line);
       const rows: string[][] = [];
@@ -275,17 +485,17 @@ export function renderMarkdown(md: string): string {
       }
       i -= 1;
 
-      const cols = Math.max(headers.length, 1);
-      const gridStyle = `grid-template-columns: repeat(${cols}, minmax(0, 1fr))`;
+      const cols = Math.min(Math.max(headers.length, 1), 6);
+      const colClass = `f-md-cols-${cols}`;
       out.push(`<div class="f-datalist f-md-datalist" role="list">`);
       out.push(
-        `<div class="f-datalist-head" style="${gridStyle}">${headers
+        `<div class="f-datalist-head ${colClass}">${headers
           .map((h) => `<div class="f-datalist-hcell">${renderInlineMarkdown(h)}</div>`)
           .join("")}</div>`,
       );
       for (const r of rows) {
         out.push(
-          `<div class="f-datalist-row" role="listitem" style="${gridStyle}">${headers
+          `<div class="f-datalist-row ${colClass}" role="listitem">${headers
             .map(
               (h, idx) =>
                 `<div class="f-datalist-cell" data-label="${escapeHtml(h)}">${renderInlineMarkdown(r[idx] ?? "-")}</div>`,
@@ -297,27 +507,77 @@ export function renderMarkdown(md: string): string {
       continue;
     }
 
-    if (!line.trim()) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      flushPara();
       closeList();
       continue;
     }
 
-    const headingMatch = line.match(/^(#{1,6})\s+(.+)$/);
+    // Horizontal rule
+    if (/^\s{0,3}([-*_])(?:[ \t]*\1){2,}\s*$/.test(line)) {
+      flushPara();
+      closeList();
+      out.push(`<hr class="f-md-hr" />`);
+      continue;
+    }
+
+    // ATX Heading
+    const headingMatch = line.match(/^\s{0,3}(#{1,6})\s+(.+?)\s*#*$/);
     if (headingMatch) {
+      flushPara();
       closeList();
       const level = headingMatch[1].length;
       out.push(`<h${level}>${renderInlineMarkdown(headingMatch[2])}</h${level}>`);
       continue;
     }
 
-    if (line.startsWith("> ")) {
+    // Blockquote (merge consecutive lines and support nested/multi-paragraph quotes)
+    if (/^\s{0,3}>/.test(line)) {
+      flushPara();
       closeList();
-      out.push(`<blockquote>${renderInlineMarkdown(line.slice(2))}</blockquote>`);
+      const quoteLines: string[] = [];
+      while (i < lines.length && /^\s{0,3}>/.test(lines[i])) {
+        quoteLines.push(lines[i].replace(/^\s{0,3}> ?/, ""));
+        i += 1;
+      }
+      i -= 1;
+      out.push(`<blockquote>${renderMarkdownBlocks(quoteLines)}</blockquote>`);
       continue;
     }
 
-    const ulMatch = line.match(/^\s*[-*]\s+(.+)$/);
+    // Standalone image or linked image
+    const standaloneImg = renderStandaloneImage(trimmed);
+    if (standaloneImg) {
+      flushPara();
+      closeList();
+      out.push(standaloneImg);
+      continue;
+    }
+
+    // Task list item
+    const taskMatch = line.match(/^\s*[-*+]\s+\[([ xX])\]\s+(.+)$/);
+    if (taskMatch) {
+      flushPara();
+      if (listType !== "ul") {
+        closeList();
+        listType = "ul";
+        out.push("<ul>");
+      }
+      const checked = taskMatch[1].toLowerCase() === "x";
+      const cls = checked ? "f-md-checkbox is-checked" : "f-md-checkbox";
+      const label = checked ? "已完成" : "未完成";
+      const mark = checked ? "✓" : "";
+      out.push(
+        `<li class="f-md-task"><span class="${cls}" role="img" aria-label="${label}">${mark}</span><span class="f-md-task-text">${renderInlineMarkdown(taskMatch[2])}</span></li>`,
+      );
+      continue;
+    }
+
+    // Unordered list item
+    const ulMatch = line.match(/^\s*[-*+]\s+(.+)$/);
     if (ulMatch) {
+      flushPara();
       if (listType !== "ul") {
         closeList();
         listType = "ul";
@@ -327,8 +587,10 @@ export function renderMarkdown(md: string): string {
       continue;
     }
 
-    const olMatch = line.match(/^\s*\d+\.\s+(.+)$/);
+    // Ordered list item
+    const olMatch = line.match(/^\s*\d+[.)]\s+(.+)$/);
     if (olMatch) {
+      flushPara();
       if (listType !== "ol") {
         closeList();
         listType = "ol";
@@ -339,12 +601,24 @@ export function renderMarkdown(md: string): string {
     }
 
     closeList();
-    out.push(`<p>${renderInlineMarkdown(line)}</p>`);
+    paraLines.push(line);
   }
 
+  flushPara();
   closeList();
   if (inCode) {
-    out.push(`<pre><code>${escapeHtml(codeLines.join("\n"))}</code></pre>`);
+    out.push(renderCodeBlock(codeLang, codeLines));
   }
   return out.join("\n");
+}
+
+/**
+ * Lightweight, safe Markdown-to-HTML renderer.
+ * Escapes all raw HTML, strictly validates URLs, and renders pipe tables
+ * as Fluent Data Lists (zero <table> elements, zero inline styles).
+ */
+export function renderMarkdown(md: string): string {
+  const normalized = String(md ?? "").replace(/\r\n?/g, "\n");
+  const stripped = stripYamlFrontmatter(normalized);
+  return renderMarkdownBlocks(stripped.split("\n"));
 }

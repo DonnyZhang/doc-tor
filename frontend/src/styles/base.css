@@ -253,6 +253,114 @@ pre code {
   margin-bottom: 4px;
 }
 
+.f-prose a {
+  color: var(--color-brand-foreground-link);
+  text-decoration: none;
+}
+
+.f-prose a:hover {
+  text-decoration: underline;
+}
+
+.f-prose del {
+  color: var(--color-neutral-foreground-3);
+  text-decoration: line-through;
+}
+
+.f-md-hr {
+  border: none;
+  border-top: 1px solid var(--color-neutral-stroke-2);
+  margin: 16px 0;
+}
+
+.f-md-figure {
+  margin: 12px 0;
+  max-width: 100%;
+}
+
+.f-prose img {
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--radius-large);
+  border: 1px solid var(--color-neutral-stroke-2);
+  display: block;
+}
+
+.f-prose .f-md-img {
+  display: inline-block;
+  vertical-align: middle;
+  margin: 2px 0;
+}
+
+.f-md-codeblock {
+  margin: 12px 0;
+  max-width: 100%;
+  border-radius: var(--radius-large);
+  border: 1px solid var(--color-neutral-stroke-2);
+  background: var(--color-neutral-background-2);
+  overflow: hidden;
+}
+
+.f-md-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--color-neutral-stroke-2);
+  background: var(--color-neutral-background-3);
+  color: var(--color-neutral-foreground-3);
+  font-family: var(--font-family-mono);
+  font-size: 11px;
+  font-weight: var(--font-weight-semibold);
+  text-transform: lowercase;
+}
+
+.f-md-codeblock pre {
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+}
+
+.f-prose ul:has(> .f-md-task) {
+  padding-left: 4px;
+}
+
+.f-md-task {
+  list-style: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.f-md-checkbox {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  margin-top: 3px;
+  border-radius: var(--radius-medium);
+  border: 1.5px solid var(--color-neutral-stroke-accessible);
+  background: var(--color-neutral-background-1);
+  color: var(--color-neutral-foreground-on-brand);
+  font-size: 11px;
+  font-weight: var(--font-weight-bold);
+  line-height: 1;
+}
+
+.f-md-checkbox.is-checked {
+  background: var(--color-brand-background);
+  border-color: var(--color-brand-background);
+}
+
+.f-md-task-text {
+  min-width: 0;
+  flex: 1;
+}
+
 .f-prose blockquote {
   margin: 10px 0;
   padding: 8px 12px;
@@ -260,6 +368,18 @@ pre code {
   background: var(--color-neutral-background-2);
   border-radius: 0 var(--radius-medium) var(--radius-medium) 0;
   color: var(--color-neutral-foreground-2);
+}
+
+.f-prose blockquote > :first-child {
+  margin-top: 0;
+}
+
+.f-prose blockquote > :last-child {
+  margin-bottom: 0;
+}
+
+.f-prose blockquote blockquote {
+  margin: 8px 0 0;
 }
 
 /* --- Obsidian Wikilinks inside rendered Markdown --- */
@@ -282,7 +402,7 @@ a.f-wikilink:hover {
   text-decoration: underline;
 }
 
-/* --- Global Fluent Data List styles for v-html Markdown Pipe Tables --- */
+/* --- Global Fluent Data List styles for Markdown Pipe Tables --- */
 .f-md-datalist {
   container-type: inline-size;
   width: 100%;
@@ -290,6 +410,30 @@ a.f-wikilink:hover {
   margin: var(--space-m) 0;
   overflow-x: auto;
   background: transparent;
+}
+
+.f-md-datalist .f-md-cols-1 {
+  grid-template-columns: repeat(1, minmax(0, 1fr));
+}
+
+.f-md-datalist .f-md-cols-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.f-md-datalist .f-md-cols-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.f-md-datalist .f-md-cols-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.f-md-datalist .f-md-cols-5 {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
+.f-md-datalist .f-md-cols-6 {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
 }
 
 .f-md-datalist .f-datalist-head {

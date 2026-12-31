@@ -76,6 +76,12 @@ export const documentsApi = {
       fallbackFilename,
     );
   },
+  downloadMarkdown(docId: string, fallbackFilename: string): Promise<void> {
+    return apiDownloadBlob(
+      `/api/v1/documents/${encodeURIComponent(docId)}/markdown?download=true`,
+      fallbackFilename,
+    );
+  },
   uploadFile(
     file: File,
     tags: string[],

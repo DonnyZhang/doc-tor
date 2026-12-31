@@ -8,6 +8,11 @@ from pathlib import Path
 from typing import Any
 
 from doc_tor.ingestion.converter import ConverterRegistry, extract_frontmatter
+from doc_tor.ingestion.markdown_normalizer import (
+    normalize_to_markdown,
+    should_ensure_heading,
+    strip_invisible_and_normalize_newlines,
+)
 from doc_tor.models.document import DocumentFormat, ParsedDocument, Section
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
@@ -103,7 +108,13 @@ class DocumentParser:
         self.registry = registry or ConverterRegistry()
 
     def parse_file(self, path: Path) -> ParsedDocument:
-        fmt, markdown, metadata = self.registry.convert_file(path)
+        fmt, raw_markdown, metadata = self.registry.convert_file(path)
+        markdown = normalize_to_markdown(
+            raw_markdown,
+            fmt=fmt.value,
+            metadata=metadata,
+            ensure_heading=False,
+        )
         title = _infer_title(markdown, metadata, fallback=path.stem)
         sections = parse_sections(markdown, default_title=title)
         return ParsedDocument(
@@ -123,9 +134,17 @@ class DocumentParser:
         fmt: DocumentFormat | None = None,
         extra_metadata: dict[str, Any] | None = None,
     ) -> ParsedDocument:
-        detected, markdown, metadata = self.registry.convert_bytes(data, filename=filename, fmt=fmt)
+        detected, raw_markdown, metadata = self.registry.convert_bytes(
+            data, filename=filename, fmt=fmt
+        )
         if extra_metadata:
             metadata = {**metadata, **extra_metadata}
+        markdown = normalize_to_markdown(
+            raw_markdown,
+            fmt=detected.value,
+            metadata=metadata,
+            ensure_heading=False,
+        )
         title = _infer_title(markdown, metadata, fallback=Path(filename).stem)
         sections = parse_sections(markdown, default_title=title)
         return ParsedDocument(
@@ -148,18 +167,32 @@ class DocumentParser:
     ) -> ParsedDocument:
         merged_meta: dict[str, Any] = dict(metadata or {})
         if fmt == DocumentFormat.MARKDOWN:
-            body, fm = extract_frontmatter(content)
+            body, fm = extract_frontmatter(strip_invisible_and_normalize_newlines(content))
             merged_meta = {**fm, **merged_meta}
-            markdown = body.strip()
+            raw_markdown = body
         elif fmt in {DocumentFormat.HTML, DocumentFormat.JSON, DocumentFormat.CSV}:
-            _, markdown, conv_meta = self.registry.convert_bytes(
+            _, raw_markdown, conv_meta = self.registry.convert_bytes(
                 content.encode("utf-8"), fmt=fmt
             )
             merged_meta = {**conv_meta, **merged_meta}
         else:
-            markdown = content.replace("\r\n", "\n").strip()
+            raw_markdown = content
 
-        resolved_title = title.strip() or _infer_title(markdown, merged_meta, fallback="Untitled")
+        cleaned_raw = normalize_to_markdown(
+            raw_markdown,
+            fmt=fmt.value,
+            ensure_heading=False,
+        )
+        resolved_title = title.strip() or _infer_title(
+            cleaned_raw, merged_meta, fallback="Untitled"
+        )
+        markdown = normalize_to_markdown(
+            cleaned_raw,
+            title=resolved_title,
+            fmt=fmt.value,
+            metadata=merged_meta,
+            ensure_heading=should_ensure_heading(fmt.value, merged_meta),
+        )
         sections = parse_sections(markdown, default_title=resolved_title)
         return ParsedDocument(
             title=resolved_title,
@@ -170,3 +203,4 @@ class DocumentParser:
             metadata=merged_meta,
             content_hash=compute_content_hash(markdown),
         )
+
