@@ -601,7 +601,8 @@ onBeforeUnmount(() => {
   min-height: 100dvh;
   display: flex;
   flex-direction: column;
-  background: var(--color-neutral-background-3);
+  background: var(--color-ambient-canvas);
+  background-attachment: fixed;
 }
 
 .f-topbar {
@@ -614,7 +615,10 @@ onBeforeUnmount(() => {
   grid-template-columns: 1fr minmax(0, 460px) 1fr;
   align-items: center;
   gap: var(--space-l);
-  background: var(--color-neutral-background-3);
+  background: var(--glass-surface-chrome);
+  backdrop-filter: var(--glass-blur-md);
+  -webkit-backdrop-filter: var(--glass-blur-md);
+  border-bottom: 1px solid var(--glass-border-subtle);
 }
 
 .f-topbar-left,
@@ -701,8 +705,10 @@ onBeforeUnmount(() => {
   height: 32px;
   padding: 0 11px;
   border-radius: var(--radius-large);
-  border: 1px solid var(--color-neutral-stroke-2);
-  background: var(--color-neutral-background-1);
+  border: 1px solid var(--glass-border);
+  background: var(--glass-surface-card);
+  backdrop-filter: var(--glass-blur-md);
+  -webkit-backdrop-filter: var(--glass-blur-md);
   color: var(--color-neutral-foreground-3);
   display: flex;
   align-items: center;
@@ -756,7 +762,7 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: var(--space-s);
-  background: var(--color-neutral-background-3);
+  background: transparent;
   overflow-y: auto;
 }
 
@@ -884,13 +890,16 @@ onBeforeUnmount(() => {
   background: var(--color-status-danger-fg);
 }
 
-/* Single elevated Fluent 2 workspace canvas (Windows 11 / M365 style) */
+/* Elevated glassmorphic workspace canvas */
 .f-main {
   min-width: 0;
-  background: var(--color-neutral-background-1);
-  border-top: 1px solid var(--color-neutral-stroke-2);
-  border-inline-start: 1px solid var(--color-neutral-stroke-2);
-  border-start-start-radius: 12px;
+  background: var(--glass-surface-canvas);
+  backdrop-filter: var(--glass-blur-lg);
+  -webkit-backdrop-filter: var(--glass-blur-lg);
+  border-top: 1px solid var(--glass-border);
+  border-inline-start: 1px solid var(--glass-border);
+  border-start-start-radius: 16px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25);
   padding: var(--space-xxl) 36px;
   min-height: calc(100dvh - var(--topbar-h) - var(--safe-top));
 }
@@ -916,9 +925,11 @@ onBeforeUnmount(() => {
   margin: 0;
   padding: 0;
   border: none;
-  border-top: 1px solid var(--color-neutral-stroke-2);
+  border-top: 1px solid var(--glass-border);
   border-radius: var(--radius-sheet) var(--radius-sheet) 0 0;
-  background: var(--color-neutral-background-1);
+  background: var(--color-neutral-acrylic);
+  backdrop-filter: var(--glass-blur-lg);
+  -webkit-backdrop-filter: var(--glass-blur-lg);
   color: var(--color-neutral-foreground-1);
   box-shadow: var(--shadow-28);
   overscroll-behavior: contain;

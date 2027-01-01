@@ -19,8 +19,10 @@ withDefaults(
 
 <style scoped>
 .f-card {
-  background: var(--color-neutral-background-1);
-  border: 1px solid var(--color-neutral-stroke-2);
+  background: var(--glass-surface-card);
+  backdrop-filter: var(--glass-blur-md);
+  -webkit-backdrop-filter: var(--glass-blur-md);
+  border: 1px solid var(--glass-border);
   border-radius: var(--radius-xlarge);
   box-shadow: var(--shadow-2);
   transition:
@@ -46,6 +48,7 @@ withDefaults(
 }
 
 .f-card.is-interactive:hover {
+  background: var(--glass-surface-card-hover);
   border-color: var(--color-neutral-stroke-1);
   box-shadow: var(--shadow-4);
 }
