@@ -646,8 +646,12 @@ def test_item_artifact_endpoint_ownership_traversal_and_local_mirror(tmp_path: P
     linkml_dir.mkdir(parents=True)
     (watch_dir / "doc_a.md").write_text("# A", encoding="utf-8")
     (watch_dir / "doc_b.md").write_text("# B", encoding="utf-8")
-    (linkml_dir / "doc_a.schema.linkml.yaml").write_text("id: a\nclasses: {}\n", encoding="utf-8")
-    (linkml_dir / "doc_b.schema.linkml.yaml").write_text("id: b\nclasses: {}\n", encoding="utf-8")
+    (linkml_dir / "doc_a.schema.linkml.yaml").write_text(
+        "id: a\nclasses: {}\n", encoding="utf-8", newline="\n"
+    )
+    (linkml_dir / "doc_b.schema.linkml.yaml").write_text(
+        "id: b\nclasses: {}\n", encoding="utf-8", newline="\n"
+    )
     (tmp_path / "secret.yaml").write_text("secret: true\n", encoding="utf-8")
 
     app = _make_app(tmp_path)

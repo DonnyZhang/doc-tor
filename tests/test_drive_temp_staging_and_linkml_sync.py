@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import stat
 from pathlib import Path
@@ -440,7 +441,8 @@ def test_sanitize_utf8_filename_long_cjk_and_staging_cleanup(tmp_path: Path) -> 
         temp_base_dir=stage_base,
     )
     assert stage_dir.is_dir()
-    assert stat.S_IMODE(stage_dir.stat().st_mode) == 0o700
+    if os.name != "nt":
+        assert stat.S_IMODE(stage_dir.stat().st_mode) == 0o700
     assert staged_path.is_file()
     assert staged_path.read_bytes() == b"# Long CJK Test\n"
 
@@ -500,7 +502,8 @@ def test_stage_temp_file_and_upload_to_drive_deletes_temp_on_success_and_failure
         )
         assert observed["exists_during_upload"] is True
         assert observed["bytes_during_upload"] == payload
-        assert observed["dir_mode"] == 0o700
+        if os.name != "nt":
+            assert observed["dir_mode"] == 0o700
         # Temp file and temp directory MUST be deleted immediately after Drive upload succeeds
         assert not observed["staged_path"].exists()
         assert not observed["stage_dir"].exists()
