@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
 import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -42,6 +43,7 @@ from doc_tor.mcp.server import OntologyMCPServer
 from doc_tor.pipeline import KnowledgeBase
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+logger = logging.getLogger("doc_tor.api")
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -117,7 +119,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if scheme.lower() == "bearer"
                 else None
             )
-            if claims is None:
+            incoming_sid = (request.headers.get("mcp-session-id") or "").strip()
+            active_delete_session = (
+                request.method.upper() == "DELETE"
+                and bool(incoming_sid)
+                and incoming_sid in request.app.state.mcp_sessions
+            )
+            if claims is None and not active_delete_session:
                 fwd_proto = request.headers.get("x-forwarded-proto", "")
                 fwd_host = request.headers.get("x-forwarded-host", "")
                 if fwd_proto and not fwd_host:
@@ -129,8 +137,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
                 resource_meta = f"{base_url}/.well-known/oauth-protected-resource/mcp"
                 www_auth = f'Bearer realm="doc-tor-mcp", resource_metadata="{resource_meta}"'
+                logger.info(
+                    "mcp_auth_challenge method=%s has_auth=%s has_session=%s",
+                    request.method.upper(),
+                    bool(auth),
+                    bool(incoming_sid),
+                )
                 return _unauthorized_response(request, www_authenticate=www_auth)
-            request.state.mcp_auth = claims
+            if claims is not None:
+                request.state.mcp_auth = claims
         elif (is_mcp or is_api) and api_token:
             auth = request.headers.get("authorization", "")
             scheme, _, token = auth.partition(" ")
@@ -145,7 +160,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_credentials=False,
         allow_methods=["GET", "POST", "DELETE", "HEAD", "OPTIONS"],
         allow_headers=["*"],
-        expose_headers=["Mcp-Session-Id", "WWW-Authenticate"],
+        expose_headers=["Mcp-Session-Id", "MCP-Protocol-Version", "WWW-Authenticate"],
     )
 
     @application.get("/health", tags=["system"])
@@ -243,6 +258,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 headers=resp_headers,
             )
 
+        rpc_methods = (
+            [str(payload.get("method") or "")]
+            if isinstance(payload, dict)
+            else [str(item.get("method") or "") for item in payload if isinstance(item, dict)]
+            if isinstance(payload, list)
+            else []
+        )
+        if (
+            isinstance(json_body, dict)
+            and isinstance(json_body.get("result"), dict)
+            and json_body["result"].get("protocolVersion")
+        ):
+            resp_headers["MCP-Protocol-Version"] = str(json_body["result"]["protocolVersion"])
+        logger.info(
+            "mcp_post methods=%s protocol=%s has_session=%s",
+            ",".join(rpc_methods) or "unknown",
+            resp_headers.get("MCP-Protocol-Version")
+            or request.headers.get("mcp-protocol-version")
+            or "",
+            bool(resp_headers.get("Mcp-Session-Id")),
+        )
+
         accept = (request.headers.get("accept") or "").lower()
         if "text/event-stream" in accept and "application/json" not in accept:
 
@@ -260,30 +297,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return JSONResponse(content=json_body, headers=resp_headers)
 
     @application.get("/mcp", tags=["mcp"])
-    async def mcp_sse_endpoint(request: Request) -> StreamingResponse:
-        """MCP 2025-03-26 Streamable HTTP server-to-client SSE endpoint."""
-        sessions: set[str] = request.app.state.mcp_sessions
-        incoming_sid = (request.headers.get("mcp-session-id") or "").strip()
-        headers: dict[str, str] = {"Cache-Control": "no-cache"}
-        if incoming_sid and incoming_sid in sessions:
-            headers["Mcp-Session-Id"] = incoming_sid
-
-        async def _events() -> AsyncIterator[str]:
-            yield ": mcp streamable-http endpoint ready (/mcp)\n\n"
-            ping_data = json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "method": "notifications/ping",
-                    "params": {"endpoint": "/mcp"},
-                },
-                ensure_ascii=False,
-            )
-            yield f"event: ping\ndata: {ping_data}\n\n"
-
-        return StreamingResponse(
-            _events(),
-            media_type="text/event-stream",
-            headers=headers,
+    def mcp_sse_endpoint(request: Request) -> Response:
+        """MCP Streamable HTTP GET endpoint: return 405 when no standalone SSE stream is offered."""
+        logger.info(
+            "mcp_get_405 has_session=%s",
+            bool((request.headers.get("mcp-session-id") or "").strip()),
+        )
+        return Response(
+            status_code=405,
+            headers={"Allow": "POST, DELETE, HEAD, OPTIONS"},
         )
 
     @application.head("/mcp", tags=["mcp"])
@@ -291,15 +313,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """MCP Streamable HTTP 探活端点（供客户端校验可达性与鉴权挑战）。"""
         return Response(
             status_code=200,
-            headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"},
+            headers={"Content-Type": "application/json", "Cache-Control": "no-cache"},
         )
 
     @application.delete("/mcp", tags=["mcp"])
     def mcp_delete_session(request: Request) -> Response:
         """Terminate an MCP 2025-03-26 Streamable HTTP session."""
         incoming_sid = (request.headers.get("mcp-session-id") or "").strip()
+        existed = incoming_sid in request.app.state.mcp_sessions if incoming_sid else False
         if incoming_sid:
             request.app.state.mcp_sessions.discard(incoming_sid)
+        logger.info("mcp_delete had_session=%s", existed)
         return Response(status_code=204)
 
     application.include_router(mcp_oauth_routes.router)

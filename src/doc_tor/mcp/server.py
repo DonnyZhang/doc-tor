@@ -29,11 +29,49 @@ from doc_tor.ontology.query import (
 from doc_tor.pipeline import KnowledgeBase
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
-SUPPORTED_MCP_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
+SUPPORTED_MCP_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+_MCP_SERVER_INSTRUCTIONS = (
+    "doc-tor exposes a Palantir-style dynamic ontology knowledge base backed by LinkML models. "
+    "Start with ontology_query_domains or ontology_get_schema to discover domains, ObjectTypes, "
+    "Interfaces, ValueTypes, and LinkTypes, then query objects/links/rules/constraints or run "
+    "read-only What-If checks with ontology_simulate_change."
+)
+_MUTATING_OR_EXTERNAL_TOOL_ANNOTATIONS: dict[str, dict[str, bool]] = {
+    "ontology_manage_entity_duplicates": {
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    },
+    "drive_scan_pending": {
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+    "drive_process_pending": {
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    },
+    "drive_sync_linkml": {
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+}
+_READ_ONLY_TOOL_ANNOTATIONS: dict[str, bool] = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
 
 
 def _tool_definitions() -> list[dict[str, Any]]:
-    return [
+    raw_tools: list[dict[str, Any]] = [
         {
             "name": "ontology_query_domains",
             "description": (
@@ -566,6 +604,16 @@ def _tool_definitions() -> list[dict[str, Any]]:
             },
         },
     ]
+    return [
+        {
+            **tool,
+            "annotations": _MUTATING_OR_EXTERNAL_TOOL_ANNOTATIONS.get(
+                tool["name"],
+                _READ_ONLY_TOOL_ANNOTATIONS,
+            ),
+        }
+        for tool in raw_tools
+    ]
 
 
 def _resource_definitions() -> list[dict[str, Any]]:
@@ -654,6 +702,7 @@ class OntologyMCPServer:
                         "name": "doc-tor-ontology-mcp",
                         "version": __version__,
                     },
+                    "instructions": _MCP_SERVER_INSTRUCTIONS,
                 }
             elif method == "ping":
                 result = {}

@@ -540,14 +540,10 @@ def test_mcp_streamable_http_2025_sessions_batches_sse_and_13_tools(
         assert merge_call["action"] == "merge"
         assert merge_call["merged_entity"]["id"] == pair["target_id"]
 
-        # 5. GET /mcp SSE handshake stream & DELETE /mcp session termination
+        # 5. GET /mcp (stateless Streamable HTTP returns 405) & DELETE /mcp session termination
         get_sse = client.get("/mcp", headers={"Mcp-Session-Id": session_id})
-        assert get_sse.status_code == 200
-        assert get_sse.headers["content-type"].startswith("text/event-stream")
-        assert get_sse.headers.get("mcp-session-id") == session_id
-        assert ": mcp streamable-http endpoint ready" in get_sse.text
-        get_events = _parse_sse_events(get_sse.text)
-        assert any(ev == "ping" for ev, _ in get_events)
+        assert get_sse.status_code == 405
+        assert "POST" in (get_sse.headers.get("allow") or "")
 
         del_resp = client.delete("/mcp", headers={"Mcp-Session-Id": session_id})
         assert del_resp.status_code == 204

@@ -408,3 +408,120 @@ def test_mcp_oauth_configured_confidential_client_and_static_api_token(tmp_path:
         )
         assert ok_token.status_code == 200
         assert ok_token.json()["access_token"].startswith("mcat_")
+
+
+def test_gemini_mcp_streamable_http_handshake_and_session_delete(tmp_path: Path) -> None:
+    """Verify Gemini Desktop / Connected Apps MCP Streamable HTTP handshake after OAuth."""
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        mcp_oauth_enabled=True,
+        mcp_oauth_allow_dcr=True,
+    )
+    redirect_uri = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-test"
+    verifier = "gemini-verifier-abcdefghijklmnopqrstuvwxyz-0123456789"
+    challenge = _s256_challenge(verifier)
+
+    with TestClient(create_app(settings)) as client:
+        reg = client.post(
+            "/oauth/register",
+            json={
+                "redirect_uris": [redirect_uri],
+                "client_name": "Gemini",
+                "token_endpoint_auth_method": "none",
+            },
+        )
+        assert reg.status_code == 201
+        client_id = reg.json()["client_id"]
+
+        approved = client.post(
+            "/oauth/authorize",
+            data={
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "scope": "mcp:read mcp:write",
+                "decision": "approve",
+            },
+            follow_redirects=False,
+        )
+        assert approved.status_code == 302
+        code = _extract_redirect_params(approved.headers["location"])["code"]
+
+        token_resp = client.post(
+            "/oauth/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": code,
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "code_verifier": verifier,
+            },
+        )
+        assert token_resp.status_code == 200
+        access_token = token_resp.json()["access_token"]
+        auth_headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/json, text/event-stream",
+        }
+
+        # 1. initialize with MCP 2025-11-25
+        init_resp = client.post(
+            "/mcp",
+            headers=auth_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "Gemini", "version": "1.29.3"},
+                },
+            },
+        )
+        assert init_resp.status_code == 200
+        init_result = init_resp.json()["result"]
+        assert init_result["protocolVersion"] == "2025-11-25"
+        assert init_result.get("instructions")
+        session_id = init_resp.headers["mcp-session-id"]
+        assert init_resp.headers.get("mcp-protocol-version") == "2025-11-25"
+
+        # 2. notifications/initialized -> 204
+        notif_resp = client.post(
+            "/mcp",
+            headers={**auth_headers, "Mcp-Session-Id": session_id},
+            json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+        )
+        assert notif_resp.status_code == 204
+
+        # 3. GET /mcp -> 405 Method Not Allowed (spec-compliant stateless Streamable HTTP)
+        get_resp = client.get(
+            "/mcp",
+            headers={**auth_headers, "Mcp-Session-Id": session_id},
+        )
+        assert get_resp.status_code == 405
+        assert "POST" in (get_resp.headers.get("allow") or "")
+
+        # 4. tools/list returns annotations on every tool
+        tools_resp = client.post(
+            "/mcp",
+            headers={**auth_headers, "Mcp-Session-Id": session_id},
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        )
+        assert tools_resp.status_code == 200
+        tools = tools_resp.json()["result"]["tools"]
+        assert len(tools) >= 20
+        assert all(isinstance(t.get("annotations"), dict) for t in tools)
+        query_tool = next(t for t in tools if t["name"] == "ontology_query_objects")
+        assert query_tool["annotations"]["readOnlyHint"] is True
+        assert query_tool["annotations"]["destructiveHint"] is False
+
+        # 5. DELETE /mcp with active Mcp-Session-Id succeeds without Authorization header
+        del_resp = client.delete("/mcp", headers={"Mcp-Session-Id": session_id})
+        assert del_resp.status_code == 204
+
+        # 6. DELETE /mcp without valid session or Bearer token still returns 401
+        del_again = client.delete("/mcp", headers={"Mcp-Session-Id": session_id})
+        assert del_again.status_code == 401
+
