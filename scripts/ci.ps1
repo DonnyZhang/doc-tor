@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     本地持续集成（CI）校验脚本，替代 GitHub Actions 自动触发流程。
 
