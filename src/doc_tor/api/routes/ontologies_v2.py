@@ -30,6 +30,12 @@ from doc_tor.ontology.query import (
     RuleQueryRequest,
     SearchAroundRequest,
 )
+from doc_tor.ontology.reasoning import (
+    CandidateValidationRequest,
+    ImpactAnalysisRequest,
+    SchemaPathRequest,
+    SchemaQueryRequest,
+)
 from doc_tor.pipeline import KnowledgeBase
 
 router = APIRouter(prefix="/ontologies", tags=["ontologies-v2"])
@@ -517,9 +523,129 @@ def export_domain_linkml(
 
 
 # ---------------------------------------------------------------------------
+# 4b. LinkML TBox Schema Query, Reasoning, Candidate Validation & Diagnostics
+# ---------------------------------------------------------------------------
+
+
+@router.post("/schema/query")
+def query_tbox_schema(payload: SchemaQueryRequest, request: Request) -> dict[str, Any]:
+    """Query merged LinkML TBox (classes with is_a/inherited slots, link types, enums, packages)."""
+    try:
+        return _kb(request).ontology_query.query_schema(
+            domain=payload.domain,
+            document_id=payload.document_id,
+            object_type=payload.object_type,
+            query=payload.query,
+            kind=payload.kind,
+            include_inherited=payload.include_inherited,
+        )
+    except ValueError as exc:
+        _raise_query_http_error(exc)
+
+
+@router.get("/enums")
+def list_ontology_enums(
+    request: Request,
+    domain: str | None = Query(default=None),
+    document_id: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """List LinkML Enum definitions with permissible value descriptions and CURIE meanings."""
+    return _kb(request).ontology_query.list_enums(
+        domain=domain,
+        document_id=document_id,
+        query=q,
+    )
+
+
+@router.get("/packages")
+def list_linkml_packages(
+    request: Request,
+    document_id: str | None = Query(default=None),
+    domain: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """List persisted imported LinkML packages with provenance and TBox element counts."""
+    return _kb(request).ontology_query.list_packages(
+        document_id=document_id,
+        domain=domain,
+    )
+
+
+@router.post("/reasoning/paths")
+def reason_tbox_paths(payload: SchemaPathRequest, request: Request) -> dict[str, Any]:
+    """Find multi-hop TBox reasoning paths between ObjectTypes via LinkTypes and is_a."""
+    try:
+        return _kb(request).ontology_query.reason_schema_paths(
+            source_type=payload.source_type,
+            target_type=payload.target_type,
+            include_inheritance=payload.include_inheritance,
+            directed=payload.directed,
+            max_depth=payload.max_depth,
+            max_paths=payload.max_paths,
+            domain=payload.domain,
+        )
+    except ValueError as exc:
+        _raise_query_http_error(exc)
+
+
+@router.get("/reasoning/hierarchy")
+def analyze_tbox_hierarchy(
+    request: Request,
+    object_type: str | None = Query(default=None),
+    domain: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """Inspect LinkML class taxonomy tree, ancestors/descendants, and effective inherited schema."""
+    return _kb(request).ontology_query.analyze_type_hierarchy(
+        object_type=object_type,
+        domain=domain,
+    )
+
+
+@router.post("/reasoning/impact")
+def analyze_tbox_impact(payload: ImpactAnalysisRequest, request: Request) -> dict[str, Any]:
+    """Run blast-radius & dependency analysis for an ObjectType, LinkType, Slot, or Enum."""
+    try:
+        return _kb(request).ontology_query.analyze_impact(
+            target=payload.target,
+            target_kind=payload.target_kind,
+            domain=payload.domain,
+            max_depth=payload.max_depth,
+        )
+    except ValueError as exc:
+        _raise_query_http_error(exc)
+
+
+@router.post("/reasoning/validate")
+def validate_candidate_against_tbox(
+    payload: CandidateValidationRequest, request: Request
+) -> dict[str, Any]:
+    """Validate a candidate object & proposed links against LinkML TBox, constraints, and rules."""
+    try:
+        return _kb(request).ontology_query.reason_validate_candidate(
+            object_type=payload.object_type,
+            properties=payload.properties,
+            links=payload.links,
+            domain=payload.domain,
+            include_inherited=payload.include_inherited,
+        )
+    except ValueError as exc:
+        _raise_query_http_error(exc)
+
+
+@router.get("/diagnostics")
+def get_ontology_diagnostics(
+    request: Request,
+    domain: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """Return ontology schema health, coverage, orphans, unused enums, and schema conflicts."""
+    return _kb(request).ontology_query.diagnose_ontology(domain=domain)
+
+
+# ---------------------------------------------------------------------------
 # 5. Palantir OSDK v2 Direct Domain/ObjectType Resource Routes
 #    (Registered last so literal routes like /summary, /domains, /objects,
-#     /objectSets, /entities, /simulate are never shadowed.)
+#     /objectSets, /entities, /simulate, /schema, /reasoning, /diagnostics
+#     are never shadowed.)
 # ---------------------------------------------------------------------------
 
 

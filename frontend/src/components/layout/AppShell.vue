@@ -33,10 +33,11 @@ const convStore = useConversationsStore();
 const searchOpen = ref(false);
 const ingestOpen = ref(false);
 const linkmlDrawerOpen = ref(false);
-const mobileNavOpen = ref(false);
+const moreSheetOpen = ref(false);
 const isMobileViewport = ref(false);
 const mainRef = ref<HTMLElement | null>(null);
-const mobileMenuBtnRef = ref<HTMLButtonElement | null>(null);
+const moreDialogRef = ref<HTMLDialogElement | null>(null);
+const moreCloseBtnRef = ref<HTMLButtonElement | null>(null);
 let mobileMediaQuery: MediaQueryList | null = null;
 
 const navPrimary = computed(() => [
@@ -58,6 +59,21 @@ const navSecondary = computed(() => [
   { id: "docs", to: "/docs/getting-started", label: t("nav_docs") },
 ]);
 
+const activeRouteTitle = computed(() => {
+  const path = route.path;
+  if (path.startsWith("/documents")) return t("nav_documents");
+  if (path.startsWith("/ask")) return t("nav_ask");
+  if (path.startsWith("/wiki")) return t("nav_wiki");
+  if (path.startsWith("/mcp")) return t("nav_mcp");
+  if (path.startsWith("/doctor")) return t("nav_doctor");
+  if (path.startsWith("/docs")) return t("nav_docs");
+  return t("nav_ontology");
+});
+
+const isMoreRouteActive = computed(() =>
+  navSecondary.value.some((item) => isActive(item.id)),
+);
+
 const lintStatusText = computed(() => {
   if (wikiStore.loadError) {
     return pick("Wiki 连接异常", "Wiki offline");
@@ -77,16 +93,40 @@ const lintTone = computed(() => {
   return "success";
 });
 
-const sidebarInert = computed(() => isMobileViewport.value && !mobileNavOpen.value);
-
 function isActive(id: string): boolean {
   const path = route.path;
   if (id === "docs") return path.startsWith("/docs");
   return path === `/${id}`;
 }
 
+function openMoreSheet() {
+  const dlg = moreDialogRef.value;
+  if (!dlg) return;
+  if (!dlg.open) {
+    dlg.showModal();
+  }
+  moreSheetOpen.value = true;
+  queueMicrotask(() => {
+    moreCloseBtnRef.value?.focus({ preventScroll: true });
+  });
+}
+
+function closeMoreSheet() {
+  const dlg = moreDialogRef.value;
+  if (dlg?.open) {
+    dlg.close();
+  }
+  moreSheetOpen.value = false;
+}
+
+function onMoreBackdropClick(e: MouseEvent) {
+  if (e.target === moreDialogRef.value) {
+    closeMoreSheet();
+  }
+}
+
 function go(to: string) {
-  mobileNavOpen.value = false;
+  closeMoreSheet();
   router.push(to);
 }
 
@@ -98,7 +138,7 @@ function focusMain() {
 function syncMobileViewport(evt?: MediaQueryListEvent) {
   const matches = evt ? evt.matches : Boolean(mobileMediaQuery?.matches);
   isMobileViewport.value = matches;
-  if (!matches) mobileNavOpen.value = false;
+  if (!matches) closeMoreSheet();
 }
 
 async function refreshDriveWorkspace() {
@@ -129,12 +169,17 @@ function onGlobalKeydown(e: KeyboardEvent) {
     searchOpen.value = true;
     return;
   }
-  if (e.key === "Escape" && mobileNavOpen.value) {
-    e.preventDefault();
-    mobileNavOpen.value = false;
-    mobileMenuBtnRef.value?.focus();
-  }
 }
+
+watch(
+  () => route.path,
+  () => {
+    if (typeof window !== "undefined") {
+      window.scrollTo({ top: 0, left: 0 });
+    }
+    mainRef.value?.scrollTo({ top: 0, left: 0 });
+  },
+);
 
 watch(
   () => [
@@ -164,6 +209,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", onGlobalKeydown);
   mobileMediaQuery?.removeEventListener("change", syncMobileViewport);
+  closeMoreSheet();
 });
 </script>
 
@@ -175,27 +221,15 @@ onBeforeUnmount(() => {
   <div class="f-shell">
     <header class="f-topbar">
       <div class="f-topbar-left">
-        <button
-          ref="mobileMenuBtnRef"
-          type="button"
-          class="f-mobile-menu-btn"
-          aria-controls="f-primary-sidebar"
-          :aria-expanded="mobileNavOpen"
-          :aria-label="pick('切换导航', 'Toggle navigation')"
-          @click="mobileNavOpen = !mobileNavOpen"
-        >
-          <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-            <path d="M3 5h14M3 10h14M3 15h14" stroke-linecap="round" />
-          </svg>
-        </button>
-
         <a href="#/ontology" class="f-brand" aria-label="doc-tor" @click.prevent="go('/ontology')">
           <span class="f-brand-mark" aria-hidden="true">D</span>
           <span class="f-brand-name">doc-tor</span>
         </a>
+        <span class="f-mobile-route-title f-truncate" aria-hidden="true">{{ activeRouteTitle }}</span>
       </div>
 
-      <button type="button" class="f-search-trigger" @click="searchOpen = true">
+      <!-- Desktop centered search bar -->
+      <button type="button" class="f-search-trigger f-desktop-only" @click="searchOpen = true">
         <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
           <circle cx="9" cy="9" r="6" />
           <path d="M13.5 13.5L17.5 17.5" stroke-linecap="round" />
@@ -205,25 +239,52 @@ onBeforeUnmount(() => {
       </button>
 
       <div class="f-topbar-right">
-        <FluentButton appearance="secondary" size="sm" @click="ingestOpen = true">
+        <!-- Mobile crisp 44x44 icon triggers -->
+        <button
+          type="button"
+          class="f-mobile-icon-btn"
+          :aria-label="pick('全局搜索', 'Search')"
+          @click="searchOpen = true"
+        >
+          <svg width="19" height="19" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <circle cx="9" cy="9" r="6" />
+            <path d="M13.5 13.5L17.5 17.5" stroke-linecap="round" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="f-mobile-icon-btn is-accent"
+          :aria-label="pick('添加文档', 'Add Document')"
+          @click="ingestOpen = true"
+        >
+          <svg width="19" height="19" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M10 4v12M4 10h12" stroke-linecap="round" />
+          </svg>
+        </button>
+
+        <!-- Desktop utility controls -->
+        <FluentButton class="f-desktop-only" appearance="secondary" size="sm" @click="ingestOpen = true">
           + {{ t("add_cta") }}
         </FluentButton>
         <FluentButton
+          class="f-desktop-only"
           appearance="subtle"
           size="sm"
           icon-only
           :aria-label="pick('切换深浅色主题', 'Toggle theme')"
           @click="appStore.toggleTheme()"
         >
-          <svg v-if="appStore.theme === 'dark'" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7">
+          <svg v-if="appStore.theme === 'dark'" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
             <circle cx="10" cy="10" r="3.5" />
             <path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4" stroke-linecap="round" />
           </svg>
-          <svg v-else width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7">
+          <svg v-else width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
             <path d="M16.5 12.2A6.8 6.8 0 0 1 7.8 3.5a6.8 6.8 0 1 0 8.7 8.7z" stroke-linejoin="round" />
           </svg>
         </FluentButton>
         <FluentButton
+          class="f-desktop-only"
           appearance="subtle"
           size="sm"
           :aria-label="pick('切换语言', 'Toggle language')"
@@ -236,19 +297,12 @@ onBeforeUnmount(() => {
     </header>
 
     <div class="f-body">
-      <div
-        v-if="mobileNavOpen"
-        class="f-nav-scrim"
-        aria-hidden="true"
-        @click="mobileNavOpen = false"
-      />
-
+      <!-- Desktop 240px Fluent 2 Sidebar -->
       <aside
         id="f-primary-sidebar"
         class="f-sidebar"
-        :class="{ 'is-open': mobileNavOpen }"
-        :inert="sidebarInert || undefined"
-        :aria-hidden="sidebarInert ? 'true' : undefined"
+        :inert="isMobileViewport || undefined"
+        :aria-hidden="isMobileViewport ? 'true' : undefined"
         :aria-label="pick('主导航', 'Primary Navigation')"
       >
         <nav class="f-nav-group">
@@ -262,17 +316,17 @@ onBeforeUnmount(() => {
             @click.prevent="go(item.to)"
           >
             <span class="f-nav-lead">
-              <svg v-if="item.id === 'ask'" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+              <svg v-if="item.id === 'ask'" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
                 <path d="M17 10a6.5 6.5 0 0 1-9.6 5.7L3.5 16.5l.9-3.6A6.5 6.5 0 1 1 17 10Z" stroke-linejoin="round" />
               </svg>
-              <svg v-else-if="item.id === 'documents'" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+              <svg v-else-if="item.id === 'documents'" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
                 <path d="M5 3.5h6.5L15.5 7.5V16.5H5v-13Z" stroke-linejoin="round" />
                 <path d="M11.5 3.5v4h4M7.5 11h5M7.5 13.8h3.5" stroke-linecap="round" />
               </svg>
-              <svg v-else-if="item.id === 'wiki'" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+              <svg v-else-if="item.id === 'wiki'" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
                 <path d="M4.5 4h11v12.5h-11V4Zm2.8 0v12.5" stroke-linejoin="round" />
               </svg>
-              <svg v-else width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+              <svg v-else width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
                 <circle cx="5.5" cy="6" r="2" />
                 <circle cx="14.5" cy="6.5" r="2" />
                 <circle cx="10" cy="14.8" r="2" />
@@ -306,13 +360,13 @@ onBeforeUnmount(() => {
             @click.prevent="go(item.to)"
           >
             <span class="f-nav-lead">
-              <svg v-if="item.id === 'mcp'" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+              <svg v-if="item.id === 'mcp'" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
                 <path d="M7 3.5v4M13 3.5v4M5 7.5h10v2.5a5 5 0 0 1-10 0V7.5ZM10 15v2" stroke-linecap="round" stroke-linejoin="round" />
               </svg>
-              <svg v-else-if="item.id === 'doctor'" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+              <svg v-else-if="item.id === 'doctor'" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
                 <path d="M2.5 10h3.2l2.1-5 3.4 10 2.1-5h4.2" stroke-linecap="round" stroke-linejoin="round" />
               </svg>
-              <svg v-else width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+              <svg v-else width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
                 <circle cx="10" cy="10" r="7" />
                 <path d="M8.3 7.8a1.9 1.9 0 1 1 2.8 1.7c-.6.3-1.1.8-1.1 1.5m0 2.4h.01" stroke-linecap="round" />
               </svg>
@@ -341,6 +395,172 @@ onBeforeUnmount(() => {
         </div>
       </main>
     </div>
+
+    <!-- Fluent 2 Mobile Acrylic Bottom Tab Bar (<= 880px) -->
+    <nav class="f-mobile-tabbar" :aria-label="pick('底部主导航', 'Mobile navigation')">
+      <a
+        v-for="item in navPrimary"
+        :key="`mob-${item.id}`"
+        :href="`#${item.to}`"
+        class="f-tabbar-item"
+        :class="{ 'is-active': isActive(item.id) }"
+        :aria-current="isActive(item.id) ? 'page' : undefined"
+        @click.prevent="go(item.to)"
+      >
+        <span class="f-tabbar-icon">
+          <svg v-if="item.id === 'ask'" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+            <path d="M17 10a6.5 6.5 0 0 1-9.6 5.7L3.5 16.5l.9-3.6A6.5 6.5 0 1 1 17 10Z" stroke-linejoin="round" />
+          </svg>
+          <svg v-else-if="item.id === 'documents'" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+            <path d="M5 3.5h6.5L15.5 7.5V16.5H5v-13Z" stroke-linejoin="round" />
+            <path d="M11.5 3.5v4h4M7.5 11h5M7.5 13.8h3.5" stroke-linecap="round" />
+          </svg>
+          <svg v-else-if="item.id === 'wiki'" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+            <path d="M4.5 4h11v12.5h-11V4Zm2.8 0v12.5" stroke-linejoin="round" />
+          </svg>
+          <svg v-else width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+            <circle cx="5.5" cy="6" r="2" />
+            <circle cx="14.5" cy="6.5" r="2" />
+            <circle cx="10" cy="14.8" r="2" />
+            <path d="M7.4 6.2l5.1.2M6.4 7.8l2.7 5.2M13.6 8.3l-2.7 4.7" />
+          </svg>
+          <span
+            v-if="item.pendingCount && item.pendingCount > 0"
+            class="f-tabbar-badge"
+            :aria-label="pick(`${item.pendingCount} 篇待处理`, `${item.pendingCount} pending`)"
+          >
+            {{ item.pendingCount > 99 ? "99+" : item.pendingCount }}
+          </span>
+        </span>
+        <span class="f-tabbar-label">{{ item.label }}</span>
+      </a>
+
+      <button
+        type="button"
+        class="f-tabbar-item"
+        :class="{ 'is-active': isMoreRouteActive || moreSheetOpen }"
+        aria-haspopup="dialog"
+        :aria-expanded="moreSheetOpen"
+        aria-controls="f-mobile-more-sheet"
+        @click="openMoreSheet"
+      >
+        <span class="f-tabbar-icon">
+          <svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+            <circle cx="4.5" cy="10" r="1.5" />
+            <circle cx="10" cy="10" r="1.5" />
+            <circle cx="15.5" cy="10" r="1.5" />
+          </svg>
+          <span v-if="lintTone !== 'success'" class="f-tabbar-dot" :class="`is-${lintTone}`" aria-hidden="true" />
+        </span>
+        <span class="f-tabbar-label">{{ pick("更多", "More") }}</span>
+      </button>
+    </nav>
+
+    <!-- Native Top-Layer <dialog> Mobile "More" Sheet -->
+    <dialog
+      id="f-mobile-more-sheet"
+      ref="moreDialogRef"
+      class="f-more-sheet"
+      :aria-label="pick('更多功能与偏好设置', 'More navigation and preferences')"
+      @cancel.prevent="closeMoreSheet"
+      @close="moreSheetOpen = false"
+      @click="onMoreBackdropClick"
+    >
+      <div class="f-more-surface">
+        <div class="f-more-handle-wrap" aria-hidden="true">
+          <span class="f-more-handle" />
+        </div>
+
+        <header class="f-more-header">
+          <h2 class="f-more-title">{{ pick("更多", "More") }}</h2>
+          <button
+            ref="moreCloseBtnRef"
+            type="button"
+            class="f-more-close"
+            autofocus
+            :aria-label="pick('关闭菜单', 'Close menu')"
+            @click="closeMoreSheet"
+          >
+            <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+              <path d="M5 5l10 10M15 5L5 15" stroke-linecap="round" />
+            </svg>
+          </button>
+        </header>
+
+        <div class="f-more-body">
+          <nav class="f-more-nav" :aria-label="pick('工具与文档', 'Tools & Documentation')">
+            <a
+              v-for="item in navSecondary"
+              :key="`sheet-${item.id}`"
+              :href="`#${item.to}`"
+              class="f-more-row"
+              :class="{ 'is-active': isActive(item.id) }"
+              :aria-current="isActive(item.id) ? 'page' : undefined"
+              @click.prevent="go(item.to)"
+            >
+              <span class="f-more-row-lead">
+                <svg v-if="item.id === 'mcp'" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                  <path d="M7 3.5v4M13 3.5v4M5 7.5h10v2.5a5 5 0 0 1-10 0V7.5ZM10 15v2" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <svg v-else-if="item.id === 'doctor'" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                  <path d="M2.5 10h3.2l2.1-5 3.4 10 2.1-5h4.2" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <svg v-else width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                  <circle cx="10" cy="10" r="7" />
+                  <path d="M8.3 7.8a1.9 1.9 0 1 1 2.8 1.7c-.6.3-1.1.8-1.1 1.5m0 2.4h.01" stroke-linecap="round" />
+                </svg>
+                <span>{{ item.label }}</span>
+              </span>
+              <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" class="f-more-chevron" aria-hidden="true">
+                <path d="M7.5 5l5 5-5 5" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </a>
+
+            <button
+              type="button"
+              class="f-more-row"
+              @click="go('/wiki?tab=lint')"
+            >
+              <span class="f-more-row-lead">
+                <span class="f-lint-dot" :class="`is-${lintTone}`" aria-hidden="true" />
+                <span>{{ lintStatusText }}</span>
+              </span>
+              <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" class="f-more-chevron" aria-hidden="true">
+                <path d="M7.5 5l5 5-5 5" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+          </nav>
+
+          <div class="f-more-divider" />
+
+          <div class="f-more-prefs">
+            <button
+              type="button"
+              class="f-more-pref-btn"
+              @click="appStore.toggleTheme()"
+            >
+              <svg v-if="appStore.theme === 'dark'" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                <circle cx="10" cy="10" r="3.5" />
+                <path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4" stroke-linecap="round" />
+              </svg>
+              <svg v-else width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                <path d="M16.5 12.2A6.8 6.8 0 0 1 7.8 3.5a6.8 6.8 0 1 0 8.7 8.7z" stroke-linejoin="round" />
+              </svg>
+              <span>{{ appStore.theme === "dark" ? pick("切换浅色主题", "Light Theme") : pick("切换深色主题", "Dark Theme") }}</span>
+            </button>
+
+            <button
+              type="button"
+              class="f-more-pref-btn"
+              @click="appStore.toggleLang()"
+            >
+              <span class="f-lang-chip" aria-hidden="true">{{ appStore.lang === "zh-CN" ? "中" : "EN" }}</span>
+              <span>{{ appStore.lang === "zh-CN" ? "Switch to English" : "切换为简体中文" }}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </dialog>
 
     <DocumentIngestDrawer
       v-model:open="ingestOpen"
@@ -388,8 +608,8 @@ onBeforeUnmount(() => {
   position: sticky;
   top: 0;
   z-index: 40;
-  height: var(--topbar-h);
-  padding: 0 var(--space-l);
+  min-height: calc(var(--topbar-h) + var(--safe-top));
+  padding: var(--safe-top) max(var(--space-l), var(--safe-right)) 0 max(var(--space-l), var(--safe-left));
   display: grid;
   grid-template-columns: 1fr minmax(0, 460px) 1fr;
   align-items: center;
@@ -413,24 +633,13 @@ onBeforeUnmount(() => {
   justify-self: end;
 }
 
-.f-mobile-menu-btn {
-  display: none;
-  width: 32px;
-  height: 32px;
-  border: none;
-  border-radius: var(--radius-medium);
-  background: transparent;
-  color: var(--color-neutral-foreground-1);
-  place-items: center;
-  cursor: pointer;
-}
-
 .f-brand {
   display: inline-flex;
   align-items: center;
   gap: 9px;
   color: var(--color-neutral-foreground-1);
   text-decoration: none;
+  flex-shrink: 0;
 }
 
 .f-brand-mark {
@@ -443,12 +652,47 @@ onBeforeUnmount(() => {
   place-items: center;
   font-weight: var(--font-weight-bold);
   font-size: 13px;
+  flex-shrink: 0;
 }
 
 .f-brand-name {
   font-size: var(--font-size-400);
   font-weight: var(--font-weight-semibold);
   letter-spacing: -0.015em;
+}
+
+.f-mobile-route-title {
+  display: none;
+  font-size: var(--font-size-400);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-neutral-foreground-1);
+  letter-spacing: -0.01em;
+}
+
+.f-mobile-icon-btn {
+  display: none;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-large);
+  background: transparent;
+  color: var(--color-neutral-foreground-1);
+  place-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color var(--duration-fast) var(--curve-easy-ease);
+}
+
+.f-mobile-icon-btn:hover,
+.f-mobile-icon-btn:active {
+  background: var(--color-neutral-background-subtle-hover);
+}
+
+.f-mobile-icon-btn.is-accent {
+  color: var(--color-brand-foreground-1);
 }
 
 .f-search-trigger {
@@ -506,8 +750,8 @@ onBeforeUnmount(() => {
 
 .f-sidebar {
   position: sticky;
-  top: var(--topbar-h);
-  height: calc(100dvh - var(--topbar-h));
+  top: calc(var(--topbar-h) + var(--safe-top));
+  height: calc(100dvh - var(--topbar-h) - var(--safe-top));
   padding: var(--space-s) var(--space-s) var(--space-m);
   display: flex;
   flex-direction: column;
@@ -628,6 +872,7 @@ onBeforeUnmount(() => {
   width: 8px;
   height: 8px;
   border-radius: 50%;
+  flex-shrink: 0;
   background: var(--color-status-success-fg);
 }
 
@@ -647,92 +892,356 @@ onBeforeUnmount(() => {
   border-inline-start: 1px solid var(--color-neutral-stroke-2);
   border-start-start-radius: 12px;
   padding: var(--space-xxl) 36px;
-  min-height: calc(100dvh - var(--topbar-h));
+  min-height: calc(100dvh - var(--topbar-h) - var(--safe-top));
 }
 
 .f-workspace {
+  min-width: 0;
   max-width: 1280px;
   margin: 0 auto;
 }
 
-.f-nav-scrim {
+/* Mobile Bottom Tab Bar (hidden on desktop) */
+.f-mobile-tabbar {
   display: none;
+}
+
+/* Native Top-Layer Mobile "More" Sheet */
+.f-more-sheet {
+  position: fixed;
+  inset: auto 0 0 0;
+  width: 100%;
+  max-width: 100%;
+  max-height: 86dvh;
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-top: 1px solid var(--color-neutral-stroke-2);
+  border-radius: var(--radius-sheet) var(--radius-sheet) 0 0;
+  background: var(--color-neutral-background-1);
+  color: var(--color-neutral-foreground-1);
+  box-shadow: var(--shadow-28);
+  overscroll-behavior: contain;
+}
+
+.f-more-sheet::backdrop {
+  background: var(--color-neutral-backdrop);
+  backdrop-filter: blur(2px);
+  overscroll-behavior: contain;
+}
+
+.f-more-surface {
+  display: flex;
+  flex-direction: column;
+  max-height: 86dvh;
+  overflow: hidden;
+}
+
+.f-more-handle-wrap {
+  display: flex;
+  justify-content: center;
+  padding: 10px 0 4px;
+}
+
+.f-more-handle {
+  width: 36px;
+  height: 4px;
+  border-radius: var(--radius-circular);
+  background: var(--color-neutral-stroke-1);
+}
+
+.f-more-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px max(var(--space-l), var(--safe-right)) var(--space-s) max(var(--space-l), var(--safe-left));
+  border-bottom: 1px solid var(--color-neutral-stroke-2);
+}
+
+.f-more-title {
+  margin: 0;
+  font-size: var(--font-size-400);
+  font-weight: var(--font-weight-semibold);
+}
+
+.f-more-close {
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  margin-inline-end: -8px;
+  border: none;
+  border-radius: var(--radius-medium);
+  background: transparent;
+  color: var(--color-neutral-foreground-2);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.f-more-close:hover {
+  background: var(--color-neutral-background-subtle-hover);
+  color: var(--color-neutral-foreground-1);
+}
+
+.f-more-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-m);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: var(--space-m) max(var(--space-l), var(--safe-right)) calc(var(--space-l) + var(--safe-bottom)) max(var(--space-l), var(--safe-left));
+}
+
+.f-more-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.f-more-row {
+  width: 100%;
+  min-height: 48px;
+  padding: 10px 12px;
+  border: none;
+  border-radius: var(--radius-large);
+  background: transparent;
+  color: var(--color-neutral-foreground-1);
+  font-family: inherit;
+  font-size: var(--font-size-300);
+  font-weight: var(--font-weight-medium);
+  text-decoration: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-s);
+  cursor: pointer;
+  transition: background-color var(--duration-fast) var(--curve-easy-ease);
+}
+
+.f-more-row:hover,
+.f-more-row:active {
+  background: var(--color-neutral-background-subtle-hover);
+  text-decoration: none;
+}
+
+.f-more-row.is-active {
+  background: var(--color-brand-background-2);
+  color: var(--color-brand-foreground-2);
+  font-weight: var(--font-weight-semibold);
+}
+
+.f-more-row-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.f-more-chevron {
+  color: var(--color-neutral-foreground-3);
+  flex-shrink: 0;
+}
+
+.f-more-divider {
+  height: 1px;
+  background: var(--color-neutral-stroke-2);
+}
+
+.f-more-prefs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-s);
+}
+
+.f-more-pref-btn {
+  min-height: 48px;
+  padding: 10px 12px;
+  border-radius: var(--radius-large);
+  border: 1px solid var(--color-neutral-stroke-2);
+  background: var(--color-neutral-background-2);
+  color: var(--color-neutral-foreground-1);
+  font-family: inherit;
+  font-size: var(--font-size-300);
+  font-weight: var(--font-weight-medium);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.f-more-pref-btn:active {
+  background: var(--color-neutral-background-1-pressed);
+}
+
+.f-lang-chip {
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-small);
+  background: var(--color-brand-background-2);
+  color: var(--color-brand-foreground-2);
+  font-size: var(--font-size-200);
+  font-weight: var(--font-weight-semibold);
 }
 
 @media (max-width: 880px) {
   .f-topbar {
-    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) auto;
     gap: var(--space-s);
-    padding-inline: var(--space-m);
+    padding-inline: max(var(--space-m), var(--safe-left)) max(var(--space-s), var(--safe-right));
+    border-bottom: 1px solid var(--color-neutral-stroke-3);
   }
 
-  .f-mobile-menu-btn {
-    display: grid;
+  .f-topbar-left {
+    gap: 10px;
   }
 
-  .f-kbd {
+  .f-topbar-right {
+    gap: 2px;
+  }
+
+  .f-brand-name,
+  .f-desktop-only,
+  .f-sidebar {
     display: none;
+  }
+
+  .f-mobile-route-title {
+    display: inline-block;
+  }
+
+  .f-mobile-icon-btn {
+    display: grid;
   }
 
   .f-body {
     grid-template-columns: 1fr;
   }
 
-  .f-sidebar {
-    position: fixed;
-    inset-block-start: var(--topbar-h);
-    inset-inline-start: 0;
-    width: var(--sidebar-w);
-    z-index: 45;
-    transform: translateX(-100%);
-    visibility: hidden;
-    transition:
-      transform var(--duration-normal) var(--curve-decelerate),
-      visibility 0s linear var(--duration-normal);
-    box-shadow: var(--shadow-16);
-  }
-
-  .f-sidebar.is-open {
-    transform: translateX(0);
-    visibility: visible;
-    transition:
-      transform var(--duration-normal) var(--curve-decelerate),
-      visibility 0s linear 0s;
-  }
-
-  .f-nav-scrim {
-    display: block;
-    position: fixed;
-    inset: var(--topbar-h) 0 0 0;
-    background: var(--color-neutral-backdrop);
-    z-index: 42;
-  }
-
   .f-main {
+    border-top: none;
     border-inline-start: none;
     border-start-start-radius: 0;
-    padding: var(--space-l);
+    padding: var(--space-l) max(var(--space-l), var(--safe-right)) calc(var(--bottom-nav-h) + var(--safe-bottom) + 20px) max(var(--space-l), var(--safe-left));
+  }
+
+  .f-mobile-tabbar {
+    position: fixed;
+    inset-inline: 0;
+    inset-block-end: 0;
+    z-index: 45;
+    height: calc(var(--bottom-nav-h) + var(--safe-bottom));
+    padding: 4px max(4px, var(--safe-right)) var(--safe-bottom) max(4px, var(--safe-left));
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    align-items: center;
+    background: var(--color-neutral-acrylic);
+    -webkit-backdrop-filter: blur(20px) saturate(180%);
+    backdrop-filter: blur(20px) saturate(180%);
+    border-top: 1px solid var(--color-neutral-stroke-2);
+  }
+
+  .f-tabbar-item {
+    position: relative;
+    min-height: 48px;
+    padding: 4px 2px;
+    border: none;
+    border-radius: var(--radius-large);
+    background: transparent;
+    color: var(--color-neutral-foreground-3);
+    font-family: inherit;
+    text-decoration: none;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    cursor: pointer;
+    transition: color var(--duration-fast) var(--curve-easy-ease);
+  }
+
+  .f-tabbar-item:hover {
+    text-decoration: none;
+  }
+
+  .f-tabbar-item.is-active {
+    color: var(--color-brand-foreground-1);
+    font-weight: var(--font-weight-semibold);
+  }
+
+  .f-tabbar-item.is-active::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    width: 24px;
+    height: 3px;
+    border-radius: 0 0 3px 3px;
+    background: var(--color-brand-background);
+  }
+
+  .f-tabbar-icon {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 24px;
+  }
+
+  .f-tabbar-label {
+    font-size: 0.6875rem;
+    line-height: 1.2;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .f-tabbar-badge {
+    position: absolute;
+    top: -3px;
+    inset-inline-end: -8px;
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
+    border-radius: var(--radius-circular);
+    background: var(--color-status-warning-fg);
+    color: #ffffff;
+    font-size: 0.625rem;
+    font-weight: var(--font-weight-bold);
+    line-height: 16px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .f-tabbar-dot {
+    position: absolute;
+    top: 1px;
+    inset-inline-end: 0;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+  }
+
+  .f-tabbar-dot.is-warning {
+    background: var(--color-status-warning-fg);
+  }
+
+  .f-tabbar-dot.is-danger {
+    background: var(--color-status-danger-fg);
   }
 }
 
 @media (max-width: 520px) {
-  .f-topbar {
-    padding-inline: var(--space-s);
-    gap: var(--space-snug);
+  .f-main {
+    padding: var(--space-m) max(var(--space-m), var(--safe-right)) calc(var(--bottom-nav-h) + var(--safe-bottom) + 20px) max(var(--space-m), var(--safe-left));
   }
 
-  .f-topbar-left,
-  .f-topbar-right {
-    gap: var(--space-xs);
-  }
-
-  .f-brand-name {
-    display: none;
-  }
-
-  .f-search-trigger {
-    padding: 0 9px;
-    gap: 6px;
+  .f-more-prefs {
+    grid-template-columns: 1fr;
   }
 }
 </style>

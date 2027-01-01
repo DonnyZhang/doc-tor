@@ -2,8 +2,11 @@
 import { computed } from "vue";
 import FluentBadge from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
+import { useAsyncAction } from "@/composables/useAsyncAction";
 import { useI18n } from "@/composables/useI18n";
 import type { ShareCaptureState } from "@/composables/useShareIngest";
+import { useToast } from "@/composables/useToast";
+import { useAuthStore } from "@/stores/auth";
 
 const props = defineProps<{
   state: ShareCaptureState;
@@ -17,6 +20,8 @@ const emit = defineEmits<{
 }>();
 
 const { pick } = useI18n();
+const toast = useToast();
+const authStore = useAuthStore();
 
 const visible = computed(() => props.state.status !== "idle");
 
@@ -37,6 +42,35 @@ const livePoliteness = computed(() => {
 });
 
 const sourcePreview = computed(() => props.state.url || props.state.text || "");
+
+const driveSuccessLabel = computed(() => {
+  if (props.state.driveFolderName) {
+    return pick(
+      `已上传至 Drive「${props.state.driveFolderName}」`,
+      `Uploaded to Drive '${props.state.driveFolderName}'`,
+    );
+  }
+  return pick("已上传至 Google Drive", "Uploaded to Google Drive");
+});
+
+const reconnectAndSyncAction = useAsyncAction(async () => {
+  const ok = await authStore.reconnectDrive("drive");
+  if (!ok) {
+    if (authStore.authError) toast.error(authStore.authError);
+    return;
+  }
+  toast.success(pick("Google Drive 已重新授权，正在上传至云盘...", "Drive reconnected — uploading to Drive..."));
+  if (props.state.url || props.state.text) {
+    emit("retry");
+  }
+});
+
+const signInAndSetupAction = useAsyncAction(async () => {
+  const ok = await authStore.signInWithGoogle("drive");
+  if (!ok && authStore.authError) {
+    toast.error(authStore.authError);
+  }
+});
 </script>
 
 <template>
@@ -71,7 +105,16 @@ const sourcePreview = computed(() => props.state.url || props.state.text || "");
         <div class="f-share-copy">
           <div class="f-share-lead">
             <FluentBadge tone="success" shape="rounded">{{ pick("已收录", "Captured") }}</FluentBadge>
-            <span class="f-share-headline">{{
+            <FluentBadge v-if="state.driveUploaded" tone="brand" shape="rounded">
+              {{ driveSuccessLabel }}
+            </FluentBadge>
+            <FluentBadge v-else-if="state.driveReason === 'token_expired'" tone="warning" shape="rounded">
+              {{ pick("Drive 令牌已过期 · 仅本地保存", "Drive token expired · Local only") }}
+            </FluentBadge>
+            <FluentBadge v-else-if="state.driveReason === 'unconfigured'" tone="neutral" shape="rounded">
+              {{ pick("未配置 Drive 目录 · 仅本地保存", "Drive folder not set · Local only") }}
+            </FluentBadge>
+            <span v-else class="f-share-headline">{{
               state.stage || pick("已收录到文档源", "Ingested to Sources")
             }}</span>
           </div>
@@ -80,6 +123,32 @@ const sourcePreview = computed(() => props.state.url || props.state.text || "");
           </p>
         </div>
         <div class="f-share-actions">
+          <FluentButton
+            v-if="!state.driveUploaded && state.driveReason === 'token_expired'"
+            size="sm"
+            appearance="secondary"
+            :loading="reconnectAndSyncAction.loading.value"
+            @click="reconnectAndSyncAction.run()"
+          >
+            {{ pick("重新授权 Drive", "Reconnect Drive") }}
+          </FluentButton>
+          <FluentButton
+            v-else-if="!state.driveUploaded && state.driveReason === 'unconfigured'"
+            size="sm"
+            appearance="secondary"
+            @click="authStore.openOnboarding()"
+          >
+            {{ pick("配置同步目录", "Configure Sync Folder") }}
+          </FluentButton>
+          <FluentButton
+            v-else-if="!state.driveUploaded && state.driveReason === 'unauthenticated'"
+            size="sm"
+            appearance="secondary"
+            :loading="signInAndSetupAction.loading.value"
+            @click="signInAndSetupAction.run()"
+          >
+            {{ pick("登录并同步 Drive", "Sign In for Drive") }}
+          </FluentButton>
           <FluentButton
             v-if="state.docId"
             size="sm"

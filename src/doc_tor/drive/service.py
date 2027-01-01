@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from doc_tor.drive.protocol import (
-    DEFAULT_DRIVE_FOLDER_NAME,
     TASK_LIST_FILENAMES,
     classify_yaml_artifact,
     extract_linkml_artifact_stem,
@@ -25,6 +24,11 @@ from doc_tor.drive.protocol import (
     is_handoff_control_file,
     is_linkml_artifact_kind,
     is_linkml_output_dir,
+)
+from doc_tor.drive.staging import (
+    cleanup_staged_temp_file,
+    sanitize_utf8_filename,
+    stage_bytes_to_temp_file,
 )
 from doc_tor.drive.task_list import (
     TaskListEntry,
@@ -560,6 +564,7 @@ class DriveSyncService:
         self._cancelled_jobs: set[str] = set()
         self._scheduler_stop = threading.Event()
         self._scheduler_thread: threading.Thread | None = None
+        self._yaml_sniff_cache: dict[tuple[str, str, str], str] = {}
 
     def _cleanup_finished_jobs_unlocked(self) -> None:
         stale_ids: list[str] = []
@@ -661,15 +666,25 @@ class DriveSyncService:
     # ------------------------------------------------------------------
 
     def ensure_default_watch_from_settings(self) -> DriveWatchConfig | None:
-        """Seed a default watched Drive directory if DOC_TOR_DRIVE_FOLDER_REF is configured."""
+        """Seed a watched Drive directory only when DOC_TOR_DRIVE_FOLDER_REF is explicitly set."""
         folder_ref = (self.kb.settings.drive_folder_ref or "").strip()
         if not folder_ref:
             return None
         for existing in self.kb.db.list_drive_watches():
             if existing.folder_ref.strip() == folder_ref:
                 return existing
+        parsed = parse_drive_folder_ref(folder_ref)
+        derived_name = (
+            (
+                Path(parsed["value"].rstrip("/\\")).name
+                if parsed["kind"] == "local_path"
+                else parsed["value"]
+            )
+            or Path(folder_ref.rstrip("/\\")).name
+            or folder_ref
+        )
         return self.create_watch(
-            name="Google Drive 默认同步目录",
+            name=derived_name,
             folder_ref=folder_ref,
             provider=self.kb.settings.drive_provider,
             poll_interval_seconds=self.kb.settings.drive_default_poll_seconds,
@@ -741,7 +756,16 @@ class DriveSyncService:
                 if existing.resolved_folder_id == resolved_id:
                     return existing
         folder_url = parsed["folder_url"]
-        cleaned_name = (name or "").strip() or Path(cleaned_ref.rstrip("/")).name or "Drive Sync"
+        fallback_name = (
+            (
+                Path(parsed["value"].rstrip("/\\")).name
+                if parsed["kind"] == "local_path"
+                else parsed["value"]
+            )
+            or Path(cleaned_ref.rstrip("/\\")).name
+            or cleaned_ref
+        )
+        cleaned_name = (name or "").strip() or fallback_name
         now = utc_now()
         cfg = DriveWatchConfig(
             id=str(uuid.uuid4()),
@@ -939,6 +963,8 @@ class DriveSyncService:
 
             # Stage 1: Classify LinkML YAML artifacts without queuing or counting as pending.
             artifact_entries: list[tuple[DriveRemoteFile, str]] = []
+            artifact_items_by_id: dict[str, DriveSyncItem] = {}
+            prefetched_bytes: dict[str, bytes] = {}
             source_candidates: list[DriveRemoteFile] = []
 
             for rf in remote_files:
@@ -988,6 +1014,7 @@ class DriveSyncService:
                             try:
                                 raw_b, _ = prov.download_file(rf, folder_ref=watch.folder_ref)
                                 sniff_bytes = raw_b
+                                prefetched_bytes[rf.remote_file_id] = raw_b
                             except Exception as exc:
                                 logger.debug(
                                     "Skipped content sniff for YAML '%s': %s", rf.rel_path, exc
@@ -1037,6 +1064,14 @@ class DriveSyncService:
                             updated_at=now,
                         )
                     else:
+                        unchanged_art = (
+                            (rf.checksum and prev.remote_checksum == rf.checksum)
+                            or (
+                                not rf.checksum
+                                and rf.modified_at
+                                and prev.remote_modified_at == rf.modified_at
+                            )
+                        )
                         art_item = prev.model_copy(
                             update={
                                 "name": rf.name,
@@ -1056,13 +1091,22 @@ class DriveSyncService:
                                 "file_role": "linkml_artifact",
                                 "linkml_artifact_kind": artifact_kind,
                                 "current_stage": "",
-                                "last_processed_checksum": rf.checksum,
-                                "last_processed_modified_at": rf.modified_at,
-                                "last_error": "",
+                                "last_processed_checksum": (
+                                    prev.last_processed_checksum
+                                    if prev.extracted_summary.get("standalone_linkml")
+                                    else rf.checksum
+                                ),
+                                "last_processed_modified_at": (
+                                    prev.last_processed_modified_at
+                                    if prev.extracted_summary.get("standalone_linkml")
+                                    else rf.modified_at
+                                ),
+                                "last_error": prev.last_error if unchanged_art else "",
                                 "updated_at": now,
                             }
                         )
-                    self.kb.db.upsert_drive_sync_item(art_item)
+                    saved_art = self.kb.db.upsert_drive_sync_item(art_item)
+                    artifact_items_by_id[rf.remote_file_id] = saved_art
                     artifact_entries.append((rf, artifact_kind))
                     unchanged += 1
                     continue
@@ -1109,6 +1153,9 @@ class DriveSyncService:
                 and it.sync_status == DriveItemStatus.PROCESSED.value
             }
 
+            paired_artifact_ids: set[str] = set()
+            ambiguous_stem_keys: set[tuple[str, str]] = set()
+
             for rf in source_candidates:
                 prev = existing_items.get(rf.remote_file_id)
                 if prev is None:
@@ -1136,6 +1183,12 @@ class DriveSyncService:
                     flat_art_map=flat_art_map,
                     stem_sources_in_dir=stem_sources_in_dir,
                 )
+                if ambiguity_msg:
+                    amb_dir = _source_dir_key(rf.rel_path)
+                    amb_stem = extract_source_stem_for_linkml(rf.name)
+                    if amb_stem:
+                        ambiguous_stem_keys.add((amb_dir, amb_stem))
+                        ambiguous_stem_keys.add(("", amb_stem))
                 task_entry = match_task_entry(
                     rf.rel_path,
                     rf.name,
@@ -1161,6 +1214,8 @@ class DriveSyncService:
                     {a.remote_file_id: a for a in matched_arts}.values(),
                     key=lambda a: (a.rel_path.lower(), a.remote_file_id),
                 )
+                for matched_art in deduped_matched_arts:
+                    paired_artifact_ids.add(matched_art.remote_file_id)
                 art_files, art_ids, art_refs = _sort_and_extract_artifacts(
                     deduped_matched_arts,
                     artifact_kind_by_id,
@@ -1512,8 +1567,10 @@ class DriveSyncService:
                 if watch.retract_on_remote_delete and marked.document_id:
                     self.retract_item(marked.id, remove_record=True)
 
-            # Stage 3: Automatically import LinkML ontology packages (zero LLM calls).
-            if auto_import_linkml and auto_import_candidates:
+            # Stage 3: Automatically import LinkML ontology packages (zero LLM calls),
+            # covering both source-paired artifacts and standalone LinkML schemas/bundles.
+            if auto_import_linkml:
+                auth_aborted = False
                 for cand_item, cand_arts in auto_import_candidates:
                     try:
                         self._import_linkml_for_item(
@@ -1522,6 +1579,7 @@ class DriveSyncService:
                             artifacts=cand_arts,
                             prov=prov,
                             trigger="drive_auto_import",
+                            prefetched_bytes=prefetched_bytes,
                         )
                         auto_imported_count += 1
                     except Exception as exc:
@@ -1539,6 +1597,7 @@ class DriveSyncService:
                                     "error": err_msg,
                                 }
                             )
+                            auth_aborted = True
                             break
                         auto_import_failed_count += 1
                         logger.warning(
@@ -1546,6 +1605,100 @@ class DriveSyncService:
                             cand_item.rel_path,
                             exc,
                         )
+
+                if not auth_aborted and artifact_entries:
+                    standalone_groups = self._group_standalone_linkml_artifacts(
+                        artifact_entries=artifact_entries,
+                        paired_artifact_ids=paired_artifact_ids,
+                        ambiguous_stem_keys=ambiguous_stem_keys,
+                    )
+                    for group_rfs in standalone_groups:
+                        kinds_in_group = {
+                            artifact_kind_by_id.get(a.remote_file_id, "") for a in group_rfs
+                        }
+                        if not (kinds_in_group & {"linkml_schema", "linkml_bundle"}):
+                            continue
+                        primary_rf = self._pick_primary_linkml_artifact(
+                            group_rfs, artifact_kind_by_id
+                        )
+                        primary_item = artifact_items_by_id.get(primary_rf.remote_file_id)
+                        group_sig = _compute_artifact_signature(group_rfs)
+                        prev_auto_status = (
+                            str(primary_item.extracted_summary.get("auto_import_status") or "")
+                            if primary_item is not None
+                            else ""
+                        )
+                        prev_art_sig = (
+                            str(
+                                primary_item.extracted_summary.get("auto_import_artifact_sig")
+                                or ""
+                            )
+                            if primary_item is not None
+                            else ""
+                        )
+                        doc_exists = bool(
+                            primary_item is not None
+                            and primary_item.document_id
+                            and self.kb.db.get_document(primary_item.document_id) is not None
+                        )
+                        pkg_exists = bool(
+                            doc_exists
+                            and primary_item is not None
+                            and primary_item.document_id
+                            and self.kb.db.get_document_linkml_package(primary_item.document_id)
+                            is not None
+                        )
+                        if (
+                            prev_auto_status == "imported"
+                            and prev_art_sig == group_sig
+                            and doc_exists
+                            and pkg_exists
+                        ):
+                            continue
+                        if (
+                            trigger == "scheduler"
+                            and prev_auto_status == "failed"
+                            and prev_art_sig == group_sig
+                        ):
+                            continue
+                        try:
+                            target_fid = (
+                                resolved_id or watch.resolved_folder_id or watch.folder_ref
+                            )
+                            self._import_standalone_linkml_group(
+                                watch=watch,
+                                folder_id=target_fid,
+                                folder_name=watch.name,
+                                artifacts=group_rfs,
+                                artifact_kind_by_id=artifact_kind_by_id,
+                                prov=prov,
+                                trigger="drive_auto_import",
+                                prefetched_bytes=prefetched_bytes,
+                            )
+                            auto_imported_count += 1
+                        except Exception as exc:
+                            if _is_drive_auth_error(exc):
+                                err_msg = str(exc)
+                                logger.warning(
+                                    "Drive auth error during standalone LinkML auto-import "
+                                    "for watch '%s': %s",
+                                    watch.name,
+                                    err_msg,
+                                )
+                                errors.append(
+                                    {
+                                        "watch_id": watch.id,
+                                        "watch_name": watch.name,
+                                        "error": err_msg,
+                                    }
+                                )
+                                break
+                            auto_import_failed_count += 1
+                            logger.warning(
+                                "Standalone LinkML auto-import failed for '%s': %s",
+                                primary_rf.rel_path,
+                                exc,
+                            )
 
             self.kb.db.upsert_drive_watch(
                 watch.model_copy(
@@ -2324,7 +2477,7 @@ class DriveSyncService:
 
         resolved_url = folder_url or f"https://drive.google.com/drive/folders/{clean_id}"
         created = self.create_watch(
-            name=(folder_name or DEFAULT_DRIVE_FOLDER_NAME).strip(),
+            name=(folder_name or "").strip() or clean_id,
             folder_ref=clean_id,
             provider=DriveProviderKind.DRIVE_API.value,
             auto_process_mode=auto_process_mode,
@@ -2382,15 +2535,24 @@ class DriveSyncService:
         self,
         *,
         access_token: str,
-        mode: str = "create",
-        folder_name: str = DEFAULT_DRIVE_FOLDER_NAME,
+        mode: str = "bind",
+        folder_name: str = "",
         folder_ref: str = "",
         auto_process_mode: str = "manual_confirm",
     ) -> dict[str, Any]:
         """First-time setup or switch of user's persistent Google Drive storage folder."""
-        clean_mode = (mode or "create").strip().lower()
+        clean_mode = (mode or "bind").strip().lower()
         if clean_mode not in {"create", "bind"}:
             raise ValueError("mode must be 'create' or 'bind'.")
+        clean_folder_name = (folder_name or "").strip()
+        if clean_mode == "create" and not clean_folder_name:
+            raise ValueError(
+                "Google Drive sync folder name is required "
+                "(请指定要创建的 Google Drive 同步目录名称)."
+            )
+        cleaned_ref = (folder_ref or "").strip()
+        if clean_mode == "bind" and not cleaned_ref:
+            raise ValueError("folder_ref must not be empty when mode='bind'.")
 
         with self._rest_provider_for_token(access_token) as prov:
             quota_info: dict[str, Any] | None = None
@@ -2400,7 +2562,7 @@ class DriveSyncService:
                 quota_info = None
 
             if clean_mode == "create":
-                folder = prov.ensure_root_folder(folder_name or DEFAULT_DRIVE_FOLDER_NAME)
+                folder = prov.ensure_root_folder(clean_folder_name)
                 folder_id = folder["folder_id"]
                 resolved_name = folder["folder_name"]
                 folder_url = folder["folder_url"]
@@ -2408,9 +2570,6 @@ class DriveSyncService:
                 _, _, files = prov.list_files(folder_id, include_subfolders=True)
                 sample_count = len(files)
             else:
-                cleaned_ref = (folder_ref or "").strip()
-                if not cleaned_ref:
-                    raise ValueError("folder_ref must not be empty when mode='bind'.")
                 conn = prov.check_connection(cleaned_ref, raise_on_error=True)
                 folder_id = str(conn["resolved_folder_id"])
                 resolved_name = str(conn["folder_name"] or folder_id)
@@ -2585,6 +2744,60 @@ class DriveSyncService:
             "files": files_out,
         }
 
+    def stage_temp_file_and_upload_to_drive(
+        self,
+        *,
+        access_token: str,
+        folder_id: str,
+        folder_name: str = "",
+        folder_url: str = "",
+        filename: str,
+        data: bytes,
+        rel_subdir: str = "",
+        temp_base_dir: Path | None = None,
+        on_staged: Callable[[Path], None] | None = None,
+    ) -> tuple[DriveRemoteFile, DriveWatchConfig]:
+        """Stage ``data`` into a local temp file, upload via Drive REST API v3, and clean up.
+
+        Always removes the staged local temp file and its directory on both upload success
+        and failure so local temporary storage never leaks.
+        """
+        clean_id = (folder_id or "").strip()
+        if not clean_id:
+            raise ValueError(
+                "Google Drive sync folder_id is required "
+                "(请先配置 Google Drive 同步目录后再上传文件)."
+            )
+        clean_name = sanitize_utf8_filename(filename, ext="")
+        watch = self.ensure_watch_for_folder(
+            clean_id,
+            folder_name=folder_name,
+            folder_url=folder_url,
+        )
+        stage_dir, staged_path = stage_bytes_to_temp_file(
+            clean_name,
+            data,
+            temp_base_dir=temp_base_dir,
+        )
+        try:
+            if on_staged is not None:
+                on_staged(staged_path)
+            with self._rest_provider_for_token(access_token) as prov:
+                remote = prov.upload_file_path(
+                    clean_id,
+                    staged_path,
+                    remote_name=clean_name,
+                    rel_subdir=rel_subdir,
+                )
+            if not (remote.remote_file_id or "").strip():
+                raise DriveSyncError(
+                    f"Google Drive upload for '{clean_name}' did not return a remote_file_id."
+                )
+            cleanup_staged_temp_file(stage_dir, staged_path)
+            return remote, watch
+        finally:
+            cleanup_staged_temp_file(stage_dir, staged_path)
+
     def upload_user_file(
         self,
         *,
@@ -2595,19 +2808,21 @@ class DriveSyncService:
         filename: str,
         data: bytes,
         rel_subdir: str = "",
+        temp_base_dir: Path | None = None,
+        on_staged: Callable[[Path], None] | None = None,
     ) -> tuple[DriveRemoteFile, DriveWatchConfig]:
-        """Upload raw file bytes directly into user's bound Google Drive folder via REST API v3."""
-        clean_id = (folder_id or "").strip()
-        if not clean_id:
-            raise ValueError("folder_id must not be empty.")
-        watch = self.ensure_watch_for_folder(
-            clean_id,
+        """Stage file bytes locally, upload to user's Drive folder via REST API v3, and clean up."""
+        return self.stage_temp_file_and_upload_to_drive(
+            access_token=access_token,
+            folder_id=folder_id,
             folder_name=folder_name,
             folder_url=folder_url,
+            filename=filename,
+            data=data,
+            rel_subdir=rel_subdir,
+            temp_base_dir=temp_base_dir,
+            on_staged=on_staged,
         )
-        with self._rest_provider_for_token(access_token) as prov:
-            remote = prov.upload_file(clean_id, filename, data, rel_subdir=rel_subdir)
-        return remote, watch
 
     def mark_uploaded_item_processed(
         self,
@@ -2976,6 +3191,7 @@ class DriveSyncService:
         artifacts: list[DriveRemoteFile],
         prov: DriveFolderProvider,
         trigger: str = "drive_auto_import",
+        prefetched_bytes: dict[str, bytes] | None = None,
     ) -> tuple[DriveSyncItem, dict[str, Any]]:
         """Download, classify, and deterministically import LinkML YAML(s) for a source item.
 
@@ -2987,11 +3203,16 @@ class DriveSyncService:
             key=lambda a: (a.rel_path.lower(), a.remote_file_id),
         )
         artifact_sig = _compute_artifact_signature(ordered_arts)
+        cache = prefetched_bytes or {}
 
         try:
             downloaded: list[tuple[DriveRemoteFile, bytes]] = []
             for art_rf in ordered_arts:
-                raw_bytes, _eff_name = prov.download_file(art_rf, folder_ref=watch.folder_ref)
+                cached = cache.get(art_rf.remote_file_id)
+                if cached is not None:
+                    raw_bytes = cached
+                else:
+                    raw_bytes, _eff_name = prov.download_file(art_rf, folder_ref=watch.folder_ref)
                 downloaded.append((art_rf, raw_bytes))
 
             schema_yaml, data_yaml, schema_dict, data_dict, import_mode = (
@@ -3035,6 +3256,7 @@ class DriveSyncService:
                 if doc is not None:
                     updated_meta = dict(doc.metadata)
                     updated_meta.setdefault("drive_file_id", item.remote_file_id)
+                    updated_meta["source_drive_file_id"] = item.remote_file_id
                     updated_meta["drive_watch_id"] = watch.id
                     updated_meta["drive_watch_name"] = watch.name
                     updated_meta["drive_rel_path"] = item.rel_path
@@ -3043,7 +3265,10 @@ class DriveSyncService:
                         updated_meta["drive_web_view_link"] = item.web_view_link
                     if item.remote_checksum:
                         updated_meta["drive_checksum"] = item.remote_checksum
-                    updated_meta["linkml_artifact_files"] = list(item.linkml_artifact_files)
+                    updated_meta["linkml_artifact_files"] = [a.rel_path for a in ordered_arts]
+                    updated_meta["linkml_artifact_remote_ids"] = [
+                        a.remote_file_id for a in ordered_arts
+                    ]
                     updated_meta["linkml_import_mode"] = import_mode
                     self.kb.db.update_document_metadata(resolved_doc_id, metadata=updated_meta)
 
@@ -3398,6 +3623,1225 @@ class DriveSyncService:
             return prov.trash_file(file_id, permanent=permanent)
 
     # ------------------------------------------------------------------
+    # Google Drive API LinkML Pull, Inventory & Standalone Sync
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _group_standalone_linkml_artifacts(
+        *,
+        artifact_entries: list[tuple[DriveRemoteFile, str]],
+        paired_artifact_ids: set[str],
+        ambiguous_stem_keys: set[tuple[str, str]] | None = None,
+    ) -> list[list[DriveRemoteFile]]:
+        """Group unpaired LinkML artifacts deterministically by ``(owner_dir, stem)``."""
+        ambiguous = ambiguous_stem_keys or set()
+        grouped: dict[tuple[str, str], list[DriveRemoteFile]] = {}
+        for art_rf, _art_kind in artifact_entries:
+            if art_rf.remote_file_id in paired_artifact_ids:
+                continue
+            owner_dir, _ = _artifact_owner_dir(art_rf.rel_path)
+            norm_owner = owner_dir if owner_dir is not None else ""
+            art_stem = (
+                extract_linkml_artifact_stem(art_rf.name)
+                or _nfc_lower(Path(art_rf.name).stem)
+                or art_rf.remote_file_id
+            )
+            if (norm_owner, art_stem) in ambiguous:
+                continue
+            grouped.setdefault((norm_owner, art_stem), []).append(art_rf)
+
+        out: list[list[DriveRemoteFile]] = []
+        for _key in sorted(grouped.keys()):
+            rfs = sorted(
+                {a.remote_file_id or a.rel_path: a for a in grouped[_key]}.values(),
+                key=lambda a: (a.rel_path.lower(), a.remote_file_id),
+            )
+            if rfs:
+                out.append(rfs)
+        return out
+
+    @staticmethod
+    def _pick_primary_linkml_artifact(
+        artifacts: list[DriveRemoteFile],
+        artifact_kind_by_id: dict[str, str],
+    ) -> DriveRemoteFile:
+        """Select deterministic primary artifact (prefer schema, then bundle, then first)."""
+        ordered = sorted(artifacts, key=lambda a: (a.rel_path.lower(), a.remote_file_id))
+        for preferred_kind in ("linkml_schema", "linkml_bundle"):
+            for rf in ordered:
+                if artifact_kind_by_id.get(rf.remote_file_id) == preferred_kind:
+                    return rf
+        return ordered[0]
+
+    def _upsert_artifact_sync_item(
+        self,
+        *,
+        watch: DriveWatchConfig,
+        rf: DriveRemoteFile,
+        artifact_kind: str,
+        existing: DriveSyncItem | None = None,
+    ) -> DriveSyncItem:
+        now = utc_now()
+        fmt_label = _detect_format_label(rf.name, rf.export_extension, rf.mime_type)
+        prev = existing or self.kb.db.get_drive_sync_item_by_remote(watch.id, rf.remote_file_id)
+        if prev is None:
+            item = DriveSyncItem(
+                id=str(uuid.uuid4()),
+                watch_id=watch.id,
+                watch_name=watch.name,
+                remote_file_id=rf.remote_file_id,
+                name=rf.name,
+                rel_path=rf.rel_path,
+                mime_type=rf.mime_type,
+                detected_format=fmt_label,
+                size_bytes=rf.size_bytes,
+                remote_checksum=rf.checksum,
+                remote_modified_at=rf.modified_at,
+                remote_version=rf.version,
+                web_view_link=rf.web_view_link,
+                is_google_workspace_doc=rf.is_google_workspace_doc,
+                export_mime_type=rf.export_mime_type,
+                export_extension=rf.export_extension,
+                subfolder_tags=list(rf.subfolder_tags),
+                sync_status=DriveItemStatus.LINKML_ARTIFACT.value,
+                file_role="linkml_artifact",
+                linkml_artifact_detected=False,
+                linkml_artifact_files=[],
+                linkml_artifact_remote_ids=[],
+                linkml_completion_source=None,
+                linkml_artifact_kind=artifact_kind,  # type: ignore[arg-type]
+                current_stage="",
+                last_processed_checksum="",
+                last_processed_modified_at="",
+                last_error="",
+                discovered_at=now,
+                updated_at=now,
+            )
+            return self.kb.db.upsert_drive_sync_item(item)
+        updated = prev.model_copy(
+            update={
+                "name": rf.name,
+                "rel_path": rf.rel_path,
+                "mime_type": rf.mime_type,
+                "detected_format": fmt_label,
+                "size_bytes": rf.size_bytes,
+                "remote_checksum": rf.checksum,
+                "remote_modified_at": rf.modified_at,
+                "remote_version": rf.version,
+                "web_view_link": rf.web_view_link,
+                "is_google_workspace_doc": rf.is_google_workspace_doc,
+                "export_mime_type": rf.export_mime_type,
+                "export_extension": rf.export_extension,
+                "subfolder_tags": list(rf.subfolder_tags),
+                "sync_status": DriveItemStatus.LINKML_ARTIFACT.value,
+                "file_role": "linkml_artifact",
+                "linkml_artifact_kind": artifact_kind,  # type: ignore[arg-type]
+                "current_stage": "",
+                "updated_at": now,
+            }
+        )
+        return self.kb.db.upsert_drive_sync_item(updated)
+
+    def _import_standalone_linkml_group(
+        self,
+        *,
+        watch: DriveWatchConfig | None,
+        folder_id: str,
+        folder_name: str,
+        artifacts: list[DriveRemoteFile],
+        artifact_kind_by_id: dict[str, str],
+        prov: DriveFolderProvider,
+        trigger: str = "drive_linkml_sync",
+        prefetched_bytes: dict[str, bytes] | None = None,
+    ) -> tuple[str, str, dict[str, Any]]:
+        """Download and deterministically import a standalone LinkML YAML group (zero LLM)."""
+        ordered_arts = sorted(
+            {a.remote_file_id or a.rel_path: a for a in artifacts}.values(),
+            key=lambda a: (a.rel_path.lower(), a.remote_file_id),
+        )
+        primary_rf = self._pick_primary_linkml_artifact(ordered_arts, artifact_kind_by_id)
+        artifact_sig = _compute_artifact_signature(ordered_arts)
+        cache = prefetched_bytes or {}
+        now = utc_now()
+
+        art_items: dict[str, DriveSyncItem] = {}
+        if watch is not None:
+            for rf in ordered_arts:
+                art_items[rf.remote_file_id] = self._upsert_artifact_sync_item(
+                    watch=watch,
+                    rf=rf,
+                    artifact_kind=artifact_kind_by_id.get(rf.remote_file_id, "linkml_schema"),
+                )
+
+        primary_item = art_items.get(primary_rf.remote_file_id)
+
+        try:
+            downloaded: list[tuple[DriveRemoteFile, bytes]] = []
+            for art_rf in ordered_arts:
+                cached = cache.get(art_rf.remote_file_id)
+                if cached is not None:
+                    raw_bytes = cached
+                else:
+                    folder_ref = watch.folder_ref if watch is not None else folder_id
+                    raw_bytes, _eff_name = prov.download_file(art_rf, folder_ref=folder_ref)
+                downloaded.append((art_rf, raw_bytes))
+
+            schema_yaml, data_yaml, schema_dict, data_dict, import_mode = (
+                _assemble_linkml_payload(downloaded)
+            )
+
+            existing_doc_id = (
+                primary_item.document_id
+                if (
+                    primary_item is not None
+                    and primary_item.document_id
+                    and self.kb.db.get_document(primary_item.document_id) is not None
+                )
+                else None
+            )
+            yaml_has_title = bool(
+                str(
+                    data_dict.get("document_title")
+                    or data_dict.get("title")
+                    or schema_dict.get("title")
+                    or ""
+                ).strip()
+            )
+            fallback_stem = (
+                extract_linkml_artifact_stem(primary_rf.name)
+                or Path(primary_rf.name).stem
+                or primary_rf.name
+            )
+            doc_title = "" if yaml_has_title else fallback_stem
+            merged_tags = _dedupe_tags(
+                [
+                    *(watch.default_tags if watch is not None else []),
+                    *primary_rf.subfolder_tags,
+                    "gdrive",
+                    "linkml",
+                ]
+            )
+
+            imp_res = self.kb.import_linkml_package(
+                schema_yaml=schema_yaml,
+                data_yaml=data_yaml,
+                document_id=existing_doc_id,
+                document_title=doc_title,
+                source_url=primary_rf.web_view_link,
+                tags=merged_tags,
+                source_drive_file_id=primary_rf.remote_file_id,
+                compile_wiki=watch.compile_wiki if watch is not None else False,
+                trigger=trigger,
+                import_mode=import_mode,
+            )
+            if isinstance(schema_dict.get("enums"), dict):
+                imp_res.setdefault("enums_count", len(schema_dict["enums"]))
+
+            resolved_doc_id = str(imp_res.get("document_id") or existing_doc_id or "").strip()
+            art_files, art_ids, art_refs = _sort_and_extract_artifacts(
+                ordered_arts,
+                artifact_kind_by_id,
+            )
+
+            if resolved_doc_id:
+                doc = self.kb.db.get_document(resolved_doc_id)
+                if doc is not None:
+                    updated_meta = dict(doc.metadata)
+                    updated_meta.setdefault("drive_file_id", primary_rf.remote_file_id)
+                    updated_meta["source_drive_file_id"] = primary_rf.remote_file_id
+                    updated_meta["drive_folder_id"] = folder_id
+                    updated_meta["drive_folder_name"] = folder_name
+                    if watch is not None:
+                        updated_meta["drive_watch_id"] = watch.id
+                        updated_meta["drive_watch_name"] = watch.name
+                    updated_meta["drive_rel_path"] = primary_rf.rel_path
+                    updated_meta["source_name"] = primary_rf.name
+                    if primary_rf.web_view_link:
+                        updated_meta["drive_web_view_link"] = primary_rf.web_view_link
+                    if primary_rf.checksum:
+                        updated_meta["drive_checksum"] = primary_rf.checksum
+                    updated_meta["linkml_artifact_files"] = art_files
+                    updated_meta["linkml_artifact_remote_ids"] = art_ids
+                    updated_meta["linkml_import_mode"] = import_mode
+                    updated_meta["linkml_standalone"] = True
+                    self.kb.db.update_document_metadata(resolved_doc_id, metadata=updated_meta)
+
+            if watch is not None:
+                imp_summary: dict[str, Any] = {
+                    "entities": imp_res.get("entities_upserted", 0),
+                    "object_types": imp_res.get("object_types_upserted", 0),
+                    "link_types": imp_res.get("link_types_upserted", 0),
+                    "enums": imp_res.get("enums_count", 0),
+                    "links": imp_res.get("links_upserted", 0),
+                    "rules": imp_res.get("rules_upserted", 0),
+                    "constraints": imp_res.get("constraints_upserted", 0),
+                    "domains": imp_res.get("domains", []),
+                    "ontology_revision": imp_res.get("ontology_revision", 0),
+                    "ontology_status": "imported_linkml",
+                    "auto_import_status": "imported",
+                    "auto_import_mode": import_mode,
+                    "auto_import_artifact_sig": artifact_sig,
+                    "standalone_linkml": True,
+                }
+                for rf in ordered_arts:
+                    art_item = art_items[rf.remote_file_id]
+                    merged_summary = {**art_item.extracted_summary, **imp_summary}
+                    merged_summary.pop("auto_import_error", None)
+                    self.kb.db.upsert_drive_sync_item(
+                        art_item.model_copy(
+                            update={
+                                "sync_status": DriveItemStatus.LINKML_ARTIFACT.value,
+                                "file_role": "linkml_artifact",
+                                "document_id": resolved_doc_id or art_item.document_id,
+                                "linkml_artifact_detected": True,
+                                "linkml_artifact_files": art_files,
+                                "linkml_artifact_remote_ids": art_ids,
+                                "linkml_artifacts": art_refs,
+                                "last_processed_checksum": rf.checksum,
+                                "last_processed_modified_at": rf.modified_at,
+                                "last_processed_at": now,
+                                "extracted_summary": merged_summary,
+                                "current_stage": "",
+                                "last_error": "",
+                                "updated_at": now,
+                            }
+                        )
+                    )
+
+            return resolved_doc_id, import_mode, imp_res
+        except Exception as exc:
+            if _is_drive_auth_error(exc):
+                raise
+            if watch is not None:
+                err_msg = str(exc)
+                for rf in ordered_arts:
+                    art_item = art_items.get(rf.remote_file_id)
+                    if art_item is None:
+                        continue
+                    fail_summary = {
+                        **art_item.extracted_summary,
+                        "auto_import_status": "failed",
+                        "auto_import_error": err_msg,
+                        "auto_import_artifact_sig": artifact_sig,
+                        "standalone_linkml": True,
+                    }
+                    self.kb.db.upsert_drive_sync_item(
+                        art_item.model_copy(
+                            update={
+                                "sync_status": DriveItemStatus.LINKML_ARTIFACT.value,
+                                "file_role": "linkml_artifact",
+                                "current_stage": "",
+                                "last_error": err_msg,
+                                "extracted_summary": fail_summary,
+                                "updated_at": utc_now(),
+                            }
+                        )
+                    )
+            raise
+
+    def _resolve_linkml_target(
+        self,
+        *,
+        access_token: str | None = None,
+        folder_id: str | None = None,
+        folder_name: str = "",
+        watch_id: str | None = None,
+    ) -> tuple[DriveFolderProvider, str, str, str, DriveWatchConfig | None]:
+        """Resolve configured sync target strictly from folder_id > watch_id > single watch."""
+        clean_folder_id = (folder_id or "").strip()
+        clean_watch_id = (watch_id or "").strip()
+        clean_folder_name = (folder_name or "").strip()
+
+        if clean_folder_id:
+            parsed = parse_drive_folder_ref(clean_folder_id)
+            if parsed["kind"] == "local_path":
+                local_path = parsed["value"]
+                matched_watch: DriveWatchConfig | None = None
+                for w in self.kb.db.list_drive_watches():
+                    if w.resolved_folder_id == local_path or w.folder_ref.strip() in {
+                        clean_folder_id,
+                        local_path,
+                    }:
+                        matched_watch = w
+                        break
+                resolved_name = (
+                    clean_folder_name
+                    or (matched_watch.name if matched_watch is not None else "")
+                    or Path(local_path.rstrip("/\\")).name
+                    or local_path
+                )
+                prov = self._provider_for("local_mirror", local_path, access_token=access_token)
+                return prov, local_path, local_path, resolved_name, matched_watch
+
+            resolved_id = parsed["value"] if parsed["kind"] == "drive_id" else clean_folder_id
+            watch = self.ensure_watch_for_folder(
+                resolved_id,
+                folder_name=clean_folder_name,
+                folder_url=parsed.get("folder_url", ""),
+            )
+            prov = self._provider_for_watch(watch, access_token=access_token)
+            return prov, watch.folder_ref, resolved_id, watch.name, watch
+
+        if clean_watch_id:
+            watch = self.kb.db.get_drive_watch(clean_watch_id)
+            if watch is None:
+                raise ValueError(f"Drive watch '{clean_watch_id}' not found.")
+            prov = self._provider_for_watch(watch, access_token=access_token)
+            return (
+                prov,
+                watch.folder_ref,
+                watch.resolved_folder_id or watch.folder_ref,
+                watch.name,
+                watch,
+            )
+
+        enabled = self.kb.db.list_drive_watches(enabled_only=True)
+        if len(enabled) == 1:
+            watch = enabled[0]
+            prov = self._provider_for_watch(watch, access_token=access_token)
+            return (
+                prov,
+                watch.folder_ref,
+                watch.resolved_folder_id or watch.folder_ref,
+                watch.name,
+                watch,
+            )
+        if len(enabled) > 1:
+            raise ValueError(
+                "Multiple Drive sync folders are configured; specify folder_id or watch_id "
+                "(检测到多个已配置的同步目录，请指定 folder_id 或 watch_id)."
+            )
+        raise ValueError(
+            "Google Drive sync folder is not configured. Please configure a sync folder "
+            "or provide folder_id / watch_id "
+            "(尚未配置 Google Drive 同步目录，请先配置同步目录后再同步 LinkML)."
+        )
+
+    def _discover_drive_linkml_inventory(
+        self,
+        *,
+        prov: DriveFolderProvider,
+        folder_ref: str,
+        watch: DriveWatchConfig | None,
+        include_subfolders: bool = True,
+    ) -> dict[str, Any]:
+        """List and classify all paired and standalone LinkML YAML files in ``folder_ref``."""
+        resolved_id, folder_url, remote_files = prov.list_files(
+            folder_ref,
+            include_subfolders=include_subfolders,
+        )
+        _, task_entries = _read_task_list(prov, folder_ref)
+
+        existing_items: dict[str, DriveSyncItem] = {}
+        if watch is not None:
+            existing_items = {
+                it.remote_file_id: it
+                for it in self.kb.db.list_drive_sync_items(
+                    watch_id=watch.id,
+                    include_artifacts=True,
+                    limit=10000,
+                )
+            }
+
+        artifact_entries: list[tuple[DriveRemoteFile, str]] = []
+        source_candidates: list[DriveRemoteFile] = []
+        prefetched_bytes: dict[str, bytes] = {}
+
+        for rf in remote_files:
+            if is_handoff_control_file(rf.rel_path) or is_handoff_control_file(rf.name):
+                continue
+            prev = existing_items.get(rf.remote_file_id)
+            dir_segs, _ = _split_rel_path(rf.rel_path)
+            parent_dir_name = dir_segs[-1] if dir_segs else ""
+            in_linkml_dir = any(is_linkml_output_dir(seg) for seg in dir_segs)
+
+            artifact_kind: str | None = None
+            if _is_yaml_filename(rf.name):
+                if in_linkml_dir or is_agent_handoff_artifact(rf.name):
+                    classified = classify_yaml_artifact(
+                        rf.name,
+                        raw_bytes=None,
+                        parent_dir_name=parent_dir_name or None,
+                        rel_path=rf.rel_path,
+                    )
+                    if is_linkml_artifact_kind(classified):
+                        artifact_kind = classified
+                    else:
+                        artifact_kind = (
+                            "linkml_data" if ".data." in rf.name.lower() else "linkml_schema"
+                        )
+                else:
+                    unchanged_yaml = (
+                        prev is not None
+                        and (
+                            (rf.checksum and prev.remote_checksum == rf.checksum)
+                            or (
+                                not rf.checksum
+                                and rf.modified_at
+                                and prev.remote_modified_at == rf.modified_at
+                            )
+                        )
+                    )
+                    sniff_cache_key = (
+                        rf.remote_file_id,
+                        rf.checksum or "",
+                        rf.modified_at or "",
+                    )
+                    if unchanged_yaml and prev is not None:
+                        if prev.file_role == "linkml_artifact":
+                            artifact_kind = prev.linkml_artifact_kind or "linkml_schema"
+                    elif (
+                        (rf.checksum or rf.modified_at)
+                        and sniff_cache_key in self._yaml_sniff_cache
+                    ):
+                        cached_kind = self._yaml_sniff_cache[sniff_cache_key]
+                        if is_linkml_artifact_kind(cached_kind):
+                            artifact_kind = cached_kind
+                    else:
+                        sniff_bytes: bytes | None = None
+                        try:
+                            raw_b, _ = prov.download_file(rf, folder_ref=folder_ref)
+                            sniff_bytes = raw_b
+                            prefetched_bytes[rf.remote_file_id] = raw_b
+                        except Exception as exc:
+                            if _is_drive_auth_error(exc):
+                                raise
+                            logger.debug(
+                                "Skipped content sniff for YAML '%s': %s", rf.rel_path, exc
+                            )
+                        classified = classify_yaml_artifact(
+                            rf.name,
+                            raw_bytes=sniff_bytes,
+                            parent_dir_name=parent_dir_name or None,
+                            rel_path=rf.rel_path,
+                        )
+                        if sniff_bytes is not None and (rf.checksum or rf.modified_at):
+                            if len(self._yaml_sniff_cache) >= 4096:
+                                self._yaml_sniff_cache.clear()
+                            self._yaml_sniff_cache[sniff_cache_key] = classified
+                        if is_linkml_artifact_kind(classified):
+                            artifact_kind = classified
+
+            if artifact_kind is not None:
+                artifact_entries.append((rf, artifact_kind))
+            else:
+                source_candidates.append(rf)
+
+        subdir_art_map: dict[tuple[str, str], list[DriveRemoteFile]] = {}
+        flat_art_map: dict[tuple[str, str], list[DriveRemoteFile]] = {}
+        artifact_kind_by_id: dict[str, str] = {}
+        artifact_by_rel: dict[str, DriveRemoteFile] = {}
+        artifact_by_name: dict[str, list[DriveRemoteFile]] = {}
+        for art_rf, art_kind in artifact_entries:
+            artifact_kind_by_id[art_rf.remote_file_id] = art_kind
+            artifact_by_rel[normalize_task_path(art_rf.rel_path).lower()] = art_rf
+            artifact_by_name.setdefault(_nfc_lower(art_rf.name), []).append(art_rf)
+            owner_dir, in_subdir = _artifact_owner_dir(art_rf.rel_path)
+            if owner_dir is None:
+                continue
+            art_stem = extract_linkml_artifact_stem(art_rf.name)
+            if not art_stem:
+                continue
+            if in_subdir:
+                subdir_art_map.setdefault((owner_dir, art_stem), []).append(art_rf)
+            elif is_agent_handoff_artifact(art_rf.name):
+                flat_art_map.setdefault((owner_dir, art_stem), []).append(art_rf)
+
+        stem_sources_in_dir: dict[tuple[str, str], list[DriveRemoteFile]] = {}
+        for src_rf in source_candidates:
+            prev_src = existing_items.get(src_rf.remote_file_id)
+            if prev_src is not None and prev_src.sync_status == DriveItemStatus.IGNORED.value:
+                continue
+            src_dir = _source_dir_key(src_rf.rel_path)
+            src_stem = extract_source_stem_for_linkml(src_rf.name)
+            if src_stem:
+                stem_sources_in_dir.setdefault((src_dir, src_stem), []).append(src_rf)
+
+        paired_groups: list[tuple[DriveRemoteFile, list[DriveRemoteFile], str]] = []
+        paired_source_by_art_id: dict[str, DriveRemoteFile] = {}
+        paired_group_sig_by_art_id: dict[str, str] = {}
+        ambiguous_stem_keys: set[tuple[str, str]] = set()
+
+        for src_rf in source_candidates:
+            prev = existing_items.get(src_rf.remote_file_id)
+            matched_arts, completion_source, ambiguity_msg = _match_artifacts_for_source(
+                src_rf,
+                prev,
+                subdir_art_map=subdir_art_map,
+                flat_art_map=flat_art_map,
+                stem_sources_in_dir=stem_sources_in_dir,
+            )
+            if ambiguity_msg:
+                amb_dir = _source_dir_key(src_rf.rel_path)
+                amb_stem = extract_source_stem_for_linkml(src_rf.name)
+                if amb_stem:
+                    ambiguous_stem_keys.add((amb_dir, amb_stem))
+                    ambiguous_stem_keys.add(("", amb_stem))
+            task_entry = match_task_entry(
+                src_rf.rel_path,
+                src_rf.name,
+                src_rf.remote_file_id,
+                task_entries,
+                document_id=(prev.document_id or "") if prev is not None else "",
+            )
+            entry_art_hits = _resolve_output_files_for_entry(
+                task_entry,
+                artifact_by_rel=artifact_by_rel,
+                artifact_by_name=artifact_by_name,
+            )
+            if entry_art_hits:
+                matched_arts = [*matched_arts, *entry_art_hits]
+                if completion_source is None:
+                    any_subdir = any(
+                        any(is_linkml_output_dir(seg) for seg in _split_rel_path(a.rel_path)[0])
+                        for a in entry_art_hits
+                    )
+                    completion_source = "linkml_subdir" if any_subdir else "manifest_flat"
+
+            deduped = sorted(
+                {a.remote_file_id: a for a in matched_arts}.values(),
+                key=lambda a: (a.rel_path.lower(), a.remote_file_id),
+            )
+            if deduped:
+                sig = _compute_artifact_signature(deduped)
+                paired_groups.append((src_rf, deduped, completion_source or "linkml_subdir"))
+                for art in deduped:
+                    paired_source_by_art_id.setdefault(art.remote_file_id, src_rf)
+                    paired_group_sig_by_art_id.setdefault(art.remote_file_id, sig)
+
+        standalone_groups = self._group_standalone_linkml_artifacts(
+            artifact_entries=artifact_entries,
+            paired_artifact_ids=set(paired_source_by_art_id.keys()),
+            ambiguous_stem_keys=ambiguous_stem_keys,
+        )
+        standalone_group_by_art_id: dict[str, list[DriveRemoteFile]] = {}
+        standalone_sig_by_art_id: dict[str, str] = {}
+        for grp in standalone_groups:
+            sig = _compute_artifact_signature(grp)
+            for art in grp:
+                standalone_group_by_art_id[art.remote_file_id] = grp
+                standalone_sig_by_art_id[art.remote_file_id] = sig
+
+        return {
+            "resolved_id": resolved_id,
+            "folder_url": folder_url,
+            "existing_items": existing_items,
+            "artifact_entries": sorted(
+                artifact_entries,
+                key=lambda pair: (pair[0].rel_path.lower(), pair[0].remote_file_id),
+            ),
+            "artifact_kind_by_id": artifact_kind_by_id,
+            "paired_groups": paired_groups,
+            "paired_source_by_art_id": paired_source_by_art_id,
+            "paired_group_sig_by_art_id": paired_group_sig_by_art_id,
+            "standalone_groups": standalone_groups,
+            "standalone_group_by_art_id": standalone_group_by_art_id,
+            "standalone_sig_by_art_id": standalone_sig_by_art_id,
+            "prefetched_bytes": prefetched_bytes,
+        }
+
+    def _index_imported_linkml_docs(self) -> dict[str, str]:
+        """Map Drive file IDs (source or artifact) to live imported document IDs."""
+        by_drive_id: dict[str, str] = {}
+        for doc in self.kb.db.list_documents():
+            meta = doc.metadata or {}
+            if self.kb.db.get_document_linkml_package(doc.id) is None:
+                continue
+            for key in ("source_drive_file_id", "drive_file_id"):
+                val = str(meta.get(key) or "").strip()
+                if val:
+                    by_drive_id.setdefault(val, doc.id)
+            raw_ids = meta.get("linkml_artifact_remote_ids")
+            if isinstance(raw_ids, list):
+                for rid in raw_ids:
+                    cleaned = str(rid or "").strip()
+                    if cleaned:
+                        by_drive_id.setdefault(cleaned, doc.id)
+        return by_drive_id
+
+    def list_drive_linkml_files(
+        self,
+        *,
+        access_token: str | None = None,
+        folder_id: str | None = None,
+        folder_name: str = "",
+        watch_id: str | None = None,
+        include_subfolders: bool = True,
+    ) -> dict[str, Any]:
+        """List paired and standalone LinkML ``.yaml``/``.yml`` files in the configured folder."""
+        prov, folder_ref, resolved_folder_id, resolved_folder_name, watch = (
+            self._resolve_linkml_target(
+                access_token=access_token,
+                folder_id=folder_id,
+                folder_name=folder_name,
+                watch_id=watch_id,
+            )
+        )
+        try:
+            inv = self._discover_drive_linkml_inventory(
+                prov=prov,
+                folder_ref=folder_ref,
+                watch=watch,
+                include_subfolders=include_subfolders,
+            )
+        finally:
+            self._close_provider(prov)
+
+        existing_items: dict[str, DriveSyncItem] = inv["existing_items"]
+        artifact_entries: list[tuple[DriveRemoteFile, str]] = inv["artifact_entries"]
+        artifact_kind_by_id: dict[str, str] = inv["artifact_kind_by_id"]
+        paired_source_by_art_id: dict[str, DriveRemoteFile] = inv["paired_source_by_art_id"]
+        paired_group_sig_by_art_id: dict[str, str] = inv["paired_group_sig_by_art_id"]
+        standalone_group_by_art_id: dict[str, list[DriveRemoteFile]] = inv[
+            "standalone_group_by_art_id"
+        ]
+        standalone_sig_by_art_id: dict[str, str] = inv["standalone_sig_by_art_id"]
+        doc_by_drive_id = self._index_imported_linkml_docs()
+
+        files_out: list[dict[str, Any]] = []
+        imported_count = 0
+        pending_count = 0
+
+        for art_rf, art_kind in artifact_entries:
+            paired_src = paired_source_by_art_id.get(art_rf.remote_file_id)
+            mode = "paired" if paired_src is not None else "standalone"
+            resolved_doc_id: str | None = None
+            import_status = "pending"
+
+            if paired_src is not None:
+                src_item = existing_items.get(paired_src.remote_file_id)
+                cand_doc_id = (
+                    (src_item.document_id if src_item is not None else None)
+                    or doc_by_drive_id.get(paired_src.remote_file_id)
+                    or doc_by_drive_id.get(art_rf.remote_file_id)
+                )
+                doc_exists = bool(
+                    cand_doc_id and self.kb.db.get_document(cand_doc_id) is not None
+                )
+                pkg_exists = bool(
+                    doc_exists
+                    and cand_doc_id
+                    and self.kb.db.get_document_linkml_package(cand_doc_id) is not None
+                )
+                if pkg_exists:
+                    resolved_doc_id = cand_doc_id
+                    current_sig = paired_group_sig_by_art_id.get(art_rf.remote_file_id, "")
+                    prev_sig = (
+                        str(src_item.extracted_summary.get("auto_import_artifact_sig") or "")
+                        if src_item is not None
+                        else ""
+                    )
+                    if prev_sig and current_sig and prev_sig != current_sig:
+                        import_status = "updated"
+                    else:
+                        import_status = "imported"
+                elif doc_exists:
+                    resolved_doc_id = cand_doc_id
+                    import_status = "pending"
+            else:
+                grp = standalone_group_by_art_id.get(art_rf.remote_file_id) or [art_rf]
+                primary_rf = self._pick_primary_linkml_artifact(grp, artifact_kind_by_id)
+                art_item = existing_items.get(art_rf.remote_file_id) or existing_items.get(
+                    primary_rf.remote_file_id
+                )
+                cand_doc_id = (
+                    (art_item.document_id if art_item is not None else None)
+                    or doc_by_drive_id.get(art_rf.remote_file_id)
+                    or doc_by_drive_id.get(primary_rf.remote_file_id)
+                )
+                doc_exists = bool(
+                    cand_doc_id and self.kb.db.get_document(cand_doc_id) is not None
+                )
+                pkg_exists = bool(
+                    doc_exists
+                    and cand_doc_id
+                    and self.kb.db.get_document_linkml_package(cand_doc_id) is not None
+                )
+                if pkg_exists:
+                    resolved_doc_id = cand_doc_id
+                    current_sig = standalone_sig_by_art_id.get(art_rf.remote_file_id, "")
+                    prev_sig = (
+                        str(art_item.extracted_summary.get("auto_import_artifact_sig") or "")
+                        if art_item is not None
+                        else ""
+                    )
+                    checksum_changed = bool(
+                        art_item is not None
+                        and art_rf.checksum
+                        and art_item.last_processed_checksum
+                        and art_rf.checksum != art_item.last_processed_checksum
+                    )
+                    if (prev_sig and current_sig and prev_sig != current_sig) or (
+                        not prev_sig and checksum_changed
+                    ):
+                        import_status = "updated"
+                    else:
+                        import_status = "imported"
+
+            if import_status == "imported":
+                imported_count += 1
+            else:
+                pending_count += 1
+
+            files_out.append(
+                {
+                    "file_id": art_rf.remote_file_id,
+                    "name": art_rf.name,
+                    "rel_path": art_rf.rel_path,
+                    "kind": art_kind,
+                    "mode": mode,
+                    "paired_source_name": paired_src.name if paired_src is not None else None,
+                    "paired_source_file_id": (
+                        paired_src.remote_file_id if paired_src is not None else None
+                    ),
+                    "import_status": import_status,
+                    "document_id": resolved_doc_id,
+                    "modified_at": art_rf.modified_at,
+                    "size_bytes": art_rf.size_bytes,
+                    "web_view_link": art_rf.web_view_link,
+                }
+            )
+
+        return {
+            "folder_id": inv["resolved_id"] or resolved_folder_id,
+            "folder_name": resolved_folder_name,
+            "watch_id": watch.id if watch is not None else "",
+            "total_count": len(files_out),
+            "imported_count": imported_count,
+            "pending_count": pending_count,
+            "files": files_out,
+        }
+
+    def sync_linkml_from_drive(
+        self,
+        *,
+        access_token: str | None = None,
+        folder_id: str | None = None,
+        folder_name: str = "",
+        watch_id: str | None = None,
+        file_ids: list[str] | None = None,
+        include_subfolders: bool = True,
+        force_reimport: bool = False,
+    ) -> dict[str, Any]:
+        """Pull and deterministically import paired & standalone LinkML YAMLs from Drive API."""
+        prov, folder_ref, resolved_folder_id, resolved_folder_name, watch = (
+            self._resolve_linkml_target(
+                access_token=access_token,
+                folder_id=folder_id,
+                folder_name=folder_name,
+                watch_id=watch_id,
+            )
+        )
+        requested_ids = {
+            str(fid).strip() for fid in (file_ids or []) if str(fid).strip()
+        }
+
+        imported_count = 0
+        unchanged_count = 0
+        failed_count = 0
+        results: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+
+        try:
+            inv = self._discover_drive_linkml_inventory(
+                prov=prov,
+                folder_ref=folder_ref,
+                watch=watch,
+                include_subfolders=include_subfolders,
+            )
+            effective_folder_id = inv["resolved_id"] or resolved_folder_id
+            existing_items: dict[str, DriveSyncItem] = inv["existing_items"]
+            artifact_entries: list[tuple[DriveRemoteFile, str]] = inv["artifact_entries"]
+            artifact_kind_by_id: dict[str, str] = inv["artifact_kind_by_id"]
+            paired_groups: list[tuple[DriveRemoteFile, list[DriveRemoteFile], str]] = inv[
+                "paired_groups"
+            ]
+            standalone_groups: list[list[DriveRemoteFile]] = inv["standalone_groups"]
+            prefetched_bytes: dict[str, bytes] = inv["prefetched_bytes"]
+            doc_by_drive_id = self._index_imported_linkml_docs()
+
+            # Persist artifact rows when a watch is present so future scans/syncs stay consistent.
+            if watch is not None:
+                for art_rf, art_kind in artifact_entries:
+                    existing_items[art_rf.remote_file_id] = self._upsert_artifact_sync_item(
+                        watch=watch,
+                        rf=art_rf,
+                        artifact_kind=art_kind,
+                        existing=existing_items.get(art_rf.remote_file_id),
+                    )
+
+            selected_paired: list[tuple[DriveRemoteFile, list[DriveRemoteFile], str]] = []
+            selected_standalone: list[list[DriveRemoteFile]] = []
+            matched_requested_ids: set[str] = set()
+
+            for src_rf, group_arts, completion_source in paired_groups:
+                group_ids = {a.remote_file_id for a in group_arts} | {src_rf.remote_file_id}
+                if requested_ids and not (group_ids & requested_ids):
+                    continue
+                matched_requested_ids.update(group_ids & requested_ids)
+                selected_paired.append((src_rf, group_arts, completion_source))
+
+            for group_arts in standalone_groups:
+                group_ids = {a.remote_file_id for a in group_arts}
+                if requested_ids and not (group_ids & requested_ids):
+                    continue
+                if not requested_ids:
+                    kinds = {artifact_kind_by_id.get(a.remote_file_id, "") for a in group_arts}
+                    if not (kinds & {"linkml_schema", "linkml_bundle"}):
+                        continue
+                matched_requested_ids.update(group_ids & requested_ids)
+                selected_standalone.append(group_arts)
+
+            discovered_file_ids: set[str] = set()
+            for _src_rf, group_arts, _cs in selected_paired:
+                discovered_file_ids.update(a.remote_file_id for a in group_arts)
+            for group_arts in selected_standalone:
+                discovered_file_ids.update(a.remote_file_id for a in group_arts)
+
+            # 1. Process paired source + LinkML artifact groups
+            for src_rf, group_arts, completion_source in selected_paired:
+                group_sig = _compute_artifact_signature(group_arts)
+                src_item = existing_items.get(src_rf.remote_file_id)
+                cand_doc_id = (
+                    (src_item.document_id if src_item is not None else None)
+                    or doc_by_drive_id.get(src_rf.remote_file_id)
+                )
+                doc_exists = bool(
+                    cand_doc_id and self.kb.db.get_document(cand_doc_id) is not None
+                )
+                pkg_exists = bool(
+                    doc_exists
+                    and cand_doc_id
+                    and self.kb.db.get_document_linkml_package(cand_doc_id) is not None
+                )
+                prev_sig = (
+                    str(src_item.extracted_summary.get("auto_import_artifact_sig") or "")
+                    if src_item is not None
+                    else ""
+                )
+                if (
+                    not force_reimport
+                    and pkg_exists
+                    and (prev_sig == group_sig or (not prev_sig and src_item is None))
+                ):
+                    unchanged_count += 1
+                    results.append(
+                        {
+                            "mode": "paired",
+                            "status": "unchanged",
+                            "document_id": cand_doc_id,
+                            "file_ids": [a.remote_file_id for a in group_arts],
+                            "files": [a.rel_path for a in group_arts],
+                            "source_name": src_rf.name,
+                        }
+                    )
+                    continue
+
+                try:
+                    if watch is not None:
+                        art_files, art_ids, art_refs = _sort_and_extract_artifacts(
+                            group_arts,
+                            artifact_kind_by_id,
+                        )
+                        now = utc_now()
+                        fmt_label = _detect_format_label(
+                            src_rf.name, src_rf.export_extension, src_rf.mime_type
+                        )
+                        if src_item is None:
+                            src_item = self.kb.db.upsert_drive_sync_item(
+                                DriveSyncItem(
+                                    id=str(uuid.uuid4()),
+                                    watch_id=watch.id,
+                                    watch_name=watch.name,
+                                    remote_file_id=src_rf.remote_file_id,
+                                    name=src_rf.name,
+                                    rel_path=src_rf.rel_path,
+                                    mime_type=src_rf.mime_type,
+                                    detected_format=fmt_label,
+                                    size_bytes=src_rf.size_bytes,
+                                    remote_checksum=src_rf.checksum,
+                                    remote_modified_at=src_rf.modified_at,
+                                    remote_version=src_rf.version,
+                                    web_view_link=src_rf.web_view_link,
+                                    is_google_workspace_doc=src_rf.is_google_workspace_doc,
+                                    export_mime_type=src_rf.export_mime_type,
+                                    export_extension=src_rf.export_extension,
+                                    subfolder_tags=list(src_rf.subfolder_tags),
+                                    sync_status=DriveItemStatus.LINKML_COMPLETED.value,
+                                    file_role="source",
+                                    linkml_artifact_detected=True,
+                                    linkml_artifact_files=art_files,
+                                    linkml_artifact_remote_ids=art_ids,
+                                    linkml_artifacts=art_refs,
+                                    linkml_completion_source=completion_source,  # type: ignore[arg-type]
+                                    is_processed_complete=True,
+                                    discovered_at=now,
+                                    updated_at=now,
+                                )
+                            )
+                        else:
+                            src_item = self.kb.db.upsert_drive_sync_item(
+                                src_item.model_copy(
+                                    update={
+                                        "linkml_artifact_detected": True,
+                                        "linkml_artifact_files": art_files,
+                                        "linkml_artifact_remote_ids": art_ids,
+                                        "linkml_artifacts": art_refs,
+                                        "linkml_completion_source": (
+                                            src_item.linkml_completion_source or completion_source
+                                        ),
+                                        "updated_at": now,
+                                    }
+                                )
+                            )
+                        refreshed, imp_res = self._import_linkml_for_item(
+                            watch=watch,
+                            item=src_item,
+                            artifacts=group_arts,
+                            prov=prov,
+                            trigger="drive_linkml_sync",
+                            prefetched_bytes=prefetched_bytes,
+                        )
+                        resolved_doc_id = str(
+                            imp_res.get("document_id") or refreshed.document_id or ""
+                        )
+                        import_mode = str(
+                            refreshed.extracted_summary.get("auto_import_mode") or "paired"
+                        )
+                    else:
+                        resolved_doc_id, import_mode, imp_res = (
+                            self._import_standalone_linkml_group(
+                                watch=None,
+                                folder_id=effective_folder_id,
+                                folder_name=resolved_folder_name,
+                                artifacts=group_arts,
+                                artifact_kind_by_id=artifact_kind_by_id,
+                                prov=prov,
+                                trigger="drive_linkml_sync",
+                                prefetched_bytes=prefetched_bytes,
+                            )
+                        )
+                    imported_count += 1
+                    results.append(
+                        {
+                            "mode": "paired",
+                            "import_mode": import_mode,
+                            "status": "imported",
+                            "document_id": resolved_doc_id,
+                            "file_ids": [a.remote_file_id for a in group_arts],
+                            "files": [a.rel_path for a in group_arts],
+                            "source_name": src_rf.name,
+                            "object_types_upserted": imp_res.get("object_types_upserted", 0),
+                            "link_types_upserted": imp_res.get("link_types_upserted", 0),
+                            "entities_upserted": imp_res.get("entities_upserted", 0),
+                            "links_upserted": imp_res.get("links_upserted", 0),
+                            "rules_upserted": imp_res.get("rules_upserted", 0),
+                            "constraints_upserted": imp_res.get("constraints_upserted", 0),
+                            "domains": imp_res.get("domains", []),
+                            "ontology_revision": imp_res.get("ontology_revision", 0),
+                        }
+                    )
+                except Exception as exc:
+                    if _is_drive_auth_error(exc):
+                        raise
+                    failed_count += 1
+                    errors.append(
+                        {
+                            "mode": "paired",
+                            "source_name": src_rf.name,
+                            "file_ids": [a.remote_file_id for a in group_arts],
+                            "files": [a.rel_path for a in group_arts],
+                            "error": str(exc),
+                        }
+                    )
+
+            # 2. Process standalone LinkML groups (schema-only, paired schema+data, or bundle)
+            for group_arts in selected_standalone:
+                group_sig = _compute_artifact_signature(group_arts)
+                primary_rf = self._pick_primary_linkml_artifact(group_arts, artifact_kind_by_id)
+                primary_item = existing_items.get(primary_rf.remote_file_id)
+                cand_doc_id = (
+                    (primary_item.document_id if primary_item is not None else None)
+                    or doc_by_drive_id.get(primary_rf.remote_file_id)
+                )
+                doc_exists = bool(
+                    cand_doc_id and self.kb.db.get_document(cand_doc_id) is not None
+                )
+                pkg_exists = bool(
+                    doc_exists
+                    and cand_doc_id
+                    and self.kb.db.get_document_linkml_package(cand_doc_id) is not None
+                )
+                prev_auto_status = (
+                    str(primary_item.extracted_summary.get("auto_import_status") or "")
+                    if primary_item is not None
+                    else ""
+                )
+                prev_sig = (
+                    str(primary_item.extracted_summary.get("auto_import_artifact_sig") or "")
+                    if primary_item is not None
+                    else ""
+                )
+                if (
+                    not force_reimport
+                    and pkg_exists
+                    and prev_auto_status == "imported"
+                    and prev_sig == group_sig
+                ):
+                    unchanged_count += 1
+                    results.append(
+                        {
+                            "mode": "standalone",
+                            "status": "unchanged",
+                            "document_id": cand_doc_id,
+                            "file_ids": [a.remote_file_id for a in group_arts],
+                            "files": [a.rel_path for a in group_arts],
+                            "source_name": None,
+                        }
+                    )
+                    continue
+
+                try:
+                    resolved_doc_id, import_mode, imp_res = (
+                        self._import_standalone_linkml_group(
+                            watch=watch,
+                            folder_id=effective_folder_id,
+                            folder_name=resolved_folder_name,
+                            artifacts=group_arts,
+                            artifact_kind_by_id=artifact_kind_by_id,
+                            prov=prov,
+                            trigger="drive_linkml_sync",
+                            prefetched_bytes=prefetched_bytes,
+                        )
+                    )
+                    imported_count += 1
+                    results.append(
+                        {
+                            "mode": "standalone",
+                            "import_mode": import_mode,
+                            "status": "imported",
+                            "document_id": resolved_doc_id,
+                            "file_ids": [a.remote_file_id for a in group_arts],
+                            "files": [a.rel_path for a in group_arts],
+                            "source_name": None,
+                            "object_types_upserted": imp_res.get("object_types_upserted", 0),
+                            "link_types_upserted": imp_res.get("link_types_upserted", 0),
+                            "entities_upserted": imp_res.get("entities_upserted", 0),
+                            "links_upserted": imp_res.get("links_upserted", 0),
+                            "rules_upserted": imp_res.get("rules_upserted", 0),
+                            "constraints_upserted": imp_res.get("constraints_upserted", 0),
+                            "domains": imp_res.get("domains", []),
+                            "ontology_revision": imp_res.get("ontology_revision", 0),
+                        }
+                    )
+                except Exception as exc:
+                    if _is_drive_auth_error(exc):
+                        raise
+                    failed_count += 1
+                    errors.append(
+                        {
+                            "mode": "standalone",
+                            "file_ids": [a.remote_file_id for a in group_arts],
+                            "files": [a.rel_path for a in group_arts],
+                            "error": str(exc),
+                        }
+                    )
+
+            # 3. Direct Drive file_id fallback for explicit file_ids outside folder listing
+            unmatched_ids = sorted(requested_ids - matched_requested_ids)
+            download_by_id_fn = getattr(prov, "download_by_id", None)
+            if unmatched_ids and callable(download_by_id_fn):
+                for req_id in unmatched_ids:
+                    try:
+                        raw_bytes, eff_name, mime_type = download_by_id_fn(req_id)
+                        direct_rf = DriveRemoteFile(
+                            remote_file_id=req_id,
+                            name=eff_name,
+                            rel_path=eff_name,
+                            mime_type=mime_type,
+                            size_bytes=len(raw_bytes),
+                            checksum=hashlib.sha256(raw_bytes).hexdigest(),
+                        )
+                        direct_kind = classify_yaml_artifact(eff_name, raw_bytes=raw_bytes)
+                        if not is_linkml_artifact_kind(direct_kind):
+                            raise LinkMLImportError(
+                                f"Drive file '{eff_name}' ({req_id}) is not a LinkML YAML file."
+                            )
+                        discovered_file_ids.add(req_id)
+                        resolved_doc_id, import_mode, imp_res = (
+                            self._import_standalone_linkml_group(
+                                watch=watch,
+                                folder_id=effective_folder_id,
+                                folder_name=resolved_folder_name,
+                                artifacts=[direct_rf],
+                                artifact_kind_by_id={req_id: direct_kind},
+                                prov=prov,
+                                trigger="drive_linkml_sync",
+                                prefetched_bytes={req_id: raw_bytes},
+                            )
+                        )
+                        imported_count += 1
+                        results.append(
+                            {
+                                "mode": "standalone",
+                                "import_mode": import_mode,
+                                "status": "imported",
+                                "document_id": resolved_doc_id,
+                                "file_ids": [req_id],
+                                "files": [eff_name],
+                                "source_name": None,
+                                "object_types_upserted": imp_res.get("object_types_upserted", 0),
+                                "link_types_upserted": imp_res.get("link_types_upserted", 0),
+                                "entities_upserted": imp_res.get("entities_upserted", 0),
+                                "links_upserted": imp_res.get("links_upserted", 0),
+                                "rules_upserted": imp_res.get("rules_upserted", 0),
+                                "constraints_upserted": imp_res.get("constraints_upserted", 0),
+                                "domains": imp_res.get("domains", []),
+                                "ontology_revision": imp_res.get("ontology_revision", 0),
+                            }
+                        )
+                    except Exception as exc:
+                        if _is_drive_auth_error(exc):
+                            raise
+                        failed_count += 1
+                        errors.append(
+                            {
+                                "mode": "standalone",
+                                "file_ids": [req_id],
+                                "files": [],
+                                "error": str(exc),
+                            }
+                        )
+
+            if watch is not None:
+                now = utc_now()
+                watch_patch: dict[str, Any] = {
+                    "resolved_folder_id": effective_folder_id or watch.resolved_folder_id,
+                    "folder_url": inv["folder_url"] or watch.folder_url,
+                    "last_scanned_at": now,
+                    "last_error": "",
+                    "updated_at": now,
+                }
+                if imported_count > 0:
+                    watch_patch["last_synced_at"] = now
+                self.kb.db.upsert_drive_watch(watch.model_copy(update=watch_patch))
+
+            return {
+                "folder_id": effective_folder_id,
+                "folder_name": resolved_folder_name,
+                "watch_id": watch.id if watch is not None else "",
+                "discovered_count": len(discovered_file_ids),
+                "imported_count": imported_count,
+                "unchanged_count": unchanged_count,
+                "failed_count": failed_count,
+                "ontology_revision": self.kb.graph_store.get_ontology_revision(),
+                "results": results,
+                "errors": errors,
+            }
+        finally:
+            self._close_provider(prov)
+
+    # ------------------------------------------------------------------
     # Offline Agent LinkML Handoff Queue (Flat Drive Root Manifest)
     # ------------------------------------------------------------------
 
@@ -3422,11 +4866,20 @@ class DriveSyncService:
         from doc_tor.storage.drive_providers import resolve_drive_provider
 
         token = (access_token or "").strip() or None
-        if (
+        parsed = parse_drive_folder_ref(watch.folder_ref)
+        is_remote_watch = (
             watch.provider == DriveProviderKind.DRIVE_API.value
+            or (
+                watch.provider == DriveProviderKind.AUTO.value
+                and parsed.get("kind") != "local_path"
+            )
+        )
+        if (
+            is_remote_watch
             and token
             and (
-                self._resolve_provider is None
+                self._user_rest_factory is not None
+                or self._resolve_provider is None
                 or self._resolve_provider is resolve_drive_provider
             )
         ):

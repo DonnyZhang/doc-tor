@@ -163,6 +163,7 @@ const submitAction = useAsyncAction(async () => {
   }
 
   let storedInDrive = false;
+  let uploadedFolderName = authStore.storageProfile?.driveFolderName || "";
   try {
     if (mode.value === "file") {
       if (!selectedFile.value) {
@@ -173,7 +174,8 @@ const submitAction = useAsyncAction(async () => {
         saveToDrive: useDrive,
         deferOntology: true,
       });
-      storedInDrive = Boolean(res.drive_file);
+      storedInDrive = Boolean(res.drive_sync?.uploaded ?? res.drive_file);
+      if (res.drive_sync?.folder_name) uploadedFolderName = res.drive_sync.folder_name;
     } else if (mode.value === "url") {
       if (!url.value.trim()) {
         toast.warning(pick("请输入有效的网页地址", "Please enter a valid URL."));
@@ -186,7 +188,8 @@ const submitAction = useAsyncAction(async () => {
         saveToDrive: useDrive,
         deferOntology: true,
       });
-      storedInDrive = Boolean(res.drive_file);
+      storedInDrive = Boolean(res.drive_sync?.uploaded ?? res.drive_file);
+      if (res.drive_sync?.folder_name) uploadedFolderName = res.drive_sync.folder_name;
     } else {
       if (!title.value.trim() || !text.value.trim()) {
         toast.warning(pick("请填写标题和正文内容", "Title and content are required."));
@@ -199,7 +202,8 @@ const submitAction = useAsyncAction(async () => {
         saveToDrive: useDrive,
         deferOntology: true,
       });
-      storedInDrive = Boolean(res.drive_file);
+      storedInDrive = Boolean(res.drive_sync?.uploaded ?? res.drive_file);
+      if (res.drive_sync?.folder_name) uploadedFolderName = res.drive_sync.folder_name;
     }
   } catch (err) {
     if (err instanceof ApiError && err.status === 400 && err.code === "linkml_artifact_not_ingestible") {
@@ -211,10 +215,11 @@ const submitAction = useAsyncAction(async () => {
   }
 
   if (storedInDrive) {
+    const folderDisplay = uploadedFolderName || authStore.storageProfile?.driveFolderId || "Google Drive";
     toast.success(
       pick(
-        `文档已存入 Google Drive「${authStore.storageProfile?.driveFolderName}」，等待 LinkML 建模后自动导入`,
-        `Saved to Google Drive '${authStore.storageProfile?.driveFolderName}' (awaiting LinkML import).`,
+        `文档已上传至 Drive「${folderDisplay}」，等待 LinkML 建模后自动导入`,
+        `Uploaded to Drive '${folderDisplay}' (awaiting LinkML import).`,
       ),
     );
   } else {
@@ -348,6 +353,8 @@ const submitAction = useAsyncAction(async () => {
               v-model="url"
               name="url"
               type="url"
+              inputmode="url"
+              enterkeyhint="go"
               class="f-input"
               placeholder="https://example.com/report.pdf"
               required
@@ -355,14 +362,14 @@ const submitAction = useAsyncAction(async () => {
           </label>
           <label class="f-field">
             <span class="f-label">{{ pick("自定义标题（可选）", "Title (optional)") }}</span>
-            <input v-model="title" name="title" type="text" class="f-input" />
+            <input v-model="title" name="title" type="text" enterkeyhint="next" class="f-input" />
           </label>
         </template>
 
         <template v-else>
           <label class="f-field">
             <span class="f-label">{{ pick("文档标题", "Title") }}</span>
-            <input v-model="title" name="title" type="text" class="f-input" required />
+            <input v-model="title" name="title" type="text" enterkeyhint="next" class="f-input" required />
           </label>
           <label class="f-field">
             <span class="f-label">{{ pick("Markdown / 正文", "Content") }}</span>
@@ -372,7 +379,14 @@ const submitAction = useAsyncAction(async () => {
 
         <label class="f-field">
           <span class="f-label">{{ pick("标签（逗号分隔，可选）", "Tags (comma-separated)") }}</span>
-          <input v-model="tagsInput" name="tags" type="text" class="f-input" placeholder="finance, hsbc, 2026" />
+          <input
+            v-model="tagsInput"
+            name="tags"
+            type="text"
+            enterkeyhint="done"
+            class="f-input"
+            placeholder="finance, hsbc, 2026"
+          />
         </label>
       </form>
     </div>

@@ -655,9 +655,9 @@ export const useAuthStore = defineStore("auth", () => {
     folderUrl?: string;
     autoSync?: boolean;
   }): Promise<void> {
-    const folderId = options.folderId.trim();
+    const folderId = options.folderId.trim().slice(0, 200);
     if (!folderId) return;
-    const folderName = (options.folderName ?? "").trim() || folderId;
+    const folderName = ((options.folderName ?? "").trim() || folderId).slice(0, 200);
     const folderUrl =
       (options.folderUrl ?? "").trim() ||
       `https://drive.google.com/drive/folders/${encodeURIComponent(folderId)}`;
@@ -688,6 +688,28 @@ export const useAuthStore = defineStore("auth", () => {
       driveFolderUrl: folderUrl,
       driveAutoSync: autoSync,
       driveScopeMode: storageProfile.value?.driveScopeMode ?? driveScopeMode.value,
+    });
+  }
+
+  async function clearDriveFolderBinding(): Promise<void> {
+    writeCachedDriveFolder(null);
+    if (!user.value) {
+      if (storageProfile.value) {
+        storageProfile.value = {
+          ...storageProfile.value,
+          driveStorageConfigured: false,
+          driveFolderId: "",
+          driveFolderName: "",
+          driveFolderUrl: "",
+        };
+      }
+      return;
+    }
+    await persistProfilePatch({
+      driveStorageConfigured: false,
+      driveFolderId: "",
+      driveFolderName: "",
+      driveFolderUrl: "",
     });
   }
 
@@ -796,6 +818,7 @@ export const useAuthStore = defineStore("auth", () => {
     signInWithGoogle,
     reconnectDrive,
     bindDriveFolderSelection,
+    clearDriveFolderBinding,
     setupDriveStorage,
     setDriveStorageEnabled,
     skipOnboarding,

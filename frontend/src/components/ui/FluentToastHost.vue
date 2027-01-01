@@ -124,7 +124,7 @@ watch(
   overflow: visible;
   pointer-events: none;
   z-index: 9999;
-  max-width: min(400px, calc(100vw - 24px));
+  max-width: min(400px, calc(100dvw - 24px));
 }
 
 .f-toast-host:not(.has-toasts) {
@@ -237,5 +237,28 @@ watch(
 .f-toast-slide-leave-to {
   opacity: 0;
   transform: translateX(24px);
+}
+
+@media (max-width: 880px) {
+  .f-toast-host {
+    inset-block-start: calc(var(--topbar-h) + var(--safe-top) + 8px);
+    inset-inline: max(12px, var(--safe-left)) max(12px, var(--safe-right));
+    max-width: none;
+  }
+
+  .f-toast-slide-enter-from,
+  .f-toast-slide-leave-to {
+    transform: translateY(-12px);
+  }
+}
+
+@media (pointer: coarse), (max-width: 640px) {
+  .f-toast-close {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    margin: -10px -8px -10px 0;
+  }
 }
 </style>

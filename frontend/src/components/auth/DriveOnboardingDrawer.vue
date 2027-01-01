@@ -7,8 +7,8 @@ import { useAsyncAction } from "@/composables/useAsyncAction";
 import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
 import { useAuthStore } from "@/stores/auth";
+import { useDriveStore } from "@/stores/drive";
 import type { DriveStorageSetupResponse } from "@/types/api";
-import { DEFAULT_DRIVE_FOLDER_NAME } from "@/utils/linkmlDetect";
 
 const emit = defineEmits<{
   (e: "configured"): void;
@@ -17,14 +17,15 @@ const emit = defineEmits<{
 const { pick } = useI18n();
 const toast = useToast();
 const authStore = useAuthStore();
+const driveStore = useDriveStore();
 
 const uid = useId();
 const formId = `f-drive-onboard-form-${uid}`;
 const stepHeadingRef = ref<HTMLElement | null>(null);
 
 const step = ref<1 | 2 | 3>(1);
-const setupMode = ref<"create" | "bind">("create");
-const folderName = ref(DEFAULT_DRIVE_FOLDER_NAME);
+const setupMode = ref<"create" | "bind">("bind");
+const folderName = ref("");
 const existingFolderRef = ref("");
 const setupResult = ref<DriveStorageSetupResponse | null>(null);
 const bindError = ref<string | null>(null);
@@ -63,8 +64,8 @@ watch(
   (isOpen) => {
     if (isOpen) {
       step.value = authStore.hasValidDriveToken ? 2 : 1;
-      setupMode.value = "create";
-      folderName.value = authStore.storageProfile?.driveFolderName || DEFAULT_DRIVE_FOLDER_NAME;
+      setupMode.value = "bind";
+      folderName.value = "";
       existingFolderRef.value = authStore.storageProfile?.driveFolderId || "";
       setupResult.value = null;
       bindError.value = null;
@@ -90,28 +91,44 @@ const authorizeAction = useAsyncAction(async (scopeMode: "drive.file" | "drive" 
 
 const confirmSetupAction = useAsyncAction(async () => {
   bindError.value = null;
+  const cleanedFolderName = folderName.value.trim();
+  const cleanedFolderRef = existingFolderRef.value.trim();
+
   if (setupMode.value === "create") {
-    const cleaned = folderName.value.trim();
-    if (!cleaned || cleaned.includes("/") || cleaned.includes("\\")) {
-      bindError.value = pick("请输入有效的目录名称（不能包含斜杠）。", "Enter a valid folder name without slashes.");
+    if (!cleanedFolderName) {
+      const msg = pick("请填写要新建的目录名称（不可留空）。", "Enter a folder name to create (cannot be blank).");
+      bindError.value = msg;
+      toast.warning(msg);
       return;
     }
-  } else if (!existingFolderRef.value.trim()) {
-    bindError.value = pick("请粘贴已有 Google Drive 目录链接或 Folder ID。", "Paste a Google Drive folder URL or ID.");
+    if (cleanedFolderName.includes("/") || cleanedFolderName.includes("\\")) {
+      const msg = pick("请输入有效的目录名称（不能包含斜杠）。", "Enter a valid folder name without slashes.");
+      bindError.value = msg;
+      toast.warning(msg);
+      return;
+    }
+  } else if (!cleanedFolderRef) {
+    const msg = pick("请粘贴已有 Google Drive 目录链接或 Folder ID。", "Paste a Google Drive folder URL or ID.");
+    bindError.value = msg;
+    toast.warning(msg);
     return;
   }
 
   try {
     const res = await authStore.setupDriveStorage({
       mode: setupMode.value,
-      folderName: folderName.value.trim() || DEFAULT_DRIVE_FOLDER_NAME,
-      folderRef: existingFolderRef.value.trim(),
+      folderName: setupMode.value === "create" ? cleanedFolderName : undefined,
+      folderRef: setupMode.value === "bind" ? cleanedFolderRef : undefined,
     });
     setupResult.value = res;
+    if (res.watch_id) {
+      driveStore.activeWatchId = res.watch_id;
+    }
+    await Promise.all([driveStore.fetchWatches(res.folder_id), driveStore.fetchStatus()]);
     toast.success(
       res.created
-        ? pick(`已在您的 Google Drive 创建「${res.folder_name}」并设为默认存储空间`, `Created '${res.folder_name}' in Google Drive.`)
-        : pick(`已绑定 Google Drive 目录「${res.folder_name}」为默认存储空间`, `Bound '${res.folder_name}' as your Drive storage.`),
+        ? pick(`已在您的 Google Drive 创建「${res.folder_name}」并设为同步目录`, `Created '${res.folder_name}' in Google Drive.`)
+        : pick(`已绑定 Google Drive 目录「${res.folder_name}」为同步目录`, `Bound '${res.folder_name}' as your Drive sync folder.`),
     );
     emit("configured");
     await goToStep(3);
@@ -138,8 +155,8 @@ const syncExistingAction = useAsyncAction(async () => {
   <FluentDrawer
     :open="authStore.onboardingOpen"
     size="md"
-    :title="pick('设置 Google Drive 专属存储空间', 'Set Up Google Drive Storage')"
-    :subtitle="pick('首次登录引导 · 使用 Google Drive API 持久存储上传数据', 'First-time setup · Store uploads directly in your Google Drive')"
+    :title="pick('设置 Google Drive 同步目录', 'Set Up Google Drive Sync Folder')"
+    :subtitle="pick('绑定您的专属目录 · 使用 Google Drive API 持久存储上传数据', 'Bind your folder · Store uploads directly in your Google Drive')"
     @update:open="authStore.onboardingOpen = $event"
   >
     <div class="f-onboard-wrap">
@@ -196,48 +213,48 @@ const syncExistingAction = useAsyncAction(async () => {
         </div>
       </section>
 
-      <!-- Step 2: Create or Bind Folder -->
+      <!-- Step 2: Bind or Create Folder -->
       <section v-else-if="step === 2" class="f-onboard-section">
         <h3 ref="stepHeadingRef" tabindex="-1" class="f-step-heading">
-          {{ pick("选择您的 Google Drive 存储位置", "Choose Your Google Drive Folder") }}
+          {{ pick("选择您的 Google Drive 同步目录", "Choose Your Google Drive Sync Folder") }}
         </h3>
         <p class="f-step-desc">
           {{
             pick(
-              "完成绑定后，系统将长期记住此目录，后续每次上传都会自动将数据保存到该位置。",
-              "Once bound, doc-tor remembers this folder permanently and saves all future uploads there.",
+              "系统不会预设默认目录。完成绑定后，所有上传、分享收录和 LinkML 同步都会统一使用您配置的目录。",
+              "No default folder is assumed. Once configured, uploads, shared captures, and LinkML sync all use your chosen folder.",
             )
           }}
         </p>
 
         <form :id="formId" class="f-form-stack" @submit.prevent="confirmSetupAction.run()">
           <fieldset class="f-radio-fieldset">
-            <legend class="f-label">{{ pick("存储目录方式", "Folder Mode") }}</legend>
+            <legend class="f-label">{{ pick("目录配置方式", "Folder Mode") }}</legend>
 
-            <label class="f-radio-card" :class="{ 'is-selected': setupMode === 'create' }">
-              <input v-model="setupMode" type="radio" name="drive_mode" value="create" />
+            <label class="f-radio-card" :class="{ 'is-selected': setupMode === 'bind' }">
+              <input v-model="setupMode" type="radio" name="drive_mode" value="bind" />
               <div class="f-radio-body">
-                <strong>{{ pick("自动创建专属目录（推荐）", "Auto-create dedicated folder (Recommended)") }}</strong>
+                <strong>{{ pick("绑定已有 Google Drive 目录（推荐）", "Bind existing Google Drive folder (Recommended)") }}</strong>
                 <span class="f-muted">
                   {{
                     pick(
-                      "在您的 Google Drive 根目录自动创建或复用 doc-tor 专属存储文件夹，同时支持站内上传与云盘手动拖入文件的自动扫描。",
-                      "Automatically creates or reuses a dedicated folder in your Drive root, supporting both in-app uploads and manually added Drive files.",
+                      "粘贴您在 Google Drive 中已准备好的文件夹链接或 Folder ID，立即开始同步原文档与 LinkML 产物。",
+                      "Paste an existing Google Drive folder URL or Folder ID to sync source files and LinkML artifacts.",
                     )
                   }}
                 </span>
               </div>
             </label>
 
-            <label class="f-radio-card" :class="{ 'is-selected': setupMode === 'bind' }">
-              <input v-model="setupMode" type="radio" name="drive_mode" value="bind" />
+            <label class="f-radio-card" :class="{ 'is-selected': setupMode === 'create' }">
+              <input v-model="setupMode" type="radio" name="drive_mode" value="create" />
               <div class="f-radio-body">
-                <strong>{{ pick("绑定已有 Google Drive 目录", "Bind existing Google Drive folder") }}</strong>
+                <strong>{{ pick("在云盘根目录新建目录", "Create a new folder in Drive root") }}</strong>
                 <span class="f-muted">
                   {{
                     pick(
-                      `粘贴已存在的 Google Drive 文件夹链接或 Folder ID（自动创建模式默认使用 ${DEFAULT_DRIVE_FOLDER_NAME}）。`,
-                      `Paste an existing Google Drive folder URL or Folder ID (auto-create defaults to ${DEFAULT_DRIVE_FOLDER_NAME}).`,
+                      "自定义一个清晰的目录名称，在您的 Google Drive 根目录创建并绑定为专属同步空间。",
+                      "Specify your own folder name to create and bind a new folder in your Google Drive root.",
                     )
                   }}
                 </span>
@@ -245,28 +262,15 @@ const syncExistingAction = useAsyncAction(async () => {
             </label>
           </fieldset>
 
-          <label v-if="setupMode === 'create'" class="f-field">
-            <span class="f-label">{{ pick("专属目录名称", "Storage Folder Name") }}</span>
-            <input
-              v-model="folderName"
-              name="folder_name"
-              type="text"
-              class="f-input"
-              autocomplete="off"
-              spellcheck="false"
-              maxlength="120"
-              required
-              :placeholder="DEFAULT_DRIVE_FOLDER_NAME"
-            />
-          </label>
-
-          <div v-else class="f-form-stack">
+          <div v-if="setupMode === 'bind'" class="f-form-stack">
             <label class="f-field">
               <span class="f-label">{{ pick("Google Drive 目录链接或 Folder ID", "Folder URL or Folder ID") }}</span>
               <input
                 v-model="existingFolderRef"
                 name="folder_ref"
                 type="text"
+                inputmode="url"
+                enterkeyhint="done"
                 class="f-input"
                 autocomplete="off"
                 spellcheck="false"
@@ -294,6 +298,22 @@ const syncExistingAction = useAsyncAction(async () => {
               </FluentButton>
             </div>
           </div>
+
+          <label v-else class="f-field">
+            <span class="f-label">{{ pick("新建目录名称", "New Folder Name") }}</span>
+            <input
+              v-model="folderName"
+              name="folder_name"
+              type="text"
+              enterkeyhint="done"
+              class="f-input"
+              autocomplete="off"
+              spellcheck="false"
+              maxlength="120"
+              required
+              :placeholder="pick('例如：我的知识库目录', 'e.g. My Knowledge Base')"
+            />
+          </label>
 
           <p v-if="bindError" class="f-error-text" role="alert">{{ bindError }}</p>
         </form>

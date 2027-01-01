@@ -144,10 +144,17 @@ const saveWatchAction = useAsyncAction(async (shouldScan = false) => {
   driveStore.activeWatchId = saved.id;
 
   const resolvedId = (saved.resolved_folder_id || "").trim();
-  const isDriveApiWatch =
-    saved.provider === "drive_api" ||
-    (form.provider === "drive_api" && Boolean(resolvedId));
-  if (isDriveApiWatch && resolvedId && authStore.isSignedIn) {
+  const looksLikeLocalPath =
+    resolvedId.includes("/") ||
+    resolvedId.includes("\\") ||
+    resolvedId.startsWith("~") ||
+    /^[A-Za-z]:/.test(resolvedId);
+  const isGoogleDriveWatch =
+    saved.provider !== "local_mirror" &&
+    form.provider !== "local_mirror" &&
+    Boolean(resolvedId) &&
+    !looksLikeLocalPath;
+  if (isGoogleDriveWatch && authStore.isSignedIn) {
     try {
       await authStore.bindDriveFolderSelection({
         folderId: resolvedId,
@@ -163,7 +170,7 @@ const saveWatchAction = useAsyncAction(async (shouldScan = false) => {
   }
 
   if (!shouldScan) {
-    await Promise.all([driveStore.fetchWatches(), driveStore.fetchStatus()]);
+    await Promise.all([driveStore.fetchWatches(resolvedId || undefined), driveStore.fetchStatus()]);
     toast.success(pick(`已保存同步目录「${saved.name}」配置`, `Saved configuration for '${saved.name}'`));
     resetForm();
     emit("saved");
@@ -175,7 +182,7 @@ const saveWatchAction = useAsyncAction(async (shouldScan = false) => {
   if (scanRes.errors?.length) {
     editingId.value = saved.id;
     form.name = saved.name;
-    await driveStore.fetchWatches();
+    await driveStore.fetchWatches(resolvedId || undefined);
     toast.error(scanRes.errors.map((e) => `${e.watch_name}: ${e.error}`).join("; "));
     emit("saved");
     return;
@@ -216,6 +223,19 @@ const removeWatchAction = useAsyncAction(async (w: DriveWatchConfig) => {
     return;
   }
   await driveApi.deleteWatch(w.id, false);
+  const boundFolderId = (authStore.storageProfile?.driveFolderId || "").trim();
+  const matchesBoundFolder =
+    Boolean(boundFolderId) &&
+    ((w.resolved_folder_id || "").trim() === boundFolderId ||
+      (w.folder_ref || "").includes(boundFolderId));
+  if (matchesBoundFolder) {
+    try {
+      await authStore.clearDriveFolderBinding();
+    } catch {
+      // Proceed even if Firestore sync is temporarily unavailable
+    }
+  }
+  driveStore.clearStaleActiveWatch(w.id);
   if (editingId.value === w.id) resetForm();
   await driveStore.refreshAll();
   toast.success(pick(`已移除同步目录「${w.name}」`, `Removed '${w.name}'`));
@@ -317,6 +337,8 @@ watch(
             id="drive-watch-ref"
             v-model="form.folder_ref"
             type="text"
+            inputmode="url"
+            enterkeyhint="next"
             class="f-input"
             required
             :placeholder="pick('https://drive.google.com/drive/folders/... 或 Folder ID 或本地同步目录', 'https://drive.google.com/drive/folders/... or Folder ID or local mirror path')"
@@ -332,6 +354,8 @@ watch(
               id="drive-watch-name"
               v-model="form.name"
               type="text"
+              enterkeyhint="next"
+              maxlength="200"
               class="f-input"
               :placeholder="pick('例如：HSBC 财报与架构规范云盘', 'e.g. HSBC Reports & Architecture Specs')"
             />
@@ -376,6 +400,8 @@ watch(
               id="drive-watch-poll"
               v-model.number="form.poll_interval_seconds"
               type="number"
+              inputmode="numeric"
+              enterkeyhint="done"
               min="10"
               step="10"
               required
@@ -393,6 +419,7 @@ watch(
               id="drive-watch-domain"
               v-model="form.default_domain"
               type="text"
+              enterkeyhint="next"
               class="f-input"
               :placeholder="pick('留空由动态本体自动发现业务域', 'Auto-discovered if empty')"
             />
@@ -406,6 +433,7 @@ watch(
               id="drive-watch-tags"
               v-model="form.default_tags_raw"
               type="text"
+              enterkeyhint="done"
               class="f-input"
               :placeholder="pick('例如：gdrive, 2026-inbox', 'e.g. gdrive, 2026-inbox')"
             />

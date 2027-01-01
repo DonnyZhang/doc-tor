@@ -30,7 +30,6 @@ from typing import Any
 
 import httpx
 
-from doc_tor.drive.protocol import DEFAULT_DRIVE_FOLDER_NAME
 from doc_tor.ingestion.converter import EXTENSION_TO_FORMAT
 from doc_tor.models.drive import DriveRemoteFile, parse_drive_folder_ref
 from doc_tor.storage.gdrive import (
@@ -246,6 +245,14 @@ def _sanitize_filename(filename: str) -> str:
     if not base or base in {".", ".."}:
         raise DriveSyncError(f"Invalid upload filename: '{filename}'")
     return base
+
+
+def _guess_upload_mime_type(filename: str) -> str:
+    """Resolve upload MIME type, forcing Markdown files to UTF-8 text/markdown."""
+    low = (filename or "").strip().lower()
+    if low.endswith((".md", ".markdown")):
+        return "text/markdown; charset=utf-8"
+    return mimetypes.guess_type(filename)[0] or "application/octet-stream"
 
 
 def _sanitize_rel_subdir(rel_subdir: str) -> tuple[str, ...]:
@@ -1257,7 +1264,7 @@ class GoogleDriveRestProvider(DriveFolderProvider):
         for seg in rel_parts:
             target_parent_id = self._ensure_remote_subfolder(target_parent_id, seg)
 
-        content_mime = mimetypes.guess_type(clean_name)[0] or "application/octet-stream"
+        content_mime = _guess_upload_mime_type(clean_name)
         meta: dict[str, Any] | None = None
         if overwrite_existing:
             existing = self._find_file_in_parent(target_parent_id, clean_name)
@@ -1275,7 +1282,9 @@ class GoogleDriveRestProvider(DriveFolderProvider):
                 data,
                 content_mime=content_mime,
             )
-        file_id = str(meta["id"]).strip()
+        file_id = str(meta.get("id") or "").strip()
+        if not file_id:
+            raise DriveSyncError(f"Google Drive upload for '{clean_name}' returned no file ID.")
 
         uploaded_name = str(meta.get("name") or clean_name)
         mime_type = str(meta.get("mimeType") or content_mime)
@@ -1302,6 +1311,34 @@ class GoogleDriveRestProvider(DriveFolderProvider):
             export_extension="",
             subfolder_tags=list(rel_parts),
         )
+
+    def upload_file_path(
+        self,
+        folder_ref: str,
+        file_path: Path,
+        *,
+        remote_name: str | None = None,
+        rel_subdir: str = "",
+        overwrite_existing: bool = True,
+    ) -> DriveRemoteFile:
+        """Read a local staged file from ``file_path`` and upload it via Drive REST API v3."""
+        local_path = Path(file_path)
+        if not local_path.is_file():
+            raise DriveSyncError(f"Staged local file does not exist: {local_path}")
+        effective_name = (remote_name or "").strip() or local_path.name
+        data = local_path.read_bytes()
+        remote = self.upload_file(
+            folder_ref,
+            effective_name,
+            data,
+            rel_subdir=rel_subdir,
+            overwrite_existing=overwrite_existing,
+        )
+        if not (remote.remote_file_id or "").strip():
+            raise DriveSyncError(
+                f"Google Drive upload for '{effective_name}' did not return a remote_file_id."
+            )
+        return remote
 
     def get_about(self) -> dict[str, Any]:
         """Return signed-in Google Drive user info and storage quota via Drive REST API v3."""
@@ -1346,18 +1383,23 @@ class GoogleDriveRestProvider(DriveFolderProvider):
 
     def ensure_root_folder(
         self,
-        folder_name: str = DEFAULT_DRIVE_FOLDER_NAME,
+        folder_name: str,
         *,
         parent_id: str | None = None,
     ) -> dict[str, Any]:
-        """Find or create a dedicated Google Drive folder via Drive REST API v3."""
-        self._get_auth(require_write=True)
-        clean_name = (folder_name or DEFAULT_DRIVE_FOLDER_NAME).strip()
-        if not clean_name or "/" in clean_name or "\\" in clean_name:
+        """Find or create a user-named Google Drive folder via Drive REST API v3."""
+        clean_name = (folder_name or "").strip()
+        if not clean_name:
+            raise ValueError(
+                "Google Drive sync folder name is required "
+                "(请指定要创建的 Google Drive 同步目录名称)."
+            )
+        if "/" in clean_name or "\\" in clean_name:
             raise DriveSyncError(
                 f"Invalid Google Drive folder name '{folder_name}' "
                 "(文件夹名称不能为空且不能包含斜杠)."
             )
+        self._get_auth(require_write=True)
         escaped = clean_name.replace("\\", "\\\\").replace("'", "\\'")
         parent_clause = f"'{parent_id}' in parents and " if parent_id else "'root' in parents and "
         resp = self._request(

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useI18n } from "@/composables/useI18n";
 
 export interface PivotTab {
@@ -20,7 +20,19 @@ const emit = defineEmits<{
 
 const { pick } = useI18n();
 const effectiveAriaLabel = computed(() => props.ariaLabel || pick("选项卡", "Tabs"));
+const listRef = ref<HTMLElement | null>(null);
 const tabRefs = ref<HTMLButtonElement[]>([]);
+const hasOverflowEnd = ref(false);
+let resizeObserver: ResizeObserver | null = null;
+
+function updateOverflowMask() {
+  const el = listRef.value;
+  if (!el) {
+    hasOverflowEnd.value = false;
+    return;
+  }
+  hasOverflowEnd.value = el.scrollWidth - el.clientWidth - el.scrollLeft > 4;
+}
 
 function select(id: string) {
   emit("update:modelValue", id);
@@ -34,8 +46,30 @@ watch(
     if (idx >= 0) {
       tabRefs.value[idx]?.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
+    updateOverflowMask();
   },
 );
+
+watch(
+  () => props.tabs.length,
+  async () => {
+    await nextTick();
+    updateOverflowMask();
+  },
+);
+
+onMounted(() => {
+  updateOverflowMask();
+  if (typeof ResizeObserver !== "undefined" && listRef.value) {
+    resizeObserver = new ResizeObserver(updateOverflowMask);
+    resizeObserver.observe(listRef.value);
+  }
+});
+
+onBeforeUnmount(() => {
+  resizeObserver?.disconnect();
+  resizeObserver = null;
+});
 
 function onKeydown(e: KeyboardEvent, idx: number) {
   const total = props.tabs.length;
@@ -56,7 +90,14 @@ function onKeydown(e: KeyboardEvent, idx: number) {
 </script>
 
 <template>
-  <div class="f-pivot" role="tablist" :aria-label="effectiveAriaLabel">
+  <div
+    ref="listRef"
+    class="f-pivot"
+    :class="{ 'has-overflow-end': hasOverflowEnd }"
+    role="tablist"
+    :aria-label="effectiveAriaLabel"
+    @scroll.passive="updateOverflowMask"
+  >
     <button
       v-for="(tab, idx) in tabs"
       :key="tab.id"
@@ -84,10 +125,16 @@ function onKeydown(e: KeyboardEvent, idx: number) {
   overflow-x: auto;
   overflow-y: hidden;
   max-width: 100%;
+  min-width: 0;
   scroll-snap-type: inline proximity;
   overscroll-behavior-inline: contain;
   -webkit-overflow-scrolling: touch;
   scrollbar-width: none;
+}
+
+.f-pivot.has-overflow-end {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%);
+  mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%);
 }
 
 .f-pivot::-webkit-scrollbar {
@@ -150,24 +197,25 @@ function onKeydown(e: KeyboardEvent, idx: number) {
   color: var(--color-brand-foreground-2);
 }
 
-@media (max-width: 640px) {
+@media (pointer: coarse), (max-width: 640px) {
   .f-pivot {
     gap: 2px;
   }
 
   .f-pivot-item {
-    gap: 4px;
-    padding: 8px 8px;
-    font-size: 0.8125rem;
+    min-height: 44px;
+    gap: 5px;
+    padding: 10px 12px;
+    font-size: var(--font-size-300);
   }
 
   .f-pivot-item[aria-selected="true"]::after {
-    inset-inline: 6px;
+    inset-inline: 8px;
   }
 
   .f-pivot-count {
-    padding: 0 5px;
-    font-size: 0.72rem;
+    padding: 1px 6px;
+    font-size: var(--font-size-200);
   }
 }
 </style>

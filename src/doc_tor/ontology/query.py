@@ -940,12 +940,15 @@ class OntologyQueryService:
         graph_store: OntologyGraphStore,
         embedder: Any | None = None,
     ) -> None:
+        from doc_tor.ontology.reasoning import OntologySchemaReasoner
+
         self.db = db
         self.graph_store = graph_store
         self.embedder = embedder
         self.evaluator = ConstraintEvaluator()
         self.linkml_builder = LinkMLSchemaBuilder()
         self.fts_index = SQLiteFTSIndex(db)
+        self.reasoner = OntologySchemaReasoner(db, graph_store, evaluator=self.evaluator)
 
     # -- Internal live-context & resolution builders --
 
@@ -2789,6 +2792,16 @@ class OntologyQueryService:
         want_mods = {m.strip().lower() for m in req.modalities if m.strip()}
         want_statuses = {s.strip().lower() for s in req.statuses if s.strip()}
         subj_folded = fold_cjk_variants(req.subject_entity or "").strip().lower()
+        subj_anc_folded: set[str] = set()
+        if subj_folded:
+            ancs_map = self.reasoner.get_type_ancestors_map()
+            raw_subj = (req.subject_entity or "").strip()
+            for anc in (
+                ancs_map.get(raw_subj)
+                or ancs_map.get(normalize_entity_name(raw_subj))
+                or ()
+            ):
+                subj_anc_folded.add(fold_cjk_variants(anc).strip().lower())
         q_folded = fold_cjk_variants(req.query or "").strip().lower()
 
         records: list[dict[str, Any]] = []
@@ -2805,7 +2818,9 @@ class OntologyQueryService:
             if want_statuses and r.status.lower() not in want_statuses:
                 continue
             if subj_folded and not any(
-                subj_folded in fold_cjk_variants(s).lower() for s in r.subject_entities
+                subj_folded in fold_cjk_variants(s).lower()
+                or fold_cjk_variants(s).strip().lower() in subj_anc_folded
+                for s in r.subject_entities
             ):
                 continue
             if q_folded:
@@ -2861,6 +2876,7 @@ class OntologyQueryService:
 
         doc_to_domains, _, doc_titles = self._build_domain_maps()
         constraints: list[OntologyConstraint] = self.graph_store.list_constraints()
+        type_ancestors = self.reasoner.get_type_ancestors_map()
 
         check_by_id: dict[str, ConstraintCheckResult] | None = (
             self.graph_store.get_cached_constraint_evaluations(current_rev)
@@ -2877,6 +2893,7 @@ class OntologyQueryService:
                 links=links,
                 scope="global",
                 title="Unified Constraint Query",
+                type_ancestors=type_ancestors,
             )
             check_by_id = {chk.constraint_id: chk for chk in compliance.checks}
             cons_doc_map = {c.id: c.document_id for c in constraints}
@@ -2894,6 +2911,15 @@ class OntologyQueryService:
         want_statuses = {s.strip().lower() for s in req.statuses if s.strip()}
         want_eval = {s.strip().lower() for s in req.evaluation_statuses if s.strip()}
         tgt_folded = fold_cjk_variants(req.target_entity or "").strip().lower()
+        tgt_anc_folded: set[str] = set()
+        if tgt_folded:
+            raw_tgt = (req.target_entity or "").strip()
+            for anc in (
+                type_ancestors.get(raw_tgt)
+                or type_ancestors.get(normalize_entity_name(raw_tgt))
+                or ()
+            ):
+                tgt_anc_folded.add(fold_cjk_variants(anc).strip().lower())
         q_folded = fold_cjk_variants(req.query or "").strip().lower()
 
         records: list[dict[str, Any]] = []
@@ -2913,8 +2939,10 @@ class OntologyQueryService:
                 continue
             if want_eval and eval_status.lower() not in want_eval:
                 continue
-            if tgt_folded and tgt_folded not in fold_cjk_variants(c.target_entity or "").lower():
-                continue
+            if tgt_folded:
+                c_tgt_folded = fold_cjk_variants(c.target_entity or "").strip().lower()
+                if tgt_folded not in c_tgt_folded and c_tgt_folded not in tgt_anc_folded:
+                    continue
             if q_folded:
                 blob = fold_cjk_variants(
                     " ".join(
@@ -2974,6 +3002,12 @@ class OntologyQueryService:
             for e in self.graph_store.list_entities()
             if domain_api_name in self._entity_domains(e, doc_to_domains)
         ]
+        if not entities and self.reasoner.has_tbox_schema(domain=domain_api_name):
+            return self.reasoner.export_merged_linkml(
+                domain=domain_api_name,
+                title=f"{dom.display_name} ({dom.api_name})",
+                source_id=f"domain:{dom.api_name}",
+            )
         ent_ids = {e.id for e in entities}
         links = [
             lk
@@ -3011,6 +3045,120 @@ class OntologyQueryService:
 
         return execute_simulate_change(self, req)
 
+    # -- 10. LinkML TBox Schema Querying, Reasoning, Validation & Diagnostics --
+
+    def query_schema(
+        self,
+        *,
+        domain: str | None = None,
+        document_id: str | None = None,
+        object_type: str | None = None,
+        query: str | None = None,
+        kind: str = "all",
+        include_inherited: bool = True,
+    ) -> dict[str, Any]:
+        """Query the merged LinkML TBox (classes, link types, enums, slots, packages)."""
+        return self.reasoner.query_schema(
+            domain=domain,
+            document_id=document_id,
+            object_type=object_type,
+            query=query,
+            kind=kind,
+            include_inherited=include_inherited,
+        )
+
+    def list_enums(
+        self,
+        *,
+        domain: str | None = None,
+        document_id: str | None = None,
+        query: str | None = None,
+    ) -> dict[str, Any]:
+        """List LinkML enum definitions with permissible value descriptions and meanings."""
+        return self.reasoner.list_enums(
+            domain=domain,
+            document_id=document_id,
+            query=query,
+        )
+
+    def list_packages(
+        self,
+        *,
+        document_id: str | None = None,
+        domain: str | None = None,
+    ) -> dict[str, Any]:
+        """List persisted imported LinkML packages with TBox counts and provenance."""
+        return self.reasoner.list_packages(document_id=document_id, domain=domain)
+
+    def reason_schema_paths(
+        self,
+        *,
+        source_type: str,
+        target_type: str,
+        include_inheritance: bool = True,
+        directed: bool = False,
+        max_depth: int = 5,
+        max_paths: int = 10,
+        domain: str | None = None,
+    ) -> dict[str, Any]:
+        """Reason over multi-hop TBox paths between ObjectTypes via LinkTypes and is_a edges."""
+        return self.reasoner.reason_schema_paths(
+            source_type=source_type,
+            target_type=target_type,
+            include_inheritance=include_inheritance,
+            directed=directed,
+            max_depth=max_depth,
+            max_paths=max_paths,
+            domain=domain,
+        )
+
+    def analyze_type_hierarchy(
+        self,
+        *,
+        object_type: str | None = None,
+        domain: str | None = None,
+    ) -> dict[str, Any]:
+        """Analyze class taxonomy, ancestors/descendants, and effective inherited schemas."""
+        return self.reasoner.analyze_type_hierarchy(object_type=object_type, domain=domain)
+
+    def analyze_impact(
+        self,
+        *,
+        target: str,
+        target_kind: str = "auto",
+        domain: str | None = None,
+        max_depth: int = 3,
+    ) -> dict[str, Any]:
+        """Compute schema, rule, constraint, and ABox blast-radius for a TBox target."""
+        return self.reasoner.analyze_impact(
+            target=target,
+            target_kind=target_kind,
+            domain=domain,
+            max_depth=max_depth,
+        )
+
+    def reason_validate_candidate(
+        self,
+        *,
+        object_type: str,
+        properties: dict[str, Any] | None = None,
+        links: list[dict[str, Any]] | None = None,
+        domain: str | None = None,
+        include_inherited: bool = True,
+    ) -> dict[str, Any]:
+        """Validate a candidate object & proposed links against LinkML TBox, constraints & rules."""
+        return self.reasoner.reason_validate_candidate(
+            object_type=object_type,
+            properties=properties,
+            links=links,
+            domain=domain,
+            include_inherited=include_inherited,
+        )
+
+    def diagnose_ontology(self, *, domain: str | None = None) -> dict[str, Any]:
+        """Run deterministic ontology health, coverage, orphan, enum, and conflict diagnostics."""
+        return self.reasoner.diagnose_ontology(domain=domain)
+
 
 # Canonical alias so both `OntologyQueryEngine` and `OntologyQueryService` work seamlessly
 OntologyQueryEngine = OntologyQueryService
@@ -3026,4 +3174,14 @@ def __getattr__(name: str) -> Any:
         from doc_tor.ontology import kinetic
 
         return getattr(kinetic, name)
+    if name in {
+        "OntologySchemaReasoner",
+        "SchemaQueryRequest",
+        "SchemaPathRequest",
+        "ImpactAnalysisRequest",
+        "CandidateValidationRequest",
+    }:
+        from doc_tor.ontology import reasoning
+
+        return getattr(reasoning, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

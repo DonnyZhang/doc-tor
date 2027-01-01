@@ -4,10 +4,12 @@ import { ApiError } from "@/api/client";
 import { driveApi } from "@/api/modules/drive";
 import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
+import { useAuthStore } from "@/stores/auth";
 import { useDocumentsStore } from "@/stores/documents";
 import { useOntologyStore } from "@/stores/ontology";
 import { useWikiStore } from "@/stores/wiki";
 import type {
+  DriveLinkMLSyncResponse,
   DriveScanResponse,
   DriveStatusCounts,
   DriveStatusResponse,
@@ -16,7 +18,7 @@ import type {
   DriveWatchConfig,
   UserDriveStorageProfile,
 } from "@/types/api";
-import { DEFAULT_DRIVE_FOLDER_NAME, isInsideLinkMLDir, isTaskListFile } from "@/utils/linkmlDetect";
+import { isInsideLinkMLDir, isTaskListFile } from "@/utils/linkmlDetect";
 
 const POLL_INTERVAL_MS = 1800;
 const ACTIVE_WATCH_STORAGE_KEY = "doc_tor_active_drive_watch_v1";
@@ -81,12 +83,6 @@ function matchesWatchFolder(w: DriveWatchConfig, folderId: string): boolean {
   if (w.resolved_folder_id && w.resolved_folder_id.trim() === target) return true;
   if (w.folder_ref && w.folder_ref.includes(target)) return true;
   return false;
-}
-
-function pickDefaultWatch(list: DriveWatchConfig[]): DriveWatchConfig | undefined {
-  if (!list.length) return undefined;
-  const preferred = DEFAULT_DRIVE_FOLDER_NAME.toLowerCase();
-  return list.find((w) => (w.name || "").trim().toLowerCase() === preferred) ?? list[0];
 }
 
 function isNotFoundError(err: unknown): boolean {
@@ -230,6 +226,7 @@ export const useDriveStore = defineStore("drive", () => {
 
   const loading = ref(false);
   const scanning = ref(false);
+  const syncingLinkML = ref(false);
   const startingJob = ref(false);
   const actionBusy = ref(false);
   const rowBusyIds = ref<string[]>([]);
@@ -307,7 +304,7 @@ export const useDriveStore = defineStore("drive", () => {
   );
   const isJobRunning = computed<boolean>(() => Boolean(activeJob.value));
   const isAnyActionBusy = computed<boolean>(
-    () => actionBusy.value || startingJob.value || scanning.value,
+    () => actionBusy.value || startingJob.value || scanning.value || syncingLinkML.value,
   );
 
   function isRowBusy(id: string): boolean {
@@ -414,7 +411,7 @@ export const useDriveStore = defineStore("drive", () => {
     }
   }
 
-  async function fetchWatches(): Promise<DriveWatchConfig[]> {
+  async function fetchWatches(preferredFolderId?: string): Promise<DriveWatchConfig[]> {
     const seq = ++watchesRequestSeq;
     const list = await driveApi.listWatches(false);
     if (seq !== watchesRequestSeq) {
@@ -422,9 +419,44 @@ export const useDriveStore = defineStore("drive", () => {
     }
     watches.value = list;
     const cached = readCachedActiveWatch();
-    if (activeWatchId.value) {
-      const exact = watches.value.find((w) => w.id === activeWatchId.value);
+
+    if (!watches.value.length) {
+      if (activeWatchId.value || cached?.watchId) {
+        clearStaleActiveWatch();
+      }
+      return watches.value;
+    }
+
+    const authStore = useAuthStore();
+    const boundFolderId = (
+      preferredFolderId ??
+      (authStore.isDriveStorageBound ? authStore.storageProfile?.driveFolderId ?? "" : "")
+    ).trim();
+
+    // Priority 1: Watch matching the user's configured sync directory (Single Source of Truth)
+    if (boundFolderId) {
+      const boundWatch = watches.value.find((w) => matchesWatchFolder(w, boundFolderId));
+      if (boundWatch) {
+        activeWatchId.value = boundWatch.id;
+        lastWatchMeta.value = {
+          folderId: boundWatch.resolved_folder_id || boundFolderId,
+          folderName: boundWatch.name || lastWatchMeta.value.folderName,
+        };
+        writeCachedActiveWatch({
+          watchId: boundWatch.id,
+          folderId: lastWatchMeta.value.folderId,
+          folderName: lastWatchMeta.value.folderName,
+        });
+        return watches.value;
+      }
+    }
+
+    // Priority 2: Existing valid selected or cached activeWatchId
+    const candidateId = activeWatchId.value || cached?.watchId || "";
+    if (candidateId) {
+      const exact = watches.value.find((w) => w.id === candidateId);
       if (exact) {
+        activeWatchId.value = exact.id;
         lastWatchMeta.value = {
           folderId: exact.resolved_folder_id || lastWatchMeta.value.folderId,
           folderName: exact.name || lastWatchMeta.value.folderName,
@@ -434,36 +466,24 @@ export const useDriveStore = defineStore("drive", () => {
           folderId: lastWatchMeta.value.folderId,
           folderName: lastWatchMeta.value.folderName,
         });
-      } else {
-        const byFolder = lastWatchMeta.value.folderId
-          ? watches.value.find((w) => matchesWatchFolder(w, lastWatchMeta.value.folderId))
-          : undefined;
-        if (byFolder) {
-          activeWatchId.value = byFolder.id;
-        } else {
-          // Clear stale watchId from localStorage before picking a default watch (if any)
-          clearStaleActiveWatch(activeWatchId.value);
-          const fallback = pickDefaultWatch(watches.value);
-          if (fallback) {
-            activeWatchId.value = fallback.id;
-          }
-        }
+        return watches.value;
       }
-    } else if (watches.value.length > 0) {
-      if (cached && cached.watchId) {
-        const byFolder = lastWatchMeta.value.folderId
-          ? watches.value.find((w) => matchesWatchFolder(w, lastWatchMeta.value.folderId))
-          : undefined;
-        activeWatchId.value = byFolder?.id ?? pickDefaultWatch(watches.value)?.id ?? "";
-      } else if (!cached) {
-        // No explicit selection persisted yet: prefer doc-tor-inbox, else first watch
-        const fallback = pickDefaultWatch(watches.value);
-        if (fallback) {
-          activeWatchId.value = fallback.id;
-        }
+      const cachedFolderId = lastWatchMeta.value.folderId || cached?.folderId || "";
+      const byCachedFolder = cachedFolderId
+        ? watches.value.find((w) => matchesWatchFolder(w, cachedFolderId))
+        : undefined;
+      if (byCachedFolder) {
+        activeWatchId.value = byCachedFolder.id;
+        return watches.value;
       }
-    } else if (cached?.watchId) {
-      clearStaleActiveWatch(cached.watchId);
+      clearStaleActiveWatch(candidateId);
+    }
+
+    // Priority 3: Single configured watch if watches.length === 1; else ""
+    if (watches.value.length === 1) {
+      activeWatchId.value = watches.value[0].id;
+    } else {
+      activeWatchId.value = "";
     }
     return watches.value;
   }
@@ -477,7 +497,7 @@ export const useDriveStore = defineStore("drive", () => {
 
     const existingLocal = watches.value.find((w) => matchesWatchFolder(w, folderId));
     if (existingLocal) {
-      if (!activeWatchId.value || !watches.value.some((w) => w.id === activeWatchId.value)) {
+      if (activeWatchId.value !== existingLocal.id) {
         activeWatchId.value = existingLocal.id;
       }
       return existingLocal;
@@ -490,10 +510,10 @@ export const useDriveStore = defineStore("drive", () => {
     ensureWatchPromise = (async () => {
       try {
         // First fetch watches; X-DocTor-Drive-Folder-Id header triggers backend auto-restore on cold start
-        await fetchWatches();
+        await fetchWatches(folderId);
         let matched = watches.value.find((w) => matchesWatchFolder(w, folderId));
         if (matched) {
-          if (!activeWatchId.value || !watches.value.some((w) => w.id === activeWatchId.value)) {
+          if (activeWatchId.value !== matched.id) {
             activeWatchId.value = matched.id;
           }
           return matched;
@@ -510,7 +530,7 @@ export const useDriveStore = defineStore("drive", () => {
           folder_url: folderUrl || undefined,
           wait: false,
         });
-        await fetchWatches();
+        await fetchWatches(folderId);
         matched = watches.value.find((w) => matchesWatchFolder(w, folderId));
         if (matched) {
           activeWatchId.value = matched.id;
@@ -796,6 +816,58 @@ export const useDriveStore = defineStore("drive", () => {
     }
   }
 
+  async function syncLinkMLFromDrive(options?: {
+    folderId?: string;
+    folderName?: string;
+    watchId?: string | null;
+    fileIds?: string[];
+    forceReimport?: boolean;
+  }): Promise<DriveLinkMLSyncResponse> {
+    if (syncingLinkML.value) {
+      throw new Error(pick("正在同步 LinkML 模型，请稍候。", "LinkML sync is already in progress."));
+    }
+    syncingLinkML.value = true;
+    try {
+      const authStore = useAuthStore();
+      const targetWatchId =
+        options?.watchId !== undefined ? options.watchId : activeWatchId.value || null;
+      const matchedWatch = targetWatchId
+        ? watches.value.find((w) => w.id === targetWatchId)
+        : undefined;
+      const resolvedFolderId = (
+        options?.folderId ||
+        matchedWatch?.resolved_folder_id ||
+        authStore.storageProfile?.driveFolderId ||
+        ""
+      ).trim();
+      const resolvedFolderName = (
+        options?.folderName ||
+        matchedWatch?.name ||
+        authStore.storageProfile?.driveFolderName ||
+        ""
+      ).trim();
+
+      const res = await driveApi.syncLinkML({
+        folder_id: resolvedFolderId || undefined,
+        folder_name: resolvedFolderName || undefined,
+        watch_id: targetWatchId || undefined,
+        file_ids: options?.fileIds,
+        include_subfolders: true,
+        force_reimport: options?.forceReimport ?? false,
+      });
+
+      await Promise.all([
+        fetchStatus(),
+        fetchWatches(resolvedFolderId || undefined),
+        fetchItems(),
+        refreshLinkedStores(),
+      ]);
+      return res;
+    } finally {
+      syncingLinkML.value = false;
+    }
+  }
+
   async function importItemLinkML(itemId: string) {
     return withRowBusy(itemId, async () => {
       markRetryingImport(itemId, true);
@@ -883,6 +955,7 @@ export const useDriveStore = defineStore("drive", () => {
     searchQuery,
     loading,
     scanning,
+    syncingLinkML,
     startingJob,
     actionBusy,
     rowBusyIds,
@@ -909,6 +982,7 @@ export const useDriveStore = defineStore("drive", () => {
     refreshLinkedStores,
     formatScanSummary,
     scanNow,
+    syncLinkMLFromDrive,
     importItemLinkML,
     startProcessing,
     cancelActiveJob,

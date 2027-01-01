@@ -284,8 +284,9 @@ onMounted(async () => { await ontologyStore.fetchAll(); await applyRouteQuery();
 </template>
 
 <style scoped>
-.f-ont-view, .f-ont-section { display: flex; flex-direction: column; gap: var(--space-l); }
-.f-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.f-badge-clear { border: 0; background: transparent; color: inherit; cursor: pointer; font-weight: 700; padding: 0 2px; line-height: 1; }
+.f-ont-view, .f-ont-section { display: flex; flex-direction: column; gap: var(--space-l); min-width: 0; }
+.f-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.f-badge-clear { position: relative; border: 0; background: transparent; color: inherit; cursor: pointer; font-weight: 700; padding: 0 2px; line-height: 1; min-width: 20px; min-height: 20px; display: inline-grid; place-items: center; }
+.f-badge-clear::after { content: ""; position: absolute; inset: -10px; }
 .f-err-banner { display: flex; align-items: center; justify-content: space-between; gap: var(--space-s); flex-wrap: wrap; padding: var(--space-s) var(--space-m); border-radius: var(--radius-large); background: var(--color-status-danger-bg); color: var(--color-status-danger-fg); font-size: var(--font-size-200); }
 </style>

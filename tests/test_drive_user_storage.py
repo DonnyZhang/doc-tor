@@ -230,34 +230,53 @@ def test_user_drive_storage_onboarding_upload_download_rename_trash_and_sync(dri
     assert about["user"]["email"] == "donny@example.com"
     assert about["quota"]["limit_bytes"] == 30 * 1024**4
 
-    # 3. First-time onboarding setup defaults to dedicated folder 'doc-tor-inbox'
-    r_setup = client.post(
+    # 3. Setup with mode='create' and blank folder_name MUST fail with HTTP 400 (no default folder)
+    r_blank_create = client.post(
         "/api/v1/drive/storage/setup",
         headers=headers,
         json={"mode": "create"},
+    )
+    assert r_blank_create.status_code == 400
+    assert len(mock_drive.folders) == 0
+
+    # Default mode is 'bind' and blank folder_ref MUST fail with HTTP 400
+    r_blank_bind = client.post(
+        "/api/v1/drive/storage/setup",
+        headers=headers,
+        json={},
+    )
+    assert r_blank_bind.status_code == 400
+    assert len(mock_drive.folders) == 0
+
+    # Explicit user-named folder creation succeeds
+    custom_folder_name = "my-knowledge-vault"
+    r_setup = client.post(
+        "/api/v1/drive/storage/setup",
+        headers=headers,
+        json={"mode": "create", "folder_name": custom_folder_name},
     )
     assert r_setup.status_code == 200
     setup = r_setup.json()
     assert setup["created"] is True
     folder_id = setup["folder_id"]
-    assert setup["folder_name"] == "doc-tor-inbox"
+    assert setup["folder_name"] == custom_folder_name
     assert setup["watch_id"]
 
     # Second setup call reuses existing folder (idempotent)
     r_setup2 = client.post(
         "/api/v1/drive/storage/setup",
         headers=headers,
-        json={"mode": "create", "folder_name": "doc-tor-inbox"},
+        json={"mode": "create", "folder_name": custom_folder_name},
     )
     assert r_setup2.status_code == 200
     assert r_setup2.json()["created"] is False
     assert r_setup2.json()["folder_id"] == folder_id
 
-    # 4. Upload file -> stored directly in user's Google Drive folder via API + ingested
+    # 4. Upload file -> staged to temp file, uploaded to user's Drive folder via API + ingested
     drive_headers = {
         **headers,
         "X-DocTor-Drive-Folder-Id": folder_id,
-        "X-DocTor-Drive-Folder-Name": "doc-tor-inbox",
+        "X-DocTor-Drive-Folder-Name": custom_folder_name,
     }
     md_bytes = (
         b"# Treasury Policy 2026\n\n"
@@ -275,6 +294,14 @@ def test_user_drive_storage_onboarding_upload_download_rename_trash_and_sync(dri
     drive_file_id = up_res["drive_file"]["remote_file_id"]
     assert drive_file_id in mock_drive.files
     assert mock_drive.files[drive_file_id]["_bytes"] == md_bytes
+    assert up_res["drive_sync"] == {
+        "uploaded": True,
+        "folder_id": folder_id,
+        "folder_name": custom_folder_name,
+        "file_id": drive_file_id,
+        "filename": "treasury_policy.md",
+        "temp_file_deleted": True,
+    }
 
     # Verify stored document metadata points to Google Drive
     doc_detail = client.get(f"/api/v1/documents/{doc_id}").json()
@@ -283,7 +310,7 @@ def test_user_drive_storage_onboarding_upload_download_rename_trash_and_sync(dri
     assert doc_detail["metadata"]["drive_folder_id"] == folder_id
     assert "finance" in doc_detail["metadata"]["tags"]
 
-    # 5. Paste text ingest -> also persisted to Google Drive folder via API
+    # 5. Paste text ingest -> canonical Markdown staged & persisted to Google Drive folder via API
     r_txt = client.post(
         "/api/v1/documents/ingest",
         headers=drive_headers,
@@ -298,6 +325,10 @@ def test_user_drive_storage_onboarding_upload_download_rename_trash_and_sync(dri
     txt_res = r_txt.json()
     txt_drive_id = txt_res["drive_file"]["remote_file_id"]
     assert mock_drive.files[txt_drive_id]["name"] == "Risk Note Q4.md"
+    assert mock_drive.files[txt_drive_id]["_bytes"].decode("utf-8").startswith("# Risk Note Q4\n")
+    assert txt_res["drive_sync"]["uploaded"] is True
+    assert txt_res["drive_sync"]["temp_file_deleted"] is True
+    assert txt_res["drive_sync"]["folder_id"] == folder_id
 
     # 6. List user storage files -> both files visible & linked to KB docs
     r_list = client.get(

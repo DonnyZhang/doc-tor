@@ -283,6 +283,31 @@ def _score_to_grade(score: float, evaluated: int) -> str:
     return "F"
 
 
+_MAX_REGEX_PATTERN_LEN = 500
+_MAX_REGEX_INPUT_LEN = 4000
+_NESTED_QUANTIFIER_RE = re.compile(r"\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*?{]")
+
+
+def _safe_regex_search(pattern: str, text: str) -> tuple[bool | None, str]:
+    """Safely evaluate regex search with length and catastrophic-backtracking guards."""
+    cleaned = (pattern or "").strip()
+    if not cleaned:
+        return None, "正则表达式为空。"
+    if len(cleaned) > _MAX_REGEX_PATTERN_LEN:
+        return None, f"正则表达式过长（超过 {_MAX_REGEX_PATTERN_LEN} 字符），已跳过执行。"
+    if _NESTED_QUANTIFIER_RE.search(cleaned):
+        return None, f"检测到潜在回溯风险的嵌套量词正则 `{cleaned}`，已安全跳过。"
+    try:
+        compiled = re.compile(cleaned)
+    except re.error as exc:
+        return None, f"正则表达式 `{cleaned}` 编译失败：{exc}"
+    try:
+        matched = compiled.search(text[:_MAX_REGEX_INPUT_LEN]) is not None
+    except Exception as exc:  # pragma: no cover - defensive runtime guard
+        return None, f"正则匹配执行异常：{exc}"
+    return matched, ""
+
+
 class ConstraintEvaluator:
     """Evaluate dissected OntologyConstraints against observed EntityInstance properties."""
 
@@ -297,6 +322,7 @@ class ConstraintEvaluator:
         entities: list[EntityInstance],
         constraints: list[OntologyConstraint],
         links: list[RelationLink] | None = None,
+        type_ancestors: dict[str, set[str]] | None = None,
     ) -> ComplianceReport:
         """Evaluate every constraint, compute safety margins, score, and red-line alerts."""
         checks: list[ConstraintCheckResult] = []
@@ -306,7 +332,12 @@ class ConstraintEvaluator:
         ]
 
         for cons in constraints:
-            check = self._evaluate_one(cons, entities, prohibited_links)
+            check = self._evaluate_one(
+                cons,
+                entities,
+                prohibited_links,
+                type_ancestors=type_ancestors,
+            )
             checks.append(check)
 
             if check.status == EvaluationStatus.BREACH.value:
@@ -413,13 +444,15 @@ class ConstraintEvaluator:
         self,
         cons: OntologyConstraint,
         entities: list[EntityInstance],
+        *,
+        type_ancestors: dict[str, set[str]] | None = None,
     ) -> tuple[EntityInstance | None, str, Any]:
         target_ent_norm = normalize_entity_name(cons.target_entity)
         target_prop_norm = normalize_entity_name(cons.target_property)
         target_canonical = _canonical_metric_key(cons.target_property)
         target_is_req = _is_requirement_label(cons.target_property)
 
-        # Rank entities: matching target_entity first, then Organization/Concept with properties
+        # Rank entities: matching name/alias -> direct entity_type -> is_a ancestor -> Organization
         def entity_priority(ent: EntityInstance) -> tuple[int, int]:
             names = [
                 normalize_entity_name(ent.name),
@@ -431,9 +464,18 @@ class ConstraintEvaluator:
                 if n
             ):
                 return (0, -len(ent.properties))
-            if ent.entity_type == "Organization":
+            ent_type_norm = normalize_entity_name(ent.entity_type)
+            if target_ent_norm and ent_type_norm and ent_type_norm == target_ent_norm:
                 return (1, -len(ent.properties))
-            return (2, -len(ent.properties))
+            if target_ent_norm and type_ancestors:
+                ancs = type_ancestors.get(ent.entity_type) or type_ancestors.get(ent_type_norm)
+                if ancs and any(
+                    normalize_entity_name(anc) == target_ent_norm for anc in ancs if anc
+                ):
+                    return (2, -len(ent.properties))
+            if ent.entity_type == "Organization":
+                return (3, -len(ent.properties))
+            return (4, -len(ent.properties))
 
         ordered = sorted(
             (e for e in entities if e.properties),
@@ -499,6 +541,8 @@ class ConstraintEvaluator:
         cons: OntologyConstraint,
         entities: list[EntityInstance],
         prohibited_links: list[RelationLink],
+        *,
+        type_ancestors: dict[str, set[str]] | None = None,
     ) -> ConstraintCheckResult:
         base_kwargs = {
             "constraint_id": cons.id,
@@ -530,7 +574,11 @@ class ConstraintEvaluator:
                 ),
             )
 
-        ent, matched_prop, raw_val = self._find_observed_property(cons, entities)
+        ent, matched_prop, raw_val = self._find_observed_property(
+            cons,
+            entities,
+            type_ancestors=type_ancestors,
+        )
 
         # Required / non-empty check
         if cons.operator == "required" or cons.constraint_type == "required":
@@ -549,6 +597,113 @@ class ConstraintEvaluator:
                 explanation=f"文档中未观测到属性 `{cons.target_property}` 的实测值。",
             )
 
+        # Pattern (regex) check
+        if cons.constraint_type == "pattern" or cons.operator in {"pattern", "matches", "regex"}:
+            if ent is None:
+                return ConstraintCheckResult(
+                    **base_kwargs,
+                    status=EvaluationStatus.MISSING.value,
+                    explanation=f"未观测到 `{cons.target_property}` 的当前取值，无法校验正则模式。",
+                )
+            actual_str = str(raw_val).strip()
+            matched, err_msg = _safe_regex_search(cons.value, actual_str)
+            if matched is None:
+                return ConstraintCheckResult(
+                    **base_kwargs,
+                    matched_entity=ent.name,
+                    matched_property=matched_prop,
+                    actual_value=actual_str,
+                    status=EvaluationStatus.INFO.value,
+                    explanation=err_msg,
+                )
+            if matched:
+                return ConstraintCheckResult(
+                    **base_kwargs,
+                    matched_entity=ent.name,
+                    matched_property=matched_prop,
+                    actual_value=actual_str,
+                    status=EvaluationStatus.PASS.value,
+                    explanation=f"取值 `{actual_str}` 符合正则模式 `/{cons.value}/`。",
+                )
+            return ConstraintCheckResult(
+                **base_kwargs,
+                matched_entity=ent.name,
+                matched_property=matched_prop,
+                actual_value=actual_str,
+                status=EvaluationStatus.BREACH.value,
+                explanation=f"取值 `{actual_str}` 不符合正则模式 `/{cons.value}/`。",
+            )
+
+        # Equality (`==` / `=`) check
+        if cons.operator in {"==", "="}:
+            if ent is None:
+                return ConstraintCheckResult(
+                    **base_kwargs,
+                    status=EvaluationStatus.MISSING.value,
+                    explanation=f"未观测到 `{cons.target_property}` 的当前取值。",
+                )
+            actual_str = str(raw_val).strip()
+            exp_q = parse_quantity(cons.value)
+            act_q = parse_quantity(raw_val)
+            if exp_q is not None and act_q is not None and self._compatible_units(act_q, exp_q):
+                act_u = self._to_unit(act_q, exp_q)
+                exp_u = exp_q.raw_value
+                diff = abs(act_u - exp_u)
+                if diff <= 1e-9:
+                    return ConstraintCheckResult(
+                        **base_kwargs,
+                        matched_entity=ent.name,
+                        matched_property=matched_prop,
+                        actual_value=actual_str,
+                        status=EvaluationStatus.PASS.value,
+                        margin=0.0,
+                        margin_display=_format_margin(0.0, exp_q.unit),
+                        explanation=(
+                            f"合规通过：`{matched_prop}`={act_u:g}{exp_q.unit} "
+                            f"等于目标值 {exp_u:g}{exp_q.unit}。"
+                        ),
+                    )
+                margin_disp = _format_margin(-diff, exp_q.unit)
+                return ConstraintCheckResult(
+                    **base_kwargs,
+                    matched_entity=ent.name,
+                    matched_property=matched_prop,
+                    actual_value=actual_str,
+                    status=EvaluationStatus.BREACH.value,
+                    margin=round(-diff, 4),
+                    margin_display=margin_disp,
+                    explanation=(
+                        f"触发红线：`{matched_prop}` 实测 {act_u:g}{exp_q.unit} "
+                        f"不等于要求值 {exp_u:g}{exp_q.unit}（偏差 {margin_disp}）。"
+                    ),
+                )
+            exp_str = str(cons.value or "").strip()
+            is_equal = (
+                actual_str.lower() == exp_str.lower()
+                or normalize_entity_name(actual_str) == normalize_entity_name(exp_str)
+            )
+            if is_equal:
+                return ConstraintCheckResult(
+                    **base_kwargs,
+                    matched_entity=ent.name,
+                    matched_property=matched_prop,
+                    actual_value=actual_str,
+                    status=EvaluationStatus.PASS.value,
+                    explanation=(
+                        f"合规通过：`{matched_prop}` 取值 `{actual_str}` 等于 `{exp_str}`。"
+                    ),
+                )
+            return ConstraintCheckResult(
+                **base_kwargs,
+                matched_entity=ent.name,
+                matched_property=matched_prop,
+                actual_value=actual_str,
+                status=EvaluationStatus.BREACH.value,
+                explanation=(
+                    f"触发红线：`{matched_prop}` 取值 `{actual_str}` 不等于要求值 `{exp_str}`。"
+                ),
+            )
+
         # Enum membership check
         if cons.operator == "in" or cons.constraint_type == "enum":
             if ent is None:
@@ -557,14 +712,12 @@ class ConstraintEvaluator:
                     status=EvaluationStatus.MISSING.value,
                     explanation=f"未观测到 `{cons.target_property}` 的当前取值。",
                 )
-            allowed = [
-                normalize_entity_name(tok)
-                for tok in re.split(r"[/、,|，]", cons.value)
-                if tok.strip()
-            ]
+            raw_tokens = [tok.strip() for tok in re.split(r"[/、,|，]", cons.value) if tok.strip()]
+            allowed = {normalize_entity_name(tok) for tok in raw_tokens}
+            allowed_lower = {tok.lower() for tok in raw_tokens}
             actual_str = str(raw_val).strip()
             actual_norm = normalize_entity_name(actual_str)
-            if actual_norm in allowed:
+            if actual_norm in allowed or actual_str.lower() in allowed_lower:
                 return ConstraintCheckResult(
                     **base_kwargs,
                     matched_entity=ent.name,

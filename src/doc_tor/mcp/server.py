@@ -207,18 +207,24 @@ def _tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "ontology_get_schema",
             "description": (
-                "Inspect dynamically evolved ObjectTypes, LinkTypes, or export a standard "
-                "LinkML YAML schema + typed data instances list for a domain or the whole KB."
+                "Inspect dynamically evolved ObjectTypes (with LinkML is_a hierarchy), LinkTypes, "
+                "Enums, and optional LinkML packages, or export a standard LinkML YAML schema "
+                "(including zero-ABox merged TBox exports) for a domain or the whole KB."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "domain": {"type": "string"},
+                    "document_id": {"type": "string"},
+                    "query": {"type": "string"},
                     "format": {
                         "type": "string",
                         "enum": ["catalog", "linkml"],
                         "default": "catalog",
                     },
+                    "include_enums": {"type": "boolean", "default": True},
+                    "include_hierarchy": {"type": "boolean", "default": True},
+                    "include_packages": {"type": "boolean", "default": False},
                 },
             },
         },
@@ -332,6 +338,116 @@ def _tool_definitions() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "ontology_query_tbox",
+            "description": (
+                "Query the merged LinkML TBox ontology schema (works even with 0 ABox entities): "
+                "inspect ObjectTypes with is_a/mixins/ancestors/descendants/effective inherited "
+                "slots, LinkTypes, Enums (with descriptions & CURIE meanings), Slots, and "
+                "imported LinkML packages."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "domain": {"type": "string"},
+                    "document_id": {"type": "string"},
+                    "object_type": {"type": "string"},
+                    "query": {"type": "string"},
+                    "kind": {
+                        "type": "string",
+                        "enum": [
+                            "all",
+                            "object_types",
+                            "classes",
+                            "link_types",
+                            "enums",
+                            "slots",
+                            "packages",
+                        ],
+                        "default": "all",
+                    },
+                    "include_inherited": {"type": "boolean", "default": True},
+                },
+            },
+        },
+        {
+            "name": "ontology_reason_paths",
+            "description": (
+                "Perform multi-hop LinkML TBox schema path reasoning between two ObjectTypes "
+                "across LinkType edges and is_a inheritance (including inherited relations from "
+                "superclasses), returning composed cardinalities and join explanations."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "required": ["source_type", "target_type"],
+                "properties": {
+                    "source_type": {"type": "string"},
+                    "target_type": {"type": "string"},
+                    "include_inheritance": {"type": "boolean", "default": True},
+                    "directed": {"type": "boolean", "default": False},
+                    "max_depth": {"type": "integer", "default": 5, "minimum": 1, "maximum": 10},
+                    "max_paths": {"type": "integer", "default": 10, "minimum": 1, "maximum": 50},
+                    "domain": {"type": "string"},
+                },
+            },
+        },
+        {
+            "name": "ontology_analyze_impact",
+            "description": (
+                "Run deterministic blast-radius and dependency impact analysis for any LinkML "
+                "ObjectType, LinkType, Slot, or Enum (subclasses, referencing LinkTypes, using "
+                "classes/slots, governing rules/constraints, provenance packages, and ABox counts)."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "required": ["target"],
+                "properties": {
+                    "target": {"type": "string"},
+                    "target_kind": {
+                        "type": "string",
+                        "enum": ["auto", "object_type", "link_type", "slot", "enum"],
+                        "default": "auto",
+                    },
+                    "domain": {"type": "string"},
+                    "max_depth": {"type": "integer", "default": 3, "minimum": 1, "maximum": 8},
+                },
+            },
+        },
+        {
+            "name": "ontology_reason_validate",
+            "description": (
+                "Zero-ABox TBox + constraint + rule validation: validate a candidate object's "
+                "attributes (required, value_type, min/max, enum, pattern, multivalued) and "
+                "proposed links (polymorphic is_a endpoints + cardinality) against imported "
+                "LinkML schemas, inherited constraints, and conditional/invariant rules."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "required": ["object_type"],
+                "properties": {
+                    "object_type": {"type": "string"},
+                    "properties": {"type": "object", "default": {}},
+                    "links": {"type": "array", "items": {"type": "object"}, "default": []},
+                    "domain": {"type": "string"},
+                    "include_inherited": {"type": "boolean", "default": True},
+                },
+            },
+        },
+        {
+            "name": "ontology_diagnose_schema",
+            "description": (
+                "Run deterministic LinkML ontology schema health and coverage diagnostics "
+                "(TBox vs ABox counts, imported packages, domain coverage, orphan classes, "
+                "uninstantiated classes, unused enums, missing descriptions, dangling refs, "
+                "and cross-package conflicts)."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "domain": {"type": "string"},
+                },
+            },
+        },
+        {
             "name": "drive_list_watches",
             "description": (
                 "List configured Google Drive watched sync directories together with global "
@@ -348,12 +464,17 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "name": "drive_scan_pending",
             "description": (
                 "Scan configured Google Drive watched folder(s) to discover newly synced or "
-                "modified documents that have not been processed yet."
+                "modified documents and optionally auto-import LinkML YAML artifacts. Honors "
+                "explicit args, X-DocTor-Drive-* HTTP headers, or configured watches."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "watch_id": {"type": "string"},
+                    "folder_id": {"type": "string"},
+                    "folder_name": {"type": "string"},
+                    "access_token": {"type": "string"},
+                    "auto_import_linkml": {"type": "boolean", "default": True},
                     "status": {
                         "type": "string",
                         "default": "pending",
@@ -369,12 +490,16 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "name": "drive_process_pending",
             "description": (
                 "Trigger automated download, ingestion, and dynamic ontology extraction for "
-                "unprocessed (pending_new / pending_updated) or selected Google Drive documents."
+                "unprocessed (pending_new / pending_updated) or selected Google Drive documents. "
+                "Honors explicit args, X-DocTor-Drive-* HTTP headers, or configured watches."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "watch_id": {"type": "string"},
+                    "folder_id": {"type": "string"},
+                    "folder_name": {"type": "string"},
+                    "access_token": {"type": "string"},
                     "item_ids": {"type": "array", "items": {"type": "string"}},
                     "include_updated": {"type": "boolean", "default": True},
                     "retry_failed": {"type": "boolean", "default": False},
@@ -383,24 +508,50 @@ def _tool_definitions() -> list[dict[str, Any]]:
             },
         },
         {
-            "name": "import_linkml_package",
+            "name": "drive_sync_linkml",
             "description": (
-                "Validate and idempotently import a paired LinkML schema YAML and data YAML "
-                "package (BusinessDomains, ObjectTypes, entities, property facts, stateful "
-                "links, rules, and constraints) produced by an external offline Agent into "
-                "doc-tor's dynamic ontology."
+                "Pull and deterministically import LinkML .yaml/.yml ontology files (both paired "
+                "and standalone schema/bundle files) via Google Drive API from the user's "
+                "configured sync folder, or list discovered LinkML files (action='list')."
             ),
             "inputSchema": {
                 "type": "object",
-                "required": ["schema_yaml", "data_yaml"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["sync", "list"],
+                        "default": "sync",
+                    },
+                    "folder_id": {"type": "string"},
+                    "folder_name": {"type": "string"},
+                    "watch_id": {"type": "string"},
+                    "file_ids": {"type": "array", "items": {"type": "string"}},
+                    "include_subfolders": {"type": "boolean", "default": True},
+                    "force_reimport": {"type": "boolean", "default": False},
+                    "access_token": {"type": "string"},
+                },
+            },
+        },
+        {
+            "name": "import_linkml_package",
+            "description": (
+                "Validate and idempotently import a LinkML schema YAML (schema-only, single-file "
+                "bundle, or paired with optional data YAML) into doc-tor's dynamic ontology."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "required": ["schema_yaml"],
                 "properties": {
                     "schema_yaml": {
                         "type": "string",
-                        "description": "LinkML schema YAML string (<doc_id>.schema.linkml.yaml).",
+                        "description": "LinkML schema or bundle YAML string.",
                     },
                     "data_yaml": {
                         "type": "string",
-                        "description": "Paired LinkML data YAML string (<doc_id>.data.yaml).",
+                        "description": (
+                            "Optional paired LinkML data YAML string; omit for schema-only "
+                            "or embedded bundle YAMLs."
+                        ),
                     },
                     "document_id": {
                         "type": "string",
@@ -448,6 +599,24 @@ def _resource_definitions() -> list[dict[str, Any]]:
             "mimeType": "application/yaml",
         },
         {
+            "uri": "ontology://tbox",
+            "name": "Merged LinkML TBox Schema & Hierarchy",
+            "description": (
+                "Full merged LinkML TBox index including classes with is_a hierarchy, inherited "
+                "slots, LinkTypes, Enums, and imported LinkML packages."
+            ),
+            "mimeType": "application/json",
+        },
+        {
+            "uri": "ontology://diagnostics",
+            "name": "Ontology Schema Diagnostics",
+            "description": (
+                "Deterministic schema health score, TBox/ABox coverage, orphan classes, "
+                "unused enums, dangling references, and cross-package conflict report."
+            ),
+            "mimeType": "application/json",
+        },
+        {
             "uri": "drive://inbox",
             "name": "Google Drive Sync Inbox",
             "description": "Configured Google Drive sync folders and pending unprocessed docs.",
@@ -462,7 +631,11 @@ class OntologyMCPServer:
     def __init__(self, kb: KnowledgeBase) -> None:
         self.kb = kb
 
-    def handle_request(self, payload: dict[str, Any]) -> dict[str, Any] | None:
+    def handle_request(
+        self,
+        payload: dict[str, Any],
+        context: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
         """Process a single JSON-RPC 2.0 MCP message and return response dict (or None)."""
         if not isinstance(payload, dict):
             return self._error(None, -32600, "Invalid Request: expected JSON object")
@@ -501,7 +674,7 @@ class OntologyMCPServer:
             elif method == "tools/call":
                 tool_name = str(params.get("name") or "")
                 arguments = params.get("arguments") or {}
-                tool_output = self._call_tool(tool_name, arguments)
+                tool_output = self._call_tool(tool_name, arguments, context=context)
                 result = {
                     "content": [
                         {
@@ -516,7 +689,7 @@ class OntologyMCPServer:
                 result = {"resources": _resource_definitions()}
             elif method == "resources/read":
                 uri = str(params.get("uri") or "")
-                result = self._read_resource(uri)
+                result = self._read_resource(uri, context=context)
             else:
                 return self._error(req_id, -32601, f"Method not found: {method}")
 
@@ -526,7 +699,36 @@ class OntologyMCPServer:
         except Exception as exc:  # pragma: no cover - defensive runtime guard
             return self._error(req_id, -32603, f"Internal error: {exc}")
 
-    def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    def _resolve_drive_params(
+        self,
+        args: dict[str, Any],
+        context: dict[str, Any] | None,
+    ) -> tuple[str | None, str, str, str | None]:
+        """Resolve Drive credentials: explicit tool arg > HTTP context > configured settings."""
+        ctx = context or {}
+        arg_token = str(args.get("access_token") or "").strip()
+        ctx_token = str(ctx.get("drive_token") or "").strip()
+        env_token = str(getattr(self.kb.settings, "drive_access_token", None) or "").strip()
+        access_token = arg_token or ctx_token or env_token or None
+
+        folder_id = (
+            str(args.get("folder_id") or "").strip()
+            or str(ctx.get("drive_folder_id") or "").strip()
+        )
+        folder_name = (
+            str(args.get("folder_name") or "").strip()
+            or str(ctx.get("drive_folder_name") or "").strip()
+        )
+        watch_id = str(args.get("watch_id") or "").strip() or None
+        return access_token, folder_id, folder_name, watch_id
+
+    def _call_tool(
+        self,
+        name: str,
+        args: dict[str, Any],
+        *,
+        context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         q = self.kb.ontology_query
         if name == "ontology_query_domains":
             return q.query_domains(DomainQueryRequest.model_validate(args))
@@ -544,6 +746,11 @@ class OntologyMCPServer:
             return q.query_constraints(ConstraintQueryRequest.model_validate(args))
         if name == "ontology_get_schema":
             domain = args.get("domain")
+            document_id = str(args.get("document_id") or "").strip() or None
+            query_str = str(args.get("query") or "").strip() or None
+            include_enums = bool(args.get("include_enums", True))
+            include_hierarchy = bool(args.get("include_hierarchy", True))
+            include_packages = bool(args.get("include_packages", False))
             fmt = str(args.get("format") or "catalog").lower()
             if fmt == "linkml":
                 built = (
@@ -554,12 +761,50 @@ class OntologyMCPServer:
                 if built is None:
                     raise ValueError(f"Domain '{domain}' not found")
                 return built.model_dump(mode="json")
-            return {
+            object_types = q.list_object_types(
+                domain=domain,
+                query=query_str,
+                document_id=document_id,
+            )
+            if include_hierarchy:
+                tbox_classes = {
+                    c["name"]: c
+                    for c in q.query_schema(
+                        domain=domain,
+                        document_id=document_id,
+                        query=query_str,
+                        kind="object_types",
+                        include_inherited=True,
+                    )["object_types"]
+                }
+                for ot in object_types:
+                    tcls = tbox_classes.get(ot["name"])
+                    if tcls is not None:
+                        ot["is_a"] = tcls["is_a"]
+                        ot["mixins"] = tcls["mixins"]
+                        ot["abstract"] = tcls["abstract"]
+                        ot["ancestors"] = tcls["ancestors"]
+                        ot["descendants"] = tcls["descendants"]
+                        ot["identifier_slots"] = tcls["identifier_slots"]
+            resp: dict[str, Any] = {
                 "ontology_revision": self.kb.graph_store.get_ontology_revision(),
                 "domain": domain,
-                "object_types": q.list_object_types(domain=domain),
-                "link_types": q.list_link_types(domain=domain),
+                "document_id": document_id,
+                "object_types": object_types,
+                "link_types": q.list_link_types(domain=domain, document_id=document_id),
             }
+            if include_enums:
+                resp["enums"] = q.list_enums(
+                    domain=domain,
+                    document_id=document_id,
+                    query=query_str,
+                )["data"]
+            if include_packages:
+                resp["packages"] = q.list_packages(
+                    document_id=document_id,
+                    domain=domain,
+                )["data"]
+            return resp
         if name == "ontology_get_evolution":
             events = self.kb.graph_store.list_evolution_events(
                 domain=args.get("domain"),
@@ -611,7 +856,65 @@ class OntologyMCPServer:
                     "merged_entity": merged.model_dump(mode="json"),
                 }
             raise ValueError(f"Unsupported action '{action}'. Expected 'suggest' or 'merge'.")
+        if name == "ontology_query_tbox":
+            return q.query_schema(
+                domain=args.get("domain"),
+                document_id=args.get("document_id"),
+                object_type=args.get("object_type"),
+                query=args.get("query"),
+                kind=str(args.get("kind") or "all"),
+                include_inherited=bool(args.get("include_inherited", True)),
+            )
+        if name == "ontology_reason_paths":
+            src = str(args.get("source_type") or "").strip()
+            tgt = str(args.get("target_type") or "").strip()
+            if not src or not tgt:
+                raise ValueError("Both 'source_type' and 'target_type' are required.")
+            return q.reason_schema_paths(
+                source_type=src,
+                target_type=tgt,
+                include_inheritance=bool(args.get("include_inheritance", True)),
+                directed=bool(args.get("directed", False)),
+                max_depth=int(args.get("max_depth", 5)),
+                max_paths=int(args.get("max_paths", 10)),
+                domain=args.get("domain"),
+            )
+        if name == "ontology_analyze_impact":
+            target = str(args.get("target") or "").strip()
+            if not target:
+                raise ValueError("Missing required parameter 'target'.")
+            return q.analyze_impact(
+                target=target,
+                target_kind=str(args.get("target_kind") or "auto"),
+                domain=args.get("domain"),
+                max_depth=int(args.get("max_depth", 3)),
+            )
+        if name == "ontology_reason_validate":
+            obj_type = str(args.get("object_type") or "").strip()
+            if not obj_type:
+                raise ValueError("Missing required parameter 'object_type'.")
+            raw_props = args.get("properties")
+            if raw_props is not None and not isinstance(raw_props, dict):
+                raise ValueError("'properties' must be a JSON object.")
+            raw_links = args.get("links")
+            if raw_links is not None and not isinstance(raw_links, list):
+                raise ValueError("'links' must be a JSON array.")
+            return q.reason_validate_candidate(
+                object_type=obj_type,
+                properties=raw_props or {},
+                links=raw_links or [],
+                domain=args.get("domain"),
+                include_inherited=bool(args.get("include_inherited", True)),
+            )
+        if name == "ontology_diagnose_schema":
+            return q.diagnose_ontology(domain=args.get("domain"))
         if name == "drive_list_watches":
+            _, folder_id, folder_name, _ = self._resolve_drive_params(args, context)
+            if folder_id:
+                self.kb.drive.ensure_watch_from_context(
+                    folder_id=folder_id,
+                    folder_name=folder_name,
+                )
             enabled_only = bool(args.get("enabled_only", False))
             watches = self.kb.drive.list_watches(enabled_only=enabled_only)
             return {
@@ -619,13 +922,25 @@ class OntologyMCPServer:
                 "watches": [w.model_dump(mode="json") for w in watches],
             }
         if name == "drive_scan_pending":
-            watch_id = str(args.get("watch_id") or "").strip() or None
+            access_token, folder_id, folder_name, watch_id = self._resolve_drive_params(
+                args, context
+            )
+            if folder_id and not watch_id:
+                restored = self.kb.drive.ensure_watch_from_context(
+                    folder_id=folder_id,
+                    folder_name=folder_name,
+                )
+                if restored is not None:
+                    watch_id = restored.id
             status_filter = str(args.get("status") or "pending").strip()
             limit = int(args.get("limit", 100))
+            auto_import_linkml = bool(args.get("auto_import_linkml", True))
             scan_summary = self.kb.drive.scan(
                 watch_id=watch_id,
                 trigger="mcp",
                 auto_process=False,
+                auto_import_linkml=auto_import_linkml,
+                access_token=access_token,
             )
             items = self.kb.drive.list_items(
                 watch_id=watch_id,
@@ -638,7 +953,16 @@ class OntologyMCPServer:
                 "items": [it.model_dump(mode="json") for it in items],
             }
         if name == "drive_process_pending":
-            watch_id = str(args.get("watch_id") or "").strip() or None
+            access_token, folder_id, folder_name, watch_id = self._resolve_drive_params(
+                args, context
+            )
+            if folder_id and not watch_id:
+                restored = self.kb.drive.ensure_watch_from_context(
+                    folder_id=folder_id,
+                    folder_name=folder_name,
+                )
+                if restored is not None:
+                    watch_id = restored.id
             raw_ids = args.get("item_ids")
             item_ids = (
                 [str(x) for x in raw_ids if str(x).strip()]
@@ -652,13 +976,52 @@ class OntologyMCPServer:
                 retry_failed=bool(args.get("retry_failed", False)),
                 trigger="mcp",
                 wait=bool(args.get("wait", True)),
+                access_token=access_token,
             )
             return job.model_dump(mode="json")
+        if name == "drive_sync_linkml":
+            access_token, folder_id, folder_name, watch_id = self._resolve_drive_params(
+                args, context
+            )
+            if folder_id and not watch_id:
+                restored = self.kb.drive.ensure_watch_from_context(
+                    folder_id=folder_id,
+                    folder_name=folder_name,
+                )
+                if restored is not None:
+                    watch_id = restored.id
+            action = str(args.get("action") or "sync").strip().lower()
+            include_subfolders = bool(args.get("include_subfolders", True))
+            if action == "list":
+                return self.kb.drive.list_drive_linkml_files(
+                    access_token=access_token,
+                    folder_id=folder_id or None,
+                    folder_name=folder_name,
+                    watch_id=watch_id,
+                    include_subfolders=include_subfolders,
+                )
+            if action != "sync":
+                raise ValueError(f"Unsupported action '{action}'. Expected 'sync' or 'list'.")
+            raw_file_ids = args.get("file_ids")
+            file_ids = (
+                [str(x).strip() for x in raw_file_ids if str(x).strip()]
+                if isinstance(raw_file_ids, list)
+                else None
+            )
+            return self.kb.drive.sync_linkml_from_drive(
+                access_token=access_token,
+                folder_id=folder_id or None,
+                folder_name=folder_name,
+                watch_id=watch_id,
+                file_ids=file_ids,
+                include_subfolders=include_subfolders,
+                force_reimport=bool(args.get("force_reimport", False)),
+            )
         if name == "import_linkml_package":
             schema_yaml = str(args.get("schema_yaml") or "")
             data_yaml = str(args.get("data_yaml") or "")
-            if not schema_yaml.strip() or not data_yaml.strip():
-                raise ValueError("Both 'schema_yaml' and 'data_yaml' are required.")
+            if not schema_yaml.strip():
+                raise ValueError("'schema_yaml' is required.")
             doc_id_arg = args.get("document_id")
             source_md_arg = args.get("source_markdown")
             return self.kb.import_linkml_package(
@@ -672,7 +1035,12 @@ class OntologyMCPServer:
             )
         raise ValueError(f"Unknown MCP tool: {name}")
 
-    def _read_resource(self, uri: str) -> dict[str, Any]:
+    def _read_resource(
+        self,
+        uri: str,
+        *,
+        context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         if uri == "ontology://summary":
             text = json.dumps(self.kb.ontology_query.summary(), ensure_ascii=False, indent=2)
             return {"contents": [{"uri": uri, "mimeType": "application/json", "text": text}]}
@@ -689,7 +1057,28 @@ class OntologyMCPServer:
                     {"uri": uri, "mimeType": "application/yaml", "text": built.yaml_text}
                 ]
             }
+        if uri == "ontology://tbox":
+            tbox = self.kb.ontology_query.query_schema(kind="all", include_inherited=True)
+            hierarchy = self.kb.ontology_query.analyze_type_hierarchy()
+            payload = {
+                **tbox,
+                "roots": hierarchy["roots"],
+                "abstract_roots": hierarchy["abstract_roots"],
+                "hierarchy_tree": hierarchy["tree"],
+            }
+            text = json.dumps(payload, ensure_ascii=False, indent=2)
+            return {"contents": [{"uri": uri, "mimeType": "application/json", "text": text}]}
+        if uri == "ontology://diagnostics":
+            diag = self.kb.ontology_query.diagnose_ontology()
+            text = json.dumps(diag, ensure_ascii=False, indent=2)
+            return {"contents": [{"uri": uri, "mimeType": "application/json", "text": text}]}
         if uri == "drive://inbox":
+            _, folder_id, folder_name, _ = self._resolve_drive_params({}, context)
+            if folder_id:
+                self.kb.drive.ensure_watch_from_context(
+                    folder_id=folder_id,
+                    folder_name=folder_name,
+                )
             inbox = {
                 "status": self.kb.drive.get_status(),
                 "watches": [w.model_dump(mode="json") for w in self.kb.drive.list_watches()],

@@ -357,8 +357,8 @@ watch(
 .f-preview-pre {
   margin: 0;
   padding: var(--space-m) var(--space-l);
-  max-height: calc(100dvh - 260px);
-  overflow: auto;
+  overflow-x: auto;
+  overflow-y: visible;
   font-family: var(--font-family-mono);
   font-size: 0.78125rem;
   line-height: 1.55;
@@ -392,7 +392,6 @@ watch(
   .f-preview-pre {
     font-size: var(--font-size-200);
     padding: var(--space-s) var(--space-m);
-    max-height: calc(100dvh - 290px);
   }
 }
 </style>

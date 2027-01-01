@@ -9,10 +9,11 @@ const URL_EXTRACT_RE = /https?:\/\/[^\s"'<>]+/i;
 const X_HOST_RE = /(?:^|\.)(?:x|twitter|fxtwitter|fixupx|vxtwitter|twittpr)\.com$/i;
 const PENDING_SHARE_STORAGE_KEY = "doc-tor-pending-share";
 const PENDING_SHARE_TTL_MS = 10 * 60 * 1000;
-const AUTH_READY_TIMEOUT_MS = 1500;
+const AUTH_READY_TIMEOUT_MS = 4000;
 const RECENT_FINISH_WINDOW_MS = 120_000;
 
 export type ShareCaptureStatus = "idle" | "capturing" | "success" | "error";
+export type ShareDriveReason = "unconfigured" | "token_expired" | "unauthenticated" | null;
 
 export interface ShareCaptureState {
   status: ShareCaptureStatus;
@@ -22,6 +23,9 @@ export interface ShareCaptureState {
   docId: string;
   stage: string;
   error: string | null;
+  driveUploaded: boolean;
+  driveFolderName: string;
+  driveReason: ShareDriveReason;
 }
 
 export interface ShareIngestedEvent {
@@ -89,14 +93,14 @@ async function waitForAuthReady(
   authStore: ReturnType<typeof useAuthStore>,
   timeoutMs = AUTH_READY_TIMEOUT_MS,
 ): Promise<void> {
-  if (authStore.authReady) return;
+  if (authStore.isDriveStorageReady || authStore.authReady) return;
   await new Promise<void>((resolve) => {
     const timer = setTimeout(() => {
       stop();
       resolve();
     }, timeoutMs);
     const stop = watch(
-      () => authStore.authReady,
+      () => authStore.isDriveStorageReady || authStore.authReady,
       (ready) => {
         if (ready) {
           clearTimeout(timer);
@@ -126,6 +130,9 @@ export function useShareIngest(
     docId: "",
     stage: "",
     error: null,
+    driveUploaded: false,
+    driveFolderName: "",
+    driveReason: null,
   });
 
   let inFlightKey: string | null = null;
@@ -144,6 +151,9 @@ export function useShareIngest(
     shareState.title = payload.shareTitle;
     shareState.docId = "";
     shareState.error = null;
+    shareState.driveUploaded = false;
+    shareState.driveFolderName = "";
+    shareState.driveReason = null;
     shareState.stage = matchedUrl
       ? fromX
         ? pick("正在免登录抓取分享全文...", "Fetching shared X post without login...")
@@ -173,12 +183,58 @@ export function useShareIngest(
             deferOntology: true,
           });
 
+      const uploadedToDrive = Boolean(res.drive_sync?.uploaded ?? res.drive_file);
+      const rawDriveFolder =
+        res.drive_sync?.folder_name ||
+        (typeof res.drive_file?.folder_name === "string" ? res.drive_file.folder_name : "") ||
+        authStore.storageProfile?.driveFolderName ||
+        authStore.storageProfile?.driveFolderId ||
+        "";
+      const resolvedFolder = rawDriveFolder.trim();
+
+      let driveReason: ShareDriveReason = null;
+      if (!uploadedToDrive) {
+        if (!authStore.isSignedIn) {
+          driveReason = "unauthenticated";
+        } else if (
+          !authStore.isDriveStorageBound ||
+          authStore.storageProfile?.driveStorageEnabled === false
+        ) {
+          driveReason = "unconfigured";
+        } else if (!authStore.hasValidDriveToken) {
+          driveReason = "token_expired";
+        } else if (
+          res.drive_sync?.reason === "unconfigured" ||
+          res.drive_sync?.reason === "token_expired" ||
+          res.drive_sync?.reason === "unauthenticated"
+        ) {
+          driveReason = res.drive_sync.reason;
+        } else {
+          driveReason = "unconfigured";
+        }
+      }
+
       shareState.title = res.title || payload.shareTitle || matchedUrl;
       shareState.docId = res.document_id;
       shareState.error = null;
       shareState.status = "success";
-      shareState.stage = pick("已收录到文档源", "Ingested to Sources");
-      toast.success(pick(`已收录「${res.title}」`, `Ingested '${res.title}'.`));
+      shareState.driveUploaded = uploadedToDrive;
+      shareState.driveFolderName = uploadedToDrive ? resolvedFolder : "";
+      shareState.driveReason = driveReason;
+      shareState.stage = uploadedToDrive
+        ? resolvedFolder
+          ? pick(`已上传至 Drive「${resolvedFolder}」`, `Uploaded to Drive '${resolvedFolder}'`)
+          : pick("已上传至 Google Drive", "Uploaded to Google Drive")
+        : pick("已收录到本地文档源", "Ingested locally");
+
+      toast.success(
+        uploadedToDrive && resolvedFolder
+          ? pick(
+              `已收录「${res.title}」并上传至 Drive「${resolvedFolder}」`,
+              `Ingested '${res.title}' and uploaded to Drive '${resolvedFolder}'.`,
+            )
+          : pick(`已收录「${res.title}」`, `Ingested '${res.title}'.`),
+      );
 
       writePendingShare(null);
       lastFinishedAt = Date.now();
@@ -224,6 +280,9 @@ export function useShareIngest(
       shareState.title = shareTitle;
       shareState.docId = "";
       shareState.error = null;
+      shareState.driveUploaded = false;
+      shareState.driveFolderName = "";
+      shareState.driveReason = null;
       shareState.stage = pick("正在免登录抓取分享全文...", "Fetching shared content...");
 
       const nextQuery = { ...route.query };
@@ -281,6 +340,9 @@ export function useShareIngest(
     shareState.docId = "";
     shareState.stage = "";
     shareState.error = null;
+    shareState.driveUploaded = false;
+    shareState.driveFolderName = "";
+    shareState.driveReason = null;
   }
 
   function handleVisibilityChange(): void {

@@ -17,6 +17,14 @@ export const useAppStore = defineStore("app", () => {
     theme.value = next;
     localStorage.setItem("doc-tor-theme", next);
     document.documentElement.dataset.theme = next;
+    const themeColor = next === "dark" ? "#161616" : "#f3f2f1";
+    let meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+    if (!meta) {
+      meta = document.createElement("meta");
+      meta.name = "theme-color";
+      document.head.appendChild(meta);
+    }
+    meta.content = themeColor;
   }
 
   function toggleTheme() {

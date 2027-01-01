@@ -361,6 +361,14 @@ async function copySource() {
   max-width: 100%;
 }
 
+@media (pointer: coarse), (max-width: 640px) {
+  .f-md-tab {
+    min-height: 44px;
+    padding: 10px 14px;
+    font-size: var(--font-size-300);
+  }
+}
+
 @media (max-width: 640px) {
   .f-md-article,
   .f-md-source {

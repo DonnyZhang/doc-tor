@@ -2125,6 +2125,11 @@ class DynamicOntologyEngine:
             d for e in all_entities for d in e.source_doc_ids if d and d != removed_doc_id
         }
         live_doc_ids = ({d.id for d in db_docs} | entity_doc_ids) if db_docs else entity_doc_ids
+        live_linkml_doc_ids = {
+            pkg["document_id"]
+            for pkg in self.graph_store.db.list_document_linkml_packages()
+            if pkg["document_id"] in live_doc_ids and pkg["document_id"] != removed_doc_id
+        }
 
         all_doc_domain_links = [
             dl
@@ -2181,37 +2186,63 @@ class DynamicOntologyEngine:
 
         surviving_domain_names = set(surviving_domains_map.keys())
 
-        # 2. Reconcile unlocked LinkTypeDefinitions from surviving graph links
+        # 2. Reconcile unlocked LinkTypeDefinitions from surviving graph links & LinkML packages
         links_by_rel: dict[str, list[RelationLink]] = {}
         for lk in all_links:
             rel_key = lk.relation_type.strip().upper() or "RELATES_TO"
             links_by_rel.setdefault(rel_key, []).append(lk)
 
         surviving_link_types: set[str] = set()
+        linkml_ltypes_by_doc: dict[str, set[str]] = {}
         for lt in self.graph_store.list_link_types():
             rel_key = lt.api_name.strip().upper()
             rel_links = links_by_rel.get(rel_key, [])
+            linkml_lt_docs = [d for d in lt.source_doc_ids if d in live_linkml_doc_ids]
             if not lt.locked:
-                if not rel_links:
+                if not rel_links and not linkml_lt_docs:
                     self.graph_store.delete_link_type(lt.api_name)
                     pruned_link_types.append(lt.api_name)
                     continue
+                if not rel_links and linkml_lt_docs:
+                    new_lt_docs = _merge_unique([], linkml_lt_docs)
+                    inferred_doms: set[str] = set(lt.domain_api_names) & surviving_domain_names
+                    for d_id in new_lt_docs:
+                        inferred_doms.update(domains_by_doc.get(d_id, set()))
+                    new_lt_doms = sorted(inferred_doms & surviving_domain_names)
+                    if new_lt_docs != lt.source_doc_ids or new_lt_doms != lt.domain_api_names:
+                        self.graph_store.upsert_link_type(
+                            lt.model_copy(
+                                update={
+                                    "domain_api_names": new_lt_doms,
+                                    "source_doc_ids": new_lt_docs,
+                                    "version": lt.version + 1,
+                                }
+                            )
+                        )
+                        updated_link_types.append(lt.api_name)
+                    surviving_link_types.add(lt.api_name)
+                    for d_id in linkml_lt_docs:
+                        linkml_ltypes_by_doc.setdefault(d_id, set()).add(lt.api_name)
+                    continue
+                obs_src_types = {
+                    ent_by_id[lk.source_entity_id].entity_type
+                    for lk in rel_links
+                    if lk.source_entity_id in ent_by_id
+                }
+                obs_tgt_types = {
+                    ent_by_id[lk.target_entity_id].entity_type
+                    for lk in rel_links
+                    if lk.target_entity_id in ent_by_id
+                }
                 src_types = sorted(
-                    {
-                        ent_by_id[lk.source_entity_id].entity_type
-                        for lk in rel_links
-                        if lk.source_entity_id in ent_by_id
-                    }
+                    obs_src_types | (set(lt.source_object_types) if linkml_lt_docs else set())
                 )
                 tgt_types = sorted(
-                    {
-                        ent_by_id[lk.target_entity_id].entity_type
-                        for lk in rel_links
-                        if lk.target_entity_id in ent_by_id
-                    }
+                    obs_tgt_types | (set(lt.target_object_types) if linkml_lt_docs else set())
                 )
                 statuses = sorted(
                     {(lk.status or LinkStatus.ACTIVE.value).lower() for lk in rel_links}
+                    | (set(lt.allowed_statuses) if linkml_lt_docs else set())
                 ) or [LinkStatus.ACTIVE.value]
                 card = _infer_cardinality(rel_links)
                 obs_link_docs = [
@@ -2222,10 +2253,16 @@ class DynamicOntologyEngine:
                 kept_prev_docs = [
                     d
                     for d in lt.source_doc_ids
-                    if d in live_doc_ids and d != removed_doc_id and d in obs_link_docs
+                    if d in live_doc_ids
+                    and d != removed_doc_id
+                    and (d in obs_link_docs or d in live_linkml_doc_ids)
                 ]
-                new_lt_docs = _merge_unique(kept_prev_docs, obs_link_docs)
-                inferred_doms: set[str] = set()
+                new_lt_docs = _merge_unique(
+                    _merge_unique(kept_prev_docs, linkml_lt_docs), obs_link_docs
+                )
+                inferred_doms = set()
+                if linkml_lt_docs:
+                    inferred_doms.update(set(lt.domain_api_names) & surviving_domain_names)
                 for d_id in new_lt_docs:
                     inferred_doms.update(domains_by_doc.get(d_id, set()))
                 if not inferred_doms:
@@ -2259,8 +2296,12 @@ class DynamicOntologyEngine:
                     )
                     updated_link_types.append(lt.api_name)
                 surviving_link_types.add(lt.api_name)
+                for d_id in linkml_lt_docs:
+                    linkml_ltypes_by_doc.setdefault(d_id, set()).add(lt.api_name)
             else:
                 surviving_link_types.add(lt.api_name)
+                for d_id in linkml_lt_docs:
+                    linkml_ltypes_by_doc.setdefault(d_id, set()).add(lt.api_name)
                 new_lt_docs = [
                     d for d in lt.source_doc_ids if d in live_doc_ids and d != removed_doc_id
                 ]
@@ -2309,26 +2350,33 @@ class DynamicOntologyEngine:
                 constraints_by_type_prop.setdefault((target_cls, folded_prop), []).append(con)
 
         surviving_object_types: set[str] = set()
+        linkml_otypes_by_doc: dict[str, set[str]] = {}
         for otype in self.graph_store.list_types():
             cls_entities = entities_by_type.get(otype.name, [])
+            linkml_otype_docs = [d for d in otype.source_doc_ids if d in live_linkml_doc_ids]
             obs_otype_docs = [
                 d
                 for ent in cls_entities
                 for d in ent.source_doc_ids
                 if d in live_doc_ids and d != removed_doc_id
             ]
-            new_otype_docs = _merge_unique([], obs_otype_docs)
-            new_otype_doms = sorted(
-                {
-                    dom_name
-                    for d_id in new_otype_docs
-                    for dom_name in domains_by_doc.get(d_id, set())
-                    if dom_name in surviving_domain_names
-                }
-            )
+            new_otype_docs = _merge_unique(linkml_otype_docs, obs_otype_docs)
+            inferred_otype_doms = {
+                dom_name
+                for d_id in new_otype_docs
+                for dom_name in domains_by_doc.get(d_id, set())
+                if dom_name in surviving_domain_names
+            }
+            if linkml_otype_docs:
+                inferred_otype_doms.update(
+                    d for d in otype.domain_api_names if d in surviving_domain_names
+                )
+            new_otype_doms = sorted(inferred_otype_doms)
 
             if otype.locked:
                 surviving_object_types.add(otype.name)
+                for d_id in linkml_otype_docs:
+                    linkml_otypes_by_doc.setdefault(d_id, set()).add(otype.name)
                 locked_docs = [
                     d for d in otype.source_doc_ids if d in live_doc_ids and d != removed_doc_id
                 ]
@@ -2352,6 +2400,8 @@ class DynamicOntologyEngine:
                 continue
 
             surviving_object_types.add(otype.name)
+            for d_id in linkml_otype_docs:
+                linkml_otypes_by_doc.setdefault(d_id, set()).add(otype.name)
 
             live_vals_by_folded: dict[str, list[str]] = {}
             live_raw_by_folded: dict[str, str] = {}
@@ -2396,6 +2446,11 @@ class DynamicOntologyEngine:
                     unit_str = ucum or display_unit or p.unit or ""
                     cons = constraints_by_type_prop.get((otype.name, p_folded), [])
                     min_v, max_v, enum_vals, req = self._extract_bounds(cons)
+                    if linkml_otype_docs:
+                        min_v = min_v if min_v is not None else p.min_value
+                        max_v = max_v if max_v is not None else p.max_value
+                        enum_vals = _merge_unique(p.enum_values, enum_vals)
+                        req = p.required or req
                     new_vtype = (
                         inferred_range
                         if p.value_type == "string" and inferred_range != "string"
@@ -2415,6 +2470,16 @@ class DynamicOntologyEngine:
                     if new_spec != p:
                         props_mutated = True
                     kept_props.append(new_spec)
+                elif linkml_otype_docs:
+                    seen_folded.add(p_folded)
+                    preserved_spec = (
+                        p.model_copy(update={"observed_count": 0})
+                        if p.observed_count != 0
+                        else p
+                    )
+                    if preserved_spec != p:
+                        props_mutated = True
+                    kept_props.append(preserved_spec)
                 elif is_seed_slot:
                     seen_folded.add(p_folded)
                     reset_spec = p.model_copy(
@@ -2463,15 +2528,21 @@ class DynamicOntologyEngine:
 
             base_rels = seed_rels_by_type.get(otype.name, set())
             live_rels = live_out_rels_by_type.get(otype.name, set()) & surviving_link_types
+            linkml_rels = (
+                set(otype.allowed_relations) & surviving_link_types
+                if linkml_otype_docs
+                else set()
+            )
             unchanged_seed_rels = (
                 otype.name in seed_types
+                and not linkml_rels
                 and live_rels.issubset(base_rels)
                 and set(otype.allowed_relations) == base_rels
             )
             if unchanged_seed_rels:
                 new_rels = list(otype.allowed_relations)
             else:
-                new_rels = sorted(base_rels | live_rels)
+                new_rels = sorted(base_rels | live_rels | linkml_rels)
 
             if (
                 props_mutated
@@ -2500,21 +2571,37 @@ class DynamicOntologyEngine:
                     e for e in all_entities if dom_doc_set.intersection(e.source_doc_ids)
                 ]
                 dom_ent_ids = {e.id for e in dom_entities}
+                dom_linkml_otypes = {
+                    ot_name
+                    for d_id in dom_doc_set
+                    for ot_name in linkml_otypes_by_doc.get(d_id, set())
+                }
+                dom_linkml_ltypes = {
+                    lt_name
+                    for d_id in dom_doc_set
+                    for lt_name in linkml_ltypes_by_doc.get(d_id, set())
+                }
                 live_dom_otypes = sorted(
-                    {(e.entity_type.strip() or "Concept") for e in dom_entities}
+                    (
+                        {(e.entity_type.strip() or "Concept") for e in dom_entities}
+                        | dom_linkml_otypes
+                    )
                     & surviving_object_types
                 )
                 live_dom_ltypes = sorted(
-                    {
-                        (lk.relation_type.strip().upper() or "RELATES_TO")
-                        for lk in all_links
-                        if (lk.source_doc_id in dom_doc_set)
-                        or (
-                            not lk.source_doc_id
-                            and lk.source_entity_id in dom_ent_ids
-                            and lk.target_entity_id in dom_ent_ids
-                        )
-                    }
+                    (
+                        {
+                            (lk.relation_type.strip().upper() or "RELATES_TO")
+                            for lk in all_links
+                            if (lk.source_doc_id in dom_doc_set)
+                            or (
+                                not lk.source_doc_id
+                                and lk.source_entity_id in dom_ent_ids
+                                and lk.target_entity_id in dom_ent_ids
+                            )
+                        }
+                        | dom_linkml_ltypes
+                    )
                     & surviving_link_types
                 )
                 if (
@@ -2913,12 +3000,18 @@ class DynamicOntologyEngine:
         all_links = self.graph_store.list_links()
         all_rules = self.graph_store.list_rules()
         all_constraints = self.graph_store.list_constraints()
+        linkml_doc_ids = {
+            pkg["document_id"] for pkg in self.graph_store.db.list_document_linkml_packages()
+        }
 
         llm_available = _has_real_llm(self.llm)
         llm_used_any = False
         llm_errors: list[str] = []
         evolved_docs = 0
         for doc in documents:
+            if doc.id in linkml_doc_ids:
+                # Preserve LinkML-declared domains, ObjectTypes, LinkTypes, rules & constraints
+                continue
             doc_entities = [e for e in all_entities if doc.id in e.source_doc_ids]
             doc_ent_ids = {e.id for e in doc_entities}
             doc_links = [

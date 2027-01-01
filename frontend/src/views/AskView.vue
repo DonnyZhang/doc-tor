@@ -205,6 +205,7 @@ onMounted(() => {
         :id="composerId"
         v-model="queryInput"
         name="question"
+        enterkeyhint="send"
         class="f-textarea f-ask-input"
         rows="3"
         :placeholder="pick('输入问题或关键词...', 'Ask or search...')"
@@ -243,7 +244,7 @@ onMounted(() => {
             <span>{{ pick("存为笔记", "Save to Wiki") }}</span>
           </label>
         </div>
-        <FluentButton type="submit" appearance="primary" :loading="submitAction.loading.value">
+        <FluentButton class="f-ask-submit" type="submit" appearance="primary" :loading="submitAction.loading.value">
           {{ mode === "rag" ? pick("发送提问", "Ask") : pick("开始检索", "Search") }}
         </FluentButton>
       </div>
@@ -284,11 +285,16 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.f-ask-view { display: flex; flex-direction: column; gap: var(--space-xl); }
+.f-ask-view { display: flex; flex-direction: column; gap: var(--space-xl); min-width: 0; }
 .f-ask-input { border: none; background: transparent; padding: 4px; min-height: 76px; }
 .f-ask-input:focus { border: none; padding: 4px; }
 .f-ask-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-m); flex-wrap: wrap; min-width: 0; max-width: 100%; padding-top: var(--space-s); border-top: 1px solid var(--color-neutral-stroke-3); }
 .f-compact-select { width: auto; max-width: min(220px, 100%); min-width: 0; min-height: 28px; padding: 2px 8px; font-size: var(--font-size-200); }
 .f-check-label { display: inline-flex; align-items: center; gap: 5px; font-size: var(--font-size-200); color: var(--color-neutral-foreground-2); cursor: pointer; }
 .f-muted { font-size: var(--font-size-200); color: var(--color-neutral-foreground-3); }
+@media (max-width: 640px) {
+  .f-ask-view { gap: var(--space-l); }
+  .f-compact-select { max-width: 100%; flex: 1 1 140px; }
+  .f-ask-submit { width: 100%; }
+}
 </style>

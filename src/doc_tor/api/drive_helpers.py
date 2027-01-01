@@ -61,19 +61,39 @@ def resolve_drive_context(
     return hdr_token, folder_id, folder_name
 
 
-def require_drive_token(request: Request) -> str:
-    """Return Google Drive OAuth token from headers or raise HTTP 401."""
-    token, _, _ = extract_drive_headers(request)
+def require_drive_token(request_or_token: Request | str | None) -> str:
+    """Return Google Drive OAuth token from a Request or raw string, or raise HTTP 401."""
+    if isinstance(request_or_token, Request):
+        token, _, _ = extract_drive_headers(request_or_token)
+    else:
+        token = (request_or_token or "").strip() or None
     if not token:
         raise HTTPException(
             status_code=401,
-            detail=(
-                "Google Drive OAuth token required. Please sign in with Google and "
-                "authorize Drive access "
-                "(请先使用 Google 账号登录并授权 Google Drive 访问)."
-            ),
+            detail={
+                "code": "drive_auth_required",
+                "message": (
+                    "Google Drive OAuth token required. Please sign in with Google and "
+                    "authorize Drive access "
+                    "(请先使用 Google 账号登录并授权 Google Drive 访问)."
+                ),
+            },
         )
     return token
+
+
+def require_drive_folder(folder_id: str) -> str:
+    """Return stripped Google Drive folder ID or raise HTTP 400 when not configured."""
+    cleaned = (folder_id or "").strip()
+    if not cleaned:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "drive_folder_not_configured",
+                "message": "请先配置 Google Drive 同步目录后再上传或同步。",
+            },
+        )
+    return cleaned
 
 
 def map_drive_http_error(exc: DriveSyncError) -> HTTPException:

@@ -50,7 +50,21 @@ const tokenHistory = ref<Array<string | null>>([]);
 const result = ref<PagedOntologyResponse<OntologyObjectRecord> | null>(null);
 const cachedTypeBuckets = ref<Array<{ key: string; count: number }>>([]);
 const loadError = ref<string | null>(null);
+const filtersExpanded = ref(
+  typeof window === "undefined" || typeof window.matchMedia !== "function"
+    ? true
+    : !window.matchMedia("(max-width: 640px)").matches,
+);
 let querySeq = 0;
+
+const activeSecondaryFilterCount = computed(() => {
+  let count = 0;
+  if (domainFilter.value) count += 1;
+  if (objectTypeFilter.value) count += 1;
+  if (periodFilter.value.trim()) count += 1;
+  if (whereField.value.trim()) count += 1;
+  return count;
+});
 
 function clearPagination() {
   currentPageToken.value = null;
@@ -273,48 +287,7 @@ onMounted(() => {
   <div class="f-obj-query">
     <search>
       <form class="f-query-form" @submit.prevent="submitFreshQuery">
-        <div class="f-query-row">
-          <div class="f-field">
-            <label for="obj-domain-sel" class="f-label">{{ pick("业务域", "Domain") }}</label>
-            <select
-              id="obj-domain-sel"
-              v-model="domainFilter"
-              name="domain"
-              class="f-select"
-              @change="onDomainChange"
-            >
-              <option value="">{{ pick("全部业务域", "All Domains") }}</option>
-              <option v-for="d in domains" :key="d.api_name" :value="d.api_name">
-                {{ d.display_name }} ({{ d.api_name }})
-              </option>
-            </select>
-          </div>
-
-          <div class="f-field">
-            <label for="obj-type-sel" class="f-label">{{ pick("对象类型", "ObjectType") }}</label>
-            <select id="obj-type-sel" v-model="objectTypeFilter" name="object_type" class="f-select">
-              <option value="">{{ pick("全部类型", "All Types") }}</option>
-              <option v-for="ot in objectTypes" :key="ot.name" :value="ot.name">
-                {{ ot.name }} ({{ ot.instance_count }})
-              </option>
-            </select>
-          </div>
-
-          <div class="f-field f-field-period">
-            <label for="obj-period-in" class="f-label">{{ pick("报告期", "Period") }}</label>
-            <input
-              id="obj-period-in"
-              v-model="periodFilter"
-              name="period"
-              type="text"
-              class="f-input"
-              autocorrect="off"
-              autocapitalize="none"
-              spellcheck="false"
-              placeholder="2026-Q3"
-            />
-          </div>
-
+        <div class="f-query-row f-query-primary-row">
           <div class="f-field f-field-grow">
             <label for="obj-keyword-in" class="f-label">{{ pick("全文检索", "Keyword") }}</label>
             <input
@@ -322,6 +295,7 @@ onMounted(() => {
               v-model="keyword"
               name="q"
               type="search"
+              enterkeyhint="search"
               class="f-input"
               autocorrect="off"
               autocapitalize="none"
@@ -329,81 +303,6 @@ onMounted(() => {
               :placeholder="pick('实体名称、别名、属性键值...', 'Name, alias, or property...')"
             />
           </div>
-        </div>
-
-        <div class="f-query-row">
-          <div class="f-field">
-            <label for="obj-where-field" class="f-label">{{ pick("属性过滤字段 (Where)", "Where Field") }}</label>
-            <input
-              id="obj-where-field"
-              v-model="whereField"
-              name="where_field"
-              type="text"
-              class="f-input"
-              autocorrect="off"
-              autocapitalize="none"
-              spellcheck="false"
-              :placeholder="pick('如 cet1_ratio / payment_latency', 'e.g. cet1_ratio / payment_latency')"
-            />
-          </div>
-
-          <div class="f-field f-field-op">
-            <label for="obj-where-op" class="f-label">{{ pick("运算符", "Op") }}</label>
-            <select id="obj-where-op" v-model="whereOp" name="where_op" class="f-select">
-              <option value="gte">&gt;=</option>
-              <option value="lte">&lt;=</option>
-              <option value="gt">&gt;</option>
-              <option value="lt">&lt;</option>
-              <option value="eq">=</option>
-              <option value="neq">!=</option>
-              <option value="contains">contains</option>
-              <option value="in">in</option>
-              <option value="exists">exists</option>
-            </select>
-          </div>
-
-          <div class="f-field">
-            <label for="obj-where-val" class="f-label">
-              {{
-                whereOp === "exists"
-                  ? pick("属性存在性", "Exists")
-                  : whereOp === "in"
-                    ? pick("候选值（逗号分隔）", "Values (comma-separated)")
-                    : pick("目标值（支持带单位）", "Value (unit-aware)")
-              }}
-            </label>
-            <select
-              v-if="whereOp === 'exists'"
-              id="obj-where-val"
-              v-model="whereValue"
-              name="where_value"
-              class="f-select"
-            >
-              <option value="true">true ({{ pick("存在", "Exists") }})</option>
-              <option value="false">false ({{ pick("不存在", "Missing") }})</option>
-            </select>
-            <input
-              v-else
-              id="obj-where-val"
-              v-model="whereValue"
-              name="where_value"
-              type="text"
-              class="f-input"
-              autocorrect="off"
-              autocapitalize="none"
-              spellcheck="false"
-              :placeholder="
-                whereOp === 'in'
-                  ? pick('如 A, B, C', 'e.g. A, B, C')
-                  : pick('如 15% 或 200ms', 'e.g. 15% or 200ms')
-              "
-            />
-          </div>
-
-          <label class="f-check-inline" for="obj-semantic-chk">
-            <input id="obj-semantic-chk" v-model="semanticEnabled" type="checkbox" name="semantic" />
-            <span>{{ pick("语义检索", "Semantic") }}</span>
-          </label>
 
           <div class="f-query-btns">
             <FluentButton type="submit" appearance="primary" :loading="runQueryAction.loading.value">
@@ -414,6 +313,142 @@ onMounted(() => {
             </FluentButton>
           </div>
         </div>
+
+        <details
+          class="f-adv-filters"
+          :open="filtersExpanded"
+          @toggle="filtersExpanded = ($event.target as HTMLDetailsElement).open"
+        >
+          <summary class="f-adv-summary">
+            <span>{{ pick("高级筛选（业务域 / 类型 / 报告期 / Where）", "Advanced Filters (Domain / Type / Period / Where)") }}</span>
+            <FluentBadge v-if="activeSecondaryFilterCount > 0" tone="brand" shape="pill">
+              {{ activeSecondaryFilterCount }}
+            </FluentBadge>
+          </summary>
+
+          <div class="f-adv-body">
+            <div class="f-query-row">
+              <div class="f-field">
+                <label for="obj-domain-sel" class="f-label">{{ pick("业务域", "Domain") }}</label>
+                <select
+                  id="obj-domain-sel"
+                  v-model="domainFilter"
+                  name="domain"
+                  class="f-select"
+                  @change="onDomainChange"
+                >
+                  <option value="">{{ pick("全部业务域", "All Domains") }}</option>
+                  <option v-for="d in domains" :key="d.api_name" :value="d.api_name">
+                    {{ d.display_name }} ({{ d.api_name }})
+                  </option>
+                </select>
+              </div>
+
+              <div class="f-field">
+                <label for="obj-type-sel" class="f-label">{{ pick("对象类型", "ObjectType") }}</label>
+                <select id="obj-type-sel" v-model="objectTypeFilter" name="object_type" class="f-select">
+                  <option value="">{{ pick("全部类型", "All Types") }}</option>
+                  <option v-for="ot in objectTypes" :key="ot.name" :value="ot.name">
+                    {{ ot.name }} ({{ ot.instance_count }})
+                  </option>
+                </select>
+              </div>
+
+              <div class="f-field f-field-period">
+                <label for="obj-period-in" class="f-label">{{ pick("报告期", "Period") }}</label>
+                <input
+                  id="obj-period-in"
+                  v-model="periodFilter"
+                  name="period"
+                  type="text"
+                  enterkeyhint="search"
+                  class="f-input"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                  placeholder="2026-Q3"
+                />
+              </div>
+            </div>
+
+            <div class="f-query-row">
+              <div class="f-field">
+                <label for="obj-where-field" class="f-label">{{ pick("属性过滤字段 (Where)", "Where Field") }}</label>
+                <input
+                  id="obj-where-field"
+                  v-model="whereField"
+                  name="where_field"
+                  type="text"
+                  enterkeyhint="search"
+                  class="f-input"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                  :placeholder="pick('如 cet1_ratio / payment_latency', 'e.g. cet1_ratio / payment_latency')"
+                />
+              </div>
+
+              <div class="f-field f-field-op">
+                <label for="obj-where-op" class="f-label">{{ pick("运算符", "Op") }}</label>
+                <select id="obj-where-op" v-model="whereOp" name="where_op" class="f-select">
+                  <option value="gte">&gt;=</option>
+                  <option value="lte">&lt;=</option>
+                  <option value="gt">&gt;</option>
+                  <option value="lt">&lt;</option>
+                  <option value="eq">=</option>
+                  <option value="neq">!=</option>
+                  <option value="contains">contains</option>
+                  <option value="in">in</option>
+                  <option value="exists">exists</option>
+                </select>
+              </div>
+
+              <div class="f-field">
+                <label for="obj-where-val" class="f-label">
+                  {{
+                    whereOp === "exists"
+                      ? pick("属性存在性", "Exists")
+                      : whereOp === "in"
+                        ? pick("候选值（逗号分隔）", "Values (comma-separated)")
+                        : pick("目标值（支持带单位）", "Value (unit-aware)")
+                  }}
+                </label>
+                <select
+                  v-if="whereOp === 'exists'"
+                  id="obj-where-val"
+                  v-model="whereValue"
+                  name="where_value"
+                  class="f-select"
+                >
+                  <option value="true">true ({{ pick("存在", "Exists") }})</option>
+                  <option value="false">false ({{ pick("不存在", "Missing") }})</option>
+                </select>
+                <input
+                  v-else
+                  id="obj-where-val"
+                  v-model="whereValue"
+                  name="where_value"
+                  type="text"
+                  enterkeyhint="search"
+                  class="f-input"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                  :placeholder="
+                    whereOp === 'in'
+                      ? pick('如 A, B, C', 'e.g. A, B, C')
+                      : pick('如 15% 或 200ms', 'e.g. 15% or 200ms')
+                  "
+                />
+              </div>
+
+              <label class="f-check-inline" for="obj-semantic-chk">
+                <input id="obj-semantic-chk" v-model="semanticEnabled" type="checkbox" name="semantic" />
+                <span>{{ pick("语义检索", "Semantic") }}</span>
+              </label>
+            </div>
+          </div>
+        </details>
       </form>
     </search>
 
@@ -513,6 +548,7 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   gap: var(--space-m);
+  min-width: 0;
 }
 
 .f-query-form {
@@ -522,6 +558,7 @@ onMounted(() => {
   padding: var(--space-m);
   border-radius: var(--radius-large);
   background: var(--color-neutral-background-2);
+  min-width: 0;
 }
 
 .f-query-row {
@@ -529,6 +566,47 @@ onMounted(() => {
   align-items: flex-end;
   gap: var(--space-s);
   flex-wrap: wrap;
+}
+
+.f-adv-filters {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-s);
+}
+
+.f-adv-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  font-size: var(--font-size-200);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-neutral-foreground-2);
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+}
+
+.f-adv-summary::-webkit-details-marker {
+  display: none;
+}
+
+.f-adv-summary::before {
+  content: "▸";
+  display: inline-block;
+  transition: transform var(--duration-fast) var(--curve-easy-ease);
+}
+
+.f-adv-filters[open] > .f-adv-summary::before {
+  transform: rotate(90deg);
+}
+
+.f-adv-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-s);
+  padding-top: var(--space-xs);
+  border-top: 1px solid var(--color-neutral-stroke-3);
 }
 
 .f-field {
@@ -575,6 +653,7 @@ onMounted(() => {
   display: inline-flex;
   align-items: center;
   gap: var(--space-xs);
+  flex-wrap: wrap;
 }
 
 .f-agg-strip {
@@ -630,5 +709,31 @@ onMounted(() => {
   border-radius: var(--radius-small);
   background: var(--color-neutral-background-3);
   color: var(--color-neutral-foreground-2);
+}
+
+@media (pointer: coarse), (max-width: 640px) {
+  .f-adv-summary {
+    min-height: 44px;
+  }
+
+  .f-agg-chip {
+    min-height: 44px;
+    padding: 8px 14px;
+    font-size: var(--font-size-300);
+  }
+}
+
+@media (max-width: 640px) {
+  .f-field,
+  .f-field-period,
+  .f-field-grow,
+  .f-field-op {
+    min-inline-size: 0;
+    flex: 1 1 100%;
+  }
+
+  .f-query-btns {
+    width: 100%;
+  }
 }
 </style>

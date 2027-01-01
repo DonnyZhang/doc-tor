@@ -274,7 +274,7 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.f-doctor-view, .f-doc-sec { display: flex; flex-direction: column; gap: var(--space-xl); }
+.f-doctor-view, .f-doc-sec { display: flex; flex-direction: column; gap: var(--space-xl); min-width: 0; }
 .f-emb-strip {
   display: flex; align-items: center; justify-content: space-between; gap: var(--space-m);
   flex-wrap: wrap; padding: var(--space-m) var(--space-l); border-radius: var(--radius-xlarge);

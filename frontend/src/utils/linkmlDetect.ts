@@ -54,8 +54,6 @@ export function isTaskListFile(pathOrName: string): boolean {
   return base === "task-list.json" || base === "task_list.json";
 }
 
-export const DEFAULT_DRIVE_FOLDER_NAME = "doc-tor-inbox";
-
 const LINKML_OUTPUT_DIR_NAMES = new Set(["linkml", "linklm"]);
 
 /**

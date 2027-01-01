@@ -708,6 +708,7 @@ function previewProps(propsMap: Record<string, unknown>): Array<[string, string]
 
 .f-select-inline {
   width: auto;
+  max-width: 100%;
   min-inline-size: 170px;
   min-block-size: 28px;
   padding-block: 3px;
@@ -747,5 +748,18 @@ function previewProps(propsMap: Record<string, unknown>): Array<[string, string]
   border-radius: var(--radius-small);
   background: var(--color-neutral-background-3);
   color: var(--color-neutral-foreground-2);
+}
+
+@media (max-width: 640px) {
+  .f-select-inline {
+    width: 100%;
+    min-inline-size: 0;
+  }
+
+  .f-field,
+  .f-field-sm {
+    min-inline-size: 0;
+    flex: 1 1 100%;
+  }
 }
 </style>

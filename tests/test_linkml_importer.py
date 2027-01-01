@@ -619,8 +619,11 @@ def test_invalid_yaml_and_invalid_linkml_schema_raise_import_error(tmp_path: Pat
         with pytest.raises(LinkMLImportError, match="empty"):
             importer.parse_yaml_pair("", "entities: []")
 
-        with pytest.raises(LinkMLImportError, match="empty"):
-            importer.parse_yaml_pair("id: x", "   ")
+        # Blank data_yaml is optional and synthesizes minimal schema-only data payload
+        s_only, d_only = importer.parse_yaml_pair("id: x", "   ")
+        assert s_only == {"id": "x"}
+        assert d_only["entities"] == []
+        assert d_only["stateful_links"] == []
 
         with pytest.raises(LinkMLImportError, match="Invalid schema YAML"):
             importer.parse_yaml_pair("id: [unclosed", "entities: []")

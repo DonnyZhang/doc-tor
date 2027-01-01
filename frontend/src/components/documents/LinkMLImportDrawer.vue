@@ -51,7 +51,7 @@ const documentTitle = ref("");
 const sourceUrl = ref("");
 
 const canSubmitImport = computed(
-  () => Boolean(schemaYaml.value.trim() && dataYaml.value.trim()),
+  () => Boolean(schemaYaml.value.trim()),
 );
 
 async function readTextFile(file: File): Promise<string> {
@@ -111,18 +111,18 @@ function resetImportForm() {
 }
 
 const importAction = useAsyncAction(async () => {
-  if (!schemaYaml.value.trim() || !dataYaml.value.trim()) {
+  if (!schemaYaml.value.trim()) {
     toast.warning(
       pick(
-        "请同时提供 Schema YAML 与 Data YAML 内容（支持 .yaml/.yml、.linkml.yaml、.schema.linkml.yaml、.data.yaml）",
-        "Both Schema YAML and Data YAML contents are required.",
+        "请提供 LinkML Schema 或单文件复合包 YAML 内容（Data YAML 为可选）",
+        "Schema or bundle YAML content is required (Data YAML is optional).",
       ),
     );
     return;
   }
   const res = await documentsApi.importLinkML({
     schema_yaml: schemaYaml.value,
-    data_yaml: dataYaml.value,
+    data_yaml: dataYaml.value.trim() || undefined,
     document_id: documentId.value.trim() || undefined,
     document_title: documentTitle.value.trim() || undefined,
     source_url: sourceUrl.value.trim() || undefined,
@@ -131,8 +131,8 @@ const importAction = useAsyncAction(async () => {
   const domainText = res.domains.length ? res.domains.join(", ") : "-";
   toast.success(
     pick(
-      `LinkML 导入完成（Rev #${res.ontology_revision}）：实体 ${res.entities_upserted}（合并 ${res.entities_merged}）· 关系 ${res.links_upserted} · 规则 ${res.rules_upserted} · 约束 ${res.constraints_upserted} · 业务域 ${domainText}`,
-      `LinkML imported (Rev #${res.ontology_revision}): ${res.entities_upserted} entities (${res.entities_merged} merged), ${res.links_upserted} links, ${res.rules_upserted} rules, ${res.constraints_upserted} constraints.`,
+      `LinkML 导入完成（Rev #${res.ontology_revision}）：类型 ${res.object_types_upserted} · 实体 ${res.entities_upserted}（合并 ${res.entities_merged}）· 关系 ${res.links_upserted} · 规则 ${res.rules_upserted} · 约束 ${res.constraints_upserted} · 业务域 ${domainText}`,
+      `LinkML imported (Rev #${res.ontology_revision}): ${res.object_types_upserted} types, ${res.entities_upserted} entities (${res.entities_merged} merged), ${res.links_upserted} links, ${res.rules_upserted} rules, ${res.constraints_upserted} constraints.`,
     ),
   );
   if (res.validation_warnings?.length) {
@@ -175,8 +175,8 @@ watch(
     :title="pick('导入 LinkML 结果', 'Import LinkML Package')"
     :subtitle="
       pick(
-        '上传或粘贴成对 Schema 与 Data 文件（支持 .yaml/.yml、.linkml.yaml、.schema.linkml.yaml、.data.yaml），幂等合入本体库。',
-        'Upload or paste paired LinkML YAML packages (.yaml/.yml, .linkml.yaml, .schema.linkml.yaml, .data.yaml) to merge into the ontology.',
+        '上传或粘贴 LinkML Schema / 单文件复合包，或搭配成对 Data YAML（Data 可留空），幂等合入本体库。',
+        'Upload or paste LinkML Schema / bundle YAML, optionally paired with Data YAML, to merge idempotently into the ontology.',
       )
     "
     @update:open="emit('update:open', $event)"
@@ -212,6 +212,8 @@ watch(
         <input
           v-model="sourceUrl"
           type="url"
+          inputmode="url"
+          enterkeyhint="done"
           class="f-input"
           placeholder="https://x.com/..."
         />
@@ -220,7 +222,7 @@ watch(
       <div class="f-yaml-block">
         <div class="f-yaml-head">
           <span class="f-label">
-            1. {{ pick("元模型 Schema", "LinkML Schema") }} (<code>.schema.linkml.yaml</code>)
+            1. {{ pick("元模型 Schema / 单文件复合包", "LinkML Schema / Bundle") }} (<code>.schema.linkml.yaml</code>)
           </span>
           <div class="f-yaml-head-actions">
             <FluentBadge v-if="schemaFilename" tone="info" shape="rounded">
@@ -244,7 +246,7 @@ watch(
           class="f-textarea f-mono-area"
           rows="9"
           spellcheck="false"
-          :placeholder="pick('粘贴或上传 <doc_id>.schema.linkml.yaml 内容...', 'Paste or load <doc_id>.schema.linkml.yaml...')"
+          :placeholder="pick('粘贴或上传 <doc_id>.schema.linkml.yaml 或单文件 LinkML YAML...', 'Paste or load <doc_id>.schema.linkml.yaml or standalone LinkML YAML...')"
           required
         />
       </div>
@@ -252,7 +254,7 @@ watch(
       <div class="f-yaml-block">
         <div class="f-yaml-head">
           <span class="f-label">
-            2. {{ pick("结构化实例数据", "Structured Instance Data") }} (<code>.data.yaml</code>)
+            2. {{ pick("结构化实例数据（可选）", "Structured Instance Data (optional)") }} (<code>.data.yaml</code>)
           </span>
           <div class="f-yaml-head-actions">
             <FluentBadge v-if="dataFilename" tone="info" shape="rounded">
@@ -274,10 +276,9 @@ watch(
           v-model="dataYaml"
           name="data_yaml"
           class="f-textarea f-mono-area"
-          rows="10"
+          rows="8"
           spellcheck="false"
-          :placeholder="pick('粘贴或上传 <doc_id>.data.yaml 内容...', 'Paste or load <doc_id>.data.yaml...')"
-          required
+          :placeholder="pick('可选：粘贴或上传成对 <doc_id>.data.yaml（纯 Schema 或复合包导入时可留空）...', 'Optional: paste or load paired <doc_id>.data.yaml (leave blank for schema-only or bundle YAML)...')"
         />
       </div>
     </form>
@@ -369,6 +370,14 @@ watch(
   font-size: 12.5px;
   line-height: 1.5;
   tab-size: 2;
+}
+
+@media (pointer: coarse), (max-width: 640px) {
+  .f-file-trigger {
+    min-height: 44px;
+    padding: 8px 14px;
+    font-size: var(--font-size-300);
+  }
 }
 
 @media (max-width: 640px) {

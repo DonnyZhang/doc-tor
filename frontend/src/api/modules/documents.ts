@@ -34,7 +34,7 @@ export interface IngestUrlPayload {
 
 export interface ImportLinkMLPayload {
   schema_yaml: string;
-  data_yaml: string;
+  data_yaml?: string;
   document_id?: string;
   document_title?: string;
   source_url?: string;
@@ -130,7 +130,7 @@ export const documentsApi = {
   importLinkML(payload: ImportLinkMLPayload): Promise<LinkMLImportResult> {
     const body: Record<string, unknown> = {
       schema_yaml: payload.schema_yaml,
-      data_yaml: payload.data_yaml,
+      data_yaml: payload.data_yaml ?? "",
       ...(payload.document_id?.trim() ? { document_id: payload.document_id.trim() } : {}),
       ...(payload.document_title?.trim() ? { document_title: payload.document_title.trim() } : {}),
       ...(payload.source_url?.trim() ? { source_url: payload.source_url.trim() } : {}),

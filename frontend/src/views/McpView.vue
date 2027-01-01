@@ -251,24 +251,28 @@ async function runExample(ex: McpExampleDoc) {
 </template>
 
 <style scoped>
-.f-mcp-view, .f-mcp-stack, .f-catalog-group { display: flex; flex-direction: column; gap: var(--space-l); }
+.f-mcp-view, .f-mcp-stack, .f-catalog-group { display: flex; flex-direction: column; gap: var(--space-l); min-width: 0; }
 .f-catalog-group { gap: var(--space-s); }
-.f-title-row, .f-code-actions { display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.f-title-row, .f-code-actions { display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
+.f-title-row :deep(.f-badge) { max-width: 100%; }
 .f-endpoint-strip {
   display: flex; align-items: center; justify-content: space-between; gap: var(--space-m);
   flex-wrap: wrap; padding: var(--space-m) var(--space-l); border-radius: var(--radius-xlarge);
-  background: var(--color-neutral-background-2);
+  background: var(--color-neutral-background-2); min-width: 0;
 }
-.f-endpoint-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.f-endpoint-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; max-width: 100%; }
 .f-endpoint-item code { overflow-wrap: anywhere; }
-.f-code-section { display: flex; flex-direction: column; gap: var(--space-xs); }
-.f-code-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-s); flex-wrap: wrap; }
-.f-section-h2 { margin: 0; font-size: var(--font-size-400); font-weight: var(--font-weight-semibold); }
-.f-params-text { font-size: var(--font-size-200); color: var(--color-neutral-foreground-3); font-family: var(--font-family-mono); }
+.f-code-section { display: flex; flex-direction: column; gap: var(--space-xs); min-width: 0; }
+.f-code-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-s); flex-wrap: wrap; min-width: 0; }
+.f-section-h2 { margin: 0; font-size: var(--font-size-400); font-weight: var(--font-weight-semibold); min-width: 0; }
+.f-params-text { font-size: var(--font-size-200); color: var(--color-neutral-foreground-3); font-family: var(--font-family-mono); overflow-wrap: anywhere; }
 .f-code-pre {
   margin: 0; padding: var(--space-m) var(--space-l); border-radius: var(--radius-xlarge);
   background: var(--color-neutral-background-2); font-size: var(--font-size-200);
   line-height: 1.55; overflow-x: auto; max-width: 100%;
 }
 .f-code-out { max-height: 300px; overflow-y: auto; border-inline-start: 3px solid var(--color-brand-background); }
+@media (max-width: 480px) {
+  .f-title-row :deep(.f-badge) { white-space: normal; line-height: 1.35; text-align: left; }
+}
 </style>

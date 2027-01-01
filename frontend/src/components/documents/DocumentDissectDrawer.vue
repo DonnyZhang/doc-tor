@@ -843,6 +843,7 @@ async function copyJson() {
               <input
                 v-model="entityQuery"
                 type="search"
+                enterkeyhint="search"
                 class="f-input f-search-input"
                 :aria-label="pick('筛选实体、类、槽位或枚举', 'Filter entities, classes, slots, or enums')"
                 :placeholder="pick('搜索类 / 槽位 / 类型 / 枚举值…', 'Filter classes, slots, ranges, enums…')"

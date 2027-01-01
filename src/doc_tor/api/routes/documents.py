@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -16,7 +15,10 @@ from doc_tor.api.drive_helpers import (
     extract_drive_headers,
     map_drive_http_error,
     reject_linkml_artifact_if_needed,
+    require_drive_folder,
+    require_drive_token,
 )
+from doc_tor.drive.staging import sanitize_utf8_filename
 from doc_tor.ingestion.markdown_normalizer import build_document_markdown_export
 from doc_tor.ingestion.url_loader import UrlFetchError
 from doc_tor.models.document import Document, DocumentFormat
@@ -49,16 +51,6 @@ def _map_drive_http_error(exc: DriveSyncError) -> HTTPException:
     return map_drive_http_error(exc)
 
 
-def _safe_text_filename(title: str, fmt: DocumentFormat) -> str:
-    cleaned = re.sub(r'[\\/:*?"<>|\r\n]+', "_", (title or "").strip()).strip(" ._")
-    if not cleaned:
-        cleaned = "document"
-    ext = _FORMAT_EXTENSIONS.get(fmt.value, ".md")
-    if not cleaned.lower().endswith(ext):
-        cleaned = f"{cleaned[:120]}{ext}"
-    return cleaned
-
-
 class TextIngestRequest(BaseModel):
     title: str
     content: str
@@ -86,7 +78,7 @@ class UrlIngestRequest(BaseModel):
 
 class ImportLinkMLRequest(BaseModel):
     schema_yaml: str
-    data_yaml: str
+    data_yaml: str = ""
     document_id: str | None = None
     document_title: str = ""
     source_url: str = ""
@@ -151,25 +143,32 @@ async def ingest_text(payload: TextIngestRequest, request: Request) -> dict[str,
     )
 
     if should_save_drive:
-        if not hdr_token or not target_folder_id:
-            raise HTTPException(
-                status_code=401,
-                detail=(
-                    "Google Drive storage is enabled but missing OAuth token or folder ID "
-                    "(请先重新授权 Google Drive 后再保存文档)."
-                ),
+        drive_token = require_drive_token(hdr_token)
+        target_folder_id = require_drive_folder(target_folder_id)
+        if payload.format in {DocumentFormat.MARKDOWN, DocumentFormat.TEXT}:
+            filename = sanitize_utf8_filename(payload.title, ext=".md")
+            canonical_md = build_document_markdown_export(
+                title=payload.title,
+                markdown=payload.content,
+                metadata=merged_metadata,
+                fmt=payload.format.value,
             )
-        filename = _safe_text_filename(payload.title, payload.format)
-        data_bytes = payload.content.encode("utf-8")
+            data_bytes = canonical_md.encode("utf-8")
+        else:
+            ext = _FORMAT_EXTENSIONS.get(payload.format.value, ".md")
+            filename = sanitize_utf8_filename(payload.title, ext=ext)
+            data_bytes = payload.content.encode("utf-8")
         try:
             remote, watch = await run_in_threadpool(
-                kb.drive.upload_user_file,
-                access_token=hdr_token,
+                kb.drive.stage_temp_file_and_upload_to_drive,
+                access_token=drive_token,
                 folder_id=target_folder_id,
                 folder_name=target_folder_name,
                 filename=filename,
                 data=data_bytes,
             )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except DriveSyncError as exc:
             raise _map_drive_http_error(exc) from exc
 
@@ -208,6 +207,14 @@ async def ingest_text(payload: TextIngestRequest, request: Request) -> dict[str,
                 ingest_res=res,
             )
         res["drive_file"] = remote.model_dump(mode="json")
+        res["drive_sync"] = {
+            "uploaded": True,
+            "folder_id": target_folder_id,
+            "folder_name": watch.name,
+            "file_id": remote.remote_file_id,
+            "filename": remote.name,
+            "temp_file_deleted": True,
+        }
         return res
 
     plain_kwargs: dict[str, Any] = {
@@ -236,14 +243,8 @@ async def ingest_url(payload: UrlIngestRequest, request: Request) -> dict[str, A
         else bool(hdr_token and target_folder_id)
     )
     if should_save_drive:
-        if not hdr_token or not target_folder_id:
-            raise HTTPException(
-                status_code=401,
-                detail=(
-                    "Google Drive storage is enabled but missing OAuth token or folder ID "
-                    "(请先重新授权 Google Drive 后再保存网页文档)."
-                ),
-            )
+        drive_token = require_drive_token(hdr_token)
+        target_folder_id = require_drive_folder(target_folder_id)
         try:
             fetched_title, markdown, fetch_meta = await run_in_threadpool(
                 kb.url_loader.fetch, payload.url
@@ -254,19 +255,6 @@ async def ingest_url(payload: UrlIngestRequest, request: Request) -> dict[str, A
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
         resolved_title = (payload.title or "").strip() or fetched_title
-        filename = _safe_text_filename(resolved_title, DocumentFormat.MARKDOWN)
-        try:
-            remote, watch = await run_in_threadpool(
-                kb.drive.upload_user_file,
-                access_token=hdr_token,
-                folder_id=target_folder_id,
-                folder_name=target_folder_name,
-                filename=filename,
-                data=markdown.encode("utf-8"),
-            )
-        except DriveSyncError as exc:
-            raise _map_drive_http_error(exc) from exc
-
         combined_meta = {**fetch_meta, **merged_metadata}
         fetch_tags = fetch_meta.get("tags") if isinstance(fetch_meta.get("tags"), list) else []
         user_tags = (
@@ -275,9 +263,31 @@ async def ingest_url(payload: UrlIngestRequest, request: Request) -> dict[str, A
         all_tags = _normalize_tags([*fetch_tags, *user_tags])
         if all_tags:
             combined_meta["tags"] = all_tags
+        combined_meta["source_url"] = payload.url
+
+        canonical_md = build_document_markdown_export(
+            title=resolved_title,
+            markdown=markdown,
+            metadata=combined_meta,
+            fmt="markdown",
+        )
+        filename = sanitize_utf8_filename(resolved_title, ext=".md")
+        try:
+            remote, watch = await run_in_threadpool(
+                kb.drive.stage_temp_file_and_upload_to_drive,
+                access_token=drive_token,
+                folder_id=target_folder_id,
+                folder_name=target_folder_name,
+                filename=filename,
+                data=canonical_md.encode("utf-8"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except DriveSyncError as exc:
+            raise _map_drive_http_error(exc) from exc
+
         combined_meta.update(
             {
-                "source_url": payload.url,
                 "storage_backend": "google_drive_api",
                 "drive_file_id": remote.remote_file_id,
                 "drive_folder_id": target_folder_id,
@@ -310,6 +320,14 @@ async def ingest_url(payload: UrlIngestRequest, request: Request) -> dict[str, A
                 ingest_res=res,
             )
         res["drive_file"] = remote.model_dump(mode="json")
+        res["drive_sync"] = {
+            "uploaded": True,
+            "folder_id": target_folder_id,
+            "folder_name": watch.name,
+            "file_id": remote.remote_file_id,
+            "filename": remote.name,
+            "temp_file_deleted": True,
+        }
         return res
 
     url_kwargs: dict[str, Any] = {
@@ -384,23 +402,20 @@ async def upload_document(
     source_path: str | None = None
 
     if should_save_drive:
-        if not hdr_token or not target_folder_id:
-            raise HTTPException(
-                status_code=401,
-                detail=(
-                    "Google Drive storage is enabled but missing OAuth token or folder ID "
-                    "(请先重新授权 Google Drive 后再上传文件)."
-                ),
-            )
+        drive_token = require_drive_token(hdr_token)
+        target_folder_id = require_drive_folder(target_folder_id)
+        safe_upload_name = sanitize_utf8_filename(filename, ext="")
         try:
             remote_file, bound_watch = await run_in_threadpool(
-                kb.drive.upload_user_file,
-                access_token=hdr_token,
+                kb.drive.stage_temp_file_and_upload_to_drive,
+                access_token=drive_token,
                 folder_id=target_folder_id,
                 folder_name=target_folder_name,
-                filename=filename,
+                filename=safe_upload_name,
                 data=data,
             )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except DriveSyncError as exc:
             raise _map_drive_http_error(exc) from exc
 
@@ -444,6 +459,14 @@ async def upload_document(
                 ingest_res=res,
             )
         res["drive_file"] = remote_file.model_dump(mode="json")
+        res["drive_sync"] = {
+            "uploaded": True,
+            "folder_id": target_folder_id,
+            "folder_name": bound_watch.name,
+            "file_id": remote_file.remote_file_id,
+            "filename": remote_file.name,
+            "temp_file_deleted": True,
+        }
 
     return res
 
@@ -453,7 +476,7 @@ async def import_linkml_package(
     payload: ImportLinkMLRequest,
     request: Request,
 ) -> dict[str, Any]:
-    """Validate and idempotently import a paired LinkML schema + data YAML package."""
+    """Validate and idempotently import a paired, schema-only, or bundle LinkML YAML package."""
     kb = _kb(request)
     try:
         res = await run_in_threadpool(
@@ -570,7 +593,7 @@ def get_document_markdown(
     )
     headers: dict[str, str] = {}
     if download:
-        safe_name = _safe_text_filename(doc.title, DocumentFormat.MARKDOWN)
+        safe_name = sanitize_utf8_filename(doc.title, ext=".md")
         encoded = quote(safe_name)
         headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{encoded}"
     return Response(

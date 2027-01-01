@@ -48,7 +48,21 @@ const linksResult = ref<PagedOntologyResponse<OntologyLinkRecord> | null>(null);
 const currentPageToken = ref<string | null>(null);
 const tokenHistory = ref<Array<string | null>>([]);
 const linksError = ref<string | null>(null);
+const filtersExpanded = ref(
+  typeof window === "undefined" || typeof window.matchMedia !== "function"
+    ? true
+    : !window.matchMedia("(max-width: 640px)").matches,
+);
 let linksSeq = 0;
+
+const activeSecondaryFilterCount = computed(() => {
+  let count = 0;
+  if (domainFilter.value) count += 1;
+  if (linkTypeFilter.value) count += 1;
+  if (statusFilter.value) count += 1;
+  if (conditionOnly.value) count += 1;
+  return count;
+});
 
 function clearPagination() {
   currentPageToken.value = null;
@@ -256,47 +270,6 @@ onMounted(() => {
     <search>
       <form class="f-query-form" @submit.prevent="submitFreshLinks">
         <div class="f-query-row">
-          <div class="f-field">
-            <label for="lk-domain-sel" class="f-label">{{ pick("业务域", "Domain") }}</label>
-            <select
-              id="lk-domain-sel"
-              v-model="domainFilter"
-              name="domain"
-              class="f-select"
-              @change="onDomainChange"
-            >
-              <option value="">{{ pick("全部业务域", "All Domains") }}</option>
-              <option v-for="d in domains" :key="d.api_name" :value="d.api_name">
-                {{ d.display_name }}
-              </option>
-            </select>
-          </div>
-
-          <div class="f-field">
-            <label for="lk-type-sel" class="f-label">{{ pick("关系类型 (LinkType)", "LinkType") }}</label>
-            <select id="lk-type-sel" v-model="linkTypeFilter" name="link_type" class="f-select">
-              <option value="">{{ pick("全部关系类型", "All LinkTypes") }}</option>
-              <option v-for="lt in linkTypes" :key="lt.api_name" :value="lt.api_name">
-                {{ lt.api_name }} ({{ lt.link_count }})
-              </option>
-            </select>
-          </div>
-
-          <div class="f-field">
-            <label for="lk-status-sel" class="f-label">{{ pick("边状态", "Link Status") }}</label>
-            <select id="lk-status-sel" v-model="statusFilter" name="status" class="f-select">
-              <option value="">{{ pick("全部状态", "All Statuses") }}</option>
-              <option value="required">required</option>
-              <option value="conditional">conditional</option>
-              <option value="prohibited">prohibited</option>
-              <option value="active">active</option>
-              <option value="deprecated">deprecated</option>
-              <option value="planned">planned</option>
-              <option value="inactive">inactive</option>
-              <option value="unknown">unknown</option>
-            </select>
-          </div>
-
           <div class="f-field f-field-grow">
             <label for="lk-keyword-in" class="f-label">{{ pick("关系/实体/条件关键词", "Keyword") }}</label>
             <input
@@ -304,6 +277,7 @@ onMounted(() => {
               v-model="keyword"
               name="q"
               type="search"
+              enterkeyhint="search"
               class="f-input"
               autocorrect="off"
               autocapitalize="none"
@@ -311,17 +285,76 @@ onMounted(() => {
               :placeholder="pick('搜索源实体、目标实体、条件或原文...', 'Search endpoints, condition, evidence...')"
             />
           </div>
-        </div>
 
-        <div class="f-query-row">
-          <label class="f-check-inline" for="lk-cond-only">
-            <input id="lk-cond-only" v-model="conditionOnly" type="checkbox" name="has_condition" />
-            <span>{{ pick("仅显示带前置触发条件的边", "Conditional links only") }}</span>
-          </label>
           <FluentButton type="submit" appearance="primary" :loading="runLinksAction.loading.value">
             {{ pick("查询关系边", "Query Links") }}
           </FluentButton>
         </div>
+
+        <details
+          class="f-adv-filters"
+          :open="filtersExpanded"
+          @toggle="filtersExpanded = ($event.target as HTMLDetailsElement).open"
+        >
+          <summary class="f-adv-summary">
+            <span>{{ pick("高级筛选（业务域 / 关系类型 / 状态 / 条件边）", "Advanced Filters (Domain / LinkType / Status / Conditional)") }}</span>
+            <FluentBadge v-if="activeSecondaryFilterCount > 0" tone="brand" shape="pill">
+              {{ activeSecondaryFilterCount }}
+            </FluentBadge>
+          </summary>
+
+          <div class="f-adv-body">
+            <div class="f-query-row">
+              <div class="f-field">
+                <label for="lk-domain-sel" class="f-label">{{ pick("业务域", "Domain") }}</label>
+                <select
+                  id="lk-domain-sel"
+                  v-model="domainFilter"
+                  name="domain"
+                  class="f-select"
+                  @change="onDomainChange"
+                >
+                  <option value="">{{ pick("全部业务域", "All Domains") }}</option>
+                  <option v-for="d in domains" :key="d.api_name" :value="d.api_name">
+                    {{ d.display_name }}
+                  </option>
+                </select>
+              </div>
+
+              <div class="f-field">
+                <label for="lk-type-sel" class="f-label">{{ pick("关系类型 (LinkType)", "LinkType") }}</label>
+                <select id="lk-type-sel" v-model="linkTypeFilter" name="link_type" class="f-select">
+                  <option value="">{{ pick("全部关系类型", "All LinkTypes") }}</option>
+                  <option v-for="lt in linkTypes" :key="lt.api_name" :value="lt.api_name">
+                    {{ lt.api_name }} ({{ lt.link_count }})
+                  </option>
+                </select>
+              </div>
+
+              <div class="f-field">
+                <label for="lk-status-sel" class="f-label">{{ pick("边状态", "Link Status") }}</label>
+                <select id="lk-status-sel" v-model="statusFilter" name="status" class="f-select">
+                  <option value="">{{ pick("全部状态", "All Statuses") }}</option>
+                  <option value="required">required</option>
+                  <option value="conditional">conditional</option>
+                  <option value="prohibited">prohibited</option>
+                  <option value="active">active</option>
+                  <option value="deprecated">deprecated</option>
+                  <option value="planned">planned</option>
+                  <option value="inactive">inactive</option>
+                  <option value="unknown">unknown</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="f-query-row">
+              <label class="f-check-inline" for="lk-cond-only">
+                <input id="lk-cond-only" v-model="conditionOnly" type="checkbox" name="has_condition" />
+                <span>{{ pick("仅显示带前置触发条件的边", "Conditional links only") }}</span>
+              </label>
+            </div>
+          </div>
+        </details>
       </form>
     </search>
 
@@ -656,6 +689,7 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   gap: var(--space-l);
+  min-width: 0;
 }
 
 .f-query-form,
@@ -666,6 +700,48 @@ onMounted(() => {
   padding: var(--space-m);
   border-radius: var(--radius-large);
   background: var(--color-neutral-background-2);
+  min-width: 0;
+}
+
+.f-adv-filters {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-s);
+}
+
+.f-adv-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  font-size: var(--font-size-200);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-neutral-foreground-2);
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+}
+
+.f-adv-summary::-webkit-details-marker {
+  display: none;
+}
+
+.f-adv-summary::before {
+  content: "▸";
+  display: inline-block;
+  transition: transform var(--duration-fast) var(--curve-easy-ease);
+}
+
+.f-adv-filters[open] > .f-adv-summary::before {
+  transform: rotate(90deg);
+}
+
+.f-adv-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-s);
+  padding-top: var(--space-xs);
+  border-top: 1px solid var(--color-neutral-stroke-3);
 }
 
 .f-around-head {
@@ -839,5 +915,26 @@ onMounted(() => {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+@media (pointer: coarse), (max-width: 640px) {
+  .f-adv-summary {
+    min-height: 44px;
+  }
+
+  .f-target-pill {
+    min-height: 44px;
+    padding: 8px 12px;
+    font-size: var(--font-size-300);
+  }
+}
+
+@media (max-width: 640px) {
+  .f-field,
+  .f-field-grow,
+  .f-field-sm {
+    min-inline-size: 0;
+    flex: 1 1 100%;
+  }
 }
 </style>

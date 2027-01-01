@@ -22,18 +22,18 @@
 
   /* --- Neutral Surfaces (Mica / Smoke / Elevated Card) --- */
   --color-neutral-background-1: #ffffff;
-  --color-neutral-background-1-hover: #f6f6f6;
+  --color-neutral-background-1-hover: #f5f5f5;
   --color-neutral-background-1-pressed: #e6e6e6;
   --color-neutral-background-1-selected: #ededed;
-  --color-neutral-background-2: #f9f9f9;
-  --color-neutral-background-3: #f4f4f4;
-  --color-neutral-background-4: #efefef;
-  --color-neutral-background-5: #e6e6e6;
+  --color-neutral-background-2: #faf9f8;
+  --color-neutral-background-3: #f3f2f1;
+  --color-neutral-background-4: #edebe9;
+  --color-neutral-background-5: #e1dfdd;
   --color-neutral-background-subtle: transparent;
   --color-neutral-background-subtle-hover: rgba(0, 0, 0, 0.04);
   --color-neutral-background-subtle-pressed: rgba(0, 0, 0, 0.07);
   --color-neutral-background-subtle-selected: rgba(15, 108, 189, 0.08);
-  --color-neutral-acrylic: rgba(255, 255, 255, 0.84);
+  --color-neutral-acrylic: rgba(255, 255, 255, 0.88);
   --color-neutral-backdrop: rgba(0, 0, 0, 0.34);
 
   /* --- Neutral Foregrounds (3 quiet text roles >= 4.5:1 on light canvas) --- */
@@ -104,6 +104,7 @@
   --radius-medium: 4px;
   --radius-large: 6px;
   --radius-xlarge: 8px;
+  --radius-sheet: 16px;
   --radius-circular: 9999px;
 
   /* --- Fluent 2 Spacing Scale --- */
@@ -134,12 +135,17 @@
   --curve-decelerate: cubic-bezier(0.1, 0.9, 0.2, 1);
   --curve-easy-ease: cubic-bezier(0.33, 0, 0.67, 1);
 
-  /* --- Shell Layout Constants --- */
+  /* --- Shell Layout Constants & Safe Area Insets --- */
   --sidebar-w: 240px;
   --topbar-h: 52px;
-  --drawer-w-sm: min(440px, 94vw);
-  --drawer-w-md: min(620px, 94vw);
-  --drawer-w-lg: min(860px, 96vw);
+  --bottom-nav-h: 58px;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --drawer-w-sm: min(440px, 94dvw);
+  --drawer-w-md: min(620px, 94dvw);
+  --drawer-w-lg: min(860px, 96dvw);
 }
 
 :root[data-theme="dark"] {
@@ -158,18 +164,18 @@
   --color-brand-stroke-1: #479ef5;
   --color-brand-stroke-2: #1b4f7c;
 
-  --color-neutral-background-1: #212121;
+  --color-neutral-background-1: #1f1f1f;
   --color-neutral-background-1-hover: #2b2b2b;
   --color-neutral-background-1-pressed: #1a1a1a;
   --color-neutral-background-1-selected: #303030;
-  --color-neutral-background-2: #1b1b1b;
+  --color-neutral-background-2: #292929;
   --color-neutral-background-3: #161616;
   --color-neutral-background-4: #121212;
-  --color-neutral-background-5: #2c2c2c;
+  --color-neutral-background-5: #333333;
   --color-neutral-background-subtle-hover: rgba(255, 255, 255, 0.06);
   --color-neutral-background-subtle-pressed: rgba(255, 255, 255, 0.1);
   --color-neutral-background-subtle-selected: rgba(71, 158, 245, 0.16);
-  --color-neutral-acrylic: rgba(27, 27, 27, 0.88);
+  --color-neutral-acrylic: rgba(31, 31, 31, 0.88);
   --color-neutral-backdrop: rgba(0, 0, 0, 0.56);
 
   --color-neutral-foreground-1: #f5f5f5;

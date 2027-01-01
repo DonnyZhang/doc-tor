@@ -24,4 +24,8 @@ export const router = createRouter({
     { path: "/presets", redirect: "/docs/presets" },
     { path: "/:pathMatch(.*)*", redirect: "/ontology" },
   ],
+  scrollBehavior(_to, _from, savedPosition) {
+    if (savedPosition) return savedPosition;
+    return { top: 0, left: 0 };
+  },
 });

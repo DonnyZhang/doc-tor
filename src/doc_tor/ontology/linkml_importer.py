@@ -791,20 +791,32 @@ def _collect_schema_slot_defs(
     classes_dict: dict[str, Any],
     slots_dict: dict[str, Any],
 ) -> tuple[list[str], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Walk `is_a` chain (keeping abstract base domain classes, skipping helpers)."""
+    """Walk `is_a` and `mixins` chains (keeping abstract base domain classes, skipping helpers)."""
     chain: list[dict[str, Any]] = []
     visited: set[str] = set()
-    curr: str | None = cls_name
-    while curr and curr not in visited:
-        visited.add(curr)
-        cdef = classes_dict.get(curr)
+
+    def _collect_ancestors(target: str) -> None:
+        if not target or target in visited:
+            return
+        cdef = classes_dict.get(target)
         if not isinstance(cdef, dict):
-            break
-        if curr == cls_name or curr not in _HELPER_CLASS_NAMES:
-            chain.append(cdef)
+            return
+        visited.add(target)
         parent = cdef.get("is_a")
-        curr = str(parent).strip() if isinstance(parent, str) and parent.strip() else None
-    chain.reverse()
+        if isinstance(parent, str) and parent.strip():
+            _collect_ancestors(parent.strip())
+        raw_mixins = cdef.get("mixins")
+        if isinstance(raw_mixins, list):
+            for mx in raw_mixins:
+                mx_name = str(mx or "").strip()
+                if mx_name:
+                    _collect_ancestors(mx_name)
+        elif isinstance(raw_mixins, str) and raw_mixins.strip():
+            _collect_ancestors(raw_mixins.strip())
+        if target == cls_name or target not in _HELPER_CLASS_NAMES:
+            chain.append(cdef)
+
+    _collect_ancestors(cls_name)
 
     ordered_slot_names: list[str] = []
     merged_usage: dict[str, dict[str, Any]] = {}
@@ -839,6 +851,66 @@ def _collect_schema_slot_defs(
     return ordered_slot_names, merged_usage, inline_attributes
 
 
+_EMBEDDED_BUNDLE_META_KEYS: tuple[str, ...] = (
+    "document_id",
+    "document_title",
+    "schema_id",
+    "domain",
+    "domains",
+    "business_domain",
+    "business_domains",
+)
+_EMBEDDED_BUNDLE_DATA_KEYS: tuple[str, ...] = (
+    "entities",
+    "stateful_links",
+    "links",
+    "constraints",
+)
+
+
+def _extract_or_synthesize_data_dict(schema_obj: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Extract embedded bundle data keys from schema_obj or synthesize minimal schema-only data."""
+    data_obj: dict[str, Any] = {}
+    has_bundle = False
+
+    for meta_key in _EMBEDDED_BUNDLE_META_KEYS:
+        if meta_key in schema_obj and schema_obj[meta_key] not in (None, ""):
+            data_obj[meta_key] = schema_obj[meta_key]
+
+    for list_key in _EMBEDDED_BUNDLE_DATA_KEYS:
+        if list_key in schema_obj:
+            has_bundle = True
+            data_obj[list_key] = schema_obj[list_key]
+
+    # Only copy top-level `rules` into data_obj when they are non-empty data-format rules
+    # (having condition/action rather than LinkML schema preconditions/postconditions).
+    # Omitting `rules` ensures LinkMLImporter._import_rules still processes schema/class rules.
+    raw_rules = schema_obj.get("rules")
+    if isinstance(raw_rules, list) and raw_rules:
+        data_style_rules = [
+            r
+            for r in raw_rules
+            if isinstance(r, dict)
+            and ("action" in r or "condition" in r)
+            and "preconditions" not in r
+            and "postconditions" not in r
+        ]
+        if data_style_rules:
+            has_bundle = True
+            data_obj["rules"] = data_style_rules
+
+    if "entities" not in data_obj:
+        data_obj["entities"] = []
+    if "stateful_links" not in data_obj and "links" not in data_obj:
+        data_obj["stateful_links"] = []
+
+    schema_id = str(schema_obj.get("id") or "").strip()
+    if schema_id and "schema_id" not in data_obj:
+        data_obj["schema_id"] = schema_id
+
+    return data_obj, has_bundle
+
+
 class LinkMLImporter:
     """Validate and idempotently merge paired LinkML YAML packages into OntologyGraphStore."""
 
@@ -846,26 +918,39 @@ class LinkMLImporter:
         self.graph_store = graph_store
 
     def parse_yaml_pair(
-        self, schema_yaml: str, data_yaml: str
+        self, schema_yaml: str, data_yaml: str = ""
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Parse paired LinkML schema & data YAML strings into Python dicts."""
+        """Parse LinkML schema YAML and optional data YAML strings into Python dicts.
+
+        When ``data_yaml`` is blank, automatically extracts embedded bundle keys
+        (``entities`` / ``stateful_links`` / ``links`` / ``constraints`` / data-style ``rules``)
+        if present in ``schema_yaml``, otherwise synthesizes minimal
+        ``{"entities": [], "stateful_links": []}`` (omitting ``rules`` so schema/class rules
+        still run cleanly).
+        """
         if not isinstance(schema_yaml, str) or not schema_yaml.strip():
             raise LinkMLImportError("Schema YAML is empty.")
-        if not isinstance(data_yaml, str) or not data_yaml.strip():
-            raise LinkMLImportError("Data YAML is empty.")
 
         try:
             schema_obj = yaml.safe_load(schema_yaml)
         except yaml.YAMLError as exc:
             raise LinkMLImportError(f"Invalid schema YAML: {exc}") from exc
 
+        if not isinstance(schema_obj, dict) or not schema_obj:
+            raise LinkMLImportError("Schema YAML must parse to a non-empty YAML mapping.")
+
+        if data_yaml is None or (isinstance(data_yaml, str) and not data_yaml.strip()):
+            data_obj, _ = _extract_or_synthesize_data_dict(schema_obj)
+            return schema_obj, data_obj
+
+        if not isinstance(data_yaml, str):
+            raise LinkMLImportError("Data YAML must be a YAML string.")
+
         try:
             data_obj = yaml.safe_load(data_yaml)
         except yaml.YAMLError as exc:
             raise LinkMLImportError(f"Invalid data YAML: {exc}") from exc
 
-        if not isinstance(schema_obj, dict) or not schema_obj:
-            raise LinkMLImportError("Schema YAML must parse to a non-empty YAML mapping.")
         if not isinstance(data_obj, dict):
             raise LinkMLImportError("Data YAML must parse to a YAML mapping.")
 
@@ -1028,7 +1113,7 @@ class LinkMLImporter:
         self,
         *,
         schema_yaml: str,
-        data_yaml: str,
+        data_yaml: str = "",
         document_id: str | None = None,
         document_title: str = "",
         source_url: str = "",
@@ -1038,7 +1123,7 @@ class LinkMLImporter:
         parsed_data: dict[str, Any] | None = None,
         validation_result: list[str] | None = None,
     ) -> LinkMLImportResult:
-        """Validate and idempotently merge a LinkML schema + data YAML pair into the graph store."""
+        """Validate and idempotently merge a LinkML schema + optional data YAML into graph store."""
         if parsed_schema is not None and parsed_data is not None:
             schema_dict, data_dict = parsed_schema, parsed_data
         else:
@@ -1048,6 +1133,17 @@ class LinkMLImporter:
             warnings = list(validation_result)
         else:
             warnings = self.validate_package(schema_dict, data_dict)
+
+        raw_data_yaml = data_yaml if isinstance(data_yaml, str) else ""
+        if raw_data_yaml.strip():
+            effective_data_yaml = raw_data_yaml
+            effective_import_mode = import_mode
+        else:
+            effective_data_yaml = yaml.safe_dump(
+                data_dict, allow_unicode=True, sort_keys=False
+            )
+            has_bundle = any(k in schema_dict for k in _EMBEDDED_BUNDLE_DATA_KEYS)
+            effective_import_mode = import_mode or ("bundle" if has_bundle else "schema_only")
 
         schema_id = str(schema_dict.get("id") or "").strip()
         schema_name = str(schema_dict.get("name") or "").strip()
@@ -1087,15 +1183,15 @@ class LinkMLImporter:
             schema_name=schema_name,
             schema_description=str(schema_dict.get("description") or "").strip(),
             schema_yaml=schema_yaml,
-            data_yaml=data_yaml,
+            data_yaml=effective_data_yaml,
         )
         self.graph_store.db.upsert_document_linkml_package(
             doc_id,
             schema_yaml=schema_yaml,
-            data_yaml=data_yaml,
+            data_yaml=effective_data_yaml,
             schema_id=schema_id,
             schema_name=schema_name,
-            import_mode=import_mode,
+            import_mode=effective_import_mode,
         )
 
         # 1. Domains (collect & ensure base rows exist before document_domains FK link)

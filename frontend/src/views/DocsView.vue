@@ -205,7 +205,7 @@ const rerankerPresets = computed(() =>
 </template>
 
 <style scoped>
-.f-docs-ref, .f-ref-stack { display: flex; flex-direction: column; gap: var(--space-l); }
+.f-docs-ref, .f-ref-stack { display: flex; flex-direction: column; gap: var(--space-l); min-width: 0; }
 .f-sec-heading { margin: 0; font-size: var(--font-size-400); font-weight: var(--font-weight-semibold); }
 .f-preset-title { font-weight: var(--font-weight-semibold); margin-bottom: 4px; }
 .f-preset-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }

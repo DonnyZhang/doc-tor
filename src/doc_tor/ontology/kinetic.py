@@ -742,6 +742,7 @@ def _evaluate_conditional_rules(
     target_ent: EntityInstance | None,
     set_properties: dict[str, Any],
     all_entities: list[EntityInstance],
+    type_ancestors: dict[str, set[str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate `if_then` / conditional `OntologyRule` conditions against `set_properties`."""
     if not set_properties:
@@ -750,6 +751,12 @@ def _evaluate_conditional_rules(
     target_keys = (
         _entity_identity_keys(target_ent.name, target_ent) if target_ent is not None else set()
     )
+    if target_ent is not None and target_ent.entity_type:
+        target_keys |= _entity_identity_keys(target_ent.entity_type, None)
+        if type_ancestors:
+            for anc in type_ancestors.get(target_ent.entity_type, ()):
+                if anc:
+                    target_keys |= _entity_identity_keys(anc, None)
     target_docs = set(target_ent.source_doc_ids) if target_ent is not None else set()
     other_entity_canons = {
         canonicalize_entity_key(e.name)
@@ -877,15 +884,24 @@ def _constraint_matches_entity(
     chk_target: str,
     chk_matched: str,
     target_ent: EntityInstance | None,
+    *,
+    type_ancestors: dict[str, set[str]] | None = None,
 ) -> bool:
     if target_ent is None:
         return True
     t_keys = _entity_identity_keys(target_ent.name, target_ent)
+    type_keys: set[str] = set()
+    if target_ent.entity_type:
+        type_keys |= _entity_identity_keys(target_ent.entity_type, None)
+        if type_ancestors:
+            for anc in type_ancestors.get(target_ent.entity_type, ()):
+                if anc:
+                    type_keys |= _entity_identity_keys(anc, None)
     for label in (chk_matched, chk_target):
         if not label:
             continue
         c_keys = _entity_identity_keys(label, None)
-        if t_keys & c_keys:
+        if (t_keys & c_keys) or (type_keys & c_keys):
             return True
         f_lbl = canonicalize_entity_key(label)
         f_tgt = canonicalize_entity_key(target_ent.name)
@@ -904,6 +920,10 @@ def execute_simulate_change(
 
     current_rev = engine.graph_store.get_ontology_revision()
     doc_to_domains, _, _ = engine._build_domain_maps()
+    reasoner = getattr(engine, "reasoner", None)
+    type_ancestors: dict[str, set[str]] = (
+        reasoner.get_type_ancestors_map() if reasoner is not None else {}
+    )
 
     # Deep-clone ontology state strictly in memory
     baseline_entities: list[EntityInstance] = [
@@ -952,7 +972,9 @@ def execute_simulate_change(
             c
             for c in all_constraints
             if want_dom in [d.lower() for d in doc_to_domains.get(c.document_id, ["general"])]
-            or _constraint_matches_entity(c.target_entity, "", sim_target)
+            or _constraint_matches_entity(
+                c.target_entity, "", sim_target, type_ancestors=type_ancestors
+            )
         ]
         rules = [
             r
@@ -961,7 +983,10 @@ def execute_simulate_change(
             or (
                 sim_target is not None
                 and any(
-                    _constraint_matches_entity(s, "", sim_target) for s in r.subject_entities
+                    _constraint_matches_entity(
+                        s, "", sim_target, type_ancestors=type_ancestors
+                    )
+                    for s in r.subject_entities
                 )
             )
         ]
@@ -1283,6 +1308,7 @@ def execute_simulate_change(
         entities=baseline_entities,
         constraints=constraints,
         links=baseline_links,
+        type_ancestors=type_ancestors,
     )
     simulated_report = engine.evaluator.evaluate(
         scope="simulated",
@@ -1290,6 +1316,7 @@ def execute_simulate_change(
         entities=simulated_entities,
         constraints=constraints,
         links=simulated_links,
+        type_ancestors=type_ancestors,
     )
 
     base_check_by_id = {chk.constraint_id: chk for chk in baseline_report.checks}
@@ -1316,7 +1343,10 @@ def execute_simulate_change(
             base_chk is None
             or base_chk.status != EvaluationStatus.WARNING.value
             or _constraint_matches_entity(
-                sim_chk.target_entity, sim_chk.matched_entity, sim_target
+                sim_chk.target_entity,
+                sim_chk.matched_entity,
+                sim_target,
+                type_ancestors=type_ancestors,
             )
         ):
             soft_warnings.append(dumped)
@@ -1352,6 +1382,7 @@ def execute_simulate_change(
         target_ent=sim_target,
         set_properties=req.set_properties,
         all_entities=simulated_entities,
+        type_ancestors=type_ancestors,
     )
 
     # --- Check 5: Verdict & Human-Readable Summary ---
@@ -1365,6 +1396,7 @@ def execute_simulate_change(
                 str(c.get("target_entity", "")),
                 str(c.get("matched_entity", "")),
                 sim_target,
+                type_ancestors=type_ancestors,
             )
         )
     ]

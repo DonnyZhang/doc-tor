@@ -4,7 +4,6 @@ import FluentButton from "@/components/ui/FluentButton.vue";
 import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
 import { useAuthStore } from "@/stores/auth";
-import { DEFAULT_DRIVE_FOLDER_NAME } from "@/utils/linkmlDetect";
 
 const { pick } = useI18n();
 const toast = useToast();
@@ -25,34 +24,37 @@ const folderLabel = computed(() => {
   return (
     authStore.storageProfile?.driveFolderName?.trim() ||
     authStore.storageProfile?.driveFolderId?.trim() ||
-    DEFAULT_DRIVE_FOLDER_NAME
+    ""
   );
 });
 
 const accountDisplayLabel = computed(() => {
-  if (authStore.isDriveStorageBound) {
+  if (authStore.isDriveStorageBound && folderLabel.value) {
     return folderLabel.value;
   }
-  return authStore.user?.displayName || authStore.user?.email || "Google";
+  return authStore.user?.displayName || authStore.user?.email || pick("Google 账号", "Google Account");
 });
 
 const storageTooltip = computed(() => {
   if (!authStore.isSignedIn) {
-    return pick("使用 Google 账号登录并绑定 Google Drive 存储", "Sign in with Google to use Google Drive storage");
+    return pick("使用 Google 账号登录并绑定 Google Drive 存储", "Sign in with Google to configure Google Drive storage");
   }
-  if (authStore.isDriveStorageReady) {
+  if (authStore.isDriveStorageReady && folderLabel.value) {
     return pick(
-      `默认上传目录：${folderLabel.value}`,
-      `Default Drive folder: ${folderLabel.value}`,
+      `已绑定同步目录：${folderLabel.value}`,
+      `Configured sync folder: ${folderLabel.value}`,
     );
   }
-  if (authStore.isDriveStorageBound) {
+  if (authStore.isDriveStorageBound && folderLabel.value) {
     return pick(
       `已绑定目录 ${folderLabel.value}，点击重新授权访问令牌`,
       `Bound folder ${folderLabel.value}; click to reconnect Drive token`,
     );
   }
-  return pick("尚未配置 Google Drive 存储目录", "Google Drive storage not configured yet");
+  return pick(
+    "尚未配置 Google Drive 同步目录，点击进行设置",
+    "Google Drive sync folder not configured — click to set up",
+  );
 });
 
 async function handleSignIn() {
@@ -83,11 +85,13 @@ async function handleSignIn() {
       v-else-if="!authStore.isSignedIn"
       appearance="secondary"
       size="sm"
+      class="f-signin-trigger"
       :loading="authStore.authBusy"
       :title="storageTooltip"
+      :aria-label="pick('使用 Google 账号登录', 'Sign in with Google')"
       @click="handleSignIn"
     >
-      <svg class="f-google-icon" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true">
+      <svg class="f-google-icon" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
         <path
           fill="#4285F4"
           d="M23.49 12.27c0-.79-.07-1.54-.2-2.27H12v4.51h6.47a5.54 5.54 0 0 1-2.4 3.63v3h3.88c2.27-2.09 3.54-5.17 3.54-8.87Z"
@@ -116,15 +120,17 @@ async function handleSignIn() {
       :aria-label="pick('账号与 Google Drive 存储设置', 'Account and Google Drive storage settings')"
       @click="authStore.accountDrawerOpen = true"
     >
-      <img
-        v-if="authStore.user?.photoURL"
-        :src="authStore.user.photoURL"
-        :alt="authStore.user.displayName"
-        class="f-account-avatar"
-        referrerpolicy="no-referrer"
-      />
-      <span v-else class="f-account-avatar f-account-initials" aria-hidden="true">{{ initials }}</span>
-      <span class="f-account-status-dot" :class="storageDotClass" aria-hidden="true" />
+      <span class="f-avatar-shell">
+        <img
+          v-if="authStore.user?.photoURL"
+          :src="authStore.user.photoURL"
+          :alt="authStore.user.displayName"
+          class="f-account-avatar"
+          referrerpolicy="no-referrer"
+        />
+        <span v-else class="f-account-avatar f-account-initials" aria-hidden="true">{{ initials }}</span>
+        <span class="f-account-status-dot" :class="storageDotClass" aria-hidden="true" />
+      </span>
       <span class="f-account-name f-truncate">
         {{ accountDisplayLabel }}
       </span>
@@ -155,9 +161,10 @@ async function handleSignIn() {
   position: relative;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
   height: 30px;
-  max-width: 156px;
+  max-width: 164px;
   padding: 2px 10px 2px 3px;
   border-radius: var(--radius-circular);
   border: 1px solid var(--color-neutral-stroke-2);
@@ -181,6 +188,14 @@ async function handleSignIn() {
   outline-offset: 2px;
 }
 
+.f-avatar-shell {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
 .f-account-avatar {
   width: 24px;
   height: 24px;
@@ -201,8 +216,8 @@ async function handleSignIn() {
 
 .f-account-status-dot {
   position: absolute;
-  left: 19px;
-  bottom: 2px;
+  inset-inline-end: -1px;
+  inset-block-end: -1px;
   width: 8px;
   height: 8px;
   border-radius: 50%;
@@ -225,15 +240,40 @@ async function handleSignIn() {
   min-width: 0;
 }
 
-@media (max-width: 640px) {
+@media (max-width: 880px), (pointer: coarse) {
   .f-auth-btn-label,
   .f-account-name {
     display: none;
   }
 
+  .f-signin-trigger {
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+    min-height: 44px;
+    padding: 0;
+    border-radius: var(--radius-circular);
+  }
+
   .f-account-pill {
-    padding: 2px;
-    max-width: 30px;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    max-width: 44px;
+    padding: 0;
+    border: none;
+    background: transparent;
+  }
+
+  .f-account-avatar {
+    width: 30px;
+    height: 30px;
+  }
+
+  .f-account-status-dot {
+    width: 9px;
+    height: 9px;
   }
 }
 </style>

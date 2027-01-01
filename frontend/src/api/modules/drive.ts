@@ -4,6 +4,8 @@ import type {
   DriveConnectionTestResult,
   DriveImportItemLinkMLResponse,
   DriveItemsResponse,
+  DriveLinkMLFilesResponse,
+  DriveLinkMLSyncResponse,
   DriveScanResponse,
   DriveStatusResponse,
   DriveStorageAboutResponse,
@@ -64,6 +66,42 @@ export const driveApi = {
     return apiRequest<DriveStorageSyncResponse>("/api/v1/drive/storage/sync", {
       method: "POST",
       body,
+    });
+  },
+
+  syncLinkML(payload?: {
+    folder_id?: string;
+    folder_name?: string;
+    watch_id?: string | null;
+    file_ids?: string[];
+    include_subfolders?: boolean;
+    force_reimport?: boolean;
+  }): Promise<DriveLinkMLSyncResponse> {
+    const body: Record<string, unknown> = {
+      ...(payload?.folder_id ? { folder_id: payload.folder_id } : {}),
+      ...(payload?.folder_name ? { folder_name: payload.folder_name } : {}),
+      ...(payload?.watch_id ? { watch_id: payload.watch_id } : {}),
+      ...(payload?.file_ids?.length ? { file_ids: payload.file_ids } : {}),
+      include_subfolders: payload?.include_subfolders ?? true,
+      force_reimport: payload?.force_reimport ?? false,
+    };
+    return apiRequest<DriveLinkMLSyncResponse>("/api/v1/drive/linkml/sync", {
+      method: "POST",
+      body,
+    });
+  },
+
+  listLinkMLFiles(params?: {
+    folder_id?: string;
+    watch_id?: string | null;
+    include_subfolders?: boolean;
+  }): Promise<DriveLinkMLFilesResponse> {
+    return apiRequest<DriveLinkMLFilesResponse>("/api/v1/drive/linkml/files", {
+      params: {
+        folder_id: params?.folder_id || undefined,
+        watch_id: params?.watch_id || undefined,
+        include_subfolders: params?.include_subfolders,
+      },
     });
   },
 

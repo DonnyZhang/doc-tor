@@ -140,25 +140,29 @@ onBeforeUnmount(() => {
     @click="onBackdropClick"
   >
     <div class="f-drawer-surface">
+      <div v-if="size === 'sm'" class="f-sheet-handle-wrap" aria-hidden="true">
+        <span class="f-sheet-handle" />
+      </div>
+
       <header class="f-drawer-header">
         <div class="f-drawer-heading">
           <h2 class="f-drawer-title">{{ title }}</h2>
           <p v-if="subtitle" class="f-drawer-subtitle">{{ subtitle }}</p>
         </div>
-        <div class="f-drawer-header-actions">
+        <div v-if="$slots['header-actions']" class="f-drawer-header-actions">
           <slot name="header-actions" />
-          <button
-            ref="closeBtnRef"
-            type="button"
-            class="f-drawer-close"
-            :aria-label="pick('关闭抽屉', 'Close drawer')"
-            @click="requestClose"
-          >
-            <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8">
-              <path d="M5 5l10 10M15 5L5 15" stroke-linecap="round" />
-            </svg>
-          </button>
         </div>
+        <button
+          ref="closeBtnRef"
+          type="button"
+          class="f-drawer-close"
+          :aria-label="pick('关闭抽屉', 'Close drawer')"
+          @click="requestClose"
+        >
+          <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <path d="M5 5l10 10M15 5L5 15" stroke-linecap="round" />
+          </svg>
+        </button>
       </header>
 
       <div class="f-drawer-body">
@@ -183,7 +187,7 @@ onBeforeUnmount(() => {
   inset-inline-start: auto;
   height: 100dvh;
   max-height: 100dvh;
-  max-width: 100vw;
+  max-width: 100%;
   margin: 0;
   padding: 0;
   border: none;
@@ -273,11 +277,25 @@ onBeforeUnmount(() => {
   overflow: hidden;
 }
 
+.f-sheet-handle-wrap {
+  display: none;
+  justify-content: center;
+  padding: 10px 0 2px;
+  flex-shrink: 0;
+}
+
+.f-sheet-handle {
+  width: 36px;
+  height: 4px;
+  border-radius: var(--radius-circular);
+  background: var(--color-neutral-stroke-1);
+}
+
 .f-drawer-header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--space-m);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: start;
+  gap: var(--space-s) var(--space-m);
   padding: var(--space-xl) var(--space-xxl) var(--space-l);
   border-bottom: 1px solid var(--color-neutral-stroke-2);
   background: var(--color-neutral-background-1);
@@ -285,8 +303,8 @@ onBeforeUnmount(() => {
 }
 
 .f-drawer-heading {
+  grid-column: 1;
   min-width: 0;
-  flex: 1 1 180px;
 }
 
 .f-drawer-title {
@@ -302,17 +320,21 @@ onBeforeUnmount(() => {
   margin: 3px 0 0;
   font-size: var(--font-size-200);
   color: var(--color-neutral-foreground-3);
+  overflow-wrap: anywhere;
 }
 
 .f-drawer-header-actions {
+  grid-column: 2;
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: var(--space-s);
-  flex-shrink: 0;
   flex-wrap: wrap;
 }
 
 .f-drawer-close {
+  grid-column: 3;
+  justify-self: end;
   width: 32px;
   height: 32px;
   display: grid;
@@ -322,6 +344,7 @@ onBeforeUnmount(() => {
   background: transparent;
   color: var(--color-neutral-foreground-2);
   cursor: pointer;
+  flex-shrink: 0;
   transition: background-color var(--duration-fast) var(--curve-easy-ease);
 }
 
@@ -333,7 +356,10 @@ onBeforeUnmount(() => {
 .f-drawer-body {
   flex: 1;
   min-height: 0;
+  min-width: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   padding: var(--space-xl) var(--space-xxl);
   background: var(--color-neutral-background-1);
 }
@@ -342,6 +368,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: flex-end;
+  flex-wrap: wrap;
   gap: var(--space-s);
   padding: var(--space-m) var(--space-xxl);
   border-top: 1px solid var(--color-neutral-stroke-2);
@@ -349,30 +376,120 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
 }
 
+@media (pointer: coarse), (max-width: 640px) {
+  .f-drawer-close {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    margin: -6px -8px -6px 0;
+  }
+}
+
 @media (max-width: 640px) {
-  .f-drawer.size-sm,
+  /* size="sm" renders as a crisp Fluent 2 Bottom Sheet on mobile */
+  .f-drawer.size-sm {
+    inset: auto 0 0 0;
+    inset-block-start: auto;
+    inset-block-end: 0;
+    margin: 0;
+    width: 100%;
+    max-width: 100%;
+    height: auto;
+    max-height: min(90dvh, calc(100dvh - 24px));
+    max-block-size: min(90dvh, calc(100dvh - 24px));
+    overflow: hidden;
+    box-sizing: border-box;
+    border-inline-start: none;
+    border-top: 1px solid var(--color-neutral-stroke-2);
+    border-radius: var(--radius-sheet) var(--radius-sheet) 0 0;
+  }
+
+  .f-drawer.size-sm .f-drawer-surface {
+    height: auto;
+    max-height: min(90dvh, calc(100dvh - 24px));
+    max-block-size: min(90dvh, calc(100dvh - 24px));
+  }
+
+  .f-drawer.size-sm .f-sheet-handle-wrap {
+    display: flex;
+  }
+
+  .f-drawer.size-sm .f-drawer-header {
+    padding-top: var(--space-s);
+  }
+
+  /* size="md" and "lg" render edge-to-edge full-height sheets with safe-area insets */
   .f-drawer.size-md,
   .f-drawer.size-lg {
-    width: 100vw;
+    inset: 0;
+    width: 100%;
+    max-width: 100%;
+    height: 100dvh;
+    max-height: 100dvh;
+    border-inline-start: none;
+    border-radius: 0;
+  }
+
+  .f-drawer.size-md .f-drawer-header,
+  .f-drawer.size-lg .f-drawer-header {
+    padding-top: calc(var(--space-m) + var(--safe-top));
   }
 
   .f-drawer-header,
   .f-drawer-body,
   .f-drawer-footer {
-    padding-inline: var(--space-l);
+    padding-inline: max(var(--space-l), var(--safe-left)) max(var(--space-l), var(--safe-right));
   }
 
+  /* Keep title + 44x44 close button pinned on row 1; wrap #header-actions cleanly on row 2 */
   .f-drawer-header {
-    flex-wrap: wrap;
-    gap: var(--space-s);
+    grid-template-columns: minmax(0, 1fr) auto;
+    padding-bottom: var(--space-m);
+  }
+
+  .f-drawer-heading {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .f-drawer-close {
+    grid-column: 2;
+    grid-row: 1;
   }
 
   .f-drawer-header-actions {
-    flex-wrap: wrap;
-    flex-shrink: 1;
-    max-width: 100%;
-    justify-content: flex-end;
-    margin-inline-start: auto;
+    grid-column: 1 / -1;
+    grid-row: 2;
+    justify-content: flex-start;
+  }
+
+  .f-drawer-body {
+    padding-block: var(--space-l);
+  }
+
+  .f-drawer-footer {
+    padding-bottom: calc(var(--space-m) + var(--safe-bottom));
+  }
+
+  .f-drawer-surface:not(:has(.f-drawer-footer)) .f-drawer-body {
+    padding-bottom: calc(var(--space-xl) + var(--safe-bottom));
+  }
+}
+
+@media (max-width: 640px) and (prefers-reduced-motion: no-preference) {
+  .f-drawer.size-sm {
+    transform: translateY(100%);
+  }
+
+  .f-drawer.size-sm[open]:where(:not([data-closing])) {
+    transform: translateY(0);
+  }
+
+  @starting-style {
+    .f-drawer.size-sm[open]:where(:not([data-closing])) {
+      transform: translateY(100%);
+    }
   }
 }
 </style>

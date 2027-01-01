@@ -169,6 +169,7 @@ function onPick(row: SearchResultRow) {
       <input
         v-model="query"
         type="search"
+        enterkeyhint="search"
         class="f-input"
         autofocus
         :aria-label="pick('全局搜索关键词', 'Global search query')"

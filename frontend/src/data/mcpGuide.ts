@@ -65,9 +65,39 @@ export const MCP_TOOLS_CATALOG: McpToolDoc[] = [
   },
   {
     name: "ontology_get_schema",
-    params: "domain, format (catalog | linkml)",
-    descZh: "查看动态演进元模型，或导出标准 LinkML YAML 与强类型数据实例",
-    descEn: "Inspect dynamic schema catalog or export LinkML YAML + instances",
+    params: "domain, format (catalog | linkml), query, document_id, include_enums, include_hierarchy, include_packages",
+    descZh: "查看动态演进元模型（含 is_a 继承与枚举），或导出标准 LinkML YAML 与数据实例",
+    descEn: "Inspect dynamic TBox schema catalog (with is_a hierarchy & enums) or export LinkML YAML",
+  },
+  {
+    name: "ontology_query_tbox",
+    params: "kind (classes | slots | link_types | enums | packages | all), domain, document_id, object_type, query, include_inherited",
+    descZh: "直接查询已导入 LinkML 模型的 TBox 定义（类继承树、有效槽位、关系类型、枚举与已导入模型包）",
+    descEn: "Query imported LinkML TBox definitions (classes with inheritance, effective slots, link types, enums, and packages)",
+  },
+  {
+    name: "ontology_reason_paths",
+    params: "source_type, target_type, include_inheritance, directed, max_depth, max_paths, domain",
+    descZh: "在元模型图（LinkType + is_a 继承）上执行多跳模式路径推理，支持零实例场景",
+    descEn: "Reason multi-hop schema paths between ObjectTypes across LinkTypes and is_a inheritance (works with 0 instances)",
+  },
+  {
+    name: "ontology_analyze_impact",
+    params: "target, target_kind (auto | object_type | link_type | slot | enum), domain, max_depth",
+    descZh: "分析类、关系类型、槽位或枚举变更对子类、关联边、约束规则及实例的上下游影响范围",
+    descEn: "Analyze upstream/downstream schema & instance blast radius for an ObjectType, LinkType, Slot, or Enum",
+  },
+  {
+    name: "ontology_reason_validate",
+    params: "object_type, properties, links, domain, include_inherited",
+    descZh: "基于导入的 LinkML TBox、继承约束与业务规则校验候选对象载荷（支持零实例推理）",
+    descEn: "Validate & reason over a candidate object payload against imported LinkML TBox, inherited constraints, and rules",
+  },
+  {
+    name: "ontology_diagnose_schema",
+    params: "domain",
+    descZh: "输出本体健康度与覆盖率诊断报告（已导入 LinkML 包、孤立类、未用枚举、跨模式冲突与覆盖率）",
+    descEn: "Diagnose ontology schema health, LinkML package inventory, domain coverage, orphans, and cross-schema conflicts",
   },
   {
     name: "ontology_get_evolution",
@@ -106,22 +136,28 @@ export const MCP_TOOLS_CATALOG: McpToolDoc[] = [
     descEn: "List configured Google Drive watched folders, pending counts, and scheduler status",
   },
   {
+    name: "drive_sync_linkml",
+    params: "action (sync | list), folder_id, folder_name, watch_id, file_ids, include_subfolders, force_reimport, access_token",
+    descZh: "通过 Google Drive API 直接从用户配置的同步目录列出或拉取并导入全部成对/独立 LinkML YAML 模型",
+    descEn: "List or pull and import paired/standalone LinkML YAML files directly from the configured Google Drive sync folder",
+  },
+  {
     name: "drive_scan_pending",
-    params: "watch_id, status, limit",
-    descZh: "扫描 Google Drive 同步目录，自动识别新发现、云端已更新或云端已移除的文档",
-    descEn: "Scan watched Google Drive folders to discover new, modified, or removed documents",
+    params: "watch_id, folder_id, status, limit, auto_import_linkml, access_token",
+    descZh: "扫描 Google Drive 同步目录，自动识别新发现、云端已更新或云端已移除的文档与 LinkML 产物",
+    descEn: "Scan watched Google Drive folders to discover new, modified, or removed documents and LinkML artifacts",
   },
   {
     name: "drive_process_pending",
-    params: "watch_id, item_ids, include_updated, retry_failed, wait",
+    params: "watch_id, folder_id, item_ids, include_updated, retry_failed, wait, access_token",
     descZh: "对 Drive 待处理新文档/更新文档启动自动入库、向量化与动态本体剖析",
     descEn: "Automatically ingest and dissect pending new/updated Google Drive documents",
   },
   {
     name: "import_linkml_package",
-    params: "schema_yaml, data_yaml, document_id, document_title, source_url, source_markdown",
-    descZh: "直接导入外部离线 Agent 生成的成对 LinkML 模型包（schema.linkml.yaml + data.yaml）并幂等合并入动态本体库",
-    descEn: "Import a paired LinkML schema + data YAML package produced by an offline Agent and idempotently upsert it into the ontology",
+    params: "schema_yaml, data_yaml (optional), document_id, document_title, source_url, source_markdown",
+    descZh: "导入 LinkML 模型包（支持 schema+data 成对 YAML、单文件复合包或纯 schema-only YAML）并幂等合并入本体库",
+    descEn: "Import a LinkML package (paired schema+data, single-file bundle, or schema-only YAML) idempotently into the ontology",
   },
 ];
 
@@ -137,6 +173,18 @@ export const MCP_RESOURCES_CATALOG: McpResourceDoc[] = [
     mimeType: "application/json",
     descZh: "全部业务域目录及其关联的 ObjectType / LinkType 元模型",
     descEn: "All business domains with embedded ObjectType & LinkType schemas",
+  },
+  {
+    uri: "ontology://tbox",
+    mimeType: "application/json",
+    descZh: "合并后的完整 LinkML TBox（含 is_a 继承层次、有效槽位、LinkType、枚举及已导入模型包）",
+    descEn: "Merged LinkML TBox JSON (classes with is_a hierarchy, effective slots, link types, enums, and imported packages)",
+  },
+  {
+    uri: "ontology://diagnostics",
+    mimeType: "application/json",
+    descZh: "本体模式健康度、LinkML 导入覆盖率、孤立类及跨模式冲突诊断报告",
+    descEn: "Ontology schema health, LinkML coverage, orphan classes, and cross-schema conflict diagnostics",
   },
   {
     uri: "ontology://linkml",
@@ -161,9 +209,23 @@ export const MCP_CALL_EXAMPLES: McpExampleDoc[] = [
     args: { include_schema: true, page_size: 20 },
   },
   {
+    id: "tbox-diagnose",
+    titleZh: "2. 本体模式诊断与 TBox 覆盖分析",
+    titleEn: "2. Ontology Schema Diagnostics & TBox Coverage",
+    toolName: "ontology_diagnose_schema",
+    args: {},
+  },
+  {
+    id: "tbox-query",
+    titleZh: "3. 查询导入的 LinkML TBox（含继承槽位与枚举）",
+    titleEn: "3. Query Imported LinkML TBox (Classes, Slots & Enums)",
+    toolName: "ontology_query_tbox",
+    args: { kind: "all", include_inherited: true },
+  },
+  {
     id: "objects",
-    titleZh: "2. 条件过滤实体（单位感知）",
-    titleEn: "2. Unit-Aware Object Query",
+    titleZh: "4. 条件过滤实体（单位感知）",
+    titleEn: "4. Unit-Aware Object Query",
     toolName: "ontology_query_objects",
     args: {
       where: { field: "cet1_ratio", op: "gte", value: 15 },
@@ -173,15 +235,26 @@ export const MCP_CALL_EXAMPLES: McpExampleDoc[] = [
   },
   {
     id: "links",
-    titleZh: "3. 查询带条件关系边",
-    titleEn: "3. Query Conditional Links",
+    titleZh: "5. 查询带条件关系边",
+    titleEn: "5. Query Conditional Links",
     toolName: "ontology_query_links",
     args: { statuses: ["conditional", "prohibited"], page_size: 20 },
   },
   {
+    id: "reason-validate",
+    titleZh: "6. 零实例模式推理校验（TBox + 规则 + 约束）",
+    titleEn: "6. Zero-ABox Schema & Constraint Reasoning Validation",
+    toolName: "ontology_reason_validate",
+    args: {
+      object_type: "Loan",
+      properties: { ltv: 85, currency: "HKD" },
+      include_inherited: true,
+    },
+  },
+  {
     id: "simulate",
-    titleZh: "4. What-If 假设推演（Kinetic 合规护栏）",
-    titleEn: "4. Kinetic What-If Guardrail Simulation",
+    titleZh: "7. What-If 假设推演（Kinetic 合规护栏）",
+    titleEn: "7. Kinetic What-If Guardrail Simulation",
     toolName: "ontology_simulate_change",
     args: {
       entity: "PaymentGateway",
@@ -190,11 +263,11 @@ export const MCP_CALL_EXAMPLES: McpExampleDoc[] = [
     },
   },
   {
-    id: "drive-scan",
-    titleZh: "5. 扫描 Google Drive 待处理新文档",
-    titleEn: "5. Scan Google Drive Pending Documents",
-    toolName: "drive_scan_pending",
-    args: { status: "pending", limit: 20 },
+    id: "drive-sync-linkml",
+    titleZh: "8. 从 Google Drive 同步目录拉取并导入 LinkML",
+    titleEn: "8. Pull & Import LinkML from Google Drive Folder",
+    toolName: "drive_sync_linkml",
+    args: { include_subfolders: true, force_reimport: false },
   },
 ];
 
@@ -222,6 +295,8 @@ export function buildHttpConfig(origin: string): string {
           headers: {
             "Content-Type": "application/json",
             Authorization: "Bearer <DOC_TOR_API_TOKEN>",
+            "X-DocTor-Drive-Token": "<OPTIONAL_GOOGLE_DRIVE_OAUTH_TOKEN>",
+            "X-DocTor-Drive-Folder-Id": "<OPTIONAL_USER_DRIVE_FOLDER_ID>",
           },
         },
       },

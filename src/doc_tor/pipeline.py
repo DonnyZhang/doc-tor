@@ -220,12 +220,14 @@ class KnowledgeBase:
             self.graph_store.save_constraint_evaluations(rev, [])
             return
         doc_by_cid = {c.id: c.document_id for c in constraints}
+        type_ancestors = self.ontology_query.reasoner.get_type_ancestors_map()
         report = ConstraintEvaluator().evaluate(
             scope="knowledge_base",
             title="Knowledge Base",
             entities=self.graph_store.list_entities(),
             constraints=constraints,
             links=self.graph_store.list_links(),
+            type_ancestors=type_ancestors,
         )
         pairs = [
             (doc_by_cid.get(chk.constraint_id, ""), chk)
@@ -1495,6 +1497,7 @@ class KnowledgeBase:
     ) -> ComplianceReport | None:
         """Evaluate dissected constraints against entity properties with safety margins & alerts."""
         evaluator = ConstraintEvaluator(warning_headroom_pct=warning_headroom_pct)
+        type_ancestors = self.ontology_query.reasoner.get_type_ancestors_map()
         all_entities = self.graph_store.list_entities()
         all_links = self.graph_store.list_links()
 
@@ -1516,6 +1519,7 @@ class KnowledgeBase:
                 entities=doc_entities or all_entities,
                 constraints=constraints,
                 links=doc_links,
+                type_ancestors=type_ancestors,
             )
 
         clean_domain = domain.strip() if domain and domain.strip() else None
@@ -1573,6 +1577,7 @@ class KnowledgeBase:
                 entities=domain_entities or all_entities,
                 constraints=constraints,
                 links=domain_links,
+                type_ancestors=type_ancestors,
             )
 
         constraints = self.graph_store.list_constraints()
@@ -1588,6 +1593,7 @@ class KnowledgeBase:
             entities=all_entities,
             constraints=constraints,
             links=all_links,
+            type_ancestors=type_ancestors,
         )
 
     def diff_documents(
@@ -1788,8 +1794,15 @@ class KnowledgeBase:
             if len(docs) == 1
             else f"doc-tor Knowledge Base ({len(docs)} documents)"
         )
+        entities = self.graph_store.list_entities()
+        if not entities and self.ontology_query.reasoner.has_tbox_schema():
+            return self.ontology_query.reasoner.export_merged_linkml(
+                domain=None,
+                title=title,
+                source_id="knowledge_base",
+            )
         extraction = ExtractionResult(
-            entities=self.graph_store.list_entities(),
+            entities=entities,
             links=self.graph_store.list_links(),
             rules=self.graph_store.list_rules(),
             constraints=self.graph_store.list_constraints(),
@@ -1804,7 +1817,7 @@ class KnowledgeBase:
         self,
         *,
         schema_yaml: str,
-        data_yaml: str,
+        data_yaml: str = "",
         document_id: str | None = None,
         document_title: str = "",
         source_url: str = "",
@@ -1816,7 +1829,7 @@ class KnowledgeBase:
         trigger: str = "linkml_import",
         import_mode: str = "",
     ) -> dict[str, Any]:
-        """Validate and idempotently import a paired LinkML schema + data YAML package."""
+        """Validate and idempotently import a LinkML schema + optional data YAML package."""
         collector = ProcessingLogCollector(
             self.db,
             source_label=(document_title or document_id or "linkml_package").strip(),

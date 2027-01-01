@@ -228,7 +228,7 @@ onMounted(() => {
           </template>
         </p>
       </div>
-      <div class="f-page-actions">
+      <div class="f-page-actions f-docs-desktop-cta">
         <FluentButton appearance="primary" @click="ingestOpen = true">+ {{ pick("添加文档", "Add Document") }}</FluentButton>
       </div>
     </div>
@@ -240,6 +240,7 @@ onMounted(() => {
         <input
           v-model="filterQuery"
           type="search"
+          enterkeyhint="search"
           class="f-input f-docs-search"
           :placeholder="pick('按标题、格式或标签筛选...', 'Filter by title, format, or tag...')"
         />
@@ -352,8 +353,8 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.f-docs-view, .f-docs-section { display: flex; flex-direction: column; gap: var(--space-l); }
-.f-docs-toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-m); flex-wrap: wrap; }
+.f-docs-view, .f-docs-section { display: flex; flex-direction: column; gap: var(--space-l); min-width: 0; }
+.f-docs-toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-m); flex-wrap: wrap; min-width: 0; }
 .f-docs-search { max-width: 340px; }
 .f-doc-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-weight: var(--font-weight-medium); min-width: 0; overflow-wrap: anywhere; }
 .f-doc-title-btn { padding: 0; border: none; border-radius: var(--radius-small); background: transparent; color: var(--color-neutral-foreground-1); font: inherit; font-weight: var(--font-weight-medium); text-align: left; cursor: pointer; min-width: 0; overflow-wrap: anywhere; }
@@ -362,8 +363,13 @@ onMounted(() => {
 .f-doc-path { min-width: 0; max-width: 100%; }
 .f-tag-list { display: flex; gap: 4px; flex-wrap: wrap; }
 .f-row-actions { display: inline-flex; align-items: center; gap: 2px; flex-wrap: nowrap; }
+@media (pointer: coarse), (max-width: 640px) {
+  .f-doc-title-btn { min-height: 36px; display: inline-flex; align-items: center; padding-block: 4px; }
+}
 @media (max-width: 640px) {
+  .f-docs-desktop-cta { display: none; }
+  .f-docs-search { max-width: none; width: 100%; }
   .f-doc-path { white-space: normal; overflow-wrap: anywhere; word-break: break-word; min-width: 0; max-width: 100%; }
-  .f-row-actions { flex-wrap: wrap; }
+  .f-row-actions { flex-wrap: wrap; gap: 4px; }
 }
 </style>

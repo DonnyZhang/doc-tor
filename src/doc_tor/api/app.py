@@ -23,6 +23,7 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 
 from doc_tor import __version__
+from doc_tor.api.drive_helpers import extract_drive_headers
 from doc_tor.api.routes import (
     conversations,
     documents,
@@ -139,12 +140,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         elif incoming_sid and incoming_sid in sessions:
             resp_headers["Mcp-Session-Id"] = incoming_sid
 
+        drive_token, drive_folder_id, drive_folder_name = extract_drive_headers(request)
+        mcp_context: dict[str, Any] = {}
+        if drive_token:
+            mcp_context["drive_token"] = drive_token
+        if drive_folder_id:
+            mcp_context["drive_folder_id"] = drive_folder_id
+        if drive_folder_name:
+            mcp_context["drive_folder_name"] = drive_folder_name
+        effective_ctx = mcp_context or None
+
         mcp_server: OntologyMCPServer = request.app.state.mcp
         sse_messages: list[dict[str, Any]]
         json_body: dict[str, Any] | list[dict[str, Any]]
 
         if isinstance(payload, dict):
-            response = mcp_server.handle_request(payload)
+            response = mcp_server.handle_request(payload, context=effective_ctx)
             if response is None:
                 return Response(status_code=204, headers=resp_headers)
             json_body = response
@@ -162,7 +173,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
             batch_out: list[dict[str, Any]] = []
             for item in payload:
-                item_resp = mcp_server.handle_request(item)
+                item_resp = mcp_server.handle_request(item, context=effective_ctx)
                 if item_resp is not None:
                     batch_out.append(item_resp)
             if not batch_out:

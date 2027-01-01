@@ -1848,6 +1848,45 @@ class Database:
             "updated_at": str(row["updated_at"]),
         }
 
+    def list_document_linkml_packages(
+        self, document_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """List persisted LinkML YAML packages ordered by updated_at DESC."""
+        clean_doc_id = (document_id or "").strip()
+        with self._lock:
+            if clean_doc_id:
+                rows = self.conn.execute(
+                    """
+                    SELECT document_id, schema_yaml, data_yaml, schema_id, schema_name,
+                           import_mode, updated_at
+                    FROM document_linkml_packages
+                    WHERE document_id = ?
+                    ORDER BY updated_at DESC, document_id ASC
+                    """,
+                    (clean_doc_id,),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    """
+                    SELECT document_id, schema_yaml, data_yaml, schema_id, schema_name,
+                           import_mode, updated_at
+                    FROM document_linkml_packages
+                    ORDER BY updated_at DESC, document_id ASC
+                    """
+                ).fetchall()
+        return [
+            {
+                "document_id": str(row["document_id"]),
+                "schema_yaml": str(row["schema_yaml"]),
+                "data_yaml": str(row["data_yaml"]),
+                "schema_id": str(row["schema_id"]),
+                "schema_name": str(row["schema_name"]),
+                "import_mode": str(row["import_mode"]),
+                "updated_at": str(row["updated_at"]),
+            }
+            for row in rows
+        ]
+
     # -- Conversations --
 
     def create_conversation(self, title: str = "New Chat") -> dict[str, Any]:

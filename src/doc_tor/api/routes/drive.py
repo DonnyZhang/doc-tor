@@ -16,10 +16,10 @@ from doc_tor.api.drive_helpers import (
     extract_drive_headers,
     map_drive_http_error,
     reject_linkml_artifact_if_needed,
+    require_drive_folder,
     require_drive_token,
     resolve_drive_context,
 )
-from doc_tor.drive.protocol import DEFAULT_DRIVE_FOLDER_NAME
 from doc_tor.drive.service import _guess_artifact_content_type
 from doc_tor.ontology.linkml_importer import LinkMLImportError
 from doc_tor.pipeline import KnowledgeBase
@@ -120,8 +120,8 @@ class ProcessDriveRequest(BaseModel):
 
 
 class DriveStorageSetupRequest(BaseModel):
-    mode: str = "create"
-    folder_name: str = DEFAULT_DRIVE_FOLDER_NAME
+    mode: str = "bind"
+    folder_name: str = ""
     folder_ref: str = ""
     auto_process_mode: str = "manual_confirm"
 
@@ -133,6 +133,15 @@ class DriveStorageSyncRequest(BaseModel):
     auto_process: bool | None = None
     auto_import_linkml: bool = True
     wait: bool = False
+
+
+class DriveLinkMLSyncRequest(BaseModel):
+    folder_id: str | None = None
+    folder_name: str = ""
+    watch_id: str | None = None
+    file_ids: list[str] | None = None
+    include_subfolders: bool = True
+    force_reimport: bool = False
 
 
 @router.get("/storage/about")
@@ -179,11 +188,7 @@ async def list_drive_storage_files(
     )
     if not token:
         token = _require_drive_token(request)
-    if not effective_folder_id:
-        raise HTTPException(
-            status_code=400,
-            detail="folder_id query parameter or X-DocTor-Drive-Folder-Id header is required.",
-        )
+    effective_folder_id = require_drive_folder(effective_folder_id)
     try:
         return await run_in_threadpool(
             _kb(request).drive.list_user_storage_files,
@@ -209,11 +214,7 @@ async def sync_drive_storage(
     )
     if not token:
         token = _require_drive_token(request)
-    if not effective_folder_id:
-        raise HTTPException(
-            status_code=400,
-            detail="folder_id or X-DocTor-Drive-Folder-Id header is required.",
-        )
+    effective_folder_id = require_drive_folder(effective_folder_id)
     try:
         return await run_in_threadpool(
             _kb(request).drive.sync_user_storage,
@@ -227,6 +228,99 @@ async def sync_drive_storage(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except DriveSyncError as exc:
+        raise _map_drive_error(exc) from exc
+
+
+@router.get("/linkml/files")
+async def list_drive_linkml_files(
+    request: Request,
+    folder_id: str | None = Query(default=None),
+    watch_id: str | None = Query(default=None),
+    include_subfolders: bool = Query(default=True),
+) -> dict[str, Any]:
+    """List paired and standalone LinkML YAML files in the user's configured Drive sync folder."""
+    kb = _kb(request)
+    hdr_token, hdr_folder_id, hdr_folder_name = extract_drive_headers(request)
+    explicit_folder_id = (folder_id or "").strip() or None
+    explicit_watch_id = (watch_id or "").strip() or None
+    effective_folder_id: str | None = explicit_folder_id
+    effective_watch_id: str | None = explicit_watch_id
+    effective_folder_name = hdr_folder_name
+
+    if not effective_folder_id:
+        if effective_watch_id:
+            if kb.db.get_drive_watch(effective_watch_id) is None and hdr_folder_id:
+                restored = _restore_watch_from_headers(request)
+                if restored is not None:
+                    effective_watch_id = restored.id
+        elif hdr_folder_id:
+            effective_folder_id = hdr_folder_id
+
+    try:
+        return await run_in_threadpool(
+            kb.drive.list_drive_linkml_files,
+            access_token=hdr_token,
+            folder_id=effective_folder_id,
+            folder_name=effective_folder_name,
+            watch_id=effective_watch_id,
+            include_subfolders=include_subfolders,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "drive_folder_not_configured",
+                "message": str(exc),
+            },
+        ) from exc
+    except DriveSyncError as exc:
+        raise _map_drive_error(exc) from exc
+
+
+@router.post("/linkml/sync")
+async def sync_drive_linkml_files(
+    request: Request,
+    payload: DriveLinkMLSyncRequest | None = None,
+) -> dict[str, Any]:
+    """Pull and import paired & standalone LinkML YAML files from the configured Drive folder."""
+    body = payload or DriveLinkMLSyncRequest()
+    kb = _kb(request)
+    hdr_token, hdr_folder_id, hdr_folder_name = extract_drive_headers(request)
+    explicit_folder_id = (body.folder_id or "").strip() or None
+    explicit_watch_id = (body.watch_id or "").strip() or None
+    effective_folder_id: str | None = explicit_folder_id
+    effective_watch_id: str | None = explicit_watch_id
+    effective_folder_name = (body.folder_name or "").strip() or hdr_folder_name
+
+    if not effective_folder_id:
+        if effective_watch_id:
+            if kb.db.get_drive_watch(effective_watch_id) is None and hdr_folder_id:
+                restored = _restore_watch_from_headers(request)
+                if restored is not None:
+                    effective_watch_id = restored.id
+        elif hdr_folder_id:
+            effective_folder_id = hdr_folder_id
+
+    try:
+        return await run_in_threadpool(
+            kb.drive.sync_linkml_from_drive,
+            access_token=hdr_token,
+            folder_id=effective_folder_id,
+            folder_name=effective_folder_name,
+            watch_id=effective_watch_id,
+            file_ids=body.file_ids,
+            include_subfolders=body.include_subfolders,
+            force_reimport=body.force_reimport,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "drive_folder_not_configured",
+                "message": str(exc),
+            },
+        ) from exc
     except DriveSyncError as exc:
         raise _map_drive_error(exc) from exc
 
@@ -571,9 +665,18 @@ async def process_drive_items(
     payload: ProcessDriveRequest | None = None,
 ) -> dict[str, Any]:
     body = payload or ProcessDriveRequest()
+    kb = _kb(request)
+    restored = _restore_watch_from_headers(request)
+    effective_watch_id = body.watch_id
+    if (
+        effective_watch_id
+        and kb.db.get_drive_watch(effective_watch_id.strip()) is None
+        and restored is not None
+    ):
+        effective_watch_id = restored.id
     job = await run_in_threadpool(
-        _kb(request).drive.start_processing,
-        watch_id=body.watch_id,
+        kb.drive.start_processing,
+        watch_id=effective_watch_id,
         item_ids=body.item_ids,
         include_updated=body.include_updated,
         retry_failed=body.retry_failed,

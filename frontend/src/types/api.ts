@@ -25,6 +25,16 @@ export interface DocumentItem {
   metadata?: Record<string, unknown>;
 }
 
+export interface DriveSyncMeta {
+  uploaded: boolean;
+  folder_id?: string;
+  folder_name?: string;
+  file_id?: string;
+  filename?: string;
+  temp_file_deleted?: boolean;
+  reason?: string | null;
+}
+
 export interface IngestDocumentResult {
   document_id: string;
   title: string;
@@ -42,6 +52,7 @@ export interface IngestDocumentResult {
   run_id?: string | null;
   ontology_deferred?: boolean;
   drive_file?: Record<string, unknown>;
+  drive_sync?: DriveSyncMeta;
 }
 
 export interface DocumentTagCount {
@@ -1364,5 +1375,44 @@ export interface LinkMLImportResult {
   event_ids: string[];
   document_restored?: boolean;
 }
+
+export interface DriveLinkMLFileRecord {
+  file_id: string;
+  name: string;
+  rel_path: string;
+  kind: DriveLinkMLArtifactKind | string;
+  mode: "paired" | "standalone" | string;
+  paired_source_name?: string | null;
+  paired_source_file_id?: string | null;
+  import_status: "imported" | "pending" | "updated" | "failed" | string;
+  document_id?: string | null;
+  size_bytes?: number;
+  modified_at?: string;
+  web_view_link?: string;
+}
+
+export interface DriveLinkMLFilesResponse {
+  folder_id: string;
+  folder_name: string;
+  watch_id: string;
+  total_count: number;
+  imported_count: number;
+  pending_count: number;
+  files: DriveLinkMLFileRecord[];
+}
+
+export interface DriveLinkMLSyncResponse {
+  folder_id: string;
+  folder_name: string;
+  watch_id: string;
+  discovered_count: number;
+  imported_count: number;
+  unchanged_count: number;
+  failed_count: number;
+  ontology_revision: number;
+  results: Array<Record<string, unknown>>;
+  errors: Array<Record<string, unknown>>;
+}
+
 
 

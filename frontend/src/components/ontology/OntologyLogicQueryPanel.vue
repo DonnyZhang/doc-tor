@@ -254,6 +254,7 @@ onMounted(() => {
           <input
             v-model="keyword"
             type="search"
+            enterkeyhint="search"
             class="f-input f-input-sm"
             :aria-label="pick('关键词筛选', 'Filter logic keyword')"
             :placeholder="pick('关键词筛选...', 'Keyword...')"
@@ -418,6 +419,7 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   gap: var(--space-m);
+  min-width: 0;
 }
 
 .f-mode-bar,
@@ -427,6 +429,12 @@ onMounted(() => {
   justify-content: space-between;
   gap: var(--space-m);
   flex-wrap: wrap;
+  min-width: 0;
+}
+
+.f-logic-search {
+  max-width: 100%;
+  min-width: 0;
 }
 
 .f-status-bar {
@@ -443,6 +451,7 @@ onMounted(() => {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+  max-width: 100%;
 }
 
 .f-eval-cell {
@@ -467,5 +476,20 @@ onMounted(() => {
 .f-sub {
   font-size: var(--font-size-200);
   color: var(--color-neutral-foreground-3);
+}
+
+@media (max-width: 640px) {
+  .f-logic-search,
+  .f-logic-form {
+    display: flex;
+    width: 100%;
+  }
+
+  .f-select-sm,
+  .f-input-sm {
+    min-inline-size: 0;
+    width: 100%;
+    flex: 1 1 100%;
+  }
 }
 </style>

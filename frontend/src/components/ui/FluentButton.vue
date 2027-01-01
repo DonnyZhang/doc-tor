@@ -154,4 +154,23 @@ withDefaults(
     transform: rotate(360deg);
   }
 }
+
+@media (pointer: coarse), (max-width: 640px) {
+  .f-btn.is-md,
+  .f-btn.is-sm {
+    min-height: 44px;
+    padding: 8px 14px;
+    font-size: var(--font-size-300);
+    line-height: 20px;
+  }
+
+  .f-btn.is-icon-only.is-md,
+  .f-btn.is-icon-only.is-sm {
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+    min-height: 44px;
+    padding: 0;
+  }
+}
 </style>

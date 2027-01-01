@@ -280,7 +280,7 @@ onMounted(() => wikiStore.fetchAll());
 </template>
 
 <style scoped>
-.f-wiki-view, .f-wiki-sec { display: flex; flex-direction: column; gap: var(--space-l); }
+.f-wiki-view, .f-wiki-sec { display: flex; flex-direction: column; gap: var(--space-l); min-width: 0; }
 .f-page-item-title { font-weight: var(--font-weight-semibold); }
 .f-slug { font-size: 11.5px; }
 .f-muted { color: var(--color-neutral-foreground-3); font-size: var(--font-size-200); }

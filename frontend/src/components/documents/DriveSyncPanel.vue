@@ -554,6 +554,54 @@ const scanAction = useAsyncAction(async () => {
   }
 });
 
+const syncLinkMLAction = useAsyncAction(async () => {
+  if (!driveStore.watches.length && !authStore.isDriveStorageBound) {
+    configDrawerOpen.value = true;
+    return;
+  }
+  if (authStore.isDriveStorageBound && !authStore.hasValidDriveToken) {
+    const ok = await authStore.reconnectDrive("drive");
+    if (!ok) {
+      if (authStore.authError) toast.error(authStore.authError);
+      return;
+    }
+  }
+  const res = await driveStore.syncLinkMLFromDrive();
+  const discovered = res.discovered_count ?? 0;
+  const imported = res.imported_count ?? 0;
+  const unchanged = res.unchanged_count ?? 0;
+  const failed = res.failed_count ?? 0;
+  if (failed > 0) {
+    toast.warning(
+      pick(
+        `LinkML 同步完成：已导入 ${imported} · 未变更 ${unchanged} · 失败 ${failed}`,
+        `LinkML sync: ${imported} imported · ${unchanged} unchanged · ${failed} failed`,
+      ),
+    );
+  } else if (imported > 0) {
+    toast.success(
+      pick(
+        `LinkML 同步完成：已导入 ${imported} 个模型包（未变更 ${unchanged}）`,
+        `LinkML sync complete: imported ${imported} packages (${unchanged} unchanged)`,
+      ),
+    );
+  } else if (discovered === 0) {
+    toast.info(
+      pick(
+        "当前同步目录未发现 LinkML YAML 模型文件",
+        "No LinkML YAML files found in this Drive folder",
+      ),
+    );
+  } else {
+    toast.info(
+      pick(
+        `LinkML 已是最新（未变更 ${unchanged} 个模型包）`,
+        `LinkML models up to date (${unchanged} unchanged)`,
+      ),
+    );
+  }
+});
+
 const startProcessAction = useAsyncAction(async () => {
   const ids = selectedActionableIds.value.length ? [...selectedActionableIds.value] : undefined;
   const retryFailed = ids
@@ -742,8 +790,8 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="f-drive-panel">
-    <!-- 开放式工具栏：目录选择 | 简洁操作 -->
-    <div class="f-drive-bar">
+    <!-- 开放式工具栏：未配置同步目录时隐藏禁用按钮，仅展示单个引导空状态 -->
+    <div v-if="!showUnconfiguredEmpty" class="f-drive-bar">
       <div class="f-drive-bar-left">
         <select
           v-if="driveStore.watches.length"
@@ -788,13 +836,24 @@ onBeforeUnmount(() => {
           }}
         </FluentButton>
         <FluentButton
+          id="btn-drive-sync-linkml"
+          type="button"
+          appearance="subtle"
+          size="sm"
+          :loading="driveStore.syncingLinkML"
+          :disabled="driveStore.isAnyActionBusy"
+          @click="syncLinkMLAction.run()"
+        >
+          {{ pick("同步 LinkML", "Sync LinkML") }}
+        </FluentButton>
+        <FluentButton
           id="btn-drive-import-linkml"
           type="button"
           appearance="subtle"
           size="sm"
           @click="emit('openLinkmlImport', { watchId: driveStore.activeWatchId || undefined })"
         >
-          {{ pick("导入 LinkML 结果", "Manual Import") }}
+          {{ pick("手动导入", "Manual Import") }}
         </FluentButton>
         <FluentButton
           id="btn-drive-scan"
@@ -1001,6 +1060,7 @@ onBeforeUnmount(() => {
             id="drive-item-search"
             v-model="driveStore.searchQuery"
             type="search"
+            enterkeyhint="search"
             class="f-input f-drive-search"
             :placeholder="pick('筛选文件名或路径...', 'Filter by name or path...')"
           />
@@ -1430,7 +1490,7 @@ onBeforeUnmount(() => {
   container-type: inline-size;
   overflow: auto;
   max-inline-size: 100%;
-  max-block-size: min(74vh, 820px);
+  max-block-size: min(74dvh, 820px);
 }
 
 .f-drive-table-wrap:focus-visible {
@@ -1779,8 +1839,14 @@ a.f-doc-title:hover {
     content: var(--col-artifacts);
   }
 
+  .f-doc-title {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.35;
+  }
+
   .f-artifact-dl {
-    opacity: 0.85;
+    opacity: 0.9;
   }
 
   .f-row-actions {
@@ -1788,7 +1854,32 @@ a.f-doc-title:hover {
   }
 }
 
+@media (pointer: coarse), (max-width: 640px) {
+  .f-artifact-dl {
+    opacity: 0.9;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .f-artifact-file {
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+  }
+}
+
 @media (max-width: 640px) {
+  .f-drive-panel {
+    min-width: 0;
+  }
+
+  .f-drive-bar-left,
+  .f-drive-bar-actions {
+    width: 100%;
+  }
+
   .f-drive-table-wrap {
     max-block-size: none;
     overflow: visible;
@@ -1797,6 +1888,7 @@ a.f-doc-title:hover {
   .f-watch-select,
   .f-drive-search {
     width: 100%;
+    min-width: 0;
     max-width: none;
   }
 
