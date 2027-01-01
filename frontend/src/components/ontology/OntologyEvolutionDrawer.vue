@@ -254,7 +254,7 @@ const columns = computed<DataListColumn[]>(() => [
 }
 
 .f-evo-time {
-  font-size: 11px;
+  font-size: var(--font-size-100);
   color: var(--color-neutral-foreground-3);
   font-variant-numeric: tabular-nums;
 }

@@ -68,7 +68,7 @@ kbd {
 }
 
 code {
-  font-size: 12.5px;
+  font-size: var(--font-size-mono);
   background: var(--color-neutral-background-4);
   color: var(--color-neutral-foreground-1);
   padding: 1px 5px;
@@ -82,7 +82,7 @@ pre {
   border-radius: var(--radius-large);
   border: 1px solid var(--color-neutral-stroke-2);
   background: var(--color-neutral-background-2);
-  font-size: 12.5px;
+  font-size: var(--font-size-mono);
   line-height: 1.55;
   overflow-x: auto;
   max-width: 100%;

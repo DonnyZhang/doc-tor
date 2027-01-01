@@ -349,7 +349,7 @@ function markerId(statusKey: string): string {
 }
 
 .f-edge-label-text {
-  font-size: 10px;
+  font-size: var(--font-size-100);
   fill: var(--color-neutral-foreground-1);
   font-weight: var(--font-weight-semibold);
 }
@@ -364,7 +364,7 @@ function markerId(statusKey: string): string {
 }
 
 .f-graph-label {
-  font-size: 11px;
+  font-size: var(--font-size-100);
   fill: var(--color-neutral-foreground-2);
   font-weight: var(--font-weight-medium);
 }

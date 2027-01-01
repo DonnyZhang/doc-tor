@@ -545,7 +545,7 @@ const syncExistingAction = useAsyncAction(async () => {
 
 .f-code {
   font-family: var(--font-family-mono);
-  font-size: 12px;
+  font-size: var(--font-size-200);
   overflow-wrap: anywhere;
 }
 

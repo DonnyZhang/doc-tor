@@ -79,13 +79,14 @@
   --font-family-mono: "Cascadia Code", "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo,
     Consolas, monospace;
 
-  --font-size-100: 0.75rem;
-  --font-size-200: 0.75rem;
-  --font-size-300: 0.875rem;
-  --font-size-400: 1rem;
-  --font-size-500: 1.25rem;
-  --font-size-600: 1.5rem;
-  --font-size-700: 1.75rem;
+  --font-size-100: 0.75rem;    /* 12px: 最小可读底线（图谱标签/极小角标） */
+  --font-size-200: 0.8125rem;  /* 13px: 辅助说明、表单标签、副标题、表头 */
+  --font-size-300: 0.9375rem;  /* 15px: 正文、输入框、按钮、列表主内容 */
+  --font-size-400: 1.0625rem;  /* 17px: 卡片与小节标题 */
+  --font-size-500: 1.3125rem;  /* 21px: 一级区块标题 */
+  --font-size-600: 1.625rem;   /* 26px: 页面主标题 */
+  --font-size-700: 1.875rem;   /* 30px: 展示级大标题 */
+  --font-size-mono: 0.875rem;  /* 14px: 行内代码与代码块 */
 
   --line-height-200: 1.35;
   --line-height-300: 1.45;

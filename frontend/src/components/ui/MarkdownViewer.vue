@@ -353,7 +353,7 @@ async function copySource() {
   background: var(--color-neutral-background-2);
   color: var(--color-neutral-foreground-1);
   font-family: var(--font-family-mono);
-  font-size: 12.5px;
+  font-size: var(--font-size-mono);
   line-height: 1.6;
   white-space: pre-wrap;
   word-break: break-word;

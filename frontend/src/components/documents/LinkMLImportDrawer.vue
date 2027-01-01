@@ -367,7 +367,7 @@ watch(
 
 .f-mono-area {
   font-family: var(--font-family-mono);
-  font-size: 12.5px;
+  font-size: var(--font-size-mono);
   line-height: 1.5;
   tab-size: 2;
 }

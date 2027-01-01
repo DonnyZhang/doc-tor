@@ -290,13 +290,13 @@ async function copyCurrent() {
 }
 
 .f-issue-path {
-  font-size: 11px;
+  font-size: var(--font-size-100);
 }
 
 .f-yaml-code {
   max-height: 520px;
   overflow: auto;
-  font-size: 12px;
+  font-size: var(--font-size-mono);
   line-height: 1.55;
 }
 
@@ -305,7 +305,7 @@ async function copyCurrent() {
 }
 
 .f-inst-id {
-  font-size: 11px;
+  font-size: var(--font-size-100);
 }
 
 .f-slot-inline {

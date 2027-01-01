@@ -1514,12 +1514,12 @@ async function copyJson() {
 }
 
 .f-mono-badge {
-  font-size: 11px;
+  font-size: var(--font-size-100);
   font-weight: var(--font-weight-medium);
 }
 
 .f-mono-expr {
-  font-size: 12px;
+  font-size: var(--font-size-200);
   overflow-wrap: anywhere;
 }
 
@@ -1566,7 +1566,7 @@ async function copyJson() {
 
 .f-rel-code {
   font-family: var(--font-family-mono);
-  font-size: 12px;
+  font-size: var(--font-size-200);
 }
 
 .f-link-cond {
@@ -1709,7 +1709,7 @@ async function copyJson() {
 
 .f-range-code {
   font-family: var(--font-family-mono);
-  font-size: 11.5px;
+  font-size: var(--font-size-200);
   color: var(--color-neutral-foreground-2);
   background: var(--color-neutral-background-3);
   padding: 1px 6px;
@@ -1731,7 +1731,7 @@ async function copyJson() {
 
 .f-constraint-code {
   font-family: var(--font-family-mono);
-  font-size: 11px;
+  font-size: var(--font-size-100);
   color: var(--color-neutral-foreground-2);
   background: var(--color-neutral-background-3);
   padding: 1px 5px;
@@ -1748,7 +1748,7 @@ async function copyJson() {
 
 .f-enum-chip {
   font-family: var(--font-family-mono);
-  font-size: 11px;
+  font-size: var(--font-size-100);
   padding: 1px 5px;
   border-radius: var(--radius-small);
   background: var(--color-neutral-background-4);
@@ -1763,7 +1763,7 @@ async function copyJson() {
 
 .f-slot-examples {
   margin-top: 3px;
-  font-size: 11.5px;
+  font-size: var(--font-size-200);
   color: var(--color-neutral-foreground-3);
 }
 
@@ -1843,7 +1843,7 @@ async function copyJson() {
 }
 
 .f-enum-val-desc {
-  font-size: 11.5px;
+  font-size: var(--font-size-200);
   color: var(--color-neutral-foreground-3);
 }
 

@@ -539,7 +539,7 @@ const columns = computed<DataListColumn[]>(() => [
 }
 
 .f-kw-tag {
-  font-size: 11px;
+  font-size: var(--font-size-100);
   color: var(--color-neutral-foreground-3);
 }
 

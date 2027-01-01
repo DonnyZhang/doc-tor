@@ -704,7 +704,7 @@ onMounted(() => {
 }
 
 .f-prop-kv {
-  font-size: 12px;
+  font-size: var(--font-size-200);
   padding: 1px 6px;
   border-radius: var(--radius-small);
   background: var(--color-neutral-background-3);

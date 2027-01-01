@@ -282,7 +282,7 @@ function logDurationMs(item: ProcessingLogEntry): number | null {
 
 .f-run-caret {
   display: inline-block;
-  font-size: 11px;
+  font-size: var(--font-size-100);
   color: var(--color-neutral-foreground-3);
   transition: transform 0.15s ease;
 }
@@ -292,7 +292,7 @@ function logDurationMs(item: ProcessingLogEntry): number | null {
 }
 
 .f-run-id {
-  font-size: 12px;
+  font-size: var(--font-size-200);
 }
 
 .f-run-meta {
@@ -303,7 +303,7 @@ function logDurationMs(item: ProcessingLogEntry): number | null {
 .f-log-json {
   display: inline-block;
   margin-top: 4px;
-  font-size: 11px;
+  font-size: var(--font-size-100);
   max-width: 100%;
   word-break: break-all;
 }

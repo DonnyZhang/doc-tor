@@ -430,7 +430,7 @@ function deltaToneClass(d: PropertyDelta): string {
 }
 
 .f-delta-pct {
-  font-size: 11px;
+  font-size: var(--font-size-100);
   font-weight: var(--font-weight-medium);
 }
 
