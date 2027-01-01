@@ -34,6 +34,7 @@ from doc_tor.api.routes import (
     wiki,
 )
 from doc_tor.config import Settings
+from doc_tor.drive.oauth import DriveOAuthManager
 from doc_tor.mcp.server import OntologyMCPServer
 from doc_tor.pipeline import KnowledgeBase
 
@@ -46,9 +47,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        drive_oauth = DriveOAuthManager(resolved_settings.data_dir)
+        drive_oauth.apply_to_settings(resolved_settings)
         kb = KnowledgeBase(resolved_settings)
         kb.initialize()
         kb.drive.start_background_scheduler()
+        application.state.drive_oauth = drive_oauth
         application.state.kb = kb
         application.state.mcp = OntologyMCPServer(kb)
         if not hasattr(application.state, "mcp_sessions"):
@@ -84,7 +88,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             path = request.url.path
             protected = (
                 path == "/api/v1"
-                or path.startswith("/api/v1/")
+                or (path.startswith("/api/v1/") and path != "/api/v1/drive/oauth/callback")
                 or path == "/api/v2"
                 or path.startswith("/api/v2/")
                 or path == "/mcp"

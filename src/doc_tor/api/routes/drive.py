@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import html
 import re
 import sqlite3
 from typing import Any
 from urllib.parse import quote
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import Response
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -19,6 +20,12 @@ from doc_tor.api.drive_helpers import (
     require_drive_folder,
     require_drive_token,
     resolve_drive_context,
+)
+from doc_tor.drive.oauth import (
+    DEFAULT_DRIVE_OAUTH_SCOPE,
+    DriveOAuthError,
+    DriveOAuthManager,
+    has_server_drive_credentials,
 )
 from doc_tor.drive.service import _guess_artifact_content_type
 from doc_tor.ontology.linkml_importer import LinkMLImportError
@@ -62,8 +69,132 @@ def _drive_folder_name(request: Request) -> str:
     return folder_name
 
 
-def _require_drive_token(request: Request) -> str:
+def _drive_oauth(request: Request) -> DriveOAuthManager:
+    mgr = getattr(request.app.state, "drive_oauth", None)
+    if mgr is None:
+        mgr = DriveOAuthManager(_kb(request).settings.data_dir)
+        mgr.apply_to_settings(_kb(request).settings)
+        request.app.state.drive_oauth = mgr
+    return mgr
+
+
+def _default_oauth_redirect_uri(request: Request) -> str:
+    return str(request.url_for("drive_oauth_callback"))
+
+
+def _require_drive_token(request: Request) -> str | None:
+    """优先读取请求头中的临时访问令牌；若服务端已配置长期凭据则允许免请求头续期。"""
+    token = _drive_token(request)
+    if token:
+        return token
+    settings = _kb(request).settings
+    _drive_oauth(request).apply_to_settings(settings)
+    if has_server_drive_credentials(settings):
+        return None
     return require_drive_token(request)
+
+
+class DriveOAuthConfigRequest(BaseModel):
+    client_id: str = ""
+    client_secret: str | None = None
+
+
+def _render_oauth_callback_html(
+    *,
+    ok: bool,
+    title: str,
+    message: str,
+    email: str = "",
+) -> HTMLResponse:
+    import json as _json
+
+    payload = _json.dumps(
+        {
+            "type": "doc-tor:drive-oauth-complete",
+            "ok": ok,
+            "email": email,
+            "message": message,
+        },
+        ensure_ascii=False,
+    )
+    safe_title = html.escape(title)
+    safe_message = html.escape(message)
+    accent = "#107c10" if ok else "#b90e1c"
+    bg = "#f1faf1" if ok else "#fdf3f4"
+    doc = f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{safe_title}</title>
+  <style>
+    body {{
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      font-family: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+      background:
+        radial-gradient(60% 55% at 15% 15%, rgba(124, 179, 255, 0.28), transparent 70%),
+        radial-gradient(55% 55% at 85% 15%, rgba(196, 152, 255, 0.26), transparent 70%),
+        #f4f6fb;
+      color: #1f1f1f;
+    }}
+    .card {{
+      max-width: 440px;
+      margin: 24px;
+      padding: 28px 32px;
+      border-radius: 16px;
+      background: rgba(255, 255, 255, 0.82);
+      backdrop-filter: blur(20px);
+      border: 1px solid rgba(255, 255, 255, 0.9);
+      box-shadow: 0 10px 30px rgba(15, 23, 42, 0.12);
+      text-align: center;
+    }}
+    .badge {{
+      display: inline-block;
+      padding: 4px 12px;
+      border-radius: 999px;
+      background: {bg};
+      color: {accent};
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 12px;
+    }}
+    h1 {{ margin: 0 0 10px; font-size: 20px; }}
+    p {{ margin: 0 0 18px; font-size: 14px; line-height: 1.6; color: #4a4a4a; }}
+    button {{
+      padding: 8px 18px;
+      border: none;
+      border-radius: 8px;
+      background: #0f6cbd;
+      color: #fff;
+      font-size: 14px;
+      cursor: pointer;
+    }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">{"授权成功" if ok else "授权未完成"}</div>
+    <h1>{safe_title}</h1>
+    <p>{safe_message}</p>
+    <button type="button" onclick="window.close()">关闭此窗口</button>
+  </div>
+  <script>
+    (function () {{
+      var data = {payload};
+      if (window.opener && !window.opener.closed) {{
+        try {{ window.opener.postMessage(data, "*"); }} catch (e) {{}}
+      }}
+      if (data.ok && window.opener && !window.opener.closed) {{
+        setTimeout(function () {{ window.close(); }}, 1500);
+      }}
+    }})();
+  </script>
+</body>
+</html>"""
+    return HTMLResponse(content=doc, status_code=200 if ok else 400)
 
 
 def _map_drive_error(exc: DriveSyncError) -> HTTPException:
@@ -142,6 +273,122 @@ class DriveLinkMLSyncRequest(BaseModel):
     file_ids: list[str] | None = None
     include_subfolders: bool = True
     force_reimport: bool = False
+
+
+@router.get("/oauth/status")
+def get_drive_oauth_status(
+    request: Request,
+    redirect_uri: str | None = Query(default=None),
+) -> dict[str, Any]:
+    settings = _kb(request).settings
+    mgr = _drive_oauth(request)
+    mgr.apply_to_settings(settings)
+    effective_redirect = (redirect_uri or "").strip() or _default_oauth_redirect_uri(request)
+    return mgr.get_status(settings, redirect_uri=effective_redirect)
+
+
+@router.post("/oauth/config")
+def save_drive_oauth_config(
+    payload: DriveOAuthConfigRequest,
+    request: Request,
+) -> dict[str, Any]:
+    settings = _kb(request).settings
+    mgr = _drive_oauth(request)
+    try:
+        status = mgr.save_config(
+            settings,
+            client_id=payload.client_id,
+            client_secret=payload.client_secret,
+        )
+    except DriveOAuthError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    status["redirect_uri"] = _default_oauth_redirect_uri(request)
+    return status
+
+
+@router.get("/oauth/start")
+def start_drive_oauth(
+    request: Request,
+    redirect: bool = Query(default=False),
+    redirect_uri: str | None = Query(default=None),
+    scope: str = Query(default=DEFAULT_DRIVE_OAUTH_SCOPE),
+) -> Any:
+    settings = _kb(request).settings
+    mgr = _drive_oauth(request)
+    effective_redirect = (redirect_uri or "").strip() or _default_oauth_redirect_uri(request)
+    try:
+        auth_url, state = mgr.build_auth_url(
+            settings,
+            redirect_uri=effective_redirect,
+            scope=scope,
+        )
+    except DriveOAuthError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if redirect:
+        return RedirectResponse(url=auth_url, status_code=302)
+    return {
+        "auth_url": auth_url,
+        "state": state,
+        "redirect_uri": effective_redirect,
+        "scope": scope,
+    }
+
+
+@router.get("/oauth/callback", name="drive_oauth_callback", include_in_schema=True)
+async def drive_oauth_callback(
+    request: Request,
+    code: str = Query(default=""),
+    state: str = Query(default=""),
+    error: str = Query(default=""),
+    error_description: str = Query(default=""),
+) -> HTMLResponse:
+    if error:
+        desc = (error_description or error).strip()
+        return _render_oauth_callback_html(
+            ok=False,
+            title="Google 授权被取消或失败",
+            message=f"返回原因：{desc}",
+        )
+    settings = _kb(request).settings
+    mgr = _drive_oauth(request)
+    try:
+        status = await run_in_threadpool(
+            mgr.exchange_code,
+            settings,
+            code=code,
+            state=state,
+            redirect_uri=_default_oauth_redirect_uri(request),
+        )
+    except DriveOAuthError as exc:
+        return _render_oauth_callback_html(
+            ok=False,
+            title="保存刷新令牌失败",
+            message=str(exc),
+        )
+    email = str(status.get("email") or "").strip()
+    msg = (
+        f"已成功绑定账号 {email} 并持久化保存刷新令牌，后续读写 Google Drive 无需再次打开授权页面。"
+        if email
+        else "已成功保存刷新令牌，后续读写 Google Drive 无需再次打开授权页面。"
+    )
+    return _render_oauth_callback_html(
+        ok=True,
+        title="长期免页面授权已启用",
+        message=msg,
+        email=email,
+    )
+
+
+@router.delete("/oauth/token")
+def delete_drive_oauth_token(
+    request: Request,
+    clear_client: bool = Query(default=False),
+) -> dict[str, Any]:
+    settings = _kb(request).settings
+    mgr = _drive_oauth(request)
+    status = mgr.clear_token(settings, clear_client=clear_client)
+    status["redirect_uri"] = _default_oauth_redirect_uri(request)
+    return status
 
 
 @router.get("/storage/about")

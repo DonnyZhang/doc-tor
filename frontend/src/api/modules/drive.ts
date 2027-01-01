@@ -26,7 +26,61 @@ function encodeArtifactRefPath(artifactRef: string): string {
   return segments.map((seg) => encodeURIComponent(seg)).join("/");
 }
 
+export interface DriveOAuthStatusResponse {
+  configured: boolean;
+  authorized: boolean;
+  has_client_id: boolean;
+  has_client_secret: boolean;
+  has_refresh_token: boolean;
+  client_id: string;
+  client_secret_masked: string;
+  refresh_token_masked: string;
+  email: string;
+  scope: string;
+  source: "none" | "file" | "env";
+  authorized_at: string;
+  redirect_uri: string;
+  store_path: string;
+}
+
+export interface DriveOAuthStartResponse {
+  auth_url: string;
+  state: string;
+  redirect_uri: string;
+  scope: string;
+}
+
 export const driveApi = {
+  getOAuthStatus(): Promise<DriveOAuthStatusResponse> {
+    return apiRequest<DriveOAuthStatusResponse>("/api/v1/drive/oauth/status");
+  },
+
+  saveOAuthConfig(payload: {
+    client_id: string;
+    client_secret?: string;
+  }): Promise<DriveOAuthStatusResponse> {
+    return apiRequest<DriveOAuthStatusResponse>("/api/v1/drive/oauth/config", {
+      method: "POST",
+      body: payload as unknown as Record<string, unknown>,
+    });
+  },
+
+  startOAuth(params?: { redirect_uri?: string; scope?: string }): Promise<DriveOAuthStartResponse> {
+    return apiRequest<DriveOAuthStartResponse>("/api/v1/drive/oauth/start", {
+      params: {
+        redirect_uri: params?.redirect_uri || undefined,
+        scope: params?.scope || undefined,
+      },
+    });
+  },
+
+  clearOAuthToken(clearClient = false): Promise<DriveOAuthStatusResponse> {
+    return apiRequest<DriveOAuthStatusResponse>("/api/v1/drive/oauth/token", {
+      method: "DELETE",
+      params: { clear_client: clearClient },
+    });
+  },
+
   getUserStorageAbout(): Promise<DriveStorageAboutResponse> {
     return apiRequest<DriveStorageAboutResponse>("/api/v1/drive/storage/about");
   },
