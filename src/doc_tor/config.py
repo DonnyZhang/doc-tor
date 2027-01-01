@@ -67,6 +67,16 @@ class Settings(BaseSettings):
     drive_auto_poll_enabled: bool = True
     drive_default_poll_seconds: int = Field(default=300, ge=10)
 
+    mcp_oauth_enabled: bool = False
+    mcp_oauth_client_id: str | None = None
+    mcp_oauth_client_secret: str | None = None
+    mcp_oauth_admin_token: str | None = None
+    mcp_oauth_public_base_url: str | None = None
+    mcp_oauth_allowed_redirect_uris: str = ""
+    mcp_oauth_allow_dcr: bool = True
+    mcp_oauth_token_ttl_seconds: int = Field(default=3600, ge=60)
+    mcp_oauth_refresh_ttl_seconds: int = Field(default=30 * 86400, ge=300)
+
     @model_validator(mode="after")
     def _resolve_wiki_dir(self) -> Self:
         """Isolate wiki_dir under custom data_dir unless wiki_dir was explicitly set."""

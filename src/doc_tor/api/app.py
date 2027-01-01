@@ -13,6 +13,7 @@ from typing import Any
 from urllib.parse import urlencode
 
 from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import (
     FileResponse,
     JSONResponse,
@@ -33,8 +34,10 @@ from doc_tor.api.routes import (
     retrieval,
     wiki,
 )
+from doc_tor.api.routes import mcp_oauth as mcp_oauth_routes
 from doc_tor.config import Settings
 from doc_tor.drive.oauth import DriveOAuthManager
+from doc_tor.mcp.oauth import MCPOAuthServer
 from doc_tor.mcp.server import OntologyMCPServer
 from doc_tor.pipeline import KnowledgeBase
 
@@ -76,29 +79,74 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     application.state.mcp_sessions = set()
+    mcp_oauth_server = MCPOAuthServer(resolved_settings)
+    application.state.mcp_oauth = mcp_oauth_server
 
     api_token = (resolved_settings.api_token or "").strip()
-    if api_token:
 
-        @application.middleware("http")
-        async def _require_api_token(
-            request: Request,
-            call_next: Callable[[Request], Awaitable[Response]],
-        ) -> Response:
-            path = request.url.path
-            protected = (
-                path == "/api/v1"
-                or (path.startswith("/api/v1/") and path != "/api/v1/drive/oauth/callback")
-                or path == "/api/v2"
-                or path.startswith("/api/v2/")
-                or path == "/mcp"
-            )
-            if protected:
-                auth = request.headers.get("authorization", "")
-                scheme, _, token = auth.partition(" ")
-                if scheme.lower() != "bearer" or not hmac.compare_digest(token.strip(), api_token):
-                    return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+    def _unauthorized_response(
+        request: Request,
+        *,
+        www_authenticate: str | None = None,
+    ) -> Response:
+        headers = {"WWW-Authenticate": www_authenticate} if www_authenticate else None
+        if request.method.upper() == "HEAD":
+            return Response(status_code=401, headers=headers)
+        return JSONResponse(status_code=401, content={"detail": "Unauthorized"}, headers=headers)
+
+    @application.middleware("http")
+    async def _auth_guard(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        if request.method.upper() == "OPTIONS":
             return await call_next(request)
+        path = request.url.path
+        is_mcp = path == "/mcp" or path.startswith("/mcp/")
+        is_api = (
+            path == "/api/v1"
+            or (path.startswith("/api/v1/") and path != "/api/v1/drive/oauth/callback")
+            or path == "/api/v2"
+            or path.startswith("/api/v2/")
+        )
+        if is_mcp and mcp_oauth_server.enabled:
+            auth = request.headers.get("authorization", "")
+            scheme, _, token = auth.partition(" ")
+            claims = (
+                mcp_oauth_server.verify_access_token(token.strip())
+                if scheme.lower() == "bearer"
+                else None
+            )
+            if claims is None:
+                fwd_proto = request.headers.get("x-forwarded-proto", "")
+                fwd_host = request.headers.get("x-forwarded-host", "")
+                if fwd_proto and not fwd_host:
+                    fwd_host = request.headers.get("host", "")
+                base_url = mcp_oauth_server.resolve_base_url(
+                    request_base_url=str(request.base_url),
+                    forwarded_proto=fwd_proto,
+                    forwarded_host=fwd_host,
+                )
+                resource_meta = f"{base_url}/.well-known/oauth-protected-resource/mcp"
+                www_auth = f'Bearer realm="doc-tor-mcp", resource_metadata="{resource_meta}"'
+                return _unauthorized_response(request, www_authenticate=www_auth)
+            request.state.mcp_auth = claims
+        elif (is_mcp or is_api) and api_token:
+            auth = request.headers.get("authorization", "")
+            scheme, _, token = auth.partition(" ")
+            if scheme.lower() != "bearer" or not hmac.compare_digest(token.strip(), api_token):
+                return _unauthorized_response(request)
+        return await call_next(request)
+
+    # 注册在鉴权中间件之后，确保 CORS 位于最外层以覆盖 OPTIONS 预检与 401 响应头
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "DELETE", "HEAD", "OPTIONS"],
+        allow_headers=["*"],
+        expose_headers=["Mcp-Session-Id", "WWW-Authenticate"],
+    )
 
     @application.get("/health", tags=["system"])
     def health() -> dict[str, str]:
@@ -238,6 +286,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             headers=headers,
         )
 
+    @application.head("/mcp", tags=["mcp"])
+    def mcp_head_probe() -> Response:
+        """MCP Streamable HTTP 探活端点（供客户端校验可达性与鉴权挑战）。"""
+        return Response(
+            status_code=200,
+            headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"},
+        )
+
     @application.delete("/mcp", tags=["mcp"])
     def mcp_delete_session(request: Request) -> Response:
         """Terminate an MCP 2025-03-26 Streamable HTTP session."""
@@ -246,6 +302,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             request.app.state.mcp_sessions.discard(incoming_sid)
         return Response(status_code=204)
 
+    application.include_router(mcp_oauth_routes.router)
     application.include_router(ontologies_v2.router, prefix="/api/v2")
     application.include_router(documents.router, prefix="/api/v1")
     application.include_router(drive.router, prefix="/api/v1")

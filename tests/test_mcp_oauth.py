@@ -1,0 +1,410 @@
+"""MCP OAuth 2.1（PKCE S256）、CORS 预检、HEAD 探活及 RFC 9728/8414/7591 端点测试。"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from fastapi.testclient import TestClient
+
+from doc_tor.api.app import create_app
+from doc_tor.config import Settings
+
+FORWARDED_HEADERS = {
+    "X-Forwarded-Proto": "https",
+    "X-Forwarded-Host": "doc-tor-kb.cloud.run",
+}
+
+
+def _s256_challenge(verifier: str) -> str:
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+def _extract_redirect_params(location: str) -> dict[str, str]:
+    parsed = urlparse(location)
+    return {k: v[0] for k, v in parse_qs(parsed.query).items()}
+
+
+def test_mcp_oauth_disabled_keeps_mcp_open_and_supports_cors_head(tmp_path: Path) -> None:
+    settings = Settings(data_dir=tmp_path / "data", mcp_oauth_enabled=False)
+    with TestClient(create_app(settings)) as client:
+        preflight = client.options(
+            "/mcp",
+            headers={
+                "Origin": "https://gemini.google.com",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type,authorization,mcp-session-id",
+            },
+        )
+        assert preflight.status_code == 200
+        assert preflight.headers.get("access-control-allow-origin") == "*"
+
+        head_resp = client.head("/mcp", headers={"Origin": "https://gemini.google.com"})
+        assert head_resp.status_code == 200
+
+        init_resp = client.post(
+            "/mcp",
+            headers={"Origin": "https://gemini.google.com"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        )
+        assert init_resp.status_code == 200
+        assert init_resp.json()["result"]["protocolVersion"]
+        expose = init_resp.headers.get("access-control-expose-headers", "").lower()
+        assert "mcp-session-id" in expose
+        assert "www-authenticate" in expose
+
+        meta_resp = client.get("/.well-known/oauth-protected-resource/mcp")
+        assert meta_resp.status_code == 404
+
+
+def test_mcp_oauth_metadata_and_pkce_full_flow(tmp_path: Path) -> None:
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        mcp_oauth_enabled=True,
+        mcp_oauth_admin_token="admin-pass-123",
+    )
+    redirect_uri = "https://oauth-redirect.googleusercontent.com/r/gemini-doc-tor"
+    verifier = "verifier-abcdefghijklmnopqrstuvwxyz-0123456789"
+    challenge = _s256_challenge(verifier)
+
+    with TestClient(create_app(settings)) as client:
+        # 1. CORS 预检在开启 OAuth 时仍须放行
+        preflight = client.options(
+            "/mcp",
+            headers={
+                "Origin": "https://gemini.google.com",
+                "Access-Control-Request-Method": "POST",
+            },
+        )
+        assert preflight.status_code == 200
+        assert preflight.headers.get("access-control-allow-origin") == "*"
+
+        # 2. 未鉴权访问 HEAD/POST /mcp 返回 401 与 RFC 9728 WWW-Authenticate
+        unauth_head = client.head("/mcp", headers=FORWARDED_HEADERS)
+        assert unauth_head.status_code == 401
+        assert "resource_metadata=" in unauth_head.headers.get("www-authenticate", "")
+        assert (
+            "https://doc-tor-kb.cloud.run/.well-known/oauth-protected-resource/mcp"
+            in unauth_head.headers["www-authenticate"]
+        )
+
+        unauth_post = client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            headers={**FORWARDED_HEADERS, "Origin": "https://gemini.google.com"},
+        )
+        assert unauth_post.status_code == 401
+        assert unauth_post.headers.get("access-control-allow-origin") == "*"
+
+        # 3. RFC 9728 / RFC 8414 元数据校验（精确匹配反向代理后的 resource URL）
+        for path in (
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-protected-resource/mcp",
+        ):
+            r = client.get(path, headers=FORWARDED_HEADERS)
+            assert r.status_code == 200
+            data = r.json()
+            assert data["resource"] == "https://doc-tor-kb.cloud.run/mcp"
+            assert data["authorization_servers"] == ["https://doc-tor-kb.cloud.run"]
+
+        for path in (
+            "/.well-known/oauth-authorization-server",
+            "/.well-known/oauth-authorization-server/mcp",
+            "/.well-known/openid-configuration",
+        ):
+            r = client.get(path, headers=FORWARDED_HEADERS)
+            assert r.status_code == 200
+            data = r.json()
+            assert data["issuer"] == "https://doc-tor-kb.cloud.run"
+            assert data["code_challenge_methods_supported"] == ["S256"]
+            assert data["registration_endpoint"] == "https://doc-tor-kb.cloud.run/oauth/register"
+
+        # 4. RFC 7591 动态客户端注册校验白名单
+        bad_reg = client.post(
+            "/oauth/register",
+            json={"redirect_uris": ["http://evil.example/cb"], "client_name": "Evil"},
+        )
+        assert bad_reg.status_code == 400
+        assert bad_reg.json()["error"] == "invalid_redirect_uri"
+
+        reg = client.post(
+            "/oauth/register",
+            json={
+                "redirect_uris": [redirect_uri],
+                "client_name": "Gemini Web App",
+                "token_endpoint_auth_method": "none",
+            },
+        )
+        assert reg.status_code == 201
+        client_id = reg.json()["client_id"]
+
+        # 5. 强制要求 PKCE S256（拒绝缺失或 plain）
+        missing_pkce = client.get(
+            "/oauth/authorize",
+            params={
+                "response_type": "code",
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+            },
+        )
+        assert missing_pkce.status_code == 400
+
+        plain_pkce = client.get(
+            "/oauth/authorize",
+            params={
+                "response_type": "code",
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "code_challenge": verifier,
+                "code_challenge_method": "plain",
+            },
+        )
+        assert plain_pkce.status_code == 400
+
+        # 6. 合法授权确认页渲染
+        consent_page = client.get(
+            "/oauth/authorize",
+            params={
+                "response_type": "code",
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "state": "xyz-state",
+                "scope": "mcp:read mcp:write",
+            },
+        )
+        assert consent_page.status_code == 200
+        assert "Gemini Web App" in consent_page.text
+        assert "admin_token" in consent_page.text
+
+        base_form = {
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "state": "xyz-state",
+            "scope": "mcp:read mcp:write",
+        }
+
+        # 7. 用户拒绝授权
+        denied = client.post(
+            "/oauth/authorize",
+            data={**base_form, "decision": "deny"},
+            follow_redirects=False,
+        )
+        assert denied.status_code == 302
+        denied_params = _extract_redirect_params(denied.headers["location"])
+        assert denied_params["error"] == "access_denied"
+        assert denied_params["state"] == "xyz-state"
+
+        # 8. 管理员口令错误拒绝签发授权码
+        bad_admin = client.post(
+            "/oauth/authorize",
+            data={**base_form, "decision": "approve", "admin_token": "wrong"},
+            follow_redirects=False,
+        )
+        assert bad_admin.status_code == 403
+
+        # 9. 错误 code_verifier 兑换失败且消费一次性授权码
+        approved1 = client.post(
+            "/oauth/authorize",
+            data={**base_form, "decision": "approve", "admin_token": "admin-pass-123"},
+            follow_redirects=False,
+        )
+        assert approved1.status_code == 302
+        code1 = _extract_redirect_params(approved1.headers["location"])["code"]
+        bad_exchange = client.post(
+            "/oauth/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": code1,
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "code_verifier": "wrong-verifier",
+            },
+        )
+        assert bad_exchange.status_code == 400
+        assert bad_exchange.json()["error"] == "invalid_grant"
+
+        # 10. 正确 code_verifier 兑换令牌并防止授权码复用
+        approved2 = client.post(
+            "/oauth/authorize",
+            data={**base_form, "decision": "approve", "admin_token": "admin-pass-123"},
+            follow_redirects=False,
+        )
+        code2 = _extract_redirect_params(approved2.headers["location"])["code"]
+        token_resp = client.post(
+            "/oauth/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": code2,
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "code_verifier": verifier,
+            },
+        )
+        assert token_resp.status_code == 200
+        assert token_resp.headers.get("cache-control") == "no-store"
+        tokens = token_resp.json()
+        access_token = tokens["access_token"]
+        refresh_token = tokens["refresh_token"]
+
+        reuse_resp = client.post(
+            "/oauth/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": code2,
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "code_verifier": verifier,
+            },
+        )
+        assert reuse_resp.status_code == 400
+
+        # 11. 携带 Bearer 令牌调用 MCP initialize 与 tools/list
+        auth_headers = {"Authorization": f"Bearer {access_token}"}
+        init_ok = client.post(
+            "/mcp",
+            headers=auth_headers,
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        )
+        assert init_ok.status_code == 200
+        tools_ok = client.post(
+            "/mcp",
+            headers=auth_headers,
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        )
+        assert tools_ok.status_code == 200
+        assert tools_ok.json()["result"]["tools"]
+
+        # 12. 刷新令牌轮换并使旧刷新令牌失效
+        refreshed = client.post(
+            "/oauth/token",
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+                "client_id": client_id,
+            },
+        )
+        assert refreshed.status_code == 200
+        new_tokens = refreshed.json()
+        assert new_tokens["refresh_token"] != refresh_token
+
+        old_refresh_retry = client.post(
+            "/oauth/token",
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+                "client_id": client_id,
+            },
+        )
+        assert old_refresh_retry.status_code == 400
+
+        # 13. 撤销新访问令牌后 /mcp 返回 401
+        revoke_resp = client.post("/oauth/revoke", json={"token": new_tokens["access_token"]})
+        assert revoke_resp.status_code == 200
+        after_revoke = client.post(
+            "/mcp",
+            headers={"Authorization": f"Bearer {new_tokens['access_token']}"},
+            json={"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+        )
+        assert after_revoke.status_code == 401
+
+
+def test_mcp_oauth_configured_confidential_client_and_static_api_token(tmp_path: Path) -> None:
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        api_token="static-api-secret",
+        mcp_oauth_enabled=True,
+        mcp_oauth_client_id="gemini-client-id",
+        mcp_oauth_client_secret="gemini-client-secret",
+        mcp_oauth_public_base_url="https://doc-tor-kb.cloud.run",
+        mcp_oauth_allowed_redirect_uris="https://example.custom/callback",
+    )
+    redirect_uri = "https://example.custom/callback"
+    verifier = "conf-verifier-abcdefghijklmnopqrstuvwxyz-123456"
+    challenge = _s256_challenge(verifier)
+
+    with TestClient(create_app(settings)) as client:
+        # 静态 api_token 依然可用于 /mcp 和 /api/v1/doctor
+        assert client.get("/api/v1/doctor").status_code == 401
+        assert (
+            client.get(
+                "/api/v1/doctor",
+                headers={"Authorization": "Bearer static-api-secret"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/mcp",
+                headers={"Authorization": "Bearer static-api-secret"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            ).status_code
+            == 200
+        )
+
+        # 未显式设置 admin_token 时回退使用 api_token
+        denied_admin = client.post(
+            "/oauth/authorize",
+            data={
+                "client_id": "gemini-client-id",
+                "redirect_uri": redirect_uri,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "scope": "mcp:read",
+                "decision": "approve",
+                "admin_token": "not-the-token",
+            },
+            follow_redirects=False,
+        )
+        assert denied_admin.status_code == 403
+
+        approved = client.post(
+            "/oauth/authorize",
+            data={
+                "client_id": "gemini-client-id",
+                "redirect_uri": redirect_uri,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "scope": "mcp:read",
+                "decision": "approve",
+                "admin_token": "static-api-secret",
+            },
+            follow_redirects=False,
+        )
+        assert approved.status_code == 302
+        code = _extract_redirect_params(approved.headers["location"])["code"]
+
+        bad_basic = base64.b64encode(b"gemini-client-id:wrong-secret").decode("ascii")
+        bad_token = client.post(
+            "/oauth/token",
+            headers={"Authorization": f"Basic {bad_basic}"},
+            data={
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": redirect_uri,
+                "code_verifier": verifier,
+            },
+        )
+        assert bad_token.status_code == 401
+        assert bad_token.json()["error"] == "invalid_client"
+        assert bad_token.headers.get("www-authenticate", "").startswith("Basic ")
+
+        good_basic = base64.b64encode(b"gemini-client-id:gemini-client-secret").decode("ascii")
+        ok_token = client.post(
+            "/oauth/token",
+            headers={"Authorization": f"Basic {good_basic}"},
+            data={
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": redirect_uri,
+                "code_verifier": verifier,
+            },
+        )
+        assert ok_token.status_code == 200
+        assert ok_token.json()["access_token"].startswith("mcat_")
