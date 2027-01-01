@@ -70,6 +70,7 @@ class Settings(BaseSettings):
     mcp_oauth_enabled: bool = False
     mcp_oauth_client_id: str | None = None
     mcp_oauth_client_secret: str | None = None
+    mcp_oauth_client_secret_sha256: str | None = None
     mcp_oauth_admin_token: str | None = None
     mcp_oauth_public_base_url: str | None = None
     mcp_oauth_allowed_redirect_uris: str = ""

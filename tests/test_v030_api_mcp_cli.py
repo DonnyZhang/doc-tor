@@ -336,7 +336,7 @@ def test_mcp_streamable_http_2025_sessions_batches_sse_and_13_tools(
             headers={"Mcp-Session-Id": session_id},
             json={"jsonrpc": "2.0", "method": "notifications/initialized"},
         )
-        assert notif.status_code == 204
+        assert notif.status_code == 202
         assert notif.headers.get("mcp-session-id") == session_id
 
         # 2. Verify tools/list exposes all 20 MCP tools (16 ontology + 4 drive)
@@ -424,12 +424,12 @@ def test_mcp_streamable_http_2025_sessions_batches_sse_and_13_tools(
         assert batch_items[1]["id"] == "b-2"
         assert batch_items[1]["result"]["structuredContent"]["found"] is True
 
-        # Batch of notifications only returns 204
+        # Batch of notifications only returns 202
         notif_batch = client.post(
             "/mcp",
             json=[{"jsonrpc": "2.0", "method": "notifications/initialized"}],
         )
-        assert notif_batch.status_code == 204
+        assert notif_batch.status_code == 202
 
         # 4. Call the remaining new tools via Streamable HTTP SSE (`Accept: text/event-stream`)
         sse_post = client.post(

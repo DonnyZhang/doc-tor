@@ -31,10 +31,11 @@ from doc_tor.pipeline import KnowledgeBase
 MCP_PROTOCOL_VERSION = "2025-03-26"
 SUPPORTED_MCP_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 _MCP_SERVER_INSTRUCTIONS = (
-    "doc-tor exposes a Palantir-style dynamic ontology knowledge base backed by LinkML models. "
-    "Start with ontology_query_domains or ontology_get_schema to discover domains, ObjectTypes, "
-    "Interfaces, ValueTypes, and LinkTypes, then query objects/links/rules/constraints or run "
-    "read-only What-If checks with ontology_simulate_change."
+    "doc-tor provides read and analytical access to a Palantir-style dynamic ontology knowledge "
+    "base backed by LinkML schemas, including business domains, object types, interfaces, value "
+    "types, typed links, constraints, business rules, and Google Drive sync state. Treat schema "
+    "definitions and stored ontology facts as the source of truth when answering domain questions "
+    "or evaluating change impact."
 )
 _MUTATING_OR_EXTERNAL_TOOL_ANNOTATIONS: dict[str, dict[str, bool]] = {
     "ontology_manage_entity_duplicates": {
@@ -680,8 +681,8 @@ class OntologyMCPServer:
         method = str(payload.get("method") or "")
         params = payload.get("params") or {}
 
-        # Notifications have no id and expect no reply
-        if method.startswith("notifications/"):
+        # Notifications have no id and expect no reply (MCP Streamable HTTP -> 202 Accepted)
+        if method.startswith("notifications/") or ("id" not in payload and method):
             return None
 
         try:

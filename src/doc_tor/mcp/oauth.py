@@ -146,7 +146,12 @@ class MCPOAuthServer:
     def _configured_client(self) -> tuple[str, str]:
         cid = (getattr(self.settings, "mcp_oauth_client_id", None) or "").strip()
         csec = (getattr(self.settings, "mcp_oauth_client_secret", None) or "").strip()
-        return cid, csec
+        if csec:
+            return cid, _sha256_hex(csec)
+        csec_sha256 = (
+            (getattr(self.settings, "mcp_oauth_client_secret_sha256", None) or "").strip().lower()
+        )
+        return cid, csec_sha256
 
     def _token_ttl(self) -> int:
         return max(60, int(getattr(self.settings, "mcp_oauth_token_ttl_seconds", 3600)))
@@ -216,14 +221,14 @@ class MCPOAuthServer:
         cid = (client_id or "").strip()
         if not cid:
             return None
-        conf_id, conf_secret = self._configured_client()
+        conf_id, conf_secret_hash = self._configured_client()
         if conf_id and hmac.compare_digest(cid, conf_id):
             return {
                 "client_id": conf_id,
-                "client_secret_hash": _sha256_hex(conf_secret) if conf_secret else "",
+                "client_secret_hash": conf_secret_hash,
                 "client_name": "doc-tor Configured MCP Client",
                 "redirect_uris": self._extra_redirect_uris(),
-                "token_endpoint_auth_method": "client_secret_post" if conf_secret else "none",
+                "token_endpoint_auth_method": "client_secret_post" if conf_secret_hash else "none",
                 "is_configured": True,
             }
         with self._lock:
@@ -340,11 +345,18 @@ class MCPOAuthServer:
 
         clean_challenge = (code_challenge or "").strip()
         clean_method = (code_challenge_method or "").strip()
-        if not clean_challenge or clean_method != "S256":
+        is_confidential = bool(client.get("client_secret_hash"))
+        if clean_challenge or not is_confidential:
+            if not clean_challenge or clean_method != "S256":
+                raise MCPOAuthError(
+                    "invalid_request",
+                    "OAuth 2.1 强制要求 PKCE，必须传入 code_challenge 且 "
+                    "code_challenge_method=S256。",
+                )
+        elif clean_method:
             raise MCPOAuthError(
                 "invalid_request",
-                "OAuth 2.1 强制要求 PKCE，必须传入 code_challenge 且 "
-                "code_challenge_method=S256。",
+                "提供 code_challenge_method 时必须同时提供 code_challenge。",
             )
 
         requested_scopes = [s for s in (scope or "").split() if s]
@@ -355,7 +367,7 @@ class MCPOAuthServer:
             "client_id": client_id,
             "redirect_uri": clean_redirect,
             "code_challenge": clean_challenge,
-            "code_challenge_method": "S256",
+            "code_challenge_method": "S256" if clean_challenge else "",
             "scope": " ".join(effective_scopes),
             "client_name": client.get("client_name") or client_id,
             "client": client,
@@ -459,10 +471,9 @@ class MCPOAuthServer:
         if not clean_code:
             raise MCPOAuthError("invalid_request", "缺少 code 参数。")
         clean_verifier = (code_verifier or "").strip()
-        if not clean_verifier:
-            raise MCPOAuthError("invalid_request", "缺少 PKCE code_verifier 参数。")
 
         client = self._authenticate_client(client_id, client_secret)
+        is_confidential = bool(client.get("client_secret_hash"))
         now = time.time()
         with self._lock:
             self._prune_unlocked(now)
@@ -474,12 +485,16 @@ class MCPOAuthServer:
         if redirect_uri and rec["redirect_uri"] != redirect_uri.strip():
             raise MCPOAuthError("invalid_grant", "redirect_uri 与授权请求不一致。")
 
-        try:
-            computed = _pkce_s256_challenge(clean_verifier)
-        except UnicodeEncodeError as exc:
-            raise MCPOAuthError("invalid_grant", "code_verifier 必须为 ASCII 字符串。") from exc
-        if not hmac.compare_digest(computed, rec["code_challenge"]):
-            raise MCPOAuthError("invalid_grant", "PKCE code_verifier 校验失败。")
+        expected_challenge = str(rec.get("code_challenge") or "").strip()
+        if expected_challenge or not is_confidential:
+            if not clean_verifier:
+                raise MCPOAuthError("invalid_request", "缺少 PKCE code_verifier 参数。")
+            try:
+                computed = _pkce_s256_challenge(clean_verifier)
+            except UnicodeEncodeError as exc:
+                raise MCPOAuthError("invalid_grant", "code_verifier 必须为 ASCII 字符串。") from exc
+            if not hmac.compare_digest(computed, expected_challenge):
+                raise MCPOAuthError("invalid_grant", "PKCE code_verifier 校验失败。")
 
         with self._lock:
             return self._mint_token_pair_unlocked(

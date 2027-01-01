@@ -43,7 +43,7 @@ from doc_tor.mcp.server import OntologyMCPServer
 from doc_tor.pipeline import KnowledgeBase
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
-logger = logging.getLogger("doc_tor.api")
+logger = logging.getLogger("uvicorn.error")
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -224,7 +224,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if isinstance(payload, dict):
             response = mcp_server.handle_request(payload, context=effective_ctx)
             if response is None:
-                return Response(status_code=204, headers=resp_headers)
+                logger.info(
+                    "mcp_post_notification method=%s status=202 has_session=%s",
+                    str(payload.get("method") or "unknown"),
+                    bool(resp_headers.get("Mcp-Session-Id")),
+                )
+                return Response(status_code=202, headers=resp_headers)
             json_body = response
             sse_messages = [response]
         elif isinstance(payload, list):
@@ -244,7 +249,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if item_resp is not None:
                     batch_out.append(item_resp)
             if not batch_out:
-                return Response(status_code=204, headers=resp_headers)
+                logger.info(
+                    "mcp_post_notification batch_size=%d status=202 has_session=%s",
+                    len(payload),
+                    bool(resp_headers.get("Mcp-Session-Id")),
+                )
+                return Response(status_code=202, headers=resp_headers)
             json_body = batch_out
             sse_messages = batch_out
         else:

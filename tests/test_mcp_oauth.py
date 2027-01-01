@@ -487,13 +487,13 @@ def test_gemini_mcp_streamable_http_handshake_and_session_delete(tmp_path: Path)
         session_id = init_resp.headers["mcp-session-id"]
         assert init_resp.headers.get("mcp-protocol-version") == "2025-11-25"
 
-        # 2. notifications/initialized -> 204
+        # 2. notifications/initialized -> 202 Accepted (MCP Streamable HTTP spec)
         notif_resp = client.post(
             "/mcp",
             headers={**auth_headers, "Mcp-Session-Id": session_id},
             json={"jsonrpc": "2.0", "method": "notifications/initialized"},
         )
-        assert notif_resp.status_code == 204
+        assert notif_resp.status_code == 202
 
         # 3. GET /mcp -> 405 Method Not Allowed (spec-compliant stateless Streamable HTTP)
         get_resp = client.get(
@@ -524,4 +524,68 @@ def test_gemini_mcp_streamable_http_handshake_and_session_delete(tmp_path: Path)
         # 6. DELETE /mcp without valid session or Bearer token still returns 401
         del_again = client.delete("/mcp", headers={"Mcp-Session-Id": session_id})
         assert del_again.status_code == 401
+
+
+def test_mcp_oauth_client_secret_sha256_confidential_flow(tmp_path: Path) -> None:
+    """Verify SHA-256 hashed client_secret works for both PKCE and standard confidential OAuth."""
+    raw_secret = "mcss_test_hashed_secret_1234567890"
+    secret_sha256 = hashlib.sha256(raw_secret.encode("utf-8")).hexdigest()
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        mcp_oauth_enabled=True,
+        mcp_oauth_client_id="doc-tor-gemini-mcp",
+        mcp_oauth_client_secret_sha256=secret_sha256,
+        mcp_oauth_allow_dcr=True,
+    )
+    redirect_uri = "https://oauth-redirect.googleusercontent.com/r/gemini-manual"
+    with TestClient(create_app(settings)) as client:
+        # Confidential client without PKCE (standard OAuth 2.0 manual Client ID + Secret)
+        consent = client.get(
+            "/oauth/authorize",
+            params={
+                "response_type": "code",
+                "client_id": "doc-tor-gemini-mcp",
+                "redirect_uri": redirect_uri,
+                "state": "manual-state",
+            },
+        )
+        assert consent.status_code == 200
+        approved = client.post(
+            "/oauth/authorize",
+            data={
+                "client_id": "doc-tor-gemini-mcp",
+                "redirect_uri": redirect_uri,
+                "state": "manual-state",
+                "decision": "approve",
+            },
+            follow_redirects=False,
+        )
+        assert approved.status_code == 302
+        code = _extract_redirect_params(approved.headers["location"])["code"]
+
+        bad = client.post(
+            "/oauth/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": code,
+                "client_id": "doc-tor-gemini-mcp",
+                "client_secret": "wrong-secret",
+                "redirect_uri": redirect_uri,
+            },
+        )
+        assert bad.status_code == 401
+
+        good = client.post(
+            "/oauth/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": code,
+                "client_id": "doc-tor-gemini-mcp",
+                "client_secret": raw_secret,
+                "redirect_uri": redirect_uri,
+            },
+        )
+        assert good.status_code == 200
+        assert good.json()["access_token"].startswith("mcat_")
+
 
