@@ -192,30 +192,32 @@ pre code {
   font-family: inherit;
   font-size: var(--font-size-300);
   color: var(--color-neutral-foreground-1);
-  background: var(--color-neutral-background-1);
-  border: 1px solid var(--color-neutral-stroke-1);
-  border-bottom-color: var(--color-neutral-stroke-accessible);
-  border-radius: var(--radius-medium);
-  padding: 6px 10px;
-  min-height: 32px;
-  transition: border-color var(--duration-fast) var(--curve-easy-ease),
-    background-color var(--duration-fast) var(--curve-easy-ease);
+  background: var(--glass-surface-card);
+  border: 1px solid var(--glass-border-subtle);
+  border-radius: 10px;
+  padding: 7px 12px;
+  min-height: 36px;
+  box-shadow: var(--shadow-2);
+  transition:
+    border-color var(--duration-fast) var(--curve-easy-ease),
+    background-color var(--duration-fast) var(--curve-easy-ease),
+    box-shadow var(--duration-fast) var(--curve-easy-ease);
 }
 
 .f-input:hover,
 .f-select:hover,
 .f-textarea:hover {
   border-color: var(--color-neutral-stroke-1-hover);
-  border-bottom-color: var(--color-neutral-foreground-2);
+  background: var(--glass-surface-card-hover);
 }
 
 .f-input:focus,
 .f-select:focus,
 .f-textarea:focus {
   outline: none;
-  border-color: var(--color-neutral-stroke-1);
-  border-bottom: 2px solid var(--color-brand-stroke-1);
-  padding-bottom: 5px;
+  border-color: var(--color-brand-stroke-1);
+  background: var(--color-neutral-background-1);
+  box-shadow: 0 0 0 3px rgba(15, 108, 189, 0.16);
 }
 
 .f-textarea {
@@ -655,30 +657,35 @@ a.f-wikilink:hover {
   max-width: 100%;
   min-width: 0;
   overflow: hidden;
-  padding: 5px 11px;
+  padding: 6px 12px;
   border-radius: var(--radius-circular);
-  border: none;
-  background: var(--color-neutral-background-3);
+  border: 1px solid var(--glass-border);
+  background: var(--glass-surface-card);
   color: var(--color-neutral-foreground-2);
   font-family: inherit;
   font-size: var(--font-size-200);
   font-weight: var(--font-weight-regular);
   font-variant-numeric: tabular-nums;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
   cursor: pointer;
-  transition: background-color var(--duration-fast) var(--curve-easy-ease),
-    color var(--duration-fast) var(--curve-easy-ease);
+  transition:
+    background-color var(--duration-fast) var(--curve-easy-ease),
+    border-color var(--duration-fast) var(--curve-easy-ease),
+    color var(--duration-fast) var(--curve-easy-ease),
+    box-shadow var(--duration-fast) var(--curve-easy-ease);
 }
 
 .f-chip:hover {
-  background: var(--color-neutral-background-5);
+  background: var(--glass-surface-card-hover);
   color: var(--color-neutral-foreground-1);
 }
 
 .f-chip[aria-pressed="true"],
 .f-chip.is-active {
   background: var(--color-brand-background-2);
+  border-color: var(--color-brand-stroke-2);
   color: var(--color-brand-foreground-2);
-  font-weight: var(--font-weight-medium);
+  font-weight: var(--font-weight-semibold);
 }
 
 /* --- Single-surface Fluent 2 Composer --- */
@@ -732,7 +739,7 @@ a.f-wikilink:hover {
   .f-input:focus,
   .f-select:focus,
   .f-textarea:focus {
-    padding-bottom: 9px;
+    padding: 10px 12px;
   }
 
   .f-link-btn,
@@ -752,9 +759,9 @@ a.f-wikilink:hover {
   }
 
   .f-chip {
-    min-height: 44px;
-    padding: 8px 14px;
-    font-size: var(--font-size-300);
+    min-height: 40px;
+    padding: 7px 14px;
+    font-size: var(--font-size-200);
   }
 
   label:has(> input[type="checkbox"]),

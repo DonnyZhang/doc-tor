@@ -199,14 +199,15 @@ function onKeydown(e: KeyboardEvent, idx: number) {
 
 @media (pointer: coarse), (max-width: 640px) {
   .f-pivot {
-    gap: 2px;
+    gap: 0;
+    border-bottom-color: var(--glass-border-subtle);
   }
 
   .f-pivot-item {
-    min-height: 44px;
-    gap: 5px;
-    padding: 10px 12px;
-    font-size: var(--font-size-300);
+    min-height: 42px;
+    gap: 4px;
+    padding: 8px 9px;
+    font-size: var(--font-size-200);
   }
 
   .f-pivot-item[aria-selected="true"]::after {
@@ -214,8 +215,8 @@ function onKeydown(e: KeyboardEvent, idx: number) {
   }
 
   .f-pivot-count {
-    padding: 1px 6px;
-    font-size: var(--font-size-200);
+    padding: 0 5px;
+    font-size: var(--font-size-100);
   }
 }
 </style>

@@ -810,7 +810,7 @@ onBeforeUnmount(() => {
         <FluentButton
           id="btn-open-drive-config"
           type="button"
-          appearance="subtle"
+          appearance="secondary"
           size="sm"
           @click="configDrawerOpen = true"
         >
@@ -837,7 +837,7 @@ onBeforeUnmount(() => {
         <FluentButton
           id="btn-drive-sync-linkml"
           type="button"
-          appearance="subtle"
+          appearance="secondary"
           size="sm"
           :loading="driveStore.syncingLinkML"
           :disabled="driveStore.isAnyActionBusy"
@@ -1145,7 +1145,7 @@ onBeforeUnmount(() => {
               </td>
 
               <!-- 列 3: LinkML 产物（扁平无框行） -->
-              <td class="col-artifacts">
+              <td class="col-artifacts" :class="{ 'is-empty': !getItemArtifacts(item).length }">
                 <div v-if="getItemArtifacts(item).length" class="f-artifact-rows">
                   <div
                     v-for="art in getItemArtifacts(item)"
@@ -1798,24 +1798,45 @@ a.f-doc-title:hover {
     display: none;
   }
 
+  .f-drive-table tbody {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
   .f-drive-row {
-    padding: 0.875rem 0.25rem;
-    border-bottom: 1px solid var(--color-neutral-stroke-2);
+    padding: 14px 15px;
+    border-radius: 14px;
+    background: var(--glass-surface-card);
+    backdrop-filter: var(--glass-blur-md);
+    -webkit-backdrop-filter: var(--glass-blur-md);
+    border: 1px solid var(--glass-border);
+    box-shadow: var(--shadow-2);
   }
 
   .f-drive-table td,
   .f-drive-table td.col-doc,
   .f-drive-table td.col-actions {
-    padding: 0.3rem 0;
+    padding: 0.25rem 0;
     border-bottom: none;
     text-align: left;
     white-space: normal;
   }
 
+  .f-drive-table td.col-status {
+    padding-top: 8px;
+    margin-top: 6px;
+    border-top: 1px solid var(--glass-border-subtle);
+  }
+
+  .f-drive-table td.col-artifacts.is-empty {
+    display: none;
+  }
+
   .f-drive-table td.col-status::before,
   .f-drive-table td.col-artifacts::before {
-    display: block;
-    margin-bottom: 2px;
+    display: inline-block;
+    margin-inline-end: 8px;
     font-size: var(--font-size-200);
     font-weight: var(--font-weight-medium);
     color: var(--color-neutral-foreground-3);
@@ -1826,13 +1847,23 @@ a.f-doc-title:hover {
   }
 
   .f-drive-table td.col-artifacts::before {
+    display: block;
+    margin-bottom: 4px;
     content: var(--col-artifacts);
+  }
+
+  .f-status-cell {
+    display: inline-flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
   }
 
   .f-doc-title {
     white-space: normal;
     overflow-wrap: anywhere;
-    line-height: 1.35;
+    line-height: 1.4;
   }
 
   .f-artifact-dl {
@@ -1840,7 +1871,8 @@ a.f-doc-title:hover {
   }
 
   .f-row-actions {
-    justify-content: flex-start;
+    justify-content: flex-end;
+    padding-top: 4px;
   }
 }
 
@@ -1865,9 +1897,55 @@ a.f-doc-title:hover {
     min-width: 0;
   }
 
-  .f-drive-bar-left,
+  .f-drive-bar {
+    padding: 12px;
+    gap: 10px;
+    border-radius: 14px;
+    background: var(--glass-surface-card);
+    backdrop-filter: var(--glass-blur-md);
+    -webkit-backdrop-filter: var(--glass-blur-md);
+    border: 1px solid var(--glass-border);
+    box-shadow: var(--shadow-2);
+  }
+
+  .f-drive-bar-left {
+    width: 100%;
+    flex-wrap: nowrap;
+    gap: 8px;
+  }
+
+  .f-watch-select {
+    flex: 1 1 auto;
+    width: auto;
+    min-width: 0;
+    max-width: none;
+  }
+
+  .f-drive-bar-left :deep(.f-btn) {
+    flex-shrink: 0;
+    min-height: 44px;
+    padding-inline: 14px;
+  }
+
   .f-drive-bar-actions {
     width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .f-drive-bar-actions :deep(.f-btn) {
+    width: 100%;
+    min-height: 42px;
+    justify-content: center;
+  }
+
+  .f-drive-bar-actions :deep(#btn-drive-process) {
+    grid-column: 1 / -1;
+  }
+
+  .f-drive-toolbar {
+    gap: 10px;
   }
 
   .f-drive-table-wrap {
@@ -1875,7 +1953,6 @@ a.f-doc-title:hover {
     overflow: visible;
   }
 
-  .f-watch-select,
   .f-drive-search {
     width: 100%;
     min-width: 0;

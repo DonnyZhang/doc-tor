@@ -215,14 +215,26 @@ function onRowKeydown(e: KeyboardEvent, item: T) {
     display: none;
   }
 
+  .f-datalist {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
   .f-datalist-row {
     display: flex;
     flex-direction: column;
     align-items: stretch;
     gap: 10px;
-    padding: 14px 4px;
+    padding: 14px 15px;
     min-width: 0;
     max-width: 100%;
+    border-radius: 14px;
+    background: var(--glass-surface-card);
+    backdrop-filter: var(--glass-blur-md);
+    -webkit-backdrop-filter: var(--glass-blur-md);
+    border: 1px solid var(--glass-border);
+    box-shadow: var(--shadow-2);
   }
 
   .f-datalist-cell {

@@ -1129,31 +1129,37 @@ onBeforeUnmount(() => {
     border-top: none;
     border-inline-start: none;
     border-start-start-radius: 0;
-    padding: var(--space-l) max(var(--space-l), var(--safe-right)) calc(var(--bottom-nav-h) + var(--safe-bottom) + 20px) max(var(--space-l), var(--safe-left));
+    background: transparent;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    box-shadow: none;
+    padding: var(--space-m) max(var(--space-m), var(--safe-right)) calc(var(--bottom-nav-h) + var(--safe-bottom) + 28px) max(var(--space-m), var(--safe-left));
   }
 
   .f-mobile-tabbar {
     position: fixed;
-    inset-inline: 0;
-    inset-block-end: 0;
+    inset-inline: 10px;
+    inset-block-end: calc(8px + var(--safe-bottom));
     z-index: 45;
-    height: calc(var(--bottom-nav-h) + var(--safe-bottom));
-    padding: 4px max(4px, var(--safe-right)) var(--safe-bottom) max(4px, var(--safe-left));
+    height: var(--bottom-nav-h);
+    padding: 4px 6px;
+    border-radius: 20px;
     display: grid;
     grid-template-columns: repeat(5, minmax(0, 1fr));
     align-items: center;
-    background: var(--color-neutral-acrylic);
-    -webkit-backdrop-filter: blur(20px) saturate(180%);
-    backdrop-filter: blur(20px) saturate(180%);
-    border-top: 1px solid var(--color-neutral-stroke-2);
+    background: var(--glass-surface-card-hover);
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    backdrop-filter: blur(24px) saturate(180%);
+    border: 1px solid var(--glass-border);
+    box-shadow: 0 8px 28px rgba(15, 23, 42, 0.14);
   }
 
   .f-tabbar-item {
     position: relative;
-    min-height: 48px;
+    min-height: 46px;
     padding: 4px 2px;
     border: none;
-    border-radius: var(--radius-large);
+    border-radius: 14px;
     background: transparent;
     color: var(--color-neutral-foreground-3);
     font-family: inherit;
@@ -1164,7 +1170,9 @@ onBeforeUnmount(() => {
     justify-content: center;
     gap: 2px;
     cursor: pointer;
-    transition: color var(--duration-fast) var(--curve-easy-ease);
+    transition:
+      color var(--duration-fast) var(--curve-easy-ease),
+      background-color var(--duration-fast) var(--curve-easy-ease);
   }
 
   .f-tabbar-item:hover {
@@ -1173,17 +1181,12 @@ onBeforeUnmount(() => {
 
   .f-tabbar-item.is-active {
     color: var(--color-brand-foreground-1);
+    background: var(--color-brand-background-2);
     font-weight: var(--font-weight-semibold);
   }
 
   .f-tabbar-item.is-active::before {
-    content: "";
-    position: absolute;
-    top: 0;
-    width: 24px;
-    height: 3px;
-    border-radius: 0 0 3px 3px;
-    background: var(--color-brand-background);
+    display: none;
   }
 
   .f-tabbar-icon {
@@ -1241,7 +1244,7 @@ onBeforeUnmount(() => {
 
 @media (max-width: 520px) {
   .f-main {
-    padding: var(--space-m) max(var(--space-m), var(--safe-right)) calc(var(--bottom-nav-h) + var(--safe-bottom) + 20px) max(var(--space-m), var(--safe-left));
+    padding: var(--space-m) max(var(--space-m), var(--safe-right)) calc(var(--bottom-nav-h) + var(--safe-bottom) + 28px) max(var(--space-m), var(--safe-left));
   }
 
   .f-more-prefs {

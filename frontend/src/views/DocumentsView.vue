@@ -341,7 +341,30 @@ onMounted(() => {
 @media (pointer: coarse), (max-width: 640px) {
   .f-doc-title-btn { min-height: 36px; display: inline-flex; align-items: center; padding-block: 4px; }
 }
+@media (max-width: 880px) {
+  .f-docs-view .f-page-title {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .f-docs-view .f-page-head {
+    margin-bottom: 0;
+    gap: 0;
+  }
+
+  .f-docs-view .f-page-subtitle {
+    margin-top: 0;
+  }
+}
 @media (max-width: 640px) {
+  .f-docs-view, .f-docs-section { gap: var(--space-m); }
   .f-docs-desktop-cta { display: none; }
   .f-docs-search { max-width: none; width: 100%; }
   .f-doc-path { white-space: normal; overflow-wrap: anywhere; word-break: break-word; min-width: 0; max-width: 100%; }
