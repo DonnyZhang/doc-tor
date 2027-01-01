@@ -34,6 +34,9 @@ class PropertySpec(BaseModel):
     max_value: float | None = None
     enum_values: list[str] = Field(default_factory=list)
     observed_count: int = 0
+    pattern: str = ""
+    multivalued: bool = False
+    examples: list[str] = Field(default_factory=list)
 
 
 class OntologyType(BaseModel):
@@ -230,6 +233,12 @@ class DocumentDissection(BaseModel):
     links: list[dict[str, Any]] = Field(default_factory=list)
     rules: list[OntologyRule] = Field(default_factory=list)
     constraints: list[OntologyConstraint] = Field(default_factory=list)
+    object_types: list[dict[str, Any]] = Field(default_factory=list)
+    link_types: list[dict[str, Any]] = Field(default_factory=list)
+    enums: list[dict[str, Any]] = Field(default_factory=list)
+    schema_rules: list[dict[str, Any]] = Field(default_factory=list)
+    has_imported_linkml: bool = False
+    schema_source: str = "extracted"
     summary: dict[str, Any] = Field(default_factory=dict)
 
 

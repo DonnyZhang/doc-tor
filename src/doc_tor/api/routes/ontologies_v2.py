@@ -256,10 +256,13 @@ def list_object_types(
     request: Request,
     domain: str | None = Query(default=None),
     q: str | None = Query(default=None),
+    document_id: str | None = Query(default=None),
 ) -> dict[str, Any]:
     """List dynamically evolved Palantir-style ObjectTypes with live instance counts."""
     kb = _kb(request)
-    items = kb.ontology_query.list_object_types(domain=domain, query=q)
+    items = kb.ontology_query.list_object_types(
+        domain=domain, query=q, document_id=document_id
+    )
     return {
         "ontology_revision": kb.graph_store.get_ontology_revision(),
         "total_count": len(items),
@@ -302,6 +305,7 @@ def list_link_types(
     source_type: str | None = Query(default=None),
     target_type: str | None = Query(default=None),
     status: str | None = Query(default=None),
+    document_id: str | None = Query(default=None),
 ) -> dict[str, Any]:
     """List dynamically evolved first-class LinkTypes with cardinality & status distribution."""
     kb = _kb(request)
@@ -310,6 +314,7 @@ def list_link_types(
         source_type=source_type,
         target_type=target_type,
         status=status,
+        document_id=document_id,
     )
     return {
         "ontology_revision": kb.graph_store.get_ontology_revision(),

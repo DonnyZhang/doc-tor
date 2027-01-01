@@ -2117,6 +2117,7 @@ class OntologyQueryService:
         *,
         domain: str | None = None,
         query: str | None = None,
+        document_id: str | None = None,
     ) -> list[dict[str, Any]]:
         doc_to_domains, _, _ = self._build_domain_maps()
         entities = self.graph_store.list_entities()
@@ -2139,9 +2140,12 @@ class OntologyQueryService:
             if lk.source_entity_id in scoped_ids and lk.source_entity_id in ent_by_id:
                 out_links[ent_by_id[lk.source_entity_id].entity_type] += 1
 
+        clean_doc_id = (document_id or "").strip()
         types: list[OntologyType] = self.graph_store.list_types()
         items: list[dict[str, Any]] = []
         for ot in types:
+            if clean_doc_id and clean_doc_id not in ot.source_doc_ids:
+                continue
             if domain:
                 dom_low = domain.strip().lower()
                 if dom_low not in ot.domain_api_names and inst_counts.get(ot.name, 0) == 0:
@@ -2171,6 +2175,7 @@ class OntologyQueryService:
         source_type: str | None = None,
         target_type: str | None = None,
         status: str | None = None,
+        document_id: str | None = None,
     ) -> list[dict[str, Any]]:
         doc_to_domains, _, _ = self._build_domain_maps()
         entities = self.graph_store.list_entities()
@@ -2187,11 +2192,14 @@ class OntologyQueryService:
             link_counts[rel] += 1
             status_dist.setdefault(rel, Counter())[rec["status"]] += 1
 
+        clean_doc_id = (document_id or "").strip()
         stored: list[LinkTypeDefinition] = self.graph_store.list_link_types(
             domain=domain, source_type=source_type, target_type=target_type
         )
         items: list[dict[str, Any]] = []
         for lt in stored:
+            if clean_doc_id and clean_doc_id not in lt.source_doc_ids:
+                continue
             if status and status.strip().lower() not in [s.lower() for s in lt.allowed_statuses]:
                 continue
             dumped = lt.model_dump(mode="json")

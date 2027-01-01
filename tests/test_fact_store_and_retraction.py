@@ -188,7 +188,7 @@ def test_migrate_v7_to_v8_backfills_link_source_doc_and_matches_fresh_schema(
         migrated_db.initialize()
         fresh_db.initialize()
 
-        assert SCHEMA_VERSION == 10
+        assert SCHEMA_VERSION == 11
         assert migrated_db.schema_version() == SCHEMA_VERSION
         assert fresh_db.schema_version() == SCHEMA_VERSION
 

@@ -133,6 +133,7 @@ class LinkMLBuildResult(BaseModel):
     stats: dict[str, int] = Field(default_factory=dict)
     valid: bool = True
     validation_issues: list[LinkMLValidationIssue] = Field(default_factory=list)
+    schema_source: str = "generated"
 
 
 def _short_hash(text: str) -> str:

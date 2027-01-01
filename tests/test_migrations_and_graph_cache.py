@@ -102,7 +102,7 @@ def test_legacy_db_migrates_to_v8_and_preserves_data(tmp_path: Path, legacy_vers
     try:
         assert db.schema_version() == legacy_version
         db.initialize()
-        assert SCHEMA_VERSION == 10
+        assert SCHEMA_VERSION == 11
         assert db.schema_version() == SCHEMA_VERSION
 
         # Existing data is preserved intact.

@@ -204,6 +204,74 @@ export interface OntologyConstraint {
   created_at?: string;
 }
 
+export interface DissectObjectTypeProperty {
+  name: string;
+  range?: string;
+  type?: string;
+  value_type?: string;
+  description?: string;
+  required?: boolean;
+  identifier?: boolean;
+  multivalued?: boolean;
+  unit?: string;
+  min_value?: number | string | null;
+  max_value?: number | string | null;
+  minimum_value?: number | string | null;
+  maximum_value?: number | string | null;
+  pattern?: string;
+  examples?: unknown[];
+  enum_values?: string[];
+  observed_count?: number;
+}
+
+export interface DissectObjectType {
+  api_name: string;
+  display_name?: string;
+  description?: string;
+  properties?: DissectObjectTypeProperty[];
+  allowed_relations?: string[];
+  domain_api_names?: string[];
+  instance_count?: number;
+  is_a?: string;
+  abstract?: boolean;
+  tree_root?: boolean;
+  identifier_slots?: string[];
+}
+
+export interface DissectLinkType {
+  api_name: string;
+  display_name?: string;
+  description?: string;
+  source_object_types?: string[];
+  target_object_types?: string[];
+  cardinality?: string;
+  domain_api_names?: string[];
+  instance_count?: number;
+}
+
+export interface DissectEnumValue {
+  text: string;
+  description?: string;
+  meaning?: string;
+}
+
+export interface DissectEnum {
+  name: string;
+  description?: string;
+  values?: DissectEnumValue[];
+}
+
+export interface DissectSchemaRule {
+  class_name?: string;
+  title: string;
+  description?: string;
+  expression?: string;
+  preconditions?: unknown;
+  postconditions?: unknown;
+  elseconditions?: unknown;
+  source?: string;
+}
+
 export interface DocumentDissection {
   document_id: string;
   title: string;
@@ -212,6 +280,12 @@ export interface DocumentDissection {
   links: DissectionLink[];
   rules: OntologyRule[];
   constraints: OntologyConstraint[];
+  object_types?: DissectObjectType[];
+  link_types?: DissectLinkType[];
+  enums?: DissectEnum[];
+  schema_rules?: DissectSchemaRule[];
+  has_imported_linkml?: boolean;
+  schema_source?: "imported_linkml" | "extracted" | string;
   summary?: Record<string, unknown>;
 }
 
@@ -573,6 +647,7 @@ export interface LinkMLBuildResult {
   stats: Record<string, number>;
   valid: boolean;
   validation_issues: LinkMLValidationIssue[];
+  schema_source?: "imported" | "generated" | string;
 }
 
 /* ---------- Palantir OSDK v2 Dynamic Ontology Query Types ---------- */

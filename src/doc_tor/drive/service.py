@@ -514,6 +514,12 @@ def _assemble_linkml_payload(
                 extracted_data[meta_key] = bundle_dict[meta_key]
         for list_key in _BUNDLE_DATA_LIST_KEYS:
             if list_key in bundle_dict:
+                if (
+                    list_key == "rules"
+                    and isinstance(bundle_dict[list_key], list)
+                    and not bundle_dict[list_key]
+                ):
+                    continue
                 extracted_data[list_key] = bundle_dict[list_key]
         if datas:
             extracted_data = _merge_data_dicts([extracted_data, *[d[2] for d in datas]])
@@ -1302,6 +1308,11 @@ class DriveSyncService:
                     artifact_changed = bool(prev_art_sig and artifact_sig != prev_art_sig)
                     should_try_auto_import = False
 
+                    missing_linkml_pkg = bool(
+                        prev.extracted_summary.get("ontology_status") == "imported_linkml"
+                        and prev.document_id
+                        and self.kb.db.get_document_linkml_package(prev.document_id) is None
+                    )
                     if (
                         prev.sync_status == DriveItemStatus.PROCESSED.value
                         and doc_exists
@@ -1313,7 +1324,7 @@ class DriveSyncService:
                         if (
                             auto_import_linkml
                             and prev.extracted_summary.get("ontology_status") == "imported_linkml"
-                            and artifact_changed
+                            and (artifact_changed or missing_linkml_pkg)
                         ):
                             should_try_auto_import = True
                         else:
@@ -2800,6 +2811,8 @@ class DriveSyncService:
         imp_summary: dict[str, Any] = {
             "entities": res.get("entities_upserted", 0),
             "object_types": res.get("object_types_upserted", 0),
+            "link_types": res.get("link_types_upserted", 0),
+            "enums": res.get("enums_count", 0),
             "links": res.get("links_upserted", 0),
             "rules": res.get("rules_upserted", 0),
             "constraints": res.get("constraints_upserted", 0),
@@ -3011,7 +3024,10 @@ class DriveSyncService:
                 source_drive_file_id=item.remote_file_id,
                 compile_wiki=watch.compile_wiki,
                 trigger=trigger,
+                import_mode=import_mode,
             )
+            if isinstance(schema_dict.get("enums"), dict):
+                imp_res.setdefault("enums_count", len(schema_dict["enums"]))
 
             resolved_doc_id = str(imp_res.get("document_id") or existing_doc_id or "").strip()
             if resolved_doc_id:

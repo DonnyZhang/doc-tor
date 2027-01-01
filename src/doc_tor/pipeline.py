@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import yaml
 
 from doc_tor.config import Settings
 from doc_tor.ingestion.chunker import HeadingAwareChunker
@@ -35,8 +36,20 @@ from doc_tor.ontology.dissector import DocumentOntologyDissector
 from doc_tor.ontology.evaluator import ConstraintEvaluator
 from doc_tor.ontology.evolution import DynamicOntologyEngine
 from doc_tor.ontology.extractor import OntologyExtractor
-from doc_tor.ontology.linkml import LinkMLBuildResult, LinkMLSchemaBuilder
-from doc_tor.ontology.linkml_importer import LinkMLImporter
+from doc_tor.ontology.linkml import (
+    LinkMLBuildResult,
+    LinkMLSchemaBuilder,
+    validate_linkml_schema,
+)
+from doc_tor.ontology.linkml_importer import (
+    _HELPER_CLASS_NAMES,
+    LinkMLImporter,
+    _collect_schema_slot_defs,
+    _normalize_relation_type,
+    _sanitize_yaml_value,
+    extract_schema_enums,
+    extract_schema_rules,
+)
 from doc_tor.ontology.manager import OntologyManager
 from doc_tor.ontology.query import OntologyQueryService
 from doc_tor.processing_log import ProcessingLogCollector, cap_log_items
@@ -1186,7 +1199,8 @@ class KnowledgeBase:
         doc_links = [
             lk
             for lk in self.graph_store.list_links()
-            if (lk.evidence_chunk_id and lk.evidence_chunk_id in doc_chunk_ids)
+            if lk.source_doc_id == document_id
+            or (lk.evidence_chunk_id and lk.evidence_chunk_id in doc_chunk_ids)
             or (lk.source_entity_id in doc_ent_ids and lk.target_entity_id in doc_ent_ids)
         ]
         rules = self.graph_store.list_rules(document_id=document_id)
@@ -1225,6 +1239,202 @@ class KnowledgeBase:
             }
             for e in doc_entities
         ]
+
+        # Parse stored raw LinkML schema (if any) to enrich TBox dissection fields
+        raw_pkg = self.db.get_document_linkml_package(document_id)
+        schema_dict: dict[str, Any] | None = None
+        if raw_pkg and raw_pkg["schema_yaml"].strip():
+            try:
+                parsed = yaml.safe_load(raw_pkg["schema_yaml"])
+                if isinstance(parsed, dict):
+                    schema_dict = parsed
+            except yaml.YAMLError:
+                schema_dict = None
+
+        has_imported_linkml = bool(
+            raw_pkg is not None or doc.metadata.get("ontology_status") == "imported_linkml"
+        )
+        schema_source = "imported_linkml" if has_imported_linkml else "extracted"
+
+        classes_dict = (
+            schema_dict.get("classes")
+            if isinstance(schema_dict, dict) and isinstance(schema_dict.get("classes"), dict)
+            else {}
+        )
+        slots_dict = (
+            schema_dict.get("slots")
+            if isinstance(schema_dict, dict) and isinstance(schema_dict.get("slots"), dict)
+            else {}
+        )
+        enums_dict = (
+            schema_dict.get("enums")
+            if isinstance(schema_dict, dict) and isinstance(schema_dict.get("enums"), dict)
+            else {}
+        )
+        default_range = (
+            str(schema_dict.get("default_range") or "string").strip()
+            if isinstance(schema_dict, dict)
+            else "string"
+        )
+
+        # Build per-document instance counts for object_types and link_types
+        doc_entity_type_counts: dict[str, int] = {}
+        for ent in doc_entities:
+            doc_entity_type_counts[ent.entity_type] = (
+                doc_entity_type_counts.get(ent.entity_type, 0) + 1
+            )
+        doc_link_rel_counts: dict[str, int] = {}
+        for lk in doc_links:
+            rel_key = lk.relation_type.upper()
+            doc_link_rel_counts[rel_key] = doc_link_rel_counts.get(rel_key, 0) + 1
+
+        # Build object_types from ontology_types tied to this document
+        doc_otypes = [
+            ot for ot in self.graph_store.list_types() if document_id in ot.source_doc_ids
+        ]
+        object_types_out: list[dict[str, Any]] = []
+        total_slot_count = 0
+        fallback_enums_map: dict[str, list[dict[str, Any]]] = {}
+
+        for ot in doc_otypes:
+            dumped = ot.model_dump(mode="json")
+            ot_count = doc_entity_type_counts.get(ot.name, 0)
+            if ot.api_name and ot.api_name != ot.name:
+                ot_count += doc_entity_type_counts.get(ot.api_name, 0)
+            dumped["instance_count"] = ot_count
+            cls_raw = classes_dict.get(ot.name)
+            cls_def = cls_raw if isinstance(cls_raw, dict) else {}
+            if cls_def:
+                dumped["is_a"] = str(cls_def.get("is_a") or "").strip()
+                dumped["abstract"] = bool(cls_def.get("abstract", False))
+                dumped["tree_root"] = bool(cls_def.get("tree_root", False))
+                ordered_names, merged_usage, inline_attrs = _collect_schema_slot_defs(
+                    ot.name, classes_dict, slots_dict
+                )
+                slot_meta_by_name: dict[str, dict[str, Any]] = {}
+                for s_name in ordered_names:
+                    top_def = slots_dict.get(s_name)
+                    s_def = dict(top_def) if isinstance(top_def, dict) else {}
+                    if s_name in inline_attrs:
+                        s_def = {**s_def, **inline_attrs[s_name]}
+                    u_def = merged_usage.get(s_name, {})
+                    rng = str(u_def.get("range") or s_def.get("range") or default_range).strip()
+                    slot_meta_by_name[s_name] = {
+                        "identifier": bool(
+                            u_def["identifier"]
+                            if u_def.get("identifier") is not None
+                            else s_def.get("identifier", False)
+                        ),
+                        "range": rng,
+                        "multivalued": bool(
+                            u_def["multivalued"]
+                            if u_def.get("multivalued") is not None
+                            else s_def.get("multivalued", False)
+                        ),
+                    }
+                for prop in dumped.get("properties") or []:
+                    meta = slot_meta_by_name.get(prop.get("name", ""))
+                    if meta:
+                        prop["identifier"] = meta["identifier"]
+                        prop["range"] = meta["range"]
+                        prop["multivalued"] = prop.get("multivalued") or meta["multivalued"]
+                dumped["identifier_slots"] = [
+                    name for name, m in slot_meta_by_name.items() if m["identifier"]
+                ]
+            else:
+                dumped["is_a"] = ""
+                dumped["abstract"] = False
+                dumped["tree_root"] = False
+                dumped["identifier_slots"] = []
+            props = dumped.get("properties") or []
+            total_slot_count += len(props)
+            for prop in props:
+                e_vals = prop.get("enum_values") or []
+                if e_vals:
+                    enum_key = f"{ot.name}.{prop.get('name', '')}"
+                    if enum_key not in fallback_enums_map:
+                        fallback_enums_map[enum_key] = [
+                            {"text": str(v), "description": "", "meaning": ""} for v in e_vals
+                        ]
+            object_types_out.append(dumped)
+
+        # Build link_types from ontology_link_types + any relation slots from stored schema_yaml
+        doc_ltypes = [
+            lt for lt in self.graph_store.list_link_types() if document_id in lt.source_doc_ids
+        ]
+        link_types_out: list[dict[str, Any]] = []
+        seen_lt_apis: set[str] = set()
+        for lt in doc_ltypes:
+            dumped_lt = lt.model_dump(mode="json")
+            dumped_lt["instance_count"] = doc_link_rel_counts.get(lt.api_name.upper(), 0)
+            link_types_out.append(dumped_lt)
+            seen_lt_apis.add(lt.api_name)
+
+        if classes_dict:
+            for cls_name, cls_def in classes_dict.items():
+                cls_key = str(cls_name).strip()
+                if not cls_key or cls_key in _HELPER_CLASS_NAMES or not isinstance(cls_def, dict):
+                    continue
+                if bool(cls_def.get("tree_root")) or bool(cls_def.get("abstract")):
+                    continue
+                ordered_names, merged_usage, inline_attrs = _collect_schema_slot_defs(
+                    cls_key, classes_dict, slots_dict
+                )
+                for s_name in ordered_names:
+                    top_def = slots_dict.get(s_name)
+                    s_def = dict(top_def) if isinstance(top_def, dict) else {}
+                    if s_name in inline_attrs:
+                        s_def = {**s_def, **inline_attrs[s_name]}
+                    u_def = merged_usage.get(s_name, {})
+                    rng = str(u_def.get("range") or s_def.get("range") or default_range).strip()
+                    if (
+                        rng in classes_dict
+                        and rng not in enums_dict
+                        and rng not in _HELPER_CLASS_NAMES
+                    ):
+                        rel_api = _normalize_relation_type(s_def.get("title") or s_name)
+                        if rel_api in seen_lt_apis:
+                            continue
+                        seen_lt_apis.add(rel_api)
+                        multivalued = bool(
+                            u_def["multivalued"]
+                            if u_def.get("multivalued") is not None
+                            else s_def.get("multivalued", False)
+                        )
+                        desc = str(
+                            u_def.get("description")
+                            or s_def.get("description")
+                            or s_def.get("title")
+                            or ""
+                        ).strip()
+                        link_types_out.append(
+                            {
+                                "api_name": rel_api,
+                                "display_name": str(s_def.get("title") or "").strip()
+                                or rel_api.replace("_", " ").title(),
+                                "description": desc,
+                                "source_object_types": [cls_key],
+                                "target_object_types": [rng],
+                                "cardinality": "ONE_TO_MANY" if multivalued else "ONE_TO_ONE",
+                                "allowed_statuses": ["active"],
+                                "domain_api_names": [],
+                                "source_doc_ids": [document_id],
+                                "instance_count": doc_link_rel_counts.get(rel_api.upper(), 0),
+                            }
+                        )
+
+        # Build enums from stored schema_yaml (fallback to PropertySpec.enum_values)
+        enums_out: list[dict[str, Any]] = []
+        if schema_dict is not None:
+            enums_out = extract_schema_enums(schema_dict)
+        if not enums_out and fallback_enums_map:
+            enums_out = [
+                {"name": name, "description": "", "values": vals}
+                for name, vals in fallback_enums_map.items()
+            ]
+
+        schema_rules_out = extract_schema_rules(schema_dict) if schema_dict is not None else []
+
         return DocumentDissection(
             document_id=doc.id,
             title=doc.title,
@@ -1233,6 +1443,12 @@ class KnowledgeBase:
             links=formatted_links,
             rules=rules,
             constraints=constraints,
+            object_types=object_types_out,
+            link_types=link_types_out,
+            enums=enums_out,
+            schema_rules=schema_rules_out,
+            has_imported_linkml=has_imported_linkml,
+            schema_source=schema_source,
             summary={
                 "entity_count": len(formatted_entities),
                 "entities_with_properties": sum(1 for e in doc_entities if e.properties),
@@ -1240,6 +1456,12 @@ class KnowledgeBase:
                 "link_status_counts": link_status_counts,
                 "rule_count": len(rules),
                 "constraint_count": len(constraints),
+                "object_type_count": len(object_types_out),
+                "link_type_count": len(link_types_out),
+                "enum_count": len(enums_out),
+                "slot_count": total_slot_count,
+                "schema_rule_count": len(schema_rules_out),
+                "has_imported_linkml": has_imported_linkml,
             },
         )
 
@@ -1418,6 +1640,119 @@ class KnowledgeBase:
                 extraction=extraction,
             )
 
+        raw_pkg = self.db.get_document_linkml_package(document_id)
+        if raw_pkg and raw_pkg["schema_yaml"].strip():
+            try:
+                parsed_schema = yaml.safe_load(raw_pkg["schema_yaml"])
+            except yaml.YAMLError:
+                parsed_schema = None
+            if isinstance(parsed_schema, dict) and parsed_schema:
+                parsed_data: dict[str, Any] = {}
+                if raw_pkg["data_yaml"].strip():
+                    try:
+                        raw_d = yaml.safe_load(raw_pkg["data_yaml"])
+                        if isinstance(raw_d, dict):
+                            parsed_data = raw_d
+                    except yaml.YAMLError:
+                        parsed_data = {}
+
+                clean_schema = _sanitize_yaml_value(parsed_schema)
+                clean_data = _sanitize_yaml_value(parsed_data)
+                issues = validate_linkml_schema(parsed_schema)
+
+                classes_dict = (
+                    parsed_schema.get("classes")
+                    if isinstance(parsed_schema.get("classes"), dict)
+                    else {}
+                )
+                slots_dict = (
+                    parsed_schema.get("slots")
+                    if isinstance(parsed_schema.get("slots"), dict)
+                    else {}
+                )
+                enums_dict = (
+                    parsed_schema.get("enums")
+                    if isinstance(parsed_schema.get("enums"), dict)
+                    else {}
+                )
+                all_slot_names: set[str] = {str(k) for k in slots_dict}
+                domain_classes: list[str] = []
+                for cls_name, cls_def in classes_dict.items():
+                    cls_key = str(cls_name).strip()
+                    cdef = cls_def if isinstance(cls_def, dict) else {}
+                    if (
+                        cls_key
+                        and cls_key not in _HELPER_CLASS_NAMES
+                        and not bool(cdef.get("tree_root"))
+                        and not bool(cdef.get("abstract"))
+                    ):
+                        domain_classes.append(cls_key)
+                    attrs = cdef.get("attributes")
+                    if isinstance(attrs, dict):
+                        all_slot_names.update(str(k) for k in attrs)
+
+                raw_entities = clean_data.get("entities")
+                data_instances = (
+                    [e for e in raw_entities if isinstance(e, dict)]
+                    if isinstance(raw_entities, list)
+                    else []
+                )
+                raw_links = clean_data.get("stateful_links")
+                if not isinstance(raw_links, list) or (
+                    not raw_links and isinstance(clean_data.get("links"), list)
+                ):
+                    raw_links = clean_data.get("links")
+                data_links = (
+                    [lk for lk in raw_links if isinstance(lk, dict)]
+                    if isinstance(raw_links, list)
+                    else []
+                )
+
+                doc_rules = self.graph_store.list_rules(document_id=document_id)
+                doc_constraints = self.graph_store.list_constraints(document_id=document_id)
+                schema_rules = extract_schema_rules(parsed_schema)
+                data_rules = clean_data.get("rules")
+                data_rules_count = len(data_rules) if isinstance(data_rules, list) else 0
+                data_constraints = clean_data.get("constraints")
+                data_cons_count = (
+                    len(data_constraints) if isinstance(data_constraints, list) else 0
+                )
+
+                schema_id = str(
+                    raw_pkg["schema_id"] or parsed_schema.get("id") or f"urn:doc-tor:{doc.id}"
+                ).strip()
+                schema_name = str(
+                    raw_pkg["schema_name"] or parsed_schema.get("name") or doc.id
+                ).strip()
+                title = str(
+                    parsed_schema.get("title") or doc.title or schema_name or doc.id
+                ).strip()
+
+                return LinkMLBuildResult(
+                    schema_id=schema_id,
+                    schema_name=schema_name,
+                    title=title,
+                    yaml_text=raw_pkg["schema_yaml"],
+                    schema_dict=clean_schema,
+                    data_instances=data_instances,
+                    data_model=clean_data,
+                    data_yaml_text=raw_pkg["data_yaml"],
+                    stats={
+                        "classes": len(classes_dict),
+                        "domain_classes": len(domain_classes),
+                        "slots": len(all_slot_names),
+                        "enums": len(enums_dict),
+                        "rules": max(len(doc_rules), len(schema_rules), data_rules_count),
+                        "constraints": max(len(doc_constraints), data_cons_count),
+                        "entities_modeled": len(data_instances),
+                        "links_modeled": len(data_links),
+                        "data_instances": len(data_instances),
+                    },
+                    valid=not any(i.severity == "error" for i in issues),
+                    validation_issues=issues,
+                    schema_source="imported",
+                )
+
         dissection = self.get_document_dissection(document_id)
         if dissection is None:
             return None
@@ -1479,6 +1814,7 @@ class KnowledgeBase:
         source_drive_file_id: str = "",
         compile_wiki: bool = True,
         trigger: str = "linkml_import",
+        import_mode: str = "",
     ) -> dict[str, Any]:
         """Validate and idempotently import a paired LinkML schema + data YAML package."""
         collector = ProcessingLogCollector(
@@ -1562,6 +1898,7 @@ class KnowledgeBase:
                 document_title=document_title,
                 source_url=source_url,
                 trigger=trigger,
+                import_mode=import_mode,
                 parsed_schema=schema_dict,
                 parsed_data=data_dict,
                 validation_result=validation_warnings,

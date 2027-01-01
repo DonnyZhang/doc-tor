@@ -286,7 +286,7 @@ def test_external_agent_paired_yaml_import_full_pipeline(tmp_path: Path) -> None
         assert result.property_facts_recorded >= 6
         assert result.links_upserted == 2
         assert result.rules_upserted == 2
-        assert result.constraints_upserted == 2
+        assert result.constraints_upserted == 4
         assert result.ontology_revision == 1
         assert result.validation_warnings == []
         assert len(result.event_ids) == 1
@@ -370,11 +370,13 @@ def test_external_agent_paired_yaml_import_full_pipeline(tmp_path: Path) -> None
         assert rules_by_name["Semi-Annual Pillar 3 Filing"].modality == "must"
 
         constraints = store.list_constraints(document_id="doc-basel-001")
-        assert len(constraints) == 2
+        assert len(constraints) == 4
         cons_by_name = {c.name: c for c in constraints}
         assert cons_by_name["Minimum CET1 Ratio Requirement"].operator == ">="
         assert cons_by_name["Minimum CET1 Ratio Requirement"].severity == "hard"
         assert cons_by_name["Valid Compliance Tier"].value == "tier_1, tier_2, exempt"
+        assert cons_by_name["LicensedBank.cet1_ratio <= 100"].operator == "<="
+        assert cons_by_name["LicensedBank.cet1_ratio required"].operator == "required"
 
         # Evolution event recorded
         events = store.list_evolution_events(document_id="doc-basel-001")
@@ -415,7 +417,7 @@ def test_idempotent_reimport_and_cross_document_entity_merge(tmp_path: Path) -> 
         assert len(store.list_entities()) == 2
         assert len(store.list_links()) == 2
         assert len(store.list_rules(document_id="doc-basel-001")) == 2
-        assert len(store.list_constraints(document_id="doc-basel-001")) == 2
+        assert len(store.list_constraints(document_id="doc-basel-001")) == 4
         assert len(store.list_domains()) == 2
         assert len(store.list_types()) == 2
         assert len(store.list_link_types()) == 2

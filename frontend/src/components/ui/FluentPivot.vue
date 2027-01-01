@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 import { useI18n } from "@/composables/useI18n";
 
 export interface PivotTab {
@@ -25,6 +25,17 @@ const tabRefs = ref<HTMLButtonElement[]>([]);
 function select(id: string) {
   emit("update:modelValue", id);
 }
+
+watch(
+  () => props.modelValue,
+  async (id) => {
+    await nextTick();
+    const idx = props.tabs.findIndex((t) => t.id === id);
+    if (idx >= 0) {
+      tabRefs.value[idx]?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  },
+);
 
 function onKeydown(e: KeyboardEvent, idx: number) {
   const total = props.tabs.length;
@@ -71,6 +82,11 @@ function onKeydown(e: KeyboardEvent, idx: number) {
   gap: 4px;
   border-bottom: 1px solid var(--color-neutral-stroke-2);
   overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+  scroll-snap-type: inline proximity;
+  overscroll-behavior-inline: contain;
+  -webkit-overflow-scrolling: touch;
   scrollbar-width: none;
 }
 
@@ -92,6 +108,7 @@ function onKeydown(e: KeyboardEvent, idx: number) {
   font-weight: var(--font-weight-regular);
   white-space: nowrap;
   flex-shrink: 0;
+  scroll-snap-align: start;
   cursor: pointer;
   border-radius: var(--radius-medium) var(--radius-medium) 0 0;
   transition:

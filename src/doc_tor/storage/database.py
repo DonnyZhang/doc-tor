@@ -451,6 +451,17 @@ CREATE INDEX IF NOT EXISTS idx_drive_jobs_started_at
     ON drive_sync_jobs(started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_drive_jobs_status
     ON drive_sync_jobs(status);
+
+CREATE TABLE IF NOT EXISTS document_linkml_packages (
+    document_id TEXT PRIMARY KEY,
+    schema_yaml TEXT NOT NULL DEFAULT '',
+    data_yaml TEXT NOT NULL DEFAULT '',
+    schema_id TEXT NOT NULL DEFAULT '',
+    schema_name TEXT NOT NULL DEFAULT '',
+    import_mode TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+);
 """
 
 
@@ -635,7 +646,7 @@ def _row_to_drive_sync_job(row: sqlite3.Row) -> DriveSyncJob:
     )
 
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 
 class Database:
@@ -1403,6 +1414,24 @@ class Database:
             """
         )
 
+        self.conn.execute("PRAGMA user_version = 10;")
+
+    def _migrate_to_v11(self) -> None:
+        """Migrate databases below v11 to persist raw imported LinkML YAML packages per document."""
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS document_linkml_packages (
+                document_id TEXT PRIMARY KEY,
+                schema_yaml TEXT NOT NULL DEFAULT '',
+                data_yaml TEXT NOT NULL DEFAULT '',
+                schema_id TEXT NOT NULL DEFAULT '',
+                schema_name TEXT NOT NULL DEFAULT '',
+                import_mode TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+            )
+            """
+        )
         self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
     def initialize(self) -> None:
@@ -1529,6 +1558,17 @@ class Database:
                         or "idx_entity_facts_unique_key" not in indexes
                     ):
                         self._migrate_to_v10()
+                if current_version < 11:
+                    self._migrate_to_v11()
+                elif current_version == 11:
+                    tables = {
+                        str(r["name"])
+                        for r in self.conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type = 'table'"
+                        ).fetchall()
+                    }
+                    if "document_linkml_packages" not in tables:
+                        self._migrate_to_v11()
                 elif current_version < SCHEMA_VERSION:
                     self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
@@ -1729,6 +1769,84 @@ class Database:
                 "SELECT * FROM documents WHERE id = ?", (doc_id,)
             ).fetchone()
         return _row_to_document(updated) if updated else None
+
+    # -- Document LinkML packages --
+
+    def upsert_document_linkml_package(
+        self,
+        document_id: str,
+        *,
+        schema_yaml: str,
+        data_yaml: str = "",
+        schema_id: str = "",
+        schema_name: str = "",
+        import_mode: str = "",
+    ) -> dict[str, Any]:
+        """Persist raw imported LinkML schema/data YAML for a document."""
+        now = datetime.now(UTC).isoformat()
+        with self._lock, self.conn:
+            existing = self.conn.execute(
+                "SELECT import_mode FROM document_linkml_packages WHERE document_id = ?",
+                (document_id,),
+            ).fetchone()
+            effective_mode = import_mode or (str(existing["import_mode"]) if existing else "")
+            self.conn.execute(
+                """
+                INSERT INTO document_linkml_packages (
+                    document_id, schema_yaml, data_yaml, schema_id, schema_name,
+                    import_mode, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(document_id) DO UPDATE SET
+                    schema_yaml = excluded.schema_yaml,
+                    data_yaml = excluded.data_yaml,
+                    schema_id = excluded.schema_id,
+                    schema_name = excluded.schema_name,
+                    import_mode = excluded.import_mode,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    document_id,
+                    schema_yaml,
+                    data_yaml,
+                    schema_id,
+                    schema_name,
+                    effective_mode,
+                    now,
+                ),
+            )
+        return {
+            "document_id": document_id,
+            "schema_yaml": schema_yaml,
+            "data_yaml": data_yaml,
+            "schema_id": schema_id,
+            "schema_name": schema_name,
+            "import_mode": effective_mode,
+            "updated_at": now,
+        }
+
+    def get_document_linkml_package(self, document_id: str) -> dict[str, Any] | None:
+        """Return the raw persisted LinkML YAML package for a document, if any."""
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT document_id, schema_yaml, data_yaml, schema_id, schema_name,
+                       import_mode, updated_at
+                FROM document_linkml_packages
+                WHERE document_id = ?
+                """,
+                (document_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "document_id": str(row["document_id"]),
+            "schema_yaml": str(row["schema_yaml"]),
+            "data_yaml": str(row["data_yaml"]),
+            "schema_id": str(row["schema_id"]),
+            "schema_name": str(row["schema_name"]),
+            "import_mode": str(row["import_mode"]),
+            "updated_at": str(row["updated_at"]),
+        }
 
     # -- Conversations --
 
