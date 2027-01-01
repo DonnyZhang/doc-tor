@@ -64,6 +64,17 @@ from doc_tor.wiki.compiler import WikiCompiler
 from doc_tor.wiki.store import WikiStore
 
 
+class LinkMLDriveOnlyError(RuntimeError):
+    """启用纯外部 LinkML 模式时，禁止在本地自动生成 LinkML 模型定义 YAML。"""
+
+    def __init__(self, message: str | None = None) -> None:
+        super().__init__(
+            message
+            or "当前系统已启用纯外部模型模式：本地不生产 Ontology 的 LinkML YAML 定义，"
+            "请从 Google Drive 获取该文件并导入到本地数据库。"
+        )
+
+
 class KnowledgeBase:
     """Primary entry point coordinating all doc-tor subsystems."""
 
@@ -1651,7 +1662,7 @@ class KnowledgeBase:
         if doc is None:
             return None
 
-        if use_llm:
+        if use_llm and not self.settings.drive_only_linkml:
             chunks = self.db.get_chunks_by_document(doc.id)
             dissector = DocumentOntologyDissector(
                 llm=self.llm,
@@ -1777,6 +1788,12 @@ class KnowledgeBase:
                     schema_source="imported",
                 )
 
+        if self.settings.drive_only_linkml:
+            raise LinkMLDriveOnlyError(
+                f"文档「{doc.title}」尚未从 Google Drive 导入对应的 LinkML 模型定义 YAML。"
+                "本地不生产 LinkML 模型定义，请先从 Google Drive 获取并导入到本地数据库。"
+            )
+
         dissection = self.get_document_dissection(document_id)
         if dissection is None:
             return None
@@ -1803,6 +1820,11 @@ class KnowledgeBase:
         use_llm: bool | None = None,
     ) -> LinkMLBuildResult:
         """Ingest arbitrary document text and emit its LinkML schema + data instances list."""
+        if self.settings.drive_only_linkml:
+            raise LinkMLDriveOnlyError(
+                "当前系统已启用纯外部模型模式：不支持从文本在本地生成 LinkML YAML。"
+                "请从 Google Drive 获取 LinkML 模型定义文件并导入到本地数据库。"
+            )
         res = self.ingest_text(
             content=content,
             title=title,
@@ -1823,6 +1845,17 @@ class KnowledgeBase:
             else f"doc-tor Knowledge Base ({len(docs)} documents)"
         )
         entities = self.graph_store.list_entities()
+        if self.settings.drive_only_linkml:
+            if self.ontology_query.reasoner.has_ontology_schema():
+                return self.ontology_query.reasoner.export_merged_linkml(
+                    domain=None,
+                    title=title,
+                    source_id="knowledge_base",
+                )
+            raise LinkMLDriveOnlyError(
+                "本地数据库尚未包含从 Google Drive 导入的 LinkML Ontology 模型定义。"
+                "本地不生产 LinkML 模型定义 YAML，请先执行 Google Drive LinkML 同步导入。"
+            )
         if not entities and self.ontology_query.reasoner.has_ontology_schema():
             return self.ontology_query.reasoner.export_merged_linkml(
                 domain=None,

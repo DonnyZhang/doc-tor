@@ -488,6 +488,7 @@ async def list_drive_linkml_files(
 ) -> dict[str, Any]:
     """List paired and standalone LinkML YAML files in the user's configured Drive sync folder."""
     kb = _kb(request)
+    _drive_oauth(request).apply_to_settings(kb.settings)
     hdr_token, hdr_folder_id, hdr_folder_name = extract_drive_headers(request)
     explicit_folder_id = (folder_id or "").strip() or None
     explicit_watch_id = (watch_id or "").strip() or None
@@ -533,6 +534,7 @@ async def sync_drive_linkml_files(
     """Pull and import paired & standalone LinkML YAML files from the configured Drive folder."""
     body = payload or DriveLinkMLSyncRequest()
     kb = _kb(request)
+    _drive_oauth(request).apply_to_settings(kb.settings)
     hdr_token, hdr_folder_id, hdr_folder_name = extract_drive_headers(request)
     explicit_folder_id = (body.folder_id or "").strip() or None
     explicit_watch_id = (body.watch_id or "").strip() or None

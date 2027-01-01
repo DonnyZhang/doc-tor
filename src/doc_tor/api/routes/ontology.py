@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from doc_tor.models.ontology import EntityInstance, LinkStatus, OntologyType, RelationLink
-from doc_tor.pipeline import KnowledgeBase
+from doc_tor.pipeline import KnowledgeBase, LinkMLDriveOnlyError
 
 router = APIRouter(prefix="/ontology", tags=["ontology"])
 
@@ -223,7 +223,13 @@ def export_ontology_linkml(
     """Export the entire knowledge base ontology as a LinkML schema + data instances list."""
     from fastapi.responses import Response
 
-    built = _kb(request).export_kb_linkml()
+    try:
+        built = _kb(request).export_kb_linkml()
+    except LinkMLDriveOnlyError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "linkml_drive_only_mode", "message": str(exc)},
+        ) from exc
     if download == "schema":
         return Response(
             content=built.yaml_text,

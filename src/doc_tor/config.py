@@ -66,6 +66,7 @@ class Settings(BaseSettings):
     drive_api_key: str | None = None
     drive_auto_poll_enabled: bool = True
     drive_default_poll_seconds: int = Field(default=300, ge=10)
+    drive_only_linkml: bool = True
 
     @model_validator(mode="after")
     def _resolve_wiki_dir(self) -> Self:

@@ -23,7 +23,7 @@ from doc_tor.ingestion.markdown_normalizer import build_document_markdown_export
 from doc_tor.ingestion.url_loader import UrlFetchError
 from doc_tor.models.document import Document, DocumentFormat
 from doc_tor.ontology.linkml_importer import LinkMLImportError
-from doc_tor.pipeline import KnowledgeBase
+from doc_tor.pipeline import KnowledgeBase, LinkMLDriveOnlyError
 from doc_tor.storage.gdrive import DriveSyncError
 
 router = APIRouter(prefix="/documents", tags=["documents"])
@@ -679,14 +679,20 @@ def model_text_to_linkml(
 ) -> dict[str, Any]:
     """Ingest arbitrary text and output a LinkML YAML schema + conforming data instances."""
     merged_metadata = _merge_ingest_metadata(payload.metadata, payload.tags)
-    built = _kb(request).export_text_linkml(
-        content=payload.content,
-        title=payload.title,
-        fmt=payload.format,
-        metadata=merged_metadata,
-        compile_wiki=payload.compile_wiki,
-        use_llm=use_llm or None,
-    )
+    try:
+        built = _kb(request).export_text_linkml(
+            content=payload.content,
+            title=payload.title,
+            fmt=payload.format,
+            metadata=merged_metadata,
+            compile_wiki=payload.compile_wiki,
+            use_llm=use_llm or None,
+        )
+    except LinkMLDriveOnlyError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "linkml_drive_only_mode", "message": str(exc)},
+        ) from exc
     return built.model_dump(mode="json")
 
 
@@ -701,7 +707,13 @@ def get_document_linkml(
     use_llm: bool = Query(default=False, description="Re-run with optional LLM enrichment"),
 ) -> Any:
     """Export a document's modeled ontology as a LinkML schema + conforming data instances."""
-    built = _kb(request).export_document_linkml(doc_id, use_llm=use_llm or None)
+    try:
+        built = _kb(request).export_document_linkml(doc_id, use_llm=use_llm or None)
+    except LinkMLDriveOnlyError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "linkml_drive_only_mode", "message": str(exc)},
+        ) from exc
     if built is None:
         raise HTTPException(status_code=404, detail="Document not found")
     if download == "schema":
