@@ -62,3 +62,13 @@ updated_at: '2026-12-24T16:38:35.144406+00:00'
 - **[2027-01-01 09:36:53 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — sync
 
 - **[2027-01-01 09:39:39 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — sync
+
+- **[2027-01-01 10:05:33 UTC] `linkml_import`** | actor=`doc-tor/linkml-import` | pages=`sources/ai-software-factory-自主研发工厂本体模型` — Imported LinkML package 'ai_software_factory_7_steps' for '85150d8a-dfdf-5743-ba74-9960e19c4efa' (0 entities, 0 links, 0 rules, 4 constraints).
+
+- **[2027-01-01 10:05:34 UTC] `linkml_import`** | actor=`doc-tor/linkml-import` | pages=`sources/google-antigravity-智能体工程平台本体模型` — Imported LinkML package 'google_antigravity_platform' for '314955dc-6bee-5a36-8f4a-cd20ea85f23e' (0 entities, 0 links, 0 rules, 5 constraints).
+
+- **[2027-01-01 10:05:35 UTC] `linkml_import`** | actor=`doc-tor/linkml-import` | pages=`sources/google-免费开发者工具-6-选与引入治理本体模型` — Imported LinkML package 'google_free_tools_6' for '50dc3952-1130-5010-8449-0a9580b722fa' (0 entities, 0 links, 0 rules, 7 constraints).
+
+- **[2027-01-01 11:12:12 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — 清理本地自动生成 LinkML YAML 逻辑，仅保留 Google Drive 同步校验导入
+
+- **[2027-01-01 11:50:52 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — 移除 pipeline.py 未使用导入后同步哈希印记
