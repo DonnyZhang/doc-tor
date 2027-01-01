@@ -80,10 +80,16 @@ class MCPOAuthServer:
         self.store_path = self.data_dir / OAUTH_STORE_FILENAME
         self._lock = threading.RLock()
         self._codes: dict[str, dict[str, Any]] = {}
+        self._ephemeral_key = secrets.token_bytes(32)
         self._state = self._load_store()
 
     def _default_state(self) -> dict[str, Any]:
-        return {"clients": {}, "access_tokens": {}, "refresh_tokens": {}}
+        return {
+            "clients": {},
+            "access_tokens": {},
+            "refresh_tokens": {},
+            "revoked_tokens": {},
+        }
 
     def _load_store(self) -> dict[str, Any]:
         if not self.store_path.is_file():
@@ -99,6 +105,9 @@ class MCPOAuthServer:
                 ),
                 "refresh_tokens": (
                     raw.get("refresh_tokens") if isinstance(raw.get("refresh_tokens"), dict) else {}
+                ),
+                "revoked_tokens": (
+                    raw.get("revoked_tokens") if isinstance(raw.get("revoked_tokens"), dict) else {}
                 ),
             }
         except (OSError, ValueError):
@@ -121,8 +130,88 @@ class MCPOAuthServer:
             for k in expired:
                 table.pop(k, None)
                 changed = True
+        revoked = self._state.setdefault("revoked_tokens", {})
+        expired_rev = [k for k, exp in revoked.items() if now >= float(exp)]
+        for k in expired_rev:
+            revoked.pop(k, None)
+            changed = True
         if changed:
             self._persist_unlocked()
+
+    def _signing_key(self) -> bytes:
+        """Derive a stable HMAC signing key so tokens survive Cloud Run cold starts."""
+        for attr in (
+            "mcp_oauth_signing_key",
+            "mcp_oauth_client_secret",
+            "mcp_oauth_client_secret_sha256",
+            "api_token",
+        ):
+            val = (getattr(self.settings, attr, None) or "").strip()
+            if val:
+                return hashlib.sha256(f"doc-tor-mcp-oauth-v1:{attr}:{val}".encode()).digest()
+        return self._ephemeral_key
+
+    def _sign_token(
+        self,
+        *,
+        prefix: str,
+        typ: str,
+        client_id: str,
+        scope: str,
+        resource: str,
+        now: float,
+        ttl: int,
+    ) -> str:
+        payload = {
+            "typ": typ,
+            "cid": client_id,
+            "scp": scope,
+            "res": resource,
+            "iat": int(now),
+            "exp": int(now + ttl),
+            "jti": secrets.token_urlsafe(12),
+        }
+        body = base64.urlsafe_b64encode(
+            json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        ).rstrip(b"=")
+        sig = base64.urlsafe_b64encode(
+            hmac.new(self._signing_key(), body, hashlib.sha256).digest()
+        ).rstrip(b"=")
+        return f"{prefix}.{body.decode('ascii')}.{sig.decode('ascii')}"
+
+    def _verify_signed_token(self, token: str, *, expected_typ: str) -> dict[str, Any] | None:
+        parts = token.split(".")
+        if len(parts) != 3:
+            return None
+        prefix, body_b64, sig_b64 = parts
+        expected_prefix = "mcat_s" if expected_typ == "access" else "mcrt_s"
+        if prefix != expected_prefix:
+            return None
+        try:
+            expected_sig = base64.urlsafe_b64encode(
+                hmac.new(self._signing_key(), body_b64.encode("ascii"), hashlib.sha256).digest()
+            ).rstrip(b"=").decode("ascii")
+        except UnicodeEncodeError:
+            return None
+        if not hmac.compare_digest(sig_b64, expected_sig):
+            return None
+        padded = body_b64 + "=" * (-len(body_b64) % 4)
+        try:
+            raw = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return None
+        if not isinstance(raw, dict) or raw.get("typ") != expected_typ:
+            return None
+        exp = float(raw.get("exp") or 0)
+        if time.time() >= exp:
+            return None
+        return {
+            "client_id": str(raw.get("cid") or ""),
+            "scope": str(raw.get("scp") or ""),
+            "resource": str(raw.get("res") or ""),
+            "exp": exp,
+            "jti": str(raw.get("jti") or ""),
+        }
 
     @property
     def enabled(self) -> bool:
@@ -434,8 +523,24 @@ class MCPOAuthServer:
         now = time.time()
         access_ttl = self._token_ttl()
         refresh_ttl = self._refresh_ttl()
-        access_token = f"mcat_{secrets.token_urlsafe(32)}"
-        refresh_token = f"mcrt_{secrets.token_urlsafe(32)}"
+        access_token = self._sign_token(
+            prefix="mcat_s",
+            typ="access",
+            client_id=client_id,
+            scope=scope,
+            resource=resource,
+            now=now,
+            ttl=access_ttl,
+        )
+        refresh_token = self._sign_token(
+            prefix="mcrt_s",
+            typ="refresh",
+            client_id=client_id,
+            scope=scope,
+            resource=resource,
+            now=now,
+            ttl=refresh_ttl,
+        )
         self._state["access_tokens"][_sha256_hex(access_token)] = {
             "client_id": client_id,
             "scope": scope,
@@ -511,30 +616,42 @@ class MCPOAuthServer:
         client_secret: str = "",
         scope: str = "",
     ) -> dict[str, Any]:
-        """使用刷新令牌轮换签发新的访问令牌与刷新令牌。"""
+        """使用刷新令牌轮换签发新的访问令牌与刷新令牌（兼容无状态签名令牌跨冷启动刷新）。"""
         clean_rt = (refresh_token or "").strip()
         if not clean_rt:
             raise MCPOAuthError("invalid_request", "缺少 refresh_token 参数。")
 
         client = self._authenticate_client(client_id, client_secret)
         now = time.time()
+        hashed = _sha256_hex(clean_rt)
         with self._lock:
             self._prune_unlocked(now)
-            rec = self._state["refresh_tokens"].pop(_sha256_hex(clean_rt), None)
+            revoked = self._state.setdefault("revoked_tokens", {})
+            rec = self._state["refresh_tokens"].pop(hashed, None)
+            is_signed = False
+            if rec is None:
+                signed = self._verify_signed_token(clean_rt, expected_typ="refresh")
+                if signed is not None and hashed not in revoked:
+                    rec = signed
+                    is_signed = True
             if rec is None:
                 self._persist_unlocked()
                 raise MCPOAuthError("invalid_grant", "refresh_token 无效、已过期或已撤销。")
             if rec["client_id"] != client["client_id"]:
-                self._state["refresh_tokens"][_sha256_hex(clean_rt)] = rec
+                if not is_signed:
+                    self._state["refresh_tokens"][hashed] = rec
                 raise MCPOAuthError("invalid_grant", "refresh_token 与 client_id 不匹配。")
             effective_scope = rec["scope"]
             if scope.strip():
                 req = set(scope.split())
                 granted = set(rec["scope"].split())
                 if not req.issubset(granted):
-                    self._state["refresh_tokens"][_sha256_hex(clean_rt)] = rec
+                    if not is_signed:
+                        self._state["refresh_tokens"][hashed] = rec
                     raise MCPOAuthError("invalid_scope", "请求范围超出原授权范围。")
                 effective_scope = " ".join(sorted(req))
+            if clean_rt.startswith("mcrt_s."):
+                revoked[hashed] = float(rec.get("exp") or (now + self._refresh_ttl()))
             return self._mint_token_pair_unlocked(
                 client_id=client["client_id"],
                 scope=effective_scope,
@@ -542,7 +659,7 @@ class MCPOAuthServer:
             )
 
     def verify_access_token(self, token: str) -> dict[str, Any] | None:
-        """校验 Bearer 访问令牌是否有效（同时兼容静态 DOC_TOR_API_TOKEN）。"""
+        """校验 Bearer 访问令牌是否有效（支持无状态签名令牌、本地存储令牌与静态 API Token）。"""
         clean = (token or "").strip()
         if not clean:
             return None
@@ -550,23 +667,36 @@ class MCPOAuthServer:
         if static_api and hmac.compare_digest(clean, static_api):
             return {"client_id": "static_api_token", "scope": " ".join(DEFAULT_SCOPES)}
         now = time.time()
+        hashed = _sha256_hex(clean)
         with self._lock:
             self._prune_unlocked(now)
-            rec = self._state["access_tokens"].get(_sha256_hex(clean))
-            if not isinstance(rec, dict):
+            if hashed in self._state.get("revoked_tokens", {}):
                 return None
-            return dict(rec)
+            rec = self._state["access_tokens"].get(hashed)
+            if isinstance(rec, dict):
+                return dict(rec)
+        return self._verify_signed_token(clean, expected_typ="access")
 
     def revoke_token(self, token: str) -> bool:
-        """撤销指定的访问令牌或刷新令牌。"""
+        """撤销指定的访问令牌或刷新令牌（同时写入吊销黑名单以覆盖无状态签名令牌）。"""
         clean = (token or "").strip()
         if not clean:
             return False
         hashed = _sha256_hex(clean)
+        now = time.time()
         with self._lock:
             removed_a = self._state["access_tokens"].pop(hashed, None) is not None
             removed_r = self._state["refresh_tokens"].pop(hashed, None) is not None
-            if removed_a or removed_r:
+            revoked_signed = False
+            for typ in ("access", "refresh"):
+                signed = self._verify_signed_token(clean, expected_typ=typ)
+                if signed is not None:
+                    self._state.setdefault("revoked_tokens", {})[hashed] = float(
+                        signed.get("exp") or (now + self._refresh_ttl())
+                    )
+                    revoked_signed = True
+                    break
+            if removed_a or removed_r or revoked_signed:
                 self._persist_unlocked()
                 return True
         return False

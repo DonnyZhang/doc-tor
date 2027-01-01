@@ -589,3 +589,88 @@ def test_mcp_oauth_client_secret_sha256_confidential_flow(tmp_path: Path) -> Non
         assert good.json()["access_token"].startswith("mcat_")
 
 
+def test_mcp_oauth_tokens_survive_ephemeral_cold_start(tmp_path: Path) -> None:
+    """Verify signed access & refresh tokens remain valid after Cloud Run restarts empty /tmp."""
+    raw_secret = "mcss_cold_start_test_secret_123456"
+    secret_sha256 = hashlib.sha256(raw_secret.encode("utf-8")).hexdigest()
+    redirect_uri = "https://oauth-redirect.googleusercontent.com/r/gemini-coldstart"
+
+    settings_a = Settings(
+        data_dir=tmp_path / "instance_a",
+        mcp_oauth_enabled=True,
+        mcp_oauth_client_id="doc-tor-gemini-mcp",
+        mcp_oauth_client_secret_sha256=secret_sha256,
+        mcp_oauth_allow_dcr=True,
+    )
+    with TestClient(create_app(settings_a)) as client_a:
+        approved = client_a.post(
+            "/oauth/authorize",
+            data={
+                "client_id": "doc-tor-gemini-mcp",
+                "redirect_uri": redirect_uri,
+                "state": "cs-state",
+                "decision": "approve",
+            },
+            follow_redirects=False,
+        )
+        assert approved.status_code == 302
+        code = _extract_redirect_params(approved.headers["location"])["code"]
+        tok = client_a.post(
+            "/oauth/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": code,
+                "client_id": "doc-tor-gemini-mcp",
+                "client_secret": raw_secret,
+                "redirect_uri": redirect_uri,
+            },
+        )
+        assert tok.status_code == 200
+        access_token = tok.json()["access_token"]
+        refresh_token = tok.json()["refresh_token"]
+        assert access_token.startswith("mcat_s.")
+        assert refresh_token.startswith("mcrt_s.")
+
+    # Simulate fresh Cloud Run container with completely empty /tmp data_dir
+    settings_b = Settings(
+        data_dir=tmp_path / "instance_b_empty",
+        mcp_oauth_enabled=True,
+        mcp_oauth_client_id="doc-tor-gemini-mcp",
+        mcp_oauth_client_secret_sha256=secret_sha256,
+        mcp_oauth_allow_dcr=True,
+    )
+    with TestClient(create_app(settings_b)) as client_b:
+        # 1. Existing access_token works on fresh instance
+        tools_resp = client_b.post(
+            "/mcp",
+            headers={"Authorization": f"Bearer {access_token}"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+        )
+        assert tools_resp.status_code == 200
+        assert len(tools_resp.json()["result"]["tools"]) == 20
+
+        # 2. Tampered token is rejected
+        tampered = access_token[:-2] + ("AA" if not access_token.endswith("AA") else "BB")
+        bad_resp = client_b.post(
+            "/mcp",
+            headers={"Authorization": f"Bearer {tampered}"},
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        )
+        assert bad_resp.status_code == 401
+
+        # 3. Existing refresh_token rotates successfully on fresh instance
+        refreshed = client_b.post(
+            "/oauth/token",
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+                "client_id": "doc-tor-gemini-mcp",
+                "client_secret": raw_secret,
+            },
+        )
+        assert refreshed.status_code == 200
+        assert refreshed.json()["access_token"].startswith("mcat_s.")
+        assert refreshed.json()["refresh_token"] != refresh_token
+
+
+
