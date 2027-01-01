@@ -153,11 +153,14 @@ export function useShareIngest(
     try {
       await waitForAuthReady(authStore, AUTH_READY_TIMEOUT_MS);
 
+      const saveToDrive = authStore.isDriveStorageReady;
       const res = matchedUrl
         ? await documentsApi.ingestUrl({
             url: matchedUrl,
             title: payload.shareTitle || undefined,
             tags: fromX ? ["x-post", "shared"] : ["shared"],
+            saveToDrive,
+            deferOntology: true,
           })
         : await documentsApi.ingestText({
             title:
@@ -166,6 +169,8 @@ export function useShareIngest(
               "Shared Note",
             content: payload.shareText,
             tags: ["x-article", "shared"],
+            saveToDrive,
+            deferOntology: true,
           });
 
       shareState.title = res.title || payload.shareTitle || matchedUrl;

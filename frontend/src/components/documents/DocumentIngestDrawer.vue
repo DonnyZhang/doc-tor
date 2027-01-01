@@ -171,6 +171,7 @@ const submitAction = useAsyncAction(async () => {
       }
       const res = await documentsApi.uploadFile(selectedFile.value, tags, {
         saveToDrive: useDrive,
+        deferOntology: true,
       });
       storedInDrive = Boolean(res.drive_file);
     } else if (mode.value === "url") {
@@ -183,6 +184,7 @@ const submitAction = useAsyncAction(async () => {
         title: title.value.trim() || undefined,
         tags,
         saveToDrive: useDrive,
+        deferOntology: true,
       });
       storedInDrive = Boolean(res.drive_file);
     } else {
@@ -195,6 +197,7 @@ const submitAction = useAsyncAction(async () => {
         content: text.value,
         tags,
         saveToDrive: useDrive,
+        deferOntology: true,
       });
       storedInDrive = Boolean(res.drive_file);
     }
@@ -210,12 +213,17 @@ const submitAction = useAsyncAction(async () => {
   if (storedInDrive) {
     toast.success(
       pick(
-        `文档已存入 Google Drive「${authStore.storageProfile?.driveFolderName}」并完成剖析`,
-        `Saved to Google Drive '${authStore.storageProfile?.driveFolderName}' and dissected.`,
+        `文档已存入 Google Drive「${authStore.storageProfile?.driveFolderName}」，等待 LinkML 建模后自动导入`,
+        `Saved to Google Drive '${authStore.storageProfile?.driveFolderName}' (awaiting LinkML import).`,
       ),
     );
   } else {
-    toast.success(pick("文档已成功摄取并完成剖析", "Document ingested successfully."));
+    toast.success(
+      pick(
+        "文档已收录为 Markdown，等待 LinkML 建模后导入",
+        "Document saved as Markdown (awaiting LinkML import).",
+      ),
+    );
   }
   resetForm();
   emit("update:open", false);
