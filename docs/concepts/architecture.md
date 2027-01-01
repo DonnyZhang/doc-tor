@@ -2,8 +2,8 @@
 title: Architecture
 type: concept
 created_at: '2026-12-24T16:38:35.132902+00:00'
-updated_at: '2027-01-01T09:36:53.097663+00:00'
-revision: 27
+updated_at: '2027-01-01T09:39:39.158894+00:00'
+revision: 28
 body_hash: 1badf12cd6009355
 updated_by: manual
 origin: manual
@@ -11,16 +11,10 @@ sources:
 - path: pyproject.toml
   content_hash: 6db1f828836a9c6dc83dcabe798ce9b3f7b0b871d5e2be3201f538f1e408ce84
 - path: src/doc_tor/pipeline.py
-  content_hash: 20195e5d2807816a0272366b73e6fecf637203f45371cfcb631380eb7a2fea5d
+  content_hash: e14f52f9abe4b23d32718389a39ebb01f4044aabaeaccb5ca162ff4a23a24c53
 - path: src/doc_tor/wiki/linter.py
   content_hash: edff75dd4305f3cdfd4a39b9cc7699699965372b2b53072bf9af7ea1a6592cba
 changelog:
-- rev: 8
-  at: '2026-12-28T15:57:05.206552+00:00'
-  by: manual
-  note: Add Python Code Ontology Engine (schema v5, MultiDiGraph, AST analyzer/reasoner/recomposer)
-    and Google Drive sync
-  body_hash: 7289b0fe68d10251
 - rev: 9
   at: '2026-12-28T16:30:26.424586+00:00'
   by: manual
@@ -127,6 +121,11 @@ changelog:
   body_hash: 1badf12cd6009355
 - rev: 27
   at: '2027-01-01T09:36:53.097663+00:00'
+  by: manual
+  note: sync
+  body_hash: 1badf12cd6009355
+- rev: 28
+  at: '2027-01-01T09:39:39.158894+00:00'
   by: manual
   note: sync
   body_hash: 1badf12cd6009355

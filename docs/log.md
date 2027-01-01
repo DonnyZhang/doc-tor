@@ -60,3 +60,5 @@ updated_at: '2026-12-24T16:38:35.144406+00:00'
 - **[2026-12-30 21:32:18 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — Add offline Agent Drive manifest queue, deferred ontology ingest, and LinkML paired-package importer
 
 - **[2027-01-01 09:36:53 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — sync
+
+- **[2027-01-01 09:39:39 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — sync
