@@ -1,10 +1,8 @@
+# 已停用 GitHub Actions 自动触发（push / pull_request），默认使用本地 CI（scripts/ci.ps1 与 .githooks/pre-push）。
+# 仅保留 workflow_dispatch 供必要时手动触发。
 name: CI
 
 on:
-  push:
-    branches:
-      - main
-  pull_request:
   workflow_dispatch:
 
 permissions:

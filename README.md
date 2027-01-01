@@ -101,13 +101,20 @@ The repository includes a GitHub Actions workflow ([`.github/workflows/pages.yml
 
 ## Development
 
-GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs these checks on pushes to `main` and pull requests:
+本项目已停用 GitHub Actions 的 `push` / `pull_request` 自动触发（[`.github/workflows/ci.yml`](.github/workflows/ci.yml) 仅保留 `workflow_dispatch` 手动触发），默认使用本地资源完成持续集成校验：
 
-```bash
-uv run ruff check src tests
-uv run pytest -v
-uv run doc-tor wiki lint --strict
+```powershell
+# 启用仓库内 Git pre-push 钩子（每次执行 git push 前自动运行本地 CI）
+git config core.hooksPath .githooks
+
+# 手动运行完整本地 CI（含后端检查、测试、Wiki 检查及前端类型检查与构建）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/ci.ps1
+
+# 使用本地已安装依赖快速运行
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/ci.ps1 -SkipInstall
 ```
+
+如遇紧急情况需跳过推送前校验，可在单次推送时设置 `SKIP_LOCAL_CI=1`。
 
 ## License
 

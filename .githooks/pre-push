@@ -1,0 +1,25 @@
+#!/usr/bin/env sh
+set -eu
+
+if [ "${SKIP_LOCAL_CI:-0}" = "1" ]; then
+  echo "已通过 SKIP_LOCAL_CI=1 跳过本地 CI 校验。"
+  exit 0
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+CI_SCRIPT="$REPO_ROOT/scripts/ci.ps1"
+
+if [ ! -f "$CI_SCRIPT" ]; then
+  echo "未找到本地 CI 脚本：$CI_SCRIPT" >&2
+  exit 1
+fi
+
+if command -v pwsh >/dev/null 2>&1; then
+  exec pwsh -NoProfile -ExecutionPolicy Bypass -File "$CI_SCRIPT" -SkipInstall
+elif command -v powershell.exe >/dev/null 2>&1; then
+  exec powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$CI_SCRIPT" -SkipInstall
+else
+  echo "未找到 PowerShell（pwsh 或 powershell.exe），无法自动执行本地 CI。" >&2
+  echo "请手动运行 scripts/ci.ps1，或在确认无误后使用 SKIP_LOCAL_CI=1 跳过。" >&2
+  exit 1
+fi
