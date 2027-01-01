@@ -11,6 +11,7 @@ import typer
 import uvicorn
 
 from doc_tor.config import Settings
+from doc_tor.drive.oauth import DriveOAuthManager
 from doc_tor.drive.protocol import (
     classify_yaml_artifact,
     is_handoff_control_file,
@@ -70,6 +71,7 @@ def _open_kb(data_dir: Path | None, wiki_dir: Path | None = None) -> KnowledgeBa
     if wiki_dir is not None:
         kwargs["wiki_dir"] = wiki_dir
     settings = Settings(**kwargs)
+    DriveOAuthManager(settings.data_dir).apply_to_settings(settings)
     kb = KnowledgeBase(settings)
     kb.initialize()
     return kb

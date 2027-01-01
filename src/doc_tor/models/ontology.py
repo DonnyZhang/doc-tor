@@ -145,11 +145,15 @@ class OntologyType(BaseModel):
 
 
 class BusinessDomain(BaseModel):
-    """Dynamic business domain grouping documents, ObjectTypes, LinkTypes, rules & constraints."""
+    """动态业务域，支持多级层次路径（parent/sub）与跨域关联（link），归集文档、对象类型、关系类型、规则与约束。"""
 
     api_name: str
     display_name: str
     description: str = ""
+    parent_api_name: str = ""
+    hierarchy_path: str = ""
+    path_api_names: list[str] = Field(default_factory=list)
+    level: int = 0
     keywords: list[str] = Field(default_factory=list)
     source_doc_ids: list[str] = Field(default_factory=list)
     object_types: list[str] = Field(default_factory=list)
@@ -157,6 +161,98 @@ class BusinessDomain(BaseModel):
     locked: bool = False
     version: int = 1
     created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class DomainLink(BaseModel):
+    """业务域之间的有向关系（如 SUB_DOMAIN_OF 上下级隶属关系或 RELATED_DOMAIN 横向关联关系）。"""
+
+    id: str = ""
+    source_domain_api_name: str
+    relation_type: str = "SUB_DOMAIN_OF"
+    target_domain_api_name: str
+    description: str = ""
+    source_doc_ids: list[str] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class OntologyActionType(BaseModel):
+    """Palantir 本体动力学层的动作类型（ActionType）定义。"""
+
+    name: str
+    api_name: str = ""
+    display_name: str = ""
+    description: str = ""
+    target_object_types: list[str] = Field(default_factory=list)
+    effect: str = ""
+    parameters: list[PropertySpec] = Field(default_factory=list)
+    domain_api_names: list[str] = Field(default_factory=list)
+    source_doc_ids: list[str] = Field(default_factory=list)
+    version: int = 1
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+    @model_validator(mode="after")
+    def _normalize_action_identifiers(self) -> "OntologyActionType":
+        if not self.api_name:
+            self.api_name = self.name
+        if not self.display_name:
+            self.display_name = self.name
+        return self
+
+
+class OntologyFunction(BaseModel):
+    """Palantir 本体动力学层的计算函数（Function）定义。"""
+
+    name: str
+    api_name: str = ""
+    display_name: str = ""
+    description: str = ""
+    input_types: list[str] = Field(default_factory=list)
+    output_type: str = ""
+    domain_api_names: list[str] = Field(default_factory=list)
+    source_doc_ids: list[str] = Field(default_factory=list)
+    version: int = 1
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+    @model_validator(mode="after")
+    def _normalize_function_identifiers(self) -> "OntologyFunction":
+        if not self.api_name:
+            self.api_name = self.name
+        if not self.display_name:
+            self.display_name = self.name
+        return self
+
+
+class RelationalTableColumn(BaseModel):
+    """Palantir 实体数据表中的单个关系型字段定义。"""
+
+    property_name: str
+    column_name: str
+    sql_type: str = "TEXT"
+    value_type: str = "string"
+    value_type_name: str | None = None
+    required: bool = False
+    unit: str = ""
+    inherited_from: str | None = None
+
+
+class RelationalTableSpec(BaseModel):
+    """Palantir 对象类型数据表（obj_*）或关系关联表（lnk_*）的物理表元数据。"""
+
+    kind: str  # object_table | link_table
+    ontology_name: str
+    table_name: str
+    primary_key_column: str = "object_id"
+    title_column: str = "title"
+    source_object_types: list[str] = Field(default_factory=list)
+    target_object_types: list[str] = Field(default_factory=list)
+    cardinality: str = ""
+    columns: list[RelationalTableColumn] = Field(default_factory=list)
+    schema_version: int = 1
+    row_count: int = 0
     updated_at: datetime = Field(default_factory=utc_now)
 
 

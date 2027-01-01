@@ -37,14 +37,20 @@ def _tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "ontology_query_domains",
             "description": (
-                "Query dynamically discovered BusinessDomains in doc-tor's document ontology "
-                "(returns document/object/link/rule/constraint counts and optional schema details)."
+                "Query dynamically discovered multi-level BusinessDomains in doc-tor's document "
+                "ontology (returns hierarchy_path, parent_api_name, sub_domains, domain_links, "
+                "document/object/link/rule/constraint counts, and optional schema details)."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Keyword filter over domain names."},
                     "domains": {"type": "array", "items": {"type": "string"}},
+                    "parent_domain": {
+                        "type": "string",
+                        "description": "Filter child/descendant domains under a parent domain.",
+                    },
+                    "include_subdomains": {"type": "boolean", "default": False},
                     "object_types": {"type": "array", "items": {"type": "string"}},
                     "link_types": {"type": "array", "items": {"type": "string"}},
                     "include_schema": {"type": "boolean", "default": False},
@@ -68,6 +74,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "properties": {
                     "domain": {"type": "string"},
                     "domains": {"type": "array", "items": {"type": "string"}},
+                    "include_subdomains": {"type": "boolean", "default": True},
                     "object_types": {"type": "array", "items": {"type": "string"}},
                     "query": {"type": "string"},
                     "semantic": {"type": "boolean", "default": True},
@@ -104,6 +111,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "properties": {
                     "domain": {"type": "string"},
                     "domains": {"type": "array", "items": {"type": "string"}},
+                    "include_subdomains": {"type": "boolean", "default": True},
                     "link_types": {"type": "array", "items": {"type": "string"}},
                     "statuses": {"type": "array", "items": {"type": "string"}},
                     "source_object_types": {"type": "array", "items": {"type": "string"}},
@@ -172,6 +180,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "domain": {"type": "string"},
+                    "include_subdomains": {"type": "boolean", "default": True},
                     "modalities": {"type": "array", "items": {"type": "string"}},
                     "statuses": {"type": "array", "items": {"type": "string"}},
                     "subject_entity": {"type": "string"},
@@ -193,6 +202,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "domain": {"type": "string"},
+                    "include_subdomains": {"type": "boolean", "default": True},
                     "severities": {"type": "array", "items": {"type": "string"}},
                     "evaluation_statuses": {"type": "array", "items": {"type": "string"}},
                     "target_entity": {"type": "string"},
@@ -207,9 +217,10 @@ def _tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "ontology_get_schema",
             "description": (
-                "Inspect the unified Palantir Ontology schema (ObjectTypes with implemented "
-                "Interfaces and parent_type, Interfaces, ValueTypes, LinkTypes, properties, "
-                "LinkML packages, and optional rules/constraints)."
+                "Inspect the unified Palantir Ontology schema (ObjectTypes with version, status, "
+                "backing_table obj_*, implemented Interfaces & parent_type, Interfaces, "
+                "ValueTypes, LinkTypes with backing_table lnk_*, ActionTypes, Functions, "
+                "relational tables catalog, properties, LinkML packages, and rules/constraints)."
             ),
             "inputSchema": {
                 "type": "object",
@@ -232,6 +243,9 @@ def _tool_definitions() -> list[dict[str, Any]]:
                             "interfaces",
                             "value_types",
                             "link_types",
+                            "action_types",
+                            "functions",
+                            "tables",
                             "properties",
                             "packages",
                             "rules",
@@ -939,6 +953,7 @@ class OntologyMCPServer:
             res = self.kb.ontology_query.query_domains(
                 DomainQueryRequest(include_schema=True, page_size=200)
             )
+            res["domain_hierarchy"] = self.kb.ontology_query.get_domain_hierarchy()
             text = json.dumps(res, ensure_ascii=False, indent=2)
             return {"contents": [{"uri": uri, "mimeType": "application/json", "text": text}]}
         if uri == "ontology://schema":

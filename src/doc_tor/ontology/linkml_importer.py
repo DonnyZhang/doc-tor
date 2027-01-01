@@ -20,11 +20,14 @@ from doc_tor.models.document import Document, DocumentFormat
 from doc_tor.models.ontology import (
     BusinessDomain,
     DocumentDomainLink,
+    DomainLink,
     EntityInstance,
     LinkStatus,
     LinkTypeDefinition,
+    OntologyActionType,
     OntologyConstraint,
     OntologyEvolutionEvent,
+    OntologyFunction,
     OntologyInterface,
     OntologyRule,
     OntologyType,
@@ -93,10 +96,15 @@ _HELPER_CLASS_NAMES: frozenset[str] = frozenset(
 _ENTITY_META_SLOTS: frozenset[str] = frozenset(
     {
         "id",
+        "primary_key",
+        "primary_key_value",
         "type",
         "entity_type",
+        "object_type",
         "class",
         "name",
+        "title",
+        "display_name",
         "aliases",
         "summary",
         "source_document_id",
@@ -212,16 +220,21 @@ class LinkMLImportResult(BaseModel):
     schema_name: str
     domains: list[str] = Field(default_factory=list)
     domains_created: int = 0
+    domain_links_upserted: int = 0
     object_types_upserted: int = 0
     interfaces_upserted: int = 0
     value_types_upserted: int = 0
     link_types_upserted: int = 0
+    action_types_upserted: int = 0
+    functions_upserted: int = 0
     entities_upserted: int = 0
     entities_merged: int = 0
     property_facts_recorded: int = 0
     links_upserted: int = 0
     rules_upserted: int = 0
     constraints_upserted: int = 0
+    object_tables_synced: int = 0
+    link_tables_synced: int = 0
     ontology_revision: int = 0
     validation_warnings: list[str] = Field(default_factory=list)
     event_ids: list[str] = Field(default_factory=list)
@@ -319,9 +332,187 @@ def _dedup_warnings(warnings: list[str]) -> list[str]:
     return out
 
 
+_CJK_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+
+_ZH_DOMAIN_SEGMENT_GLOSSARY: tuple[tuple[str, str], ...] = (
+    ("自主智能体软件工厂", "autonomous_ai_software_factory"),
+    ("智能体工程平台", "ai_agent_engineering_platform"),
+    ("企业架构", "enterprise_architecture"),
+    ("系统架构", "system_architecture"),
+    ("软件架构", "software_architecture"),
+    ("技术架构", "technical_architecture"),
+    ("数据架构", "data_architecture"),
+    ("本体工程", "ontology_engineering"),
+    ("本体建模", "ontology_modeling"),
+    ("开发者工具", "developer_tooling"),
+    ("知识图谱", "knowledge_graph"),
+    ("图数据库", "graph_database"),
+    ("关系型数据库", "relational_database"),
+    ("向量数据库", "vector_database"),
+    ("时序数据库", "timeseries_database"),
+    ("分布式存储", "distributed_storage"),
+    ("存储技术", "storage_technology"),
+    ("大数据", "big_data"),
+    ("数据治理", "data_governance"),
+    ("数据工程", "data_engineering"),
+    ("数据仓库", "data_warehouse"),
+    ("数据湖", "data_lake"),
+    ("数据库", "database"),
+    ("人工智能", "artificial_intelligence"),
+    ("大语言模型", "llm"),
+    ("机器学习", "machine_learning"),
+    ("深度学习", "deep_learning"),
+    ("智能体", "ai_agent"),
+    ("软件工程", "software_engineering"),
+    ("云计算", "cloud_computing"),
+    ("云原生", "cloud_native"),
+    ("网络安全", "cybersecurity"),
+    ("信息安全", "information_security"),
+    ("区块链", "blockchain"),
+    ("物联网", "iot"),
+    ("嵌入式", "embedded_systems"),
+    ("操作系统", "operating_system"),
+    ("中间件", "middleware"),
+    ("微服务", "microservices"),
+    ("信息技术", "it_technology"),
+    ("金融监管", "financial_regulation"),
+    ("银行监管", "banking_regulation"),
+    ("金融财报", "financial_reporting"),
+    ("供应链", "supply_chain"),
+    ("医疗健康", "healthcare"),
+    ("生物医药", "biopharma"),
+    ("新能源", "clean_energy"),
+    ("半导体", "semiconductor"),
+    ("智能制造", "smart_manufacturing"),
+    ("企业治理", "enterprise_governance"),
+    ("合规风控", "compliance_risk"),
+    ("法律合规", "legal_compliance"),
+    ("本体", "ontology"),
+    ("架构", "architecture"),
+    ("治理", "governance"),
+    ("工程", "engineering"),
+    ("平台", "platform"),
+    ("技术", "technology"),
+    ("存储", "storage"),
+    ("计算", "computing"),
+    ("网络", "network"),
+    ("安全", "security"),
+    ("运维", "operations"),
+    ("监控", "observability"),
+    ("数据", "data"),
+    ("服务", "service"),
+    ("金融", "finance"),
+    ("合规", "compliance"),
+)
+
+
+def _has_cjk(text: str) -> bool:
+    return bool(_CJK_CHAR_RE.search(text or ""))
+
+
 def _normalize_domain_slug(raw: str) -> str:
-    norm = unicodedata.normalize("NFKC", str(raw or "")).strip().lower()
-    return re.sub(r"[^a-z0-9]+", "_", norm).strip("_")
+    """将业务域名称（支持英文、纯中文或中英混合）规范化为可读且稳定的 snake_case 标识。"""
+    cleaned = unicodedata.normalize("NFKC", str(raw or "")).strip()
+    if not cleaned:
+        return ""
+    if not _has_cjk(cleaned):
+        return re.sub(r"[^a-z0-9]+", "_", cleaned.lower()).strip("_")[:64]
+
+    # 对包含中文的业务域分段，先按长词优先替换常见领域术语，再合并英文缩写/数字
+    work = cleaned
+    for zh_term, en_token in _ZH_DOMAIN_SEGMENT_GLOSSARY:
+        if zh_term in work:
+            work = work.replace(zh_term, f" {en_token} ")
+    remaining_cjk = _CJK_CHAR_RE.findall(work)
+    ascii_tokens = re.findall(r"[A-Za-z0-9]+", work)
+    if ascii_tokens:
+        dedup: list[str] = []
+        for tok in ascii_tokens:
+            low = tok.lower()
+            if low and (not dedup or dedup[-1] != low):
+                dedup.append(low)
+        slug = "_".join(dedup)
+        slug = re.sub(r"[^a-z0-9]+", "_", slug).strip("_")
+        if slug:
+            if len(remaining_cjk) >= 2:
+                from doc_tor.ontology.evolution import _build_clean_domain_slug
+
+                tail = _build_clean_domain_slug("".join(remaining_cjk))
+                if tail and tail != "general":
+                    slug = f"{slug}_{tail}"
+            if slug[0].isdigit():
+                slug = f"domain_{slug}"
+            return slug[:64]
+
+    # 未命中词典的纯中文段回退至确定性无哈希音节编码
+    from doc_tor.ontology.evolution import _build_clean_domain_slug
+
+    fallback = _build_clean_domain_slug(cleaned)
+    return "" if fallback == "general" else fallback[:64]
+
+
+def _split_bilingual_domain_label(text: str) -> tuple[str, str] | None:
+    """识别形如 'English Domain Name / 中文业务域名' 的双语单域标签。"""
+    if "/" not in text:
+        return None
+    parts = [p.strip() for p in text.split("/") if p.strip()]
+    if len(parts) != 2:
+        return None
+    left, right = parts
+    left_cjk = _has_cjk(left)
+    right_cjk = _has_cjk(right)
+    if left_cjk == right_cjk:
+        return None
+    ascii_side = left if not left_cjk else right
+    if len(re.findall(r"[A-Za-z0-9]+", ascii_side)) < 2:
+        return None
+    return ascii_side, text.strip()
+
+
+def _split_domain_hierarchy_segments(
+    raw_text: str,
+    *,
+    explicit_path: bool = False,
+) -> list[tuple[str, str]]:
+    """将业务域字符串拆分为有序层级列表 ``[(slug_source, display_name), ...]``。"""
+    cleaned = unicodedata.normalize("NFKC", str(raw_text or "")).strip()
+    if not cleaned:
+        return []
+
+    # 1. 优先识别双语单域标签（如 'AI Agent Platform / 智能体工程平台'）
+    bilingual = _split_bilingual_domain_label(cleaned)
+    if bilingual is not None and not explicit_path:
+        return [bilingual]
+
+    # 2. 明确层级分隔符：->, =>, >, ::, ——, —
+    if re.search(r"(?:->|=>|::|——|—|>)", cleaned):
+        raw_parts = [
+            p.strip()
+            for p in re.split(r"\s*(?:->|=>|::|——|—|>)\s*", cleaned)
+            if p.strip()
+        ]
+        if len(raw_parts) >= 2:
+            return [(p, p) for p in raw_parts]
+
+    # 3. 斜杠多级路径（非双语单域标签时）
+    if "/" in cleaned:
+        raw_parts = [p.strip() for p in cleaned.split("/") if p.strip()]
+        if len(raw_parts) >= 2:
+            return [(p, p) for p in raw_parts]
+
+    # 4. 连字符多级路径：显式 path 字段、含空格连字符 ' - '、或含中文的多级路径
+    #    （如 'IT技术-大数据-存储技术-PG 数据库-Apache AGE'）；
+    #    纯英文连字符如 'Banking-Regulation' 保持单域
+    if "-" in cleaned and (
+        explicit_path
+        or " - " in cleaned
+        or _has_cjk(cleaned)
+    ):
+        raw_parts = [p.strip() for p in cleaned.split("-") if p.strip()]
+        if len(raw_parts) >= 2:
+            return [(p, p) for p in raw_parts]
+
+    return [(cleaned, cleaned)]
 
 
 def _is_forbidden_domain(raw: str, slug: str) -> bool:
@@ -436,38 +627,55 @@ def _extract_enum_values(enum_def: Any) -> list[str]:
 
 
 def _parse_domain_entries(raw: Any) -> list[dict[str, Any]]:
-    """Coerce flexible domain declarations (list/dict/str) into normalized dicts."""
+    """Coerce flexible domain declarations (list/dict/str/paths) into normalized dicts."""
     if raw is None:
         return []
     entries: list[dict[str, Any]] = []
+
+    def _from_dict(d: dict[str, Any], fallback_key: str = "") -> dict[str, Any] | None:
+        path_val = str(
+            d.get("path") or d.get("hierarchy_path") or d.get("domain_path") or ""
+        ).strip()
+        raw_name = str(d.get("api_name") or d.get("name") or fallback_key or "").strip()
+        if not raw_name and not path_val:
+            return None
+        raw_api_path = d.get("api_path") or d.get("path_api_names")
+        api_path: list[str] = (
+            [str(x).strip() for x in raw_api_path if str(x or "").strip()]
+            if isinstance(raw_api_path, list)
+            else []
+        )
+        raw_links = d.get("related_domains") or d.get("links") or d.get("domain_links") or []
+        raw_subs = d.get("sub_domains") or d.get("children") or []
+        return {
+            "raw_name": raw_name,
+            "path": path_val,
+            "api_path": api_path,
+            "parent": str(d.get("parent_api_name") or d.get("parent") or "").strip(),
+            "display_name": str(d.get("display_name") or "").strip(),
+            "description": str(d.get("description") or "").strip(),
+            "keywords": d.get("keywords") or [],
+            "confidence": d.get("confidence"),
+            "related_domains": raw_links if isinstance(raw_links, list) else [],
+            "sub_domains": raw_subs if isinstance(raw_subs, list) else [],
+        }
+
     if isinstance(raw, str):
-        for part in re.split(r"[,;]+", raw):
+        for part in re.split(r"[,;；]+", raw):
             cleaned = part.strip()
             if cleaned:
                 entries.append({"raw_name": cleaned})
     elif isinstance(raw, dict):
-        if "api_name" in raw or "name" in raw:
-            entries.append(
-                {
-                    "raw_name": str(raw.get("api_name") or raw.get("name") or "").strip(),
-                    "display_name": str(raw.get("display_name") or "").strip(),
-                    "description": str(raw.get("description") or "").strip(),
-                    "keywords": raw.get("keywords") or [],
-                    "confidence": raw.get("confidence"),
-                }
-            )
+        if any(k in raw for k in ("api_name", "name", "path", "hierarchy_path", "domain_path")):
+            parsed = _from_dict(raw)
+            if parsed is not None:
+                entries.append(parsed)
         else:
             for k, v in raw.items():
                 if isinstance(v, dict):
-                    entries.append(
-                        {
-                            "raw_name": str(v.get("api_name") or k).strip(),
-                            "display_name": str(v.get("display_name") or "").strip(),
-                            "description": str(v.get("description") or "").strip(),
-                            "keywords": v.get("keywords") or [],
-                            "confidence": v.get("confidence"),
-                        }
-                    )
+                    parsed = _from_dict(v, fallback_key=str(k).strip())
+                    if parsed is not None:
+                        entries.append(parsed)
                 else:
                     entries.append({"raw_name": str(k).strip(), "display_name": str(v or "")})
     elif isinstance(raw, list):
@@ -477,26 +685,64 @@ def _parse_domain_entries(raw: Any) -> list[dict[str, Any]]:
                 if cleaned:
                     entries.append({"raw_name": cleaned})
             elif isinstance(item, dict):
-                raw_name = str(item.get("api_name") or item.get("name") or "").strip()
-                if raw_name:
-                    entries.append(
-                        {
-                            "raw_name": raw_name,
-                            "display_name": str(item.get("display_name") or "").strip(),
-                            "description": str(item.get("description") or "").strip(),
-                            "keywords": item.get("keywords") or [],
-                            "confidence": item.get("confidence"),
-                        }
-                    )
+                parsed = _from_dict(item)
+                if parsed is not None:
+                    entries.append(parsed)
     return entries
 
 
 def _extract_entity_type(ent: dict[str, Any]) -> str:
-    for key in ("entity_type", "type", "class"):
+    for key in ("entity_type", "object_type", "type", "class"):
         val = ent.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
     return "Concept"
+
+
+def _extract_entity_name(ent: dict[str, Any]) -> str:
+    for key in ("name", "title", "display_name"):
+        val = ent.get(key)
+        if isinstance(val, str) and val.strip():
+            return unicodedata.normalize("NFKC", val).strip()
+    return ""
+
+
+def _extract_data_entities(data_dict: dict[str, Any]) -> Any:
+    for key in ("entities", "objects", "object_instances"):
+        val = data_dict.get(key)
+        if val is not None and not (isinstance(val, list) and len(val) == 0):
+            return val
+    return data_dict.get("entities")
+
+
+def _extract_data_links(data_dict: dict[str, Any]) -> Any:
+    for key in ("stateful_links", "links", "link_instances"):
+        val = data_dict.get(key)
+        if val is not None and not (isinstance(val, list) and len(val) == 0):
+            return val
+    return data_dict.get("stateful_links")
+
+
+def _extract_link_endpoints(lk: dict[str, Any]) -> tuple[str, str]:
+    src = str(
+        lk.get("source_entity")
+        or lk.get("source_object")
+        or lk.get("source")
+        or lk.get("source_entity_id")
+        or lk.get("source_object_id")
+        or lk.get("from")
+        or ""
+    ).strip()
+    tgt = str(
+        lk.get("target_entity")
+        or lk.get("target_object")
+        or lk.get("target")
+        or lk.get("target_entity_id")
+        or lk.get("target_object_id")
+        or lk.get("to")
+        or ""
+    ).strip()
+    return src, tgt
 
 
 def _extract_string_list(raw: Any) -> list[str]:
@@ -621,6 +867,29 @@ def extract_schema_enums(schema_dict: dict[str, Any]) -> list[dict[str, Any]]:
     return result
 
 
+def _infer_rule_modality_from_text(text: str) -> str:
+    low = (text or "").lower()
+    forbid_tokens = (
+        "禁止",
+        "不得",
+        "严禁",
+        "不允许",
+        "不可",
+        "must not",
+        "forbidden",
+        "prohibited",
+    )
+    if any(tok in low for tok in forbid_tokens):
+        return "must_not"
+    if any(tok in low for tok in ("应当", "建议", "宜", "should")):
+        return "should"
+    if any(tok in low for tok in ("若", "如果", "当", "if ")) and any(
+        tok in low for tok in ("则", "那么", "then")
+    ):
+        return "if_then"
+    return "must"
+
+
 def extract_schema_rules(schema_dict: dict[str, Any]) -> list[dict[str, Any]]:
     """Extract structured rules & invariants declared inside LinkML schema YAML."""
     rules_out: list[dict[str, Any]] = []
@@ -637,12 +906,19 @@ def extract_schema_rules(schema_dict: dict[str, Any]) -> list[dict[str, Any]]:
         post_txt = _format_rule_condition_text(r.get("postconditions"))
         else_txt = _format_rule_condition_text(r.get("elseconditions"))
         desc = str(r.get("description") or "").strip()
-        title = str(r.get("title") or r.get("name") or fallback_title or "").strip()
+        title = str(
+            r.get("title") or r.get("name") or r.get("id") or fallback_title or ""
+        ).strip()
         if not title:
             title = (desc or post_txt or pre_txt)[:80].strip()
-        modality = str(
-            r.get("modality") or r_ann.get("modality") or r_ann.get("deontic") or "must"
+        explicit_modality = str(
+            r.get("modality") or r_ann.get("modality") or r_ann.get("deontic") or ""
         ).strip()
+        modality = (
+            explicit_modality
+            if explicit_modality
+            else _infer_rule_modality_from_text(desc or post_txt)
+        )
         status = str(r.get("status") or r_ann.get("status") or "active").strip()
         rule_type = str(r.get("rule_type") or r_ann.get("rule_type") or "business_rule").strip()
         evidence = str(
@@ -658,13 +934,17 @@ def extract_schema_rules(schema_dict: dict[str, Any]) -> list[dict[str, Any]]:
                 else ""
             )
         )
+        subjects = _extract_string_list(r.get("subject_entities") or r.get("subjects"))
+        if class_name and class_name not in subjects:
+            subjects.append(class_name)
         return {
             "class_name": class_name,
+            "subject_entities": subjects,
             "title": title,
             "description": desc,
             "expression": expression,
             "preconditions": pre_txt or str(r.get("condition") or "").strip(),
-            "postconditions": post_txt or str(r.get("action") or "").strip(),
+            "postconditions": post_txt or str(r.get("action") or "").strip() or desc,
             "elseconditions": else_txt,
             "modality": modality,
             "status": status,
@@ -785,6 +1065,67 @@ def extract_schema_rules(schema_dict: dict[str, Any]) -> list[dict[str, Any]]:
                                 "rule_type": "invariant",
                                 "evidence_excerpt": "",
                                 "source": "class_invariants",
+                            }
+                        )
+
+    # 3. Top-level annotations.ontology_rules / annotations.rules (compat with external Agent YAMLs)
+    ann = schema_dict.get("annotations")
+    if isinstance(ann, dict):
+        for ann_key in ("ontology_rules", "rules"):
+            ann_rules = ann.get(ann_key)
+            if isinstance(ann_rules, list):
+                for r in ann_rules:
+                    if isinstance(r, dict):
+                        rules_out.append(
+                            _from_rule_dict(r, class_name="", source=f"annotations.{ann_key}")
+                        )
+                    elif isinstance(r, str) and r.strip():
+                        text = r.strip()
+                        rules_out.append(
+                            {
+                                "class_name": "",
+                                "subject_entities": [],
+                                "title": text[:80],
+                                "description": text,
+                                "expression": "",
+                                "preconditions": "",
+                                "postconditions": text,
+                                "elseconditions": "",
+                                "modality": _infer_rule_modality_from_text(text),
+                                "status": "active",
+                                "rule_type": "business_rule",
+                                "evidence_excerpt": "",
+                                "source": f"annotations.{ann_key}",
+                            }
+                        )
+            elif isinstance(ann_rules, dict):
+                for rk, rv in ann_rules.items():
+                    if isinstance(rv, dict):
+                        rules_out.append(
+                            _from_rule_dict(
+                                rv,
+                                class_name="",
+                                fallback_title=str(rk).strip(),
+                                source=f"annotations.{ann_key}",
+                            )
+                        )
+                    elif isinstance(rv, str) and rv.strip():
+                        text = rv.strip()
+                        rules_out.append(
+                            {
+                                "class_name": "",
+                                "subject_entities": [],
+                                "title": str(rk).strip(),
+                                "description": text,
+                                "expression": "",
+                                "preconditions": "",
+                                "postconditions": text,
+                                "elseconditions": "",
+                                "modality": _infer_rule_modality_from_text(text),
+                                "status": "active",
+                                "rule_type": "business_rule",
+                                "evidence_excerpt": "",
+                                "source": f"annotations.{ann_key}",
                             }
                         )
 
@@ -1015,12 +1356,17 @@ _EMBEDDED_BUNDLE_META_KEYS: tuple[str, ...] = (
     "domains",
     "business_domain",
     "business_domains",
+    "domain_links",
 )
 _EMBEDDED_BUNDLE_DATA_KEYS: tuple[str, ...] = (
     "entities",
+    "objects",
+    "object_instances",
     "stateful_links",
     "links",
+    "link_instances",
     "constraints",
+    "property_facts",
 )
 
 
@@ -1133,12 +1479,12 @@ class LinkMLImporter:
                 warnings.append(f"schema:{issue.path}: {issue.message}")
 
         # Validate domain candidates for forbidden names
-        _, _, domain_warnings = self._collect_domain_candidates(schema_dict, data_dict)
+        _, _, _, _, domain_warnings = self._collect_domain_graph(schema_dict, data_dict)
         warnings.extend(domain_warnings)
 
         # Build candidate entity keys from data_dict + existing graph store for link checks
         known_entity_keys: set[str] = set()
-        raw_entities = data_dict.get("entities")
+        raw_entities = _extract_data_entities(data_dict)
         if raw_entities is not None and not isinstance(raw_entities, list):
             warnings.append("data.entities is not a list; entity import will be skipped.")
             raw_entities = []
@@ -1146,13 +1492,15 @@ class LinkMLImporter:
             if not isinstance(ent, dict):
                 warnings.append(f"data.entities[{idx}] is not a mapping and will be skipped.")
                 continue
-            name = str(ent.get("name") or "").strip()
+            name = _extract_entity_name(ent)
             if not name:
                 warnings.append(f"data.entities[{idx}] is missing a non-empty 'name'.")
                 continue
             known_entity_keys.add(name)
             known_entity_keys.add(normalize_entity_name(name))
-            raw_id = str(ent.get("id") or "").strip()
+            raw_id = str(
+                ent.get("id") or ent.get("primary_key_value") or ent.get("primary_key") or ""
+            ).strip()
             if raw_id:
                 known_entity_keys.add(raw_id)
                 known_entity_keys.add(raw_id.lower())
@@ -1168,12 +1516,8 @@ class LinkMLImporter:
                 known_entity_keys.add(alias)
                 known_entity_keys.add(normalize_entity_name(alias))
 
-        # Validate stateful_links / links
-        raw_links = data_dict.get("stateful_links")
-        if raw_links is None or (
-            isinstance(raw_links, list) and not raw_links and data_dict.get("links")
-        ):
-            raw_links = data_dict.get("links")
+        # Validate stateful_links / links / link_instances
+        raw_links = _extract_data_links(data_dict)
         if raw_links is not None and not isinstance(raw_links, list):
             warnings.append("data.stateful_links is not a list; link import will be skipped.")
             raw_links = []
@@ -1181,20 +1525,7 @@ class LinkMLImporter:
             if not isinstance(lk, dict):
                 warnings.append(f"Link entry [{idx}] is not a mapping and will be skipped.")
                 continue
-            src_ref = str(
-                lk.get("source_entity")
-                or lk.get("source")
-                or lk.get("source_entity_id")
-                or lk.get("from")
-                or ""
-            ).strip()
-            tgt_ref = str(
-                lk.get("target_entity")
-                or lk.get("target")
-                or lk.get("target_entity_id")
-                or lk.get("to")
-                or ""
-            ).strip()
+            src_ref, tgt_ref = _extract_link_endpoints(lk)
             if not src_ref or not tgt_ref:
                 warnings.append(f"Link [{idx}] missing source or target endpoint.")
             else:
@@ -1350,16 +1681,26 @@ class LinkMLImporter:
             import_mode=effective_import_mode,
         )
 
-        # 1. Domains (collect & ensure base rows exist before document_domains FK link)
-        domain_candidates, class_domain_map, dom_warnings = self._collect_domain_candidates(
-            schema_dict, data_dict
-        )
+        # 1. Domains (collect multi-level hierarchy + domain links, ensure base rows exist)
+        (
+            domain_candidates,
+            assigned_domain_names,
+            class_domain_map,
+            planned_domain_links,
+            dom_warnings,
+        ) = self._collect_domain_graph(schema_dict, data_dict)
         warnings.extend(dom_warnings)
-        domain_api_names = list(domain_candidates.keys())
+        all_domain_api_names = list(domain_candidates.keys())
+        domain_api_names = list(assigned_domain_names)
 
         existing_domains_before: dict[str, BusinessDomain | None] = {}
         domains_created = 0
-        for api_name in domain_api_names:
+        # 按层级由浅到深先行建表/建行，确保后续 domain_links 外键有效
+        ordered_domains = sorted(
+            all_domain_api_names,
+            key=lambda k: (int(domain_candidates[k].get("level", 0)), k),
+        )
+        for api_name in ordered_domains:
             cand = domain_candidates[api_name]
             existing_dom = self.graph_store.get_domain(api_name)
             existing_domains_before[api_name] = existing_dom
@@ -1368,8 +1709,12 @@ class LinkMLImporter:
                     api_name=api_name,
                     display_name=cand["display_name"],
                     description=cand["description"],
+                    parent_api_name=cand.get("parent_api_name", ""),
+                    hierarchy_path=cand.get("hierarchy_path", cand["display_name"]),
+                    path_api_names=list(cand.get("path_api_names") or [api_name]),
+                    level=int(cand.get("level", 0)),
                     keywords=cand["keywords"][:24],
-                    source_doc_ids=[doc_id],
+                    source_doc_ids=[doc_id] if api_name in domain_api_names else [],
                     object_types=[],
                     link_types=[],
                     locked=False,
@@ -1377,6 +1722,28 @@ class LinkMLImporter:
                 )
                 self.graph_store.upsert_domain(dom)
                 domains_created += 1
+
+        domain_links_upserted = 0
+        for dlink in planned_domain_links:
+            src_d = str(dlink.get("source") or "").strip()
+            tgt_d = str(dlink.get("target") or "").strip()
+            rel_d = str(dlink.get("relation_type") or "SUB_DOMAIN_OF").strip().upper()
+            if not src_d or not tgt_d or src_d == tgt_d:
+                continue
+            if self.graph_store.get_domain(src_d) is None:
+                continue
+            if self.graph_store.get_domain(tgt_d) is None:
+                continue
+            self.graph_store.upsert_domain_link(
+                DomainLink(
+                    source_domain_api_name=src_d,
+                    relation_type=rel_d,
+                    target_domain_api_name=tgt_d,
+                    description=str(dlink.get("description") or "").strip(),
+                    source_doc_ids=[doc_id],
+                )
+            )
+            domain_links_upserted += 1
 
         if domain_api_names:
             doc_domain_links = [
@@ -1393,8 +1760,8 @@ class LinkMLImporter:
                 doc_id, doc_domain_links, replace_unlocked_only=True
             )
 
-        # Pre-scan raw entities to discover instantiated classes and property observations
-        raw_entities = data_dict.get("entities")
+        # Pre-scan raw entities/objects to discover instantiated classes and property observations
+        raw_entities = _extract_data_entities(data_dict)
         entities_list: list[dict[str, Any]] = (
             [e for e in raw_entities if isinstance(e, dict)]
             if isinstance(raw_entities, list)
@@ -1402,7 +1769,7 @@ class LinkMLImporter:
         )
         instantiated_types: set[str] = set()
         for ent in entities_list:
-            if str(ent.get("name") or "").strip():
+            if _extract_entity_name(ent):
                 instantiated_types.add(_extract_entity_type(ent))
 
         # Identify relation slots declared in schema (slot range is a LinkML class)
@@ -1417,7 +1784,7 @@ class LinkMLImporter:
         # Count observed property values per (class, normalized_prop_name)
         observed_prop_counts: dict[tuple[str, str], int] = {}
         for ent in entities_list:
-            if not str(ent.get("name") or "").strip():
+            if not _extract_entity_name(ent):
                 continue
             e_type = _extract_entity_type(ent)
             ent_props = self._extract_entity_properties(ent, relation_slot_names)
@@ -1620,6 +1987,35 @@ class LinkMLImporter:
             )
             incoming_desc = str(cls_def.get("description") or "").strip()
 
+            # 解析 Palantir 主键列、标题列与版本演进状态
+            ordered_s_names, merged_u, inline_a = _collect_schema_slot_defs(
+                cls_name, classes_dict, slots_dict
+            )
+            inferred_pk = str(cls_ann.get("primary_key") or "").strip()
+            if not inferred_pk:
+                for sn in ordered_s_names:
+                    s_top = slots_dict.get(sn) if isinstance(slots_dict.get(sn), dict) else {}
+                    s_in = inline_a.get(sn) if isinstance(inline_a.get(sn), dict) else {}
+                    s_use = merged_u.get(sn) if isinstance(merged_u.get(sn), dict) else {}
+                    if bool(
+                        s_use.get("identifier")
+                        if s_use.get("identifier") is not None
+                        else (
+                            s_in.get("identifier")
+                            if s_in.get("identifier") is not None
+                            else s_top.get("identifier", False)
+                        )
+                    ):
+                        inferred_pk = sn
+                        break
+            inferred_title = str(cls_ann.get("title_property") or "").strip()
+            inferred_status = str(cls_ann.get("status") or "").strip().lower()
+            if inferred_status not in {"active", "experimental", "deprecated"}:
+                inferred_status = ""
+            evo_action = str(
+                cls_ann.get("evolution_action") or cls_ann.get("schema_evolution") or ""
+            ).strip().lower()
+
             merged_type = self._merge_ontology_type(
                 cls_name=cls_name,
                 display_name=display_name,
@@ -1631,10 +2027,85 @@ class LinkMLImporter:
                 target_domains=cls_domains,
                 doc_id=doc_id,
                 existing_type=existing_type,
+                incoming_primary_key=inferred_pk or None,
+                incoming_title_property=inferred_title or None,
+                incoming_status=inferred_status or None,
+                allow_overwrite_metadata=(evo_action in {"modify", "update", "evolve"}),
             )
             self.graph_store.upsert_type(merged_type)
             object_types_upserted += 1
             imported_object_types.append(cls_name)
+
+        # 2b. Parse top-level annotations.ontology_relationships / relationships / link_types
+        ann_rels_by_src: dict[str, set[str]] = {}
+        schema_ann = (
+            schema_dict.get("annotations")
+            if isinstance(schema_dict.get("annotations"), dict)
+            else {}
+        )
+        for rel_key in ("ontology_relationships", "relationships", "link_types"):
+            raw_ann_rels = schema_ann.get(rel_key)
+            if not isinstance(raw_ann_rels, list):
+                continue
+            for rel_item in raw_ann_rels:
+                if not isinstance(rel_item, dict):
+                    continue
+                pred_raw = (
+                    rel_item.get("predicate")
+                    or rel_item.get("relation_type")
+                    or rel_item.get("relation")
+                    or rel_item.get("api_name")
+                    or rel_item.get("name")
+                )
+                if not pred_raw:
+                    continue
+                rel_api = _normalize_relation_type(pred_raw)
+                subj = str(
+                    rel_item.get("subject")
+                    or rel_item.get("source")
+                    or rel_item.get("source_type")
+                    or rel_item.get("from")
+                    or ""
+                ).strip()
+                obj = str(
+                    rel_item.get("object")
+                    or rel_item.get("target")
+                    or rel_item.get("target_type")
+                    or rel_item.get("to")
+                    or ""
+                ).strip()
+                rel_desc = str(rel_item.get("description") or "").strip()
+                rel_disp = str(rel_item.get("display_name") or rel_item.get("title") or "").strip()
+                rel_card = str(rel_item.get("cardinality") or "").strip().upper()
+                rel_statuses = _extract_string_list(rel_item.get("allowed_statuses"))
+
+                entry = schema_link_types_meta.setdefault(
+                    rel_api,
+                    {
+                        "src_types": set(),
+                        "tgt_types": set(),
+                        "statuses": {LinkStatus.ACTIVE.value},
+                        "descriptions": [],
+                        "display_names": [],
+                        "cardinalities": set(),
+                        "domains": set(),
+                    },
+                )
+                if subj:
+                    entry["src_types"].add(subj)
+                    ann_rels_by_src.setdefault(subj, set()).add(rel_api)
+                if obj:
+                    entry["tgt_types"].add(obj)
+                if rel_card in {"ONE_TO_ONE", "ONE_TO_MANY", "MANY_TO_ONE", "MANY_TO_MANY"}:
+                    entry["cardinalities"].add(rel_card)
+                for st in rel_statuses:
+                    norm_st, _ = _normalize_link_status(st)
+                    entry["statuses"].add(norm_st)
+                entry["domains"].update(domain_api_names)
+                if rel_desc:
+                    entry["descriptions"].append(rel_desc)
+                if rel_disp:
+                    entry["display_names"].append(rel_disp)
 
         # 3. Entities (EntityInstance) & PropertyFacts
         entities_upserted = 0
@@ -1646,10 +2117,12 @@ class LinkMLImporter:
 
         facts_to_record: list[PropertyFact] = []
         for ent in entities_list:
-            raw_name = unicodedata.normalize("NFKC", str(ent.get("name") or "")).strip()
+            raw_name = _extract_entity_name(ent)
             if not raw_name:
                 continue
-            raw_id = str(ent.get("id") or "").strip()
+            raw_id = str(
+                ent.get("id") or ent.get("primary_key_value") or ent.get("primary_key") or ""
+            ).strip()
             e_type = _extract_entity_type(ent)
             incoming_aliases = _extract_string_list(ent.get("aliases"))
             incoming_summary = unicodedata.normalize("NFKC", str(ent.get("summary") or "")).strip()
@@ -1851,34 +2324,19 @@ class LinkMLImporter:
         )
 
         # 4. Stateful Links (RelationLink) & LinkTypeDefinitions
-        raw_links = data_dict.get("stateful_links")
-        if raw_links is None or (
-            isinstance(raw_links, list) and not raw_links and data_dict.get("links")
-        ):
-            raw_links = data_dict.get("links")
+        raw_links = _extract_data_links(data_dict)
         links_list = (
             [lk for lk in raw_links if isinstance(lk, dict)] if isinstance(raw_links, list) else []
         )
 
         links_upserted = 0
         link_types_meta: dict[str, dict[str, set[str]]] = {}
-        outgoing_rels_by_src_type: dict[str, set[str]] = {}
+        outgoing_rels_by_src_type: dict[str, set[str]] = {
+            k: set(v) for k, v in ann_rels_by_src.items()
+        }
 
         for lk in links_list:
-            src_ref = str(
-                lk.get("source_entity")
-                or lk.get("source")
-                or lk.get("source_entity_id")
-                or lk.get("from")
-                or ""
-            ).strip()
-            tgt_ref = str(
-                lk.get("target_entity")
-                or lk.get("target")
-                or lk.get("target_entity_id")
-                or lk.get("to")
-                or ""
-            ).strip()
+            src_ref, tgt_ref = _extract_link_endpoints(lk)
             if not src_ref or not tgt_ref:
                 warnings.append("Skipped link with missing source or target endpoint.")
                 continue
@@ -2012,10 +2470,14 @@ class LinkMLImporter:
             schema_display = next((d for d in meta["display_names"] if d), "")
             schema_cards: set[str] = meta["cardinalities"]
             if schema_cards:
-                if "ONE_TO_MANY" in schema_cards and "ONE_TO_ONE" in schema_cards:
+                if "MANY_TO_MANY" in schema_cards or (
+                    "ONE_TO_MANY" in schema_cards and "ONE_TO_ONE" in schema_cards
+                ):
                     derived_card = "MANY_TO_MANY"
                 elif "ONE_TO_MANY" in schema_cards:
                     derived_card = "ONE_TO_MANY"
+                elif "MANY_TO_ONE" in schema_cards:
+                    derived_card = "MANY_TO_ONE"
                 else:
                     derived_card = "ONE_TO_ONE"
             else:
@@ -2109,17 +2571,22 @@ class LinkMLImporter:
                     )
                 )
 
-        # Finalize BusinessDomain upserts with merged keywords, source_doc_ids,
-        # object_types, and link_types (bumping version at most once if existing)
-        for api_name in domain_api_names:
+        # Finalize BusinessDomain upserts (including hierarchy ancestors and leaf domains)
+        for api_name in ordered_domains:
             cand = domain_candidates[api_name]
-            dom_otypes = sorted(
-                {
-                    ot
-                    for ot in imported_object_types
-                    if api_name in (type_domains_map.get(ot) or domain_api_names)
-                }
+            is_assigned_leaf = api_name in domain_api_names
+            dom_otypes = (
+                sorted(
+                    {
+                        ot
+                        for ot in imported_object_types
+                        if api_name in (type_domains_map.get(ot) or domain_api_names)
+                    }
+                )
+                if is_assigned_leaf
+                else []
             )
+            dom_ltypes = imported_link_types if is_assigned_leaf else []
             existing_before = existing_domains_before[api_name]
             current_dom = self.graph_store.get_domain(api_name)
             if current_dom is None:
@@ -2128,19 +2595,33 @@ class LinkMLImporter:
                 updated_dom = current_dom.model_copy(
                     update={
                         "object_types": dom_otypes,
-                        "link_types": imported_link_types,
+                        "link_types": dom_ltypes,
                     }
                 )
                 self.graph_store.upsert_domain(updated_dom)
             else:
                 merged_kw = _merge_unique(existing_before.keywords, cand["keywords"])[:24]
-                merged_docs = _merge_unique(existing_before.source_doc_ids, [doc_id])
-                merged_otypes = sorted(_merge_unique(existing_before.object_types, dom_otypes))
-                merged_ltypes = sorted(
-                    _merge_unique(existing_before.link_types, imported_link_types)
+                merged_docs = (
+                    _merge_unique(existing_before.source_doc_ids, [doc_id])
+                    if is_assigned_leaf
+                    else list(existing_before.source_doc_ids)
                 )
+                merged_otypes = sorted(_merge_unique(existing_before.object_types, dom_otypes))
+                merged_ltypes = sorted(_merge_unique(existing_before.link_types, dom_ltypes))
                 new_display = existing_before.display_name
                 new_desc = existing_before.description
+                new_parent = existing_before.parent_api_name or cand.get("parent_api_name", "")
+                new_hpath = (
+                    cand.get("hierarchy_path", "")
+                    if len(cand.get("hierarchy_path", "")) > len(existing_before.hierarchy_path)
+                    else existing_before.hierarchy_path
+                )
+                new_path_names = (
+                    list(cand.get("path_api_names") or [])
+                    if len(cand.get("path_api_names") or []) > len(existing_before.path_api_names)
+                    else list(existing_before.path_api_names)
+                )
+                new_level = max(int(existing_before.level), int(cand.get("level", 0)))
                 if not existing_before.locked:
                     if (
                         cand["display_name"]
@@ -2162,11 +2643,19 @@ class LinkMLImporter:
                     or merged_ltypes != existing_before.link_types
                     or new_display != existing_before.display_name
                     or new_desc != existing_before.description
+                    or new_parent != existing_before.parent_api_name
+                    or new_hpath != existing_before.hierarchy_path
+                    or new_path_names != existing_before.path_api_names
+                    or new_level != existing_before.level
                 )
                 updated_dom = existing_before.model_copy(
                     update={
                         "display_name": new_display,
                         "description": new_desc,
+                        "parent_api_name": new_parent,
+                        "hierarchy_path": new_hpath,
+                        "path_api_names": new_path_names,
+                        "level": new_level,
                         "keywords": merged_kw,
                         "source_doc_ids": merged_docs,
                         "object_types": merged_otypes,
@@ -2192,6 +2681,18 @@ class LinkMLImporter:
         )
         warnings.extend(cons_warnings)
 
+        # 6b. Palantir Kinetic Layer: ActionTypes & Functions
+        action_types_upserted, functions_upserted = self._import_actions_and_functions(
+            doc_id=doc_id,
+            schema_dict=schema_dict,
+            data_dict=data_dict,
+            domain_api_names=domain_api_names,
+        )
+
+        # 6c. Ensure backing relational tables (obj_* / lnk_*) reflect final entity/link state
+        object_tables_synced = len(self.graph_store.relational.list_object_tables())
+        link_tables_synced = len(self.graph_store.relational.list_link_tables())
+
         final_warnings = _dedup_warnings(warnings)
 
         # 7. Revision bump & immutable OntologyEvolutionEvent (skip if no semantic change)
@@ -2214,7 +2715,8 @@ class LinkMLImporter:
                 summary=(
                     f"Imported LinkML package '{schema_name}' ({len(domain_api_names)} domain(s), "
                     f"{object_types_upserted} object type(s), {interfaces_upserted} interface(s), "
-                    f"{value_types_upserted} value type(s), {entities_upserted} entity(ies), "
+                    f"{value_types_upserted} value type(s), {action_types_upserted} action(s), "
+                    f"{functions_upserted} function(s), {entities_upserted} entity(ies), "
                     f"{links_upserted} link(s), {rules_upserted} rule(s), "
                     f"{constraints_upserted} constraint(s))."
                 ),
@@ -2223,16 +2725,21 @@ class LinkMLImporter:
                     "schema_name": schema_name,
                     "domains": domain_api_names,
                     "domains_created": domains_created,
+                    "domain_links_upserted": domain_links_upserted,
                     "object_types_upserted": object_types_upserted,
                     "interfaces_upserted": interfaces_upserted,
                     "value_types_upserted": value_types_upserted,
                     "link_types_upserted": link_types_upserted,
+                    "action_types_upserted": action_types_upserted,
+                    "functions_upserted": functions_upserted,
                     "entities_upserted": entities_upserted,
                     "entities_merged": entities_merged,
                     "property_facts_recorded": property_facts_recorded,
                     "links_upserted": links_upserted,
                     "rules_upserted": rules_upserted,
                     "constraints_upserted": constraints_upserted,
+                    "object_tables_synced": object_tables_synced,
+                    "link_tables_synced": link_tables_synced,
                     "warnings_count": len(final_warnings),
                 },
             )
@@ -2247,16 +2754,21 @@ class LinkMLImporter:
             schema_name=schema_name,
             domains=domain_api_names,
             domains_created=domains_created,
+            domain_links_upserted=domain_links_upserted,
             object_types_upserted=object_types_upserted,
             interfaces_upserted=interfaces_upserted,
             value_types_upserted=value_types_upserted,
             link_types_upserted=link_types_upserted,
+            action_types_upserted=action_types_upserted,
+            functions_upserted=functions_upserted,
             entities_upserted=entities_upserted,
             entities_merged=entities_merged,
             property_facts_recorded=property_facts_recorded,
             links_upserted=links_upserted,
             rules_upserted=rules_upserted,
             constraints_upserted=constraints_upserted,
+            object_tables_synced=object_tables_synced,
+            link_tables_synced=link_tables_synced,
             ontology_revision=rev,
             validation_warnings=final_warnings,
             event_ids=event_ids,
@@ -2278,12 +2790,50 @@ class LinkMLImporter:
                 d.api_name,
                 d.display_name,
                 d.description,
+                d.parent_api_name,
+                d.hierarchy_path,
+                list(d.path_api_names),
+                int(d.level),
                 sorted(d.keywords),
                 sorted(d.source_doc_ids),
                 sorted(d.object_types),
                 sorted(d.link_types),
             )
             for d in self.graph_store.list_domains()
+        )
+        domain_links = sorted(
+            (
+                dl.source_domain_api_name,
+                dl.relation_type,
+                dl.target_domain_api_name,
+                dl.description,
+                sorted(dl.source_doc_ids),
+            )
+            for dl in self.graph_store.list_domain_links()
+        )
+        action_types = sorted(
+            (
+                at.name,
+                at.display_name,
+                at.description,
+                sorted(at.target_object_types),
+                at.effect,
+                sorted(at.domain_api_names),
+                sorted(at.source_doc_ids),
+            )
+            for at in self.graph_store.list_action_types()
+        )
+        functions = sorted(
+            (
+                fn.name,
+                fn.display_name,
+                fn.description,
+                list(fn.input_types),
+                fn.output_type,
+                sorted(fn.domain_api_names),
+                sorted(fn.source_doc_ids),
+            )
+            for fn in self.graph_store.list_functions()
         )
         types = sorted(
             (
@@ -2451,10 +3001,13 @@ class LinkMLImporter:
                 "doc_exists": doc_exists,
                 "doc_domains": doc_domains,
                 "domains": domains,
+                "domain_links": domain_links,
                 "types": types,
                 "interfaces": interfaces,
                 "value_types": value_types,
                 "link_types": link_types,
+                "action_types": action_types,
+                "functions": functions,
                 "entities": entities,
                 "links": links,
                 "facts": facts,
@@ -2541,39 +3094,74 @@ class LinkMLImporter:
         )
         self.graph_store.db.upsert_document(placeholder)
 
-    @staticmethod
-    def _collect_domain_candidates(
+    @classmethod
+    def _collect_domain_graph(
+        cls,
         schema_dict: dict[str, Any],
         data_dict: dict[str, Any],
-    ) -> tuple[dict[str, dict[str, Any]], dict[str, list[str]], list[str]]:
+    ) -> tuple[
+        dict[str, dict[str, Any]],
+        list[str],
+        dict[str, list[str]],
+        list[dict[str, str]],
+        list[str],
+    ]:
+        """解析单级与多级多结果业务域及域间关系（SUB_DOMAIN_OF / RELATED_DOMAIN）。"""
         candidates: dict[str, dict[str, Any]] = {}
+        assigned_domains: list[str] = []
         class_domains: dict[str, list[str]] = {}
+        domain_links: list[dict[str, str]] = []
+        seen_links: set[tuple[str, str, str]] = set()
         warnings: list[str] = []
 
-        def _register(entry: dict[str, Any], cls_name: str | None = None) -> None:
-            raw_name = str(entry.get("raw_name") or "").strip()
-            if not raw_name:
-                return
-            slug = _normalize_domain_slug(raw_name)
-            if _is_forbidden_domain(raw_name, slug):
-                warnings.append(f"Forbidden domain name skipped: {raw_name!r}.")
-                return
+        annotations = (
+            schema_dict.get("annotations")
+            if isinstance(schema_dict.get("annotations"), dict)
+            else {}
+        )
+        fallback_boundary_desc = str(annotations.get("domain_boundaries") or "").strip()
 
-            display = str(entry.get("display_name") or "").strip()
-            desc = str(entry.get("description") or "").strip()
-            raw_kw = _extract_string_list(entry.get("keywords"))
-            clean_kw = [
-                k for k in raw_kw if not _is_forbidden_domain(k, _normalize_domain_slug(k))
-            ]
-            conf = _clamp_confidence(entry.get("confidence"), default=0.9)
+        def _add_link(src: str, rel: str, tgt: str, desc: str = "") -> None:
+            if not src or not tgt or src == tgt:
+                return
+            rel_norm = _normalize_relation_type(rel or "SUB_DOMAIN_OF")
+            key = (src, rel_norm, tgt)
+            if key not in seen_links:
+                seen_links.add(key)
+                domain_links.append(
+                    {
+                        "source": src,
+                        "relation_type": rel_norm,
+                        "target": tgt,
+                        "description": desc,
+                    }
+                )
 
+        def _upsert_candidate(
+            *,
+            slug: str,
+            display: str,
+            desc: str,
+            keywords: list[str],
+            conf: float,
+            parent_api_name: str = "",
+            hierarchy_path: str = "",
+            path_api_names: list[str] | None = None,
+            level: int = 0,
+        ) -> None:
+            eff_path_names = list(path_api_names or [slug])
+            eff_hpath = hierarchy_path or display or slug
             existing = candidates.get(slug)
             if existing is None:
                 candidates[slug] = {
                     "api_name": slug,
                     "display_name": display or slug.replace("_", " ").title(),
                     "description": desc,
-                    "keywords": _merge_unique([], clean_kw),
+                    "parent_api_name": parent_api_name,
+                    "hierarchy_path": eff_hpath,
+                    "path_api_names": eff_path_names,
+                    "level": int(level),
+                    "keywords": _merge_unique([], keywords),
                     "confidence": conf,
                 }
             else:
@@ -2584,23 +3172,192 @@ class LinkMLImporter:
                     existing["display_name"] = display
                 if desc and len(desc) > len(existing["description"]):
                     existing["description"] = desc
-                existing["keywords"] = _merge_unique(existing["keywords"], clean_kw)
+                if parent_api_name and not existing["parent_api_name"]:
+                    existing["parent_api_name"] = parent_api_name
+                if len(eff_path_names) > len(existing["path_api_names"]):
+                    existing["path_api_names"] = eff_path_names
+                    existing["hierarchy_path"] = eff_hpath
+                    existing["level"] = int(level)
+                existing["keywords"] = _merge_unique(existing["keywords"], keywords)
                 existing["confidence"] = max(existing["confidence"], conf)
 
+        def _register_entry(
+            entry: dict[str, Any],
+            cls_name: str | None = None,
+            *,
+            parent_override: str = "",
+            parent_path_names: list[str] | None = None,
+            parent_display_parts: list[str] | None = None,
+        ) -> str | None:
+            explicit_path = str(entry.get("path") or "").strip()
+            raw_name = str(entry.get("raw_name") or "").strip()
+            api_path_override = list(entry.get("api_path") or [])
+            display_override = str(entry.get("display_name") or "").strip()
+            desc = str(entry.get("description") or "").strip()
+            raw_kw = _extract_string_list(entry.get("keywords"))
+            clean_kw = [
+                k for k in raw_kw if not _is_forbidden_domain(k, _normalize_domain_slug(k))
+            ]
+            conf = _clamp_confidence(entry.get("confidence"), default=0.9)
+
+            if explicit_path:
+                segments = _split_domain_hierarchy_segments(explicit_path, explicit_path=True)
+            elif raw_name:
+                segments = _split_domain_hierarchy_segments(raw_name, explicit_path=False)
+            else:
+                return None
+
+            if not segments:
+                return None
+
+            # 检查显式 parent（单级或路径）
+            explicit_parent = str(entry.get("parent") or parent_override or "").strip()
+            prefix_api_names = list(parent_path_names or [])
+            prefix_displays = list(parent_display_parts or [])
+            if explicit_parent and not prefix_api_names:
+                p_segs = _split_domain_hierarchy_segments(explicit_parent, explicit_path=False)
+                for p_src, p_disp in p_segs:
+                    p_slug = _normalize_domain_slug(p_src)
+                    if _is_forbidden_domain(p_src, p_slug):
+                        continue
+                    prev_p = prefix_api_names[-1] if prefix_api_names else ""
+                    prefix_api_names.append(p_slug)
+                    prefix_displays.append(p_disp)
+                    _upsert_candidate(
+                        slug=p_slug,
+                        display=p_disp,
+                        desc="",
+                        keywords=[],
+                        conf=conf,
+                        parent_api_name=prev_p,
+                        hierarchy_path="-".join(prefix_displays),
+                        path_api_names=list(prefix_api_names),
+                        level=len(prefix_api_names) - 1,
+                    )
+                    if prev_p:
+                        _add_link(p_slug, "SUB_DOMAIN_OF", prev_p)
+
+            chain_api_names = list(prefix_api_names)
+            chain_displays = list(prefix_displays)
+            leaf_slug: str | None = None
+
+            for idx, (seg_src, seg_disp) in enumerate(segments):
+                is_leaf = idx == len(segments) - 1
+                if idx < len(api_path_override) and api_path_override[idx]:
+                    seg_slug = _normalize_domain_slug(api_path_override[idx])
+                elif is_leaf and raw_name and explicit_path:
+                    seg_slug = _normalize_domain_slug(raw_name)
+                else:
+                    seg_slug = _normalize_domain_slug(seg_src)
+
+                if _is_forbidden_domain(seg_src, seg_slug):
+                    warnings.append(f"Forbidden domain name skipped: {seg_src!r}.")
+                    return None
+
+                prev_parent = chain_api_names[-1] if chain_api_names else ""
+                eff_display = (
+                    display_override
+                    if (is_leaf and display_override)
+                    else (
+                        seg_disp
+                        if (_has_cjk(seg_disp) or seg_disp != seg_src)
+                        else seg_slug.replace("_", " ").title()
+                    )
+                )
+                chain_api_names.append(seg_slug)
+                chain_displays.append(eff_display if is_leaf else seg_disp)
+
+                seg_desc = (
+                    desc or (fallback_boundary_desc if (is_leaf and not cls_name) else "")
+                )
+                _upsert_candidate(
+                    slug=seg_slug,
+                    display=eff_display,
+                    desc=seg_desc,
+                    keywords=clean_kw if is_leaf else [],
+                    conf=conf,
+                    parent_api_name=prev_parent,
+                    hierarchy_path="-".join(chain_displays),
+                    path_api_names=list(chain_api_names),
+                    level=len(chain_api_names) - 1,
+                )
+                if prev_parent:
+                    _add_link(seg_slug, "SUB_DOMAIN_OF", prev_parent)
+                leaf_slug = seg_slug
+
+            if not leaf_slug:
+                return None
+
+            if leaf_slug not in assigned_domains:
+                assigned_domains.append(leaf_slug)
             if cls_name:
                 cls_list = class_domains.setdefault(cls_name, [])
-                if slug not in cls_list:
-                    cls_list.append(slug)
+                if leaf_slug not in cls_list:
+                    cls_list.append(leaf_slug)
 
-        annotations = schema_dict.get("annotations")
-        if isinstance(annotations, dict):
-            for key in ("doc_tor_domains", "doc_tor_domain"):
-                for entry in _parse_domain_entries(annotations.get(key)):
-                    _register(entry)
+            # 解析嵌套子域（sub_domains / children）
+            for sub_raw in entry.get("sub_domains") or []:
+                for sub_entry in _parse_domain_entries(sub_raw):
+                    _register_entry(
+                        sub_entry,
+                        cls_name=cls_name,
+                        parent_override=leaf_slug,
+                        parent_path_names=list(chain_api_names),
+                        parent_display_parts=list(chain_displays),
+                    )
 
-        for entry in _parse_domain_entries(data_dict.get("domains")):
-            _register(entry)
+            # 解析关联业务域（related_domains / links）
+            for rel_raw in entry.get("related_domains") or []:
+                if isinstance(rel_raw, str):
+                    tgt_segs = _split_domain_hierarchy_segments(rel_raw, explicit_path=False)
+                    if tgt_segs:
+                        tgt_leaf = _register_entry({"raw_name": rel_raw})
+                        if tgt_leaf and tgt_leaf != leaf_slug:
+                            _add_link(leaf_slug, "RELATED_DOMAIN", tgt_leaf)
+                elif isinstance(rel_raw, dict):
+                    tgt_raw = str(
+                        rel_raw.get("target")
+                        or rel_raw.get("target_domain")
+                        or rel_raw.get("api_name")
+                        or rel_raw.get("path")
+                        or ""
+                    ).strip()
+                    rel_type = str(
+                        rel_raw.get("relation_type")
+                        or rel_raw.get("relation")
+                        or rel_raw.get("type")
+                        or "RELATED_DOMAIN"
+                    ).strip()
+                    rel_desc = str(rel_raw.get("description") or "").strip()
+                    if tgt_raw:
+                        tgt_leaf = _register_entry(
+                            {"path": tgt_raw} if rel_raw.get("path") else {"raw_name": tgt_raw}
+                        )
+                        if tgt_leaf and tgt_leaf != leaf_slug:
+                            _add_link(leaf_slug, rel_type, tgt_leaf, desc=rel_desc)
 
+            return leaf_slug
+
+        # 1. Schema top-level annotations（兼容 doc_tor_domains 与外部 Agent 的 business_domain 等）
+        for key in (
+            "doc_tor_domains",
+            "doc_tor_domain",
+            "business_domains",
+            "business_domain",
+            "domains",
+            "domain",
+            "domain_hierarchy",
+            "domain_paths",
+        ):
+            for entry in _parse_domain_entries(annotations.get(key)):
+                _register_entry(entry)
+
+        # 2. Data-level domains / business_domain
+        for key in ("domains", "domain", "business_domains", "business_domain"):
+            for entry in _parse_domain_entries(data_dict.get(key)):
+                _register_entry(entry)
+
+        # 3. Class-level domain annotations
         classes = schema_dict.get("classes")
         if isinstance(classes, dict):
             for cls_name, cls_def in classes.items():
@@ -2609,11 +3366,69 @@ class LinkMLImporter:
                 cls_ann = cls_def.get("annotations")
                 if not isinstance(cls_ann, dict):
                     continue
-                for key in ("doc_tor_domain", "doc_tor_domains"):
+                for key in (
+                    "doc_tor_domain",
+                    "doc_tor_domains",
+                    "business_domain",
+                    "business_domains",
+                    "domain",
+                    "domains",
+                ):
                     for entry in _parse_domain_entries(cls_ann.get(key)):
-                        _register(entry, cls_name=str(cls_name))
+                        _register_entry(entry, cls_name=str(cls_name))
 
-        return candidates, class_domains, _dedup_warnings(warnings)
+        # 4. Top-level explicit domain_links (annotations.domain_links / data_dict.domain_links)
+        for container in (annotations, data_dict):
+            raw_dlinks = container.get("domain_links") if isinstance(container, dict) else None
+            if not isinstance(raw_dlinks, list):
+                continue
+            for item in raw_dlinks:
+                if not isinstance(item, dict):
+                    continue
+                src_raw = str(
+                    item.get("source")
+                    or item.get("source_domain")
+                    or item.get("from")
+                    or ""
+                ).strip()
+                tgt_raw = str(
+                    item.get("target")
+                    or item.get("target_domain")
+                    or item.get("to")
+                    or ""
+                ).strip()
+                rel_t = str(
+                    item.get("relation_type")
+                    or item.get("relation")
+                    or item.get("type")
+                    or "RELATED_DOMAIN"
+                ).strip()
+                d_desc = str(item.get("description") or "").strip()
+                if not src_raw or not tgt_raw:
+                    continue
+                src_slug = _register_entry({"raw_name": src_raw})
+                tgt_slug = _register_entry({"raw_name": tgt_raw})
+                if src_slug and tgt_slug and src_slug != tgt_slug:
+                    _add_link(src_slug, rel_t, tgt_slug, desc=d_desc)
+
+        return (
+            candidates,
+            assigned_domains,
+            class_domains,
+            domain_links,
+            _dedup_warnings(warnings),
+        )
+
+    @classmethod
+    def _collect_domain_candidates(
+        cls,
+        schema_dict: dict[str, Any],
+        data_dict: dict[str, Any],
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, list[str]], list[str]]:
+        candidates, _, class_domains, _, warnings = cls._collect_domain_graph(
+            schema_dict, data_dict
+        )
+        return candidates, class_domains, warnings
 
     @staticmethod
     def _build_property_specs_and_relations_for_class(
@@ -2764,6 +3579,7 @@ class LinkMLImporter:
         incoming_specs: list[PropertySpec],
         *,
         already_from_doc: bool,
+        allow_overwrite: bool = False,
     ) -> tuple[list[PropertySpec], bool]:
         merged_props_map: dict[str, PropertySpec] = {
             normalize_property_key(p.name): p for p in existing_props
@@ -2777,19 +3593,27 @@ class LinkMLImporter:
                 merged_props_map[nk] = inc
                 props_changed = True
             else:
-                new_vtype = (
-                    inc.value_type
-                    if (prev.value_type == "string" and inc.value_type != "string")
-                    else prev.value_type
-                )
-                new_vtype_name = prev.value_type_name or inc.value_type_name
-                new_desc = prev.description or inc.description
-                new_req = prev.required or inc.required
-                new_unit = prev.unit or inc.unit
+                if allow_overwrite:
+                    new_vtype = inc.value_type or prev.value_type
+                    new_vtype_name = inc.value_type_name or prev.value_type_name
+                    new_desc = inc.description or prev.description
+                    new_req = inc.required
+                    new_unit = inc.unit if inc.unit is not None else prev.unit
+                    new_pattern = inc.pattern if inc.pattern is not None else prev.pattern
+                else:
+                    new_vtype = (
+                        inc.value_type
+                        if (prev.value_type == "string" and inc.value_type != "string")
+                        else prev.value_type
+                    )
+                    new_vtype_name = prev.value_type_name or inc.value_type_name
+                    new_desc = prev.description or inc.description
+                    new_req = prev.required or inc.required
+                    new_unit = prev.unit or inc.unit
+                    new_pattern = prev.pattern or inc.pattern
                 new_min = inc.min_value if inc.min_value is not None else prev.min_value
                 new_max = inc.max_value if inc.max_value is not None else prev.max_value
                 new_enum = _merge_unique(prev.enum_values, inc.enum_values)
-                new_pattern = prev.pattern or inc.pattern
                 new_multivalued = prev.multivalued or inc.multivalued
                 new_examples = _merge_unique(prev.examples, inc.examples)
                 new_obs = (
@@ -2833,22 +3657,35 @@ class LinkMLImporter:
         existing_type: OntologyType | None,
         incoming_implements: list[str] | None = None,
         incoming_parent_type: str | None = None,
+        incoming_primary_key: str | None = None,
+        incoming_title_property: str | None = None,
+        incoming_status: str | None = None,
+        allow_overwrite_metadata: bool = False,
     ) -> OntologyType:
         clean_implements = _merge_unique([], incoming_implements or [])
         clean_parent = (incoming_parent_type or "").strip() or None
+        clean_pk = (incoming_primary_key or "").strip() or "id"
+        clean_title_prop = (incoming_title_property or "").strip() or "name"
+        clean_status = (
+            incoming_status
+            if incoming_status in {"active", "experimental", "deprecated"}
+            else "active"
+        )
         if existing_type is None:
             return OntologyType(
                 name=cls_name,
                 api_name=cls_name,
                 display_name=display_name or cls_name,
                 description=incoming_description,
+                primary_key=clean_pk,
+                title_property=clean_title_prop,
                 properties=sorted(incoming_specs, key=lambda p: p.name.lower()),
                 allowed_relations=sorted(set(incoming_relations)),
                 implements=clean_implements,
                 parent_type=clean_parent,
                 domain_api_names=sorted(set(target_domains)),
                 source_doc_ids=[doc_id],
-                status="active",
+                status=clean_status,
                 locked=False,
                 version=1,
             )
@@ -2858,6 +3695,7 @@ class LinkMLImporter:
             existing_type.properties,
             incoming_specs,
             already_from_doc=already_from_doc,
+            allow_overwrite=bool(allow_overwrite_metadata and not existing_type.locked),
         )
         merged_rels = sorted(_merge_unique(existing_type.allowed_relations, incoming_relations))
         merged_implements = _merge_unique(existing_type.implements, clean_implements)
@@ -2867,13 +3705,32 @@ class LinkMLImporter:
 
         new_display = existing_type.display_name
         new_desc = existing_type.description
+        new_pk = existing_type.primary_key
+        new_title_prop = existing_type.title_property
+        new_status = existing_type.status
         if not existing_type.locked:
             if display_name and display_name != cls_name and (
-                not existing_type.display_name or existing_type.display_name == cls_name
+                allow_overwrite_metadata
+                or not existing_type.display_name
+                or existing_type.display_name == cls_name
             ):
                 new_display = display_name
-            if incoming_description and not existing_type.description:
+            if incoming_description and (
+                allow_overwrite_metadata or not existing_type.description
+            ):
                 new_desc = incoming_description
+            if incoming_primary_key and (
+                allow_overwrite_metadata or existing_type.primary_key in {"", "id"}
+            ):
+                new_pk = clean_pk
+            if incoming_title_property and (
+                allow_overwrite_metadata or existing_type.title_property in {"", "name"}
+            ):
+                new_title_prop = clean_title_prop
+            if incoming_status and (
+                allow_overwrite_metadata or incoming_status == "deprecated"
+            ):
+                new_status = clean_status
 
         changed = (
             props_changed
@@ -2884,17 +3741,23 @@ class LinkMLImporter:
             or merged_docs != existing_type.source_doc_ids
             or new_display != existing_type.display_name
             or new_desc != existing_type.description
+            or new_pk != existing_type.primary_key
+            or new_title_prop != existing_type.title_property
+            or new_status != existing_type.status
         )
         return existing_type.model_copy(
             update={
                 "display_name": new_display,
                 "description": new_desc,
+                "primary_key": new_pk,
+                "title_property": new_title_prop,
                 "properties": merged_props,
                 "allowed_relations": merged_rels,
                 "implements": merged_implements,
                 "parent_type": new_parent_type,
                 "domain_api_names": merged_domains,
                 "source_doc_ids": merged_docs,
+                "status": new_status,
                 "version": existing_type.version + (1 if changed else 0),
             }
         )
@@ -3189,6 +4052,9 @@ class LinkMLImporter:
                     else f"else: {s_rule['elseconditions']}"
                 )
             cls_name = str(s_rule.get("class_name") or "").strip()
+            s_subjects = _extract_string_list(s_rule.get("subject_entities"))
+            if cls_name and cls_name not in s_subjects:
+                s_subjects.append(cls_name)
             raw_rules.append(
                 {
                     "name": r_title,
@@ -3197,7 +4063,7 @@ class LinkMLImporter:
                     "status": s_rule.get("status") or "active",
                     "condition": "; ".join(p for p in condition_parts if p),
                     "action": action_text,
-                    "subject_entities": [cls_name] if cls_name else [],
+                    "subject_entities": s_subjects,
                     "evidence_excerpt": s_rule.get("evidence_excerpt") or "",
                 }
             )
@@ -3288,17 +4154,59 @@ class LinkMLImporter:
             else []
         )
 
+        # 兼容解析 schema annotations.ontology_constraints / annotations.constraints
+        if isinstance(schema_dict, dict):
+            s_ann = (
+                schema_dict.get("annotations")
+                if isinstance(schema_dict.get("annotations"), dict)
+                else {}
+            )
+            for ann_ckey in ("ontology_constraints", "constraints"):
+                ann_cons = s_ann.get(ann_ckey)
+                if isinstance(ann_cons, list):
+                    for item in ann_cons:
+                        if isinstance(item, dict):
+                            desc_txt = str(item.get("description") or "").strip()
+                            cname = str(
+                                item.get("name") or item.get("title") or item.get("id") or ""
+                            ).strip()
+                            raw_constraints.append(
+                                {
+                                    **item,
+                                    "name": cname or desc_txt[:60],
+                                    "constraint_type": item.get("constraint_type") or "policy",
+                                    "expression": str(item.get("expression") or desc_txt).strip(),
+                                    "evidence_excerpt": str(
+                                        item.get("evidence_excerpt") or desc_txt
+                                    ).strip(),
+                                    "severity": item.get("severity") or "hard",
+                                    "status": item.get("status") or "active",
+                                }
+                            )
+                        elif isinstance(item, str) and item.strip():
+                            text = item.strip()
+                            raw_constraints.append(
+                                {
+                                    "name": text[:60],
+                                    "constraint_type": "policy",
+                                    "expression": text,
+                                    "evidence_excerpt": text,
+                                    "severity": "hard",
+                                    "status": "active",
+                                }
+                            )
+
         # Build entity -> class lookup from data_dict + graph store so explicit instance constraints
         # deduplicate cleanly against their class's schema-derived constraints.
         entity_to_class: dict[str, str] = {}
-        raw_entities = data_dict.get("entities")
+        raw_entities = _extract_data_entities(data_dict)
         if isinstance(raw_entities, list):
             for ent in raw_entities:
                 if not isinstance(ent, dict):
                     continue
                 e_type = _extract_entity_type(ent)
                 for key_cand in (
-                    ent.get("name"),
+                    _extract_entity_name(ent),
                     ent.get("id"),
                     *_extract_string_list(ent.get("aliases")),
                 ):
@@ -3621,3 +4529,151 @@ class LinkMLImporter:
         if upserted > 0:
             self.graph_store.replace_document_constraints(doc_id, list(merged_by_name.values()))
         return upserted, warnings
+
+    def _import_actions_and_functions(
+        self,
+        *,
+        doc_id: str,
+        schema_dict: dict[str, Any],
+        data_dict: dict[str, Any],
+        domain_api_names: list[str],
+    ) -> tuple[int, int]:
+        """解析并持久化 Palantir 动力学层的 ActionTypes 与 Functions 定义。"""
+        s_ann = (
+            schema_dict.get("annotations")
+            if isinstance(schema_dict.get("annotations"), dict)
+            else {}
+        )
+        raw_actions: list[dict[str, Any]] = []
+        for container, keys in (
+            (s_ann, ("ontology_actions", "actions", "action_types")),
+            (schema_dict, ("actions", "action_types")),
+            (data_dict, ("actions", "action_types")),
+        ):
+            if not isinstance(container, dict):
+                continue
+            for key in keys:
+                val = container.get(key)
+                if isinstance(val, list):
+                    raw_actions.extend(x for x in val if isinstance(x, dict))
+
+        actions_upserted = 0
+        for item in raw_actions:
+            name = str(item.get("name") or item.get("api_name") or item.get("id") or "").strip()
+            if not name:
+                continue
+            targets = _extract_string_list(
+                item.get("target_object_types") or item.get("targets") or item.get("target")
+            )
+            effect = str(item.get("effect") or "").strip()
+            desc = str(item.get("description") or effect).strip()
+            disp = str(item.get("display_name") or item.get("title") or name).strip()
+            existing = self.graph_store.get_action_type(name)
+            if existing is None:
+                act = OntologyActionType(
+                    name=name,
+                    api_name=name,
+                    display_name=disp,
+                    description=desc,
+                    target_object_types=sorted(set(targets)),
+                    effect=effect,
+                    domain_api_names=sorted(set(domain_api_names)),
+                    source_doc_ids=[doc_id],
+                    version=1,
+                )
+            else:
+                merged_targets = sorted(_merge_unique(existing.target_object_types, targets))
+                merged_domains = sorted(_merge_unique(existing.domain_api_names, domain_api_names))
+                merged_docs = _merge_unique(existing.source_doc_ids, [doc_id])
+                new_desc = (
+                    desc if len(desc) > len(existing.description) else existing.description
+                )
+                new_effect = effect if len(effect) > len(existing.effect) else existing.effect
+                changed = (
+                    merged_targets != existing.target_object_types
+                    or merged_domains != existing.domain_api_names
+                    or merged_docs != existing.source_doc_ids
+                    or new_desc != existing.description
+                    or new_effect != existing.effect
+                )
+                act = existing.model_copy(
+                    update={
+                        "description": new_desc,
+                        "effect": new_effect,
+                        "target_object_types": merged_targets,
+                        "domain_api_names": merged_domains,
+                        "source_doc_ids": merged_docs,
+                        "version": existing.version + (1 if changed else 0),
+                    }
+                )
+            self.graph_store.upsert_action_type(act)
+            actions_upserted += 1
+
+        raw_funcs: list[dict[str, Any]] = []
+        for container, keys in (
+            (s_ann, ("ontology_functions", "functions")),
+            (schema_dict, ("functions",)),
+            (data_dict, ("functions",)),
+        ):
+            if not isinstance(container, dict):
+                continue
+            for key in keys:
+                val = container.get(key)
+                if isinstance(val, list):
+                    raw_funcs.extend(x for x in val if isinstance(x, dict))
+
+        funcs_upserted = 0
+        for item in raw_funcs:
+            name = str(item.get("name") or item.get("api_name") or item.get("id") or "").strip()
+            if not name:
+                continue
+            inputs = _extract_string_list(
+                item.get("input_types") or item.get("inputs") or item.get("input")
+            )
+            output_t = str(item.get("output_type") or item.get("output") or "").strip()
+            desc = str(item.get("description") or "").strip()
+            disp = str(item.get("display_name") or item.get("title") or name).strip()
+            existing_fn = self.graph_store.get_function(name)
+            if existing_fn is None:
+                fn = OntologyFunction(
+                    name=name,
+                    api_name=name,
+                    display_name=disp,
+                    description=desc,
+                    input_types=inputs,
+                    output_type=output_t,
+                    domain_api_names=sorted(set(domain_api_names)),
+                    source_doc_ids=[doc_id],
+                    version=1,
+                )
+            else:
+                merged_inputs = _merge_unique(existing_fn.input_types, inputs)
+                merged_domains = sorted(
+                    _merge_unique(existing_fn.domain_api_names, domain_api_names)
+                )
+                merged_docs = _merge_unique(existing_fn.source_doc_ids, [doc_id])
+                new_desc = (
+                    desc if len(desc) > len(existing_fn.description) else existing_fn.description
+                )
+                new_output = output_t or existing_fn.output_type
+                changed = (
+                    merged_inputs != existing_fn.input_types
+                    or new_output != existing_fn.output_type
+                    or merged_domains != existing_fn.domain_api_names
+                    or merged_docs != existing_fn.source_doc_ids
+                    or new_desc != existing_fn.description
+                )
+                fn = existing_fn.model_copy(
+                    update={
+                        "description": new_desc,
+                        "input_types": merged_inputs,
+                        "output_type": new_output,
+                        "domain_api_names": merged_domains,
+                        "source_doc_ids": merged_docs,
+                        "version": existing_fn.version + (1 if changed else 0),
+                    }
+                )
+            self.graph_store.upsert_function(fn)
+            funcs_upserted += 1
+
+        return actions_upserted, funcs_upserted

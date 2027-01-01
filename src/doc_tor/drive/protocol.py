@@ -77,19 +77,35 @@ _MAX_YAML_SNIFF_BYTES = 256 * 1024
 _SCHEMA_INDICATOR_KEYS: frozenset[str] = frozenset(
     {"id", "prefixes", "slots", "enums", "default_prefix", "imports"}
 )
-_DATA_PRIMARY_KEYS: tuple[str, ...] = ("entities", "stateful_links", "rules", "constraints")
+_DATA_PRIMARY_KEYS: tuple[str, ...] = (
+    "entities",
+    "objects",
+    "object_instances",
+    "stateful_links",
+    "links",
+    "link_instances",
+    "rules",
+    "constraints",
+)
 _DATA_META_KEYS: frozenset[str] = frozenset(
     {"schema_id", "document_id", "source_document", "title"}
 )
 _DATA_ITEM_HINT_KEYS: frozenset[str] = frozenset(
     {
         "id",
+        "primary_key",
+        "primary_key_value",
         "name",
+        "title",
         "type",
         "entity_type",
+        "object_type",
         "source_entity",
+        "source_object",
         "target_entity",
+        "target_object",
         "relation_type",
+        "link_type",
         "rule_type",
         "modality",
         "constraint_type",

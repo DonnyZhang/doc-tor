@@ -181,6 +181,8 @@ class DomainQueryRequest(BaseModel):
 
     query: str | None = None
     domains: list[str] = Field(default_factory=list)
+    parent_domain: str | None = None
+    include_subdomains: bool = False
     object_types: list[str] = Field(default_factory=list)
     link_types: list[str] = Field(default_factory=list)
     locked: bool | None = None
@@ -200,6 +202,7 @@ class ObjectQueryRequest(BaseModel):
 
     domain: str | None = None
     domains: list[str] = Field(default_factory=list)
+    include_subdomains: bool = True
     object_types: list[str] = Field(default_factory=list)
     object_ids: list[str] = Field(default_factory=list)
     source_document_ids: list[str] = Field(default_factory=list)
@@ -223,6 +226,7 @@ class LinkQueryRequest(BaseModel):
 
     domain: str | None = None
     domains: list[str] = Field(default_factory=list)
+    include_subdomains: bool = True
     link_types: list[str] = Field(default_factory=list)
     statuses: list[str] = Field(default_factory=list)
     source_object_types: list[str] = Field(default_factory=list)
@@ -272,6 +276,7 @@ class RuleQueryRequest(BaseModel):
 
     domain: str | None = None
     domains: list[str] = Field(default_factory=list)
+    include_subdomains: bool = True
     document_ids: list[str] = Field(default_factory=list)
     rule_types: list[str] = Field(default_factory=list)
     modalities: list[str] = Field(default_factory=list)
@@ -290,6 +295,7 @@ class ConstraintQueryRequest(BaseModel):
 
     domain: str | None = None
     domains: list[str] = Field(default_factory=list)
+    include_subdomains: bool = True
     document_ids: list[str] = Field(default_factory=list)
     constraint_types: list[str] = Field(default_factory=list)
     severities: list[str] = Field(default_factory=list)
@@ -1010,6 +1016,18 @@ class OntologyQueryService:
             typed[str(k)] = entry
         return typed
 
+    def _expand_domain_filter(
+        self, raw_domains: set[str], *, include_subdomains: bool = True
+    ) -> set[str]:
+        """当启用子域展开时，将父业务域集合沿 SUB_DOMAIN_OF 关系扩展至全部后代业务域。"""
+        if not raw_domains or not include_subdomains:
+            return raw_domains
+        expanded = set(raw_domains)
+        for dom in list(raw_domains):
+            for desc in self.graph_store.get_domain_descendants(dom, include_self=True):
+                expanded.add(desc.lower())
+        return expanded
+
     def _entity_to_record(
         self,
         entity: EntityInstance,
@@ -1018,13 +1036,20 @@ class OntologyQueryService:
         *,
         properties_override: dict[str, Any] | None = None,
         effective_period: str | None = None,
+        object_table_map: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         domains = self._entity_domains(entity, doc_to_domains)
         props = properties_override if properties_override is not None else entity.properties
+        if object_table_map is not None:
+            backing_table = object_table_map.get(entity.entity_type, "")
+        else:
+            tbl_spec = self.graph_store.relational.get_object_table(entity.entity_type)
+            backing_table = tbl_spec.table_name if tbl_spec is not None else ""
         rec: dict[str, Any] = {
             "rid": f"ri.doc-tor.object.{entity.entity_type}.{entity.id}",
             "id": entity.id,
             "object_type": entity.entity_type,
+            "backing_table": backing_table,
             "name": entity.name,
             "canonical_key": entity.canonical_key,
             "domains": domains,
@@ -1048,6 +1073,8 @@ class OntologyQueryService:
         link: RelationLink,
         ent_by_id: dict[str, EntityInstance],
         doc_to_domains: dict[str, list[str]],
+        *,
+        link_table_map: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         src = ent_by_id.get(link.source_entity_id)
         tgt = ent_by_id.get(link.target_entity_id)
@@ -1060,11 +1087,18 @@ class OntologyQueryService:
                 if d not in seen:
                     seen.add(d)
                     doms.append(d)
+        rel_upper = link.relation_type.strip().upper()
+        if link_table_map is not None:
+            backing_table = link_table_map.get(rel_upper, "")
+        else:
+            lt_spec = self.graph_store.relational.get_link_table(rel_upper)
+            backing_table = lt_spec.table_name if lt_spec is not None else ""
         return {
             "rid": f"ri.doc-tor.link.{link.relation_type}.{link.id}",
             "id": link.id,
             "relation_type": link.relation_type,
             "link_type": link.relation_type,
+            "backing_table": backing_table,
             "source_entity_id": link.source_entity_id,
             "source_name": src.name if src else link.source_entity_id,
             "source_object_type": src.entity_type if src else "Unknown",
@@ -1733,7 +1767,14 @@ class OntologyQueryService:
         want_domains = {d.strip().lower() for d in req.domains if d.strip()}
         if req.domain and req.domain.strip():
             want_domains.add(req.domain.strip().lower())
+        want_domains = self._expand_domain_filter(
+            want_domains, include_subdomains=req.include_subdomains
+        )
         want_types = {t.strip().lower() for t in req.object_types if t.strip()}
+        object_table_map = {
+            t.ontology_name: t.table_name
+            for t in self.graph_store.relational.list_object_tables()
+        }
         want_ids = {i.strip() for i in req.object_ids if i.strip()}
         if restrict_ids is not None:
             want_ids = (want_ids & restrict_ids) if want_ids else set(restrict_ids)
@@ -1796,6 +1837,7 @@ class OntologyQueryService:
                 doc_titles,
                 properties_override=props_override,
                 effective_period=period_clean,
+                object_table_map=object_table_map,
             )
             if want_domains and not any(d.lower() in want_domains for d in rec["domains"]):
                 continue
@@ -1924,16 +1966,26 @@ class OntologyQueryService:
             if hasattr(self.graph_store, "list_value_types")
             else []
         )
+        action_types = self.graph_store.list_action_types()
+        functions = self.graph_store.list_functions()
+        domain_links = self.graph_store.list_domain_links()
+        obj_tables = self.graph_store.relational.list_object_tables()
+        lnk_tables = self.graph_store.relational.list_link_tables()
         docs = self.db.list_documents()
         return {
             "ontology_revision": self.graph_store.get_ontology_revision(),
             "counts": {
                 "documents": len(docs),
                 "domains": domains_resp["total_count"],
+                "domain_links": len(domain_links),
                 "object_types": len(otypes),
                 "interfaces": len(ifaces),
                 "value_types": len(vtypes),
                 "link_types": len(ltypes),
+                "action_types": len(action_types),
+                "functions": len(functions),
+                "object_tables": len(obj_tables),
+                "link_tables": len(lnk_tables),
                 "objects": len(entities),
                 "links": len(links),
                 "rules": len(rules),
@@ -1955,6 +2007,23 @@ class OntologyQueryService:
 
         doc_to_domains, domain_to_docs, doc_titles = self._build_domain_maps()
         domains = self.graph_store.list_domains()
+        all_domain_links = self.graph_store.list_domain_links()
+        sub_domains_by_parent: dict[str, list[str]] = {}
+        links_by_domain: dict[str, list[dict[str, Any]]] = {}
+        for dom in domains:
+            if dom.parent_api_name:
+                lst = sub_domains_by_parent.setdefault(dom.parent_api_name, [])
+                if dom.api_name not in lst:
+                    lst.append(dom.api_name)
+        for dl in all_domain_links:
+            dumped_dl = dl.model_dump(mode="json")
+            links_by_domain.setdefault(dl.source_domain_api_name, []).append(dumped_dl)
+            links_by_domain.setdefault(dl.target_domain_api_name, []).append(dumped_dl)
+            if dl.relation_type == "SUB_DOMAIN_OF":
+                lst = sub_domains_by_parent.setdefault(dl.target_domain_api_name, [])
+                if dl.source_domain_api_name not in lst:
+                    lst.append(dl.source_domain_api_name)
+
         entities = self.graph_store.list_entities()
         ent_by_id = {e.id: e for e in entities}
         links = self.graph_store.list_links()
@@ -2003,6 +2072,12 @@ class OntologyQueryService:
                 "api_name": dom.api_name,
                 "display_name": dom.display_name,
                 "description": dom.description,
+                "parent_api_name": dom.parent_api_name,
+                "hierarchy_path": dom.hierarchy_path or dom.display_name,
+                "path_api_names": list(dom.path_api_names or [dom.api_name]),
+                "level": int(dom.level),
+                "sub_domains": sorted(sub_domains_by_parent.get(dom.api_name, [])),
+                "domain_links": links_by_domain.get(dom.api_name, []),
                 "keywords": dom.keywords,
                 "locked": dom.locked,
                 "version": dom.version,
@@ -2036,8 +2111,32 @@ class OntologyQueryService:
 
         # Apply filters
         if req.domains:
-            want = {d.strip().lower() for d in req.domains}
+            want = {d.strip().lower() for d in req.domains if d.strip()}
+            want = self._expand_domain_filter(want, include_subdomains=req.include_subdomains)
             records = [r for r in records if r["api_name"].lower() in want]
+        if req.parent_domain and req.parent_domain.strip():
+            parent_low = req.parent_domain.strip().lower()
+            if req.include_subdomains:
+                desc_low = {
+                    d.lower()
+                    for d in self.graph_store.get_domain_descendants(
+                        parent_low, include_self=False
+                    )
+                }
+                records = [r for r in records if r["api_name"].lower() in desc_low]
+            else:
+                direct_children = {
+                    c.lower()
+                    for p, children in sub_domains_by_parent.items()
+                    if p.lower() == parent_low
+                    for c in children
+                }
+                records = [
+                    r
+                    for r in records
+                    if r["parent_api_name"].lower() == parent_low
+                    or r["api_name"].lower() in direct_children
+                ]
         if req.locked is not None:
             records = [r for r in records if r["locked"] is req.locked]
         if req.min_documents is not None:
@@ -2065,6 +2164,7 @@ class OntologyQueryService:
                         [
                             r["api_name"],
                             r["display_name"],
+                            r["hierarchy_path"],
                             r["description"],
                             " ".join(r["keywords"]),
                         ]
@@ -2438,6 +2538,13 @@ class OntologyQueryService:
         want_domains = {d.strip().lower() for d in req.domains if d.strip()}
         if req.domain and req.domain.strip():
             want_domains.add(req.domain.strip().lower())
+        want_domains = self._expand_domain_filter(
+            want_domains, include_subdomains=req.include_subdomains
+        )
+        link_table_map = {
+            t.ontology_name.upper(): t.table_name
+            for t in self.graph_store.relational.list_link_tables()
+        }
         want_rels = {r.strip().upper() for r in req.link_types if r.strip()}
         want_statuses = {s.strip().lower() for s in req.statuses if s.strip()}
         want_src_types = {t.strip().lower() for t in req.source_object_types if t.strip()}
@@ -2450,7 +2557,9 @@ class OntologyQueryService:
 
         records: list[dict[str, Any]] = []
         for lk in links:
-            rec = self._link_to_record(lk, ent_by_id, doc_to_domains)
+            rec = self._link_to_record(
+                lk, ent_by_id, doc_to_domains, link_table_map=link_table_map
+            )
             if want_domains and not any(d.lower() in want_domains for d in rec["domains"]):
                 continue
             if want_rels and rec["relation_type"].upper() not in want_rels:
@@ -2795,6 +2904,9 @@ class OntologyQueryService:
         want_domains = {d.strip().lower() for d in req.domains if d.strip()}
         if req.domain and req.domain.strip():
             want_domains.add(req.domain.strip().lower())
+        want_domains = self._expand_domain_filter(
+            want_domains, include_subdomains=req.include_subdomains
+        )
         want_docs = {d.strip() for d in req.document_ids if d.strip()}
         want_types = {t.strip().lower() for t in req.rule_types if t.strip()}
         want_mods = {m.strip().lower() for m in req.modalities if m.strip()}
@@ -2913,6 +3025,9 @@ class OntologyQueryService:
         want_domains = {d.strip().lower() for d in req.domains if d.strip()}
         if req.domain and req.domain.strip():
             want_domains.add(req.domain.strip().lower())
+        want_domains = self._expand_domain_filter(
+            want_domains, include_subdomains=req.include_subdomains
+        )
         want_docs = {d.strip() for d in req.document_ids if d.strip()}
         want_types = {t.strip().lower() for t in req.constraint_types if t.strip()}
         want_sevs = {s.strip().lower() for s in req.severities if s.strip()}
@@ -3176,6 +3291,116 @@ class OntologyQueryService:
     def diagnose_ontology(self, *, domain: str | None = None) -> dict[str, Any]:
         """Run deterministic Palantir Ontology Manager health, coverage, & conflict diagnostics."""
         return self.reasoner.diagnose_ontology(domain=domain)
+
+    # -- 11. 多级业务域层级与 Palantir 实体/关联关系表查询 --
+
+    def get_domain_hierarchy(self) -> dict[str, Any]:
+        """返回多级多结果业务域树/有向无环图结构及域间 SUB_DOMAIN_OF / RELATED_DOMAIN 关系。"""
+        current_rev = self.graph_store.get_ontology_revision()
+        domains = self.graph_store.list_domains()
+        links = self.graph_store.list_domain_links()
+        dom_by_name = {d.api_name: d for d in domains}
+        children_map: dict[str, list[str]] = {}
+        has_parent: set[str] = set()
+
+        for d in domains:
+            if d.parent_api_name and d.parent_api_name in dom_by_name:
+                lst = children_map.setdefault(d.parent_api_name, [])
+                if d.api_name not in lst:
+                    lst.append(d.api_name)
+                has_parent.add(d.api_name)
+
+        for lk in links:
+            if (
+                lk.relation_type == "SUB_DOMAIN_OF"
+                and lk.target_domain_api_name in dom_by_name
+            ):
+                lst = children_map.setdefault(lk.target_domain_api_name, [])
+                if lk.source_domain_api_name not in lst:
+                    lst.append(lk.source_domain_api_name)
+                has_parent.add(lk.source_domain_api_name)
+
+        roots = sorted(d.api_name for d in domains if d.api_name not in has_parent)
+
+        def _build_node(api_name: str, visited: set[str]) -> dict[str, Any]:
+            dom = dom_by_name[api_name]
+            next_visited = visited | {api_name}
+            children = [
+                _build_node(c, next_visited)
+                for c in sorted(children_map.get(api_name, []))
+                if c in dom_by_name and c not in next_visited
+            ]
+            return {
+                "api_name": dom.api_name,
+                "display_name": dom.display_name,
+                "hierarchy_path": dom.hierarchy_path or dom.display_name,
+                "path_api_names": list(dom.path_api_names or [dom.api_name]),
+                "level": int(dom.level),
+                "parent_api_name": dom.parent_api_name,
+                "children": children,
+            }
+
+        tree = [_build_node(r, set()) for r in roots]
+        return {
+            "ontology_revision": current_rev,
+            "total_domains": len(domains),
+            "total_links": len(links),
+            "roots": roots,
+            "tree": tree,
+            "links": [lk.model_dump(mode="json") for lk in links],
+        }
+
+    def list_relational_tables(self) -> dict[str, Any]:
+        """列出所有已物化的 Palantir 实体数据表（obj_*）与关系关联表（lnk_*）目录。"""
+        obj_tables = self.graph_store.relational.list_object_tables()
+        lnk_tables = self.graph_store.relational.list_link_tables()
+        return {
+            "ontology_revision": self.graph_store.get_ontology_revision(),
+            "total_object_tables": len(obj_tables),
+            "total_link_tables": len(lnk_tables),
+            "object_tables": [t.model_dump(mode="json") for t in obj_tables],
+            "link_tables": [t.model_dump(mode="json") for t in lnk_tables],
+        }
+
+    def query_relational_table_rows(
+        self,
+        table_or_type: str,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        search: str | None = None,
+    ) -> dict[str, Any]:
+        """读取指定 Palantir 实体数据表（obj_*）或关系关联表（lnk_*）中的实例行。"""
+        res = self.graph_store.relational.query_table_rows(
+            table_or_type,
+            limit=limit,
+            offset=offset,
+            search=search,
+        )
+        return {
+            "ontology_revision": self.graph_store.get_ontology_revision(),
+            **res,
+        }
+
+    def list_action_types(
+        self, *, domain: str | None = None, document_id: str | None = None
+    ) -> dict[str, Any]:
+        items = self.graph_store.list_action_types(domain=domain, document_id=document_id)
+        return {
+            "ontology_revision": self.graph_store.get_ontology_revision(),
+            "total_count": len(items),
+            "data": [a.model_dump(mode="json") for a in items],
+        }
+
+    def list_functions(
+        self, *, domain: str | None = None, document_id: str | None = None
+    ) -> dict[str, Any]:
+        items = self.graph_store.list_functions(domain=domain, document_id=document_id)
+        return {
+            "ontology_revision": self.graph_store.get_ontology_revision(),
+            "total_count": len(items),
+            "data": [f.model_dump(mode="json") for f in items],
+        }
 
 
 # Canonical alias so both `OntologyQueryEngine` and `OntologyQueryService` work seamlessly

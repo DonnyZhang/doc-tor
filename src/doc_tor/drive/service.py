@@ -365,18 +365,24 @@ def _guess_artifact_content_type(filename: str, fallback: str = "") -> str:
 
 _BUNDLE_DATA_LIST_KEYS: tuple[str, ...] = (
     "entities",
+    "objects",
+    "object_instances",
     "stateful_links",
     "links",
+    "link_instances",
     "rules",
     "constraints",
     "property_facts",
     "domains",
+    "domain_links",
 )
 _BUNDLE_DATA_META_KEYS: tuple[str, ...] = (
     "schema_id",
     "document_id",
     "document_title",
     "title",
+    "business_domain",
+    "business_domains",
 )
 
 
@@ -527,9 +533,17 @@ def _assemble_linkml_payload(
                 extracted_data[list_key] = bundle_dict[list_key]
         if datas:
             extracted_data = _merge_data_dicts([extracted_data, *[d[2] for d in datas]])
-        if "entities" not in extracted_data:
+        if (
+            "entities" not in extracted_data
+            and "objects" not in extracted_data
+            and "object_instances" not in extracted_data
+        ):
             extracted_data["entities"] = []
-        if "stateful_links" not in extracted_data and "links" not in extracted_data:
+        if (
+            "stateful_links" not in extracted_data
+            and "links" not in extracted_data
+            and "link_instances" not in extracted_data
+        ):
             extracted_data["stateful_links"] = []
         data_yaml = yaml.safe_dump(extracted_data, allow_unicode=True, sort_keys=False)
         return schema_yaml, data_yaml, bundle_dict, extracted_data, "bundle"

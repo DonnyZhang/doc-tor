@@ -18,10 +18,13 @@ from doc_tor.models.ontology import (
     BusinessDomain,
     ConstraintCheckResult,
     DocumentDomainLink,
+    DomainLink,
     EntityInstance,
     LinkTypeDefinition,
+    OntologyActionType,
     OntologyConstraint,
     OntologyEvolutionEvent,
+    OntologyFunction,
     OntologyInterface,
     OntologyRule,
     OntologyType,
@@ -32,6 +35,7 @@ from doc_tor.models.ontology import (
 )
 from doc_tor.storage.database import Database
 from doc_tor.storage.fts import build_fts_query, segment_for_fts
+from doc_tor.storage.relational import OntologyRelationalStore
 
 _UNICODE_WORD_RE = re.compile(r"\w+", re.UNICODE)
 _FACT_UNIT_TOKENS = (
@@ -322,10 +326,26 @@ def _row_to_type(row: sqlite3.Row) -> OntologyType:
 
 
 def _row_to_domain(row: sqlite3.Row) -> BusinessDomain:
+    keys = row.keys()
+    path_api_names = (
+        json.loads(row["path_api_names_json"])
+        if "path_api_names_json" in keys and row["path_api_names_json"]
+        else []
+    )
     return BusinessDomain(
         api_name=row["api_name"],
         display_name=row["display_name"],
         description=row["description"],
+        parent_api_name=(
+            str(row["parent_api_name"])
+            if "parent_api_name" in keys and row["parent_api_name"]
+            else ""
+        ),
+        hierarchy_path=(
+            str(row["hierarchy_path"]) if "hierarchy_path" in keys and row["hierarchy_path"] else ""
+        ),
+        path_api_names=list(path_api_names),
+        level=int(row["level"]) if "level" in keys and row["level"] is not None else 0,
         keywords=json.loads(row["keywords_json"]),
         source_doc_ids=json.loads(row["source_doc_ids_json"]),
         object_types=json.loads(row["object_types_json"]),
@@ -499,6 +519,7 @@ class OntologyGraphStore:
 
     def __init__(self, db: Database) -> None:
         self.db = db
+        self.relational = OntologyRelationalStore(db)
         self._cached_graph: nx.MultiDiGraph | None = None
         self._cached_undirected: nx.Graph | None = None
         self._cached_entities: list[EntityInstance] | None = None
@@ -610,6 +631,7 @@ class OntologyGraphStore:
                     normalized.updated_at.isoformat(),
                 ),
             )
+            self.relational.ensure_object_table_unlocked(self.db.conn, normalized)
             self._invalidate_cache()
         return normalized
 
@@ -685,19 +707,34 @@ class OntologyGraphStore:
 
     def upsert_domain(self, domain: BusinessDomain) -> BusinessDomain:
         now = utc_now()
-        updated = domain.model_copy(update={"updated_at": now})
+        path_names = list(domain.path_api_names)
+        if not path_names and domain.api_name:
+            path_names = [domain.api_name]
+        hierarchy_path = domain.hierarchy_path or domain.display_name or domain.api_name
+        updated = domain.model_copy(
+            update={
+                "path_api_names": path_names,
+                "hierarchy_path": hierarchy_path,
+                "updated_at": now,
+            }
+        )
         with self.db.lock, self.db.conn:
             self.db.conn.execute(
                 """
                 INSERT INTO ontology_domains (
-                    api_name, display_name, description, keywords_json,
-                    source_doc_ids_json, object_types_json, link_types_json,
+                    api_name, display_name, description,
+                    parent_api_name, hierarchy_path, path_api_names_json, level,
+                    keywords_json, source_doc_ids_json, object_types_json, link_types_json,
                     locked, version, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(api_name) DO UPDATE SET
                     display_name=excluded.display_name,
                     description=excluded.description,
+                    parent_api_name=excluded.parent_api_name,
+                    hierarchy_path=excluded.hierarchy_path,
+                    path_api_names_json=excluded.path_api_names_json,
+                    level=excluded.level,
                     keywords_json=excluded.keywords_json,
                     source_doc_ids_json=excluded.source_doc_ids_json,
                     object_types_json=excluded.object_types_json,
@@ -710,6 +747,10 @@ class OntologyGraphStore:
                     updated.api_name,
                     updated.display_name,
                     updated.description,
+                    updated.parent_api_name,
+                    updated.hierarchy_path,
+                    json.dumps(updated.path_api_names, ensure_ascii=False),
+                    int(updated.level),
                     json.dumps(updated.keywords, ensure_ascii=False),
                     json.dumps(updated.source_doc_ids, ensure_ascii=False),
                     json.dumps(updated.object_types, ensure_ascii=False),
@@ -746,6 +787,140 @@ class OntologyGraphStore:
             if deleted:
                 self._invalidate_cache()
         return deleted
+
+    # -- 多级多结果业务域关系（SUB_DOMAIN_OF / RELATED_DOMAIN） --
+
+    def upsert_domain_link(self, link: DomainLink) -> DomainLink:
+        persisted = self.db.upsert_domain_link(link)
+        with self.db.lock:
+            self._invalidate_cache()
+        return persisted
+
+    def list_domain_links(
+        self,
+        *,
+        domain_api_name: str | None = None,
+        relation_type: str | None = None,
+    ) -> list[DomainLink]:
+        return self.db.list_domain_links(
+            domain_api_name=domain_api_name,
+            relation_type=relation_type,
+        )
+
+    def delete_domain_link(self, link_id: str) -> bool:
+        deleted = self.db.delete_domain_link(link_id)
+        if deleted:
+            with self.db.lock:
+                self._invalidate_cache()
+        return deleted
+
+    def get_domain_descendants(
+        self, api_name: str, *, include_self: bool = True
+    ) -> set[str]:
+        """沿 SUB_DOMAIN_OF 边与 parent_api_name 字段向下展开全部子业务域。"""
+        root = (api_name or "").strip().lower()
+        if not root:
+            return set()
+        domains = self.list_domains()
+        links = self.list_domain_links(relation_type="SUB_DOMAIN_OF")
+        children_map: dict[str, set[str]] = {}
+        canonical_by_low = {d.api_name.lower(): d.api_name for d in domains}
+        for d in domains:
+            if d.parent_api_name:
+                children_map.setdefault(d.parent_api_name.lower(), set()).add(d.api_name)
+        for lk in links:
+            children_map.setdefault(lk.target_domain_api_name.lower(), set()).add(
+                lk.source_domain_api_name
+            )
+
+        visited: set[str] = set()
+        queue: list[str] = [canonical_by_low.get(root, api_name.strip())]
+        while queue:
+            curr = queue.pop(0)
+            curr_low = curr.lower()
+            if curr_low in visited:
+                continue
+            visited.add(curr_low)
+            for child in children_map.get(curr_low, set()):
+                if child.lower() not in visited:
+                    queue.append(child)
+
+        out = {canonical_by_low.get(v, v) for v in visited}
+        if not include_self:
+            out = {d for d in out if d.lower() != root}
+        return out
+
+    def get_domain_ancestors(
+        self, api_name: str, *, include_self: bool = False
+    ) -> list[str]:
+        """沿 SUB_DOMAIN_OF 边与 parent_api_name 向上追溯全部父级/祖先业务域。"""
+        start = (api_name or "").strip().lower()
+        if not start:
+            return []
+        domains = self.list_domains()
+        links = self.list_domain_links(relation_type="SUB_DOMAIN_OF")
+        parents_map: dict[str, list[str]] = {}
+        canonical_by_low = {d.api_name.lower(): d.api_name for d in domains}
+        for d in domains:
+            if d.parent_api_name:
+                parents_map.setdefault(d.api_name.lower(), []).append(d.parent_api_name)
+        for lk in links:
+            lst = parents_map.setdefault(lk.source_domain_api_name.lower(), [])
+            if lk.target_domain_api_name not in lst:
+                lst.append(lk.target_domain_api_name)
+
+        ordered: list[str] = []
+        visited: set[str] = {start}
+        queue = list(parents_map.get(start, []))
+        while queue:
+            curr = queue.pop(0)
+            low = curr.lower()
+            if low in visited:
+                continue
+            visited.add(low)
+            ordered.append(canonical_by_low.get(low, curr))
+            for nxt in parents_map.get(low, []):
+                if nxt.lower() not in visited:
+                    queue.append(nxt)
+        if include_self:
+            ordered.insert(0, canonical_by_low.get(start, api_name.strip()))
+        return ordered
+
+    # -- Palantir ActionTypes & Functions --
+
+    def upsert_action_type(self, action_type: OntologyActionType) -> OntologyActionType:
+        persisted = self.db.upsert_action_type(action_type)
+        with self.db.lock:
+            self._invalidate_cache()
+        return persisted
+
+    def get_action_type(self, name: str) -> OntologyActionType | None:
+        return self.db.get_action_type(name)
+
+    def list_action_types(
+        self,
+        *,
+        domain: str | None = None,
+        document_id: str | None = None,
+    ) -> list[OntologyActionType]:
+        return self.db.list_action_types(domain=domain, document_id=document_id)
+
+    def upsert_function(self, func: OntologyFunction) -> OntologyFunction:
+        persisted = self.db.upsert_function(func)
+        with self.db.lock:
+            self._invalidate_cache()
+        return persisted
+
+    def get_function(self, name: str) -> OntologyFunction | None:
+        return self.db.get_function(name)
+
+    def list_functions(
+        self,
+        *,
+        domain: str | None = None,
+        document_id: str | None = None,
+    ) -> list[OntologyFunction]:
+        return self.db.list_functions(domain=domain, document_id=document_id)
 
     # -- Document <-> Domain Assignments --
 
@@ -913,6 +1088,7 @@ class OntologyGraphStore:
                     updated.updated_at.isoformat(),
                 ),
             )
+            self.relational.ensure_link_table_unlocked(self.db.conn, updated)
             self._invalidate_cache()
         return updated
 
@@ -1223,6 +1399,7 @@ class OntologyGraphStore:
                     ),
                 )
                 self._sync_entity_fts_unlocked(merged)
+                self.relational.upsert_object_row_unlocked(self.db.conn, merged)
                 self._invalidate_cache()
                 return merged
 
@@ -1259,6 +1436,7 @@ class OntologyGraphStore:
                 ),
             )
             self._sync_entity_fts_unlocked(to_insert)
+            self.relational.upsert_object_row_unlocked(self.db.conn, to_insert)
             self._invalidate_cache()
             return to_insert
 
@@ -1402,6 +1580,11 @@ class OntologyGraphStore:
                 }
             )
             self._sync_entity_fts_unlocked(updated_entity)
+            if new_type != existing.entity_type:
+                self.relational.delete_object_row_unlocked(
+                    self.db.conn, entity_id, entity_type=existing.entity_type
+                )
+            self.relational.upsert_object_row_unlocked(self.db.conn, updated_entity)
             self._invalidate_cache()
             return updated_entity
 
@@ -1411,6 +1594,7 @@ class OntologyGraphStore:
             cur = self.db.conn.execute("DELETE FROM entities WHERE id = ?", (entity_id,))
             deleted = cur.rowcount > 0
             if deleted:
+                self.relational.refresh_all_row_counts_unlocked(self.db.conn)
                 self._invalidate_cache()
         return deleted
 
@@ -1425,6 +1609,7 @@ class OntologyGraphStore:
             cur = self.db.conn.execute("DELETE FROM entities WHERE scope = ?", (scope,))
             deleted = cur.rowcount
             if deleted:
+                self.relational.refresh_all_row_counts_unlocked(self.db.conn)
                 self._invalidate_cache()
         return deleted
 
@@ -1539,6 +1724,7 @@ class OntologyGraphStore:
             update={"properties": materialized, "updated_at": now_dt}
         )
         self._sync_entity_fts_unlocked(updated_entity)
+        self.relational.upsert_object_row_unlocked(self.db.conn, updated_entity)
         return materialized
 
     def rematerialize_entity_properties(self, entity_id: str) -> dict[str, Any]:
@@ -1856,8 +2042,7 @@ class OntologyGraphStore:
                         prev.id,
                     ),
                 )
-                self._invalidate_cache()
-                return prev.model_copy(
+                updated_link = prev.model_copy(
                     update={
                         "status": new_status,
                         "condition": new_condition,
@@ -1868,6 +2053,9 @@ class OntologyGraphStore:
                         "evidence_chunk_id": new_evidence,
                     }
                 )
+                self.relational.upsert_link_row_unlocked(self.db.conn, updated_link)
+                self._invalidate_cache()
+                return updated_link
 
             to_insert = link.model_copy(
                 update={
@@ -1898,6 +2086,7 @@ class OntologyGraphStore:
                     to_insert.created_at.isoformat(),
                 ),
             )
+            self.relational.upsert_link_row_unlocked(self.db.conn, to_insert)
             self._invalidate_cache()
             return to_insert
 
@@ -2157,6 +2346,7 @@ class OntologyGraphStore:
             cur = self.db.conn.execute("DELETE FROM entity_links WHERE id = ?", (link_id,))
             deleted = cur.rowcount > 0
             if deleted:
+                self.relational.refresh_all_row_counts_unlocked(self.db.conn)
                 self._invalidate_cache()
         return deleted
 
@@ -2353,6 +2543,11 @@ class OntologyGraphStore:
 
             iface_cleanup = self.db._cleanup_interfaces_for_document_unlocked(doc_id)
             vt_cleanup = self.db._cleanup_value_types_for_document_unlocked(doc_id)
+            act_cleanup = self.db._cleanup_action_types_for_document_unlocked(doc_id)
+            fn_cleanup = self.db._cleanup_functions_for_document_unlocked(doc_id)
+
+            if deleted_links or deleted_entities or updated_entities:
+                self.relational.refresh_all_row_counts_unlocked(self.db.conn)
 
             if (
                 deleted_facts
@@ -2363,10 +2558,14 @@ class OntologyGraphStore:
                 or iface_cleanup["updated"]
                 or vt_cleanup["deleted"]
                 or vt_cleanup["updated"]
+                or act_cleanup["deleted"]
+                or act_cleanup["updated"]
+                or fn_cleanup["deleted"]
+                or fn_cleanup["updated"]
             ):
                 self._invalidate_cache()
 
-        return {
+        stats: dict[str, int] = {
             "deleted_facts": deleted_facts,
             "deleted_links": deleted_links,
             "deleted_entities": deleted_entities,
@@ -2376,6 +2575,17 @@ class OntologyGraphStore:
             "deleted_value_types": vt_cleanup["deleted"],
             "updated_value_types": vt_cleanup["updated"],
         }
+        if (
+            act_cleanup["deleted"]
+            or act_cleanup["updated"]
+            or fn_cleanup["deleted"]
+            or fn_cleanup["updated"]
+        ):
+            stats["deleted_action_types"] = act_cleanup["deleted"]
+            stats["updated_action_types"] = act_cleanup["updated"]
+            stats["deleted_functions"] = fn_cleanup["deleted"]
+            stats["updated_functions"] = fn_cleanup["updated"]
+        return stats
 
     def export_graph_dict(self, scope: str | None = None) -> dict[str, Any]:
         """Export ontology schema, entities, and links as a JSON-serializable snapshot dict."""
@@ -2421,8 +2631,13 @@ class OntologyGraphStore:
             "ontology_rules",
             "ontology_constraints",
             "ontology_domains",
+            "ontology_domain_links",
             "document_domains",
             "ontology_link_types",
+            "ontology_object_tables",
+            "ontology_link_tables",
+            "ontology_action_types",
+            "ontology_functions",
             "ontology_evolution_events",
         }
         if table not in allowed_tables:

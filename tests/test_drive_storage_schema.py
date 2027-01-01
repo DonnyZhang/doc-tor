@@ -212,9 +212,9 @@ def test_migrate_v8_to_v9_matches_fresh_schema(tmp_path: Path) -> None:
         migrated_db.initialize()
         fresh_db.initialize()
 
-        assert SCHEMA_VERSION == 12
-        assert migrated_db.schema_version() == 12
-        assert fresh_db.schema_version() == 12
+        assert SCHEMA_VERSION == 13
+        assert migrated_db.schema_version() == 13
+        assert fresh_db.schema_version() == 13
         assert migrated_db.get_meta("v8_marker") == "preserved"
 
         drive_tables = ("drive_watch_configs", "drive_sync_items", "drive_sync_jobs")

@@ -235,6 +235,10 @@ class _SchemaObjectType:
     descendant_object_types: list[str] = field(default_factory=list)
     primary_key: str = "id"
     title_property: str = "name"
+    status: str = "active"
+    locked: bool = False
+    version: int = 1
+    backing_table: str = ""
     is_default_seed: bool = False
     from_linkml_package: bool = False
     identifier_slots: list[str] = field(default_factory=list)
@@ -470,6 +474,14 @@ class OntologySchemaReasoner:
             interfaces[iname] = s_iface
 
         # 1c. Seed materialized ObjectTypes from SQLite
+        obj_tbl_by_type = {
+            t.ontology_name: t.table_name
+            for t in self.graph_store.relational.list_object_tables()
+        }
+        lnk_tbl_by_api = {
+            t.ontology_name.upper(): t.table_name
+            for t in self.graph_store.relational.list_link_tables()
+        }
         for ot in stored_otypes:
             ot_name = ot.name.strip()
             if not ot_name or ot_name in interfaces:
@@ -495,6 +507,10 @@ class OntologySchemaReasoner:
                 ),
                 primary_key=ot.primary_key or "id",
                 title_property=ot.title_property or "name",
+                status=ot.status or "active",
+                locked=bool(ot.locked),
+                version=int(ot.version or 1),
+                backing_table=obj_tbl_by_type.get(ot_name, ""),
                 is_default_seed=is_seed,
                 own_relations=list(ot.allowed_relations),
                 domains=list(ot.domain_api_names),
@@ -515,6 +531,9 @@ class OntologySchemaReasoner:
                 "api_name": api,
                 "display_name": lt.display_name or api.replace("_", " ").title(),
                 "description": lt.description,
+                "backing_table": lnk_tbl_by_api.get(api, ""),
+                "version": int(lt.version or 1),
+                "locked": bool(lt.locked),
                 "source_object_types": list(lt.source_object_types),
                 "target_object_types": list(lt.target_object_types),
                 "declared_source_types": [],
@@ -1640,6 +1659,19 @@ class OntologySchemaReasoner:
         iface = idx.interfaces[name]
         return {name, *iface.all_extends}
 
+    def _domain_filter_set(self, domain: str | None) -> set[str]:
+        """展开指定业务域及其全部后代子域集合，支持多级业务域按上级域检索。"""
+        dom_low = (domain or "").strip().lower()
+        if not dom_low:
+            return set()
+        try:
+            descendants = self.graph_store.get_domain_descendants(
+                dom_low, include_self=True
+            )
+            return {d.lower() for d in descendants if d} | {dom_low}
+        except Exception:
+            return {dom_low}
+
     def _active_object_types(
         self,
         idx: _SchemaIndex,
@@ -1648,17 +1680,17 @@ class OntologySchemaReasoner:
         document_id: str | None = None,
         include_seed_defaults: bool = False,
     ) -> dict[str, _SchemaObjectType]:
-        dom_low = (domain or "").strip().lower()
+        dom_set = self._domain_filter_set(domain)
         doc_clean = (document_id or "").strip()
         out: dict[str, _SchemaObjectType] = {}
         for name, ot in idx.object_types.items():
             if (
                 not include_seed_defaults
                 and ot.is_default_seed
-                and (idx.has_non_seed_types or dom_low or doc_clean)
+                and (idx.has_non_seed_types or dom_set or doc_clean)
             ):
                 continue
-            if dom_low and dom_low not in [d.lower() for d in ot.domains]:
+            if dom_set and not (dom_set & {d.lower() for d in ot.domains}):
                 continue
             if doc_clean and doc_clean not in ot.source_doc_ids:
                 continue
@@ -1672,11 +1704,11 @@ class OntologySchemaReasoner:
         domain: str | None = None,
         document_id: str | None = None,
     ) -> dict[str, _SchemaInterface]:
-        dom_low = (domain or "").strip().lower()
+        dom_set = self._domain_filter_set(domain)
         doc_clean = (document_id or "").strip()
         out: dict[str, _SchemaInterface] = {}
         for name, iface in idx.interfaces.items():
-            if dom_low and dom_low not in [d.lower() for d in iface.domains]:
+            if dom_set and not (dom_set & {d.lower() for d in iface.domains}):
                 continue
             if doc_clean and doc_clean not in iface.source_doc_ids:
                 continue
@@ -1837,6 +1869,10 @@ class OntologySchemaReasoner:
             "description": ot.description,
             "primary_key": ot.primary_key,
             "title_property": ot.title_property,
+            "status": ot.status,
+            "locked": ot.locked,
+            "version": ot.version,
+            "backing_table": ot.backing_table,
             "implements": list(ot.implements),
             "effective_interfaces": list(ot.effective_interfaces),
             "parent_type": ot.parent_type,
@@ -1924,6 +1960,7 @@ class OntologySchemaReasoner:
         """Query unified Palantir Ontology schema (ObjectTypes, Interfaces, ValueTypes, etc.)."""
         idx = self._get_index()
         dom_low = (domain or "").strip().lower()
+        dom_set = self._domain_filter_set(domain)
         doc_clean = (document_id or "").strip()
         effective_search = (search if search is not None else query) or ""
         q_folded = fold_cjk_variants(effective_search.strip()).lower()
@@ -2124,7 +2161,7 @@ class OntologySchemaReasoner:
         link_types_out: list[dict[str, Any]] = []
         if norm_kind in {"all", "link_types"}:
             for lt in idx.link_types.values():
-                if dom_low and dom_low not in [d.lower() for d in lt["domains"]]:
+                if dom_set and not (dom_set & {d.lower() for d in lt["domains"]}):
                     continue
                 if doc_clean and doc_clean not in lt["source_doc_ids"]:
                     continue
@@ -2163,7 +2200,7 @@ class OntologySchemaReasoner:
         value_types_out: list[dict[str, Any]] = []
         if norm_kind in {"all", "value_types"}:
             for vt in idx.value_types.values():
-                if dom_low and dom_low not in [d.lower() for d in vt["domains"]]:
+                if dom_set and not (dom_set & {d.lower() for d in vt["domains"]}):
                     continue
                 if doc_clean and doc_clean not in vt["source_doc_ids"]:
                     continue
@@ -2196,7 +2233,7 @@ class OntologySchemaReasoner:
         properties_out: list[dict[str, Any]] = []
         if norm_kind in {"all", "properties"}:
             for prop in idx.properties.values():
-                if dom_low and dom_low not in [d.lower() for d in prop["domains"]]:
+                if dom_set and not (dom_set & {d.lower() for d in prop["domains"]}):
                     continue
                 if doc_clean and doc_clean not in prop["source_doc_ids"]:
                     continue
@@ -2233,7 +2270,7 @@ class OntologySchemaReasoner:
         packages_out: list[dict[str, Any]] = []
         if norm_kind in {"all", "packages"}:
             for pkg in idx.packages:
-                if dom_low and dom_low not in [d.lower() for d in pkg["domains"]]:
+                if dom_set and not (dom_set & {d.lower() for d in pkg["domains"]}):
                     continue
                 if doc_clean and pkg["document_id"] != doc_clean:
                     continue
@@ -2269,7 +2306,7 @@ class OntologySchemaReasoner:
             rules_out = []
             for r in idx.rules:
                 r_doms = idx.doc_to_domains.get(r.document_id, [])
-                if dom_low and dom_low not in [d.lower() for d in r_doms]:
+                if dom_set and not (dom_set & {d.lower() for d in r_doms}):
                     continue
                 if doc_clean and r.document_id != doc_clean:
                     continue
@@ -2293,7 +2330,7 @@ class OntologySchemaReasoner:
             constraints_out = []
             for c in idx.constraints:
                 c_doms = idx.doc_to_domains.get(c.document_id, [])
-                if dom_low and dom_low not in [d.lower() for d in c_doms]:
+                if dom_set and not (dom_set & {d.lower() for d in c_doms}):
                     continue
                 if doc_clean and c.document_id != doc_clean:
                     continue
@@ -2310,6 +2347,77 @@ class OntologySchemaReasoner:
                 dumped_c["domains"] = c_doms
                 constraints_out.append(dumped_c)
 
+        # 1h. Palantir 动力学层 ActionTypes、Functions 与实体/关联物理数据表目录
+        action_types_out: list[dict[str, Any]] = []
+        if norm_kind in {"all", "action_types"}:
+            for act in self.graph_store.list_action_types(
+                document_id=doc_clean or None,
+            ):
+                if dom_set and not (dom_set & {d.lower() for d in act.domain_api_names}):
+                    continue
+                dumped_act = act.model_dump(mode="json")
+                if q_folded:
+                    blob = fold_cjk_variants(
+                        f"{act.name} {act.display_name} {act.description} {act.effect} "
+                        f"{' '.join(act.target_object_types)}"
+                    ).lower()
+                    if q_folded not in blob:
+                        continue
+                action_types_out.append(dumped_act)
+
+        functions_out: list[dict[str, Any]] = []
+        if norm_kind in {"all", "functions"}:
+            for fn in self.graph_store.list_functions(
+                document_id=doc_clean or None,
+            ):
+                if dom_set and not (dom_set & {d.lower() for d in fn.domain_api_names}):
+                    continue
+                dumped_fn = fn.model_dump(mode="json")
+                if q_folded:
+                    blob = fold_cjk_variants(
+                        f"{fn.name} {fn.display_name} {fn.description} "
+                        f"{' '.join(fn.input_types)} {fn.output_type}"
+                    ).lower()
+                    if q_folded not in blob:
+                        continue
+                functions_out.append(dumped_fn)
+
+        relational_tables_out: dict[str, Any] | None = None
+        if norm_kind in {"all", "tables"}:
+            obj_tbls = [
+                t.model_dump(mode="json")
+                for t in self.graph_store.relational.list_object_tables()
+            ]
+            lnk_tbls = [
+                t.model_dump(mode="json")
+                for t in self.graph_store.relational.list_link_tables()
+            ]
+            if focus_ot_name:
+                obj_tbls = [t for t in obj_tbls if t["ontology_name"] == focus_ot_name]
+            if focus_lt_name:
+                lnk_tbls = [t for t in lnk_tbls if t["ontology_name"] == focus_lt_name]
+            if q_folded:
+                obj_tbls = [
+                    t
+                    for t in obj_tbls
+                    if q_folded
+                    in fold_cjk_variants(
+                        f"{t['ontology_name']} {t['table_name']}"
+                    ).lower()
+                ]
+                lnk_tbls = [
+                    t
+                    for t in lnk_tbls
+                    if q_folded
+                    in fold_cjk_variants(
+                        f"{t['ontology_name']} {t['table_name']}"
+                    ).lower()
+                ]
+            relational_tables_out = {
+                "object_tables": obj_tbls,
+                "link_tables": lnk_tbls,
+            }
+
         counts: dict[str, int] = {
             "object_types": len(object_types_out),
             "interfaces": len(interfaces_out),
@@ -2317,7 +2425,12 @@ class OntologySchemaReasoner:
             "value_types": len(value_types_out),
             "properties": len(properties_out),
             "linkml_packages": len(packages_out),
+            "action_types": len(action_types_out),
+            "functions": len(functions_out),
         }
+        if relational_tables_out is not None:
+            counts["object_tables"] = len(relational_tables_out["object_tables"])
+            counts["link_tables"] = len(relational_tables_out["link_tables"])
         if rules_out is not None:
             counts["rules"] = len(rules_out)
         if constraints_out is not None:
@@ -2345,7 +2458,11 @@ class OntologySchemaReasoner:
             "value_types": value_types_out,
             "properties": properties_out,
             "linkml_packages": packages_out,
+            "action_types": action_types_out,
+            "functions": functions_out,
         }
+        if relational_tables_out is not None:
+            result["relational_tables"] = relational_tables_out
         if rules_out is not None:
             result["rules"] = rules_out
         if constraints_out is not None:

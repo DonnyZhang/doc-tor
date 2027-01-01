@@ -179,6 +179,12 @@ def query_domains(payload: DomainQueryRequest, request: Request) -> dict[str, An
         _raise_query_http_error(exc)
 
 
+@router.get("/domains/hierarchy")
+def get_domain_hierarchy(request: Request) -> dict[str, Any]:
+    """返回多级多结果业务域树/DAG 层级结构及域间 SUB_DOMAIN_OF / RELATED_DOMAIN 关系。"""
+    return _kb(request).ontology_query.get_domain_hierarchy()
+
+
 @router.get("/domains/{domain_api_name}")
 def get_domain_detail(domain_api_name: str, request: Request) -> dict[str, Any]:
     """Inspect a single BusinessDomain including its ObjectTypes, LinkTypes, and documents."""
@@ -705,11 +711,64 @@ def get_ontology_diagnostics(
     return _kb(request).ontology_query.diagnose_ontology(domain=domain)
 
 
+@router.get("/tables")
+def list_relational_tables(request: Request) -> dict[str, Any]:
+    """列出本地 SQLite 中按 Palantir 范式物化的全部实体数据表（obj_*）与关系关联表（lnk_*）。"""
+    return _kb(request).ontology_query.list_relational_tables()
+
+
+@router.get("/tables/{table_or_type}/rows")
+def query_relational_table_rows(
+    table_or_type: str,
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    q: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """按目录白名单读取指定 Palantir 实体数据表或关系关联表中的实例数据行。"""
+    try:
+        return _kb(request).ontology_query.query_relational_table_rows(
+            table_or_type,
+            limit=limit,
+            offset=offset,
+            search=q,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/action-types")
+def list_action_types(
+    request: Request,
+    domain: str | None = Query(default=None),
+    document_id: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """列出 Palantir 动力学层的动作类型（ActionTypes）定义。"""
+    return _kb(request).ontology_query.list_action_types(
+        domain=domain,
+        document_id=document_id,
+    )
+
+
+@router.get("/functions")
+def list_functions(
+    request: Request,
+    domain: str | None = Query(default=None),
+    document_id: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """列出 Palantir 动力学层的计算函数（Functions）定义。"""
+    return _kb(request).ontology_query.list_functions(
+        domain=domain,
+        document_id=document_id,
+    )
+
+
 # ---------------------------------------------------------------------------
 # 5. Palantir OSDK v2 Direct Domain/ObjectType Resource Routes
 #    (Registered last so literal routes like /summary, /domains, /objects,
 #     /objectSets, /entities, /simulate, /schema, /interfaces, /value-types,
-#     /packages, /reasoning, /diagnostics are never shadowed.)
+#     /packages, /reasoning, /diagnostics, /tables, /action-types, /functions
+#     are never shadowed.)
 # ---------------------------------------------------------------------------
 
 
@@ -737,6 +796,9 @@ _RESERVED_DOMAIN_SEGMENTS: frozenset[str] = frozenset(
         "schema",
         "reasoning",
         "diagnostics",
+        "tables",
+        "action-types",
+        "functions",
     }
 )
 

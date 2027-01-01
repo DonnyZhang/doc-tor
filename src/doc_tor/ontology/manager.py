@@ -443,6 +443,10 @@ class OntologyManager:
                 "UPDATE entities SET canonical_key = ?, entity_type = ? WHERE id = ?",
                 (effective_canonical, merged_type, target.id),
             )
+            if merged_type != target.entity_type:
+                self.graph_store.relational.delete_object_row_unlocked(
+                    self.graph_store.db.conn, target.id, entity_type=target.entity_type
+                )
 
         updated_target = target.model_copy(
             update={

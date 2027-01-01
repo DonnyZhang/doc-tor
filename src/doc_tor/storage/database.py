@@ -19,6 +19,9 @@ from doc_tor.models.drive import (
     LinkMLArtifactRef,
 )
 from doc_tor.models.ontology import (
+    DomainLink,
+    OntologyActionType,
+    OntologyFunction,
     OntologyInterface,
     OntologyValueType,
     PropertySpec,
@@ -244,6 +247,10 @@ CREATE TABLE IF NOT EXISTS ontology_domains (
     api_name TEXT PRIMARY KEY,
     display_name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
+    parent_api_name TEXT NOT NULL DEFAULT '',
+    hierarchy_path TEXT NOT NULL DEFAULT '',
+    path_api_names_json TEXT NOT NULL DEFAULT '[]',
+    level INTEGER NOT NULL DEFAULT 0,
     keywords_json TEXT NOT NULL DEFAULT '[]',
     source_doc_ids_json TEXT NOT NULL DEFAULT '[]',
     object_types_json TEXT NOT NULL DEFAULT '[]',
@@ -253,6 +260,30 @@ CREATE TABLE IF NOT EXISTS ontology_domains (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_ontology_domains_parent
+    ON ontology_domains(parent_api_name);
+
+CREATE TABLE IF NOT EXISTS ontology_domain_links (
+    id TEXT PRIMARY KEY,
+    source_domain_api_name TEXT NOT NULL,
+    relation_type TEXT NOT NULL DEFAULT 'SUB_DOMAIN_OF',
+    target_domain_api_name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    source_doc_ids_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(source_domain_api_name, relation_type, target_domain_api_name),
+    FOREIGN KEY (source_domain_api_name)
+        REFERENCES ontology_domains(api_name) ON DELETE CASCADE,
+    FOREIGN KEY (target_domain_api_name)
+        REFERENCES ontology_domains(api_name) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_domain_links_source
+    ON ontology_domain_links(source_domain_api_name, relation_type);
+CREATE INDEX IF NOT EXISTS idx_domain_links_target
+    ON ontology_domain_links(target_domain_api_name, relation_type);
 
 CREATE TABLE IF NOT EXISTS document_domains (
     document_id TEXT NOT NULL,
@@ -509,6 +540,57 @@ CREATE TABLE IF NOT EXISTS ontology_value_types (
 
 CREATE INDEX IF NOT EXISTS idx_ontology_value_types_domain
     ON ontology_value_types(domain);
+
+CREATE TABLE IF NOT EXISTS ontology_object_tables (
+    object_type_name TEXT PRIMARY KEY,
+    table_name TEXT NOT NULL UNIQUE,
+    primary_key_column TEXT NOT NULL DEFAULT 'object_id',
+    title_column TEXT NOT NULL DEFAULT 'title',
+    columns_json TEXT NOT NULL DEFAULT '[]',
+    schema_version INTEGER NOT NULL DEFAULT 1,
+    row_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ontology_link_tables (
+    link_type_api_name TEXT PRIMARY KEY,
+    table_name TEXT NOT NULL UNIQUE,
+    source_object_types_json TEXT NOT NULL DEFAULT '[]',
+    target_object_types_json TEXT NOT NULL DEFAULT '[]',
+    cardinality TEXT NOT NULL DEFAULT 'MANY_TO_MANY',
+    schema_version INTEGER NOT NULL DEFAULT 1,
+    row_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ontology_action_types (
+    name TEXT PRIMARY KEY,
+    api_name TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    target_object_types_json TEXT NOT NULL DEFAULT '[]',
+    effect TEXT NOT NULL DEFAULT '',
+    parameters_json TEXT NOT NULL DEFAULT '[]',
+    domain_api_names_json TEXT NOT NULL DEFAULT '[]',
+    source_doc_ids_json TEXT NOT NULL DEFAULT '[]',
+    version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ontology_functions (
+    name TEXT PRIMARY KEY,
+    api_name TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    input_types_json TEXT NOT NULL DEFAULT '[]',
+    output_type TEXT NOT NULL DEFAULT '',
+    domain_api_names_json TEXT NOT NULL DEFAULT '[]',
+    source_doc_ids_json TEXT NOT NULL DEFAULT '[]',
+    version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -746,7 +828,59 @@ def _row_to_ontology_value_type(row: sqlite3.Row) -> OntologyValueType:
     )
 
 
-SCHEMA_VERSION = 12
+def _row_to_domain_link(row: sqlite3.Row) -> DomainLink:
+    return DomainLink(
+        id=str(row["id"]),
+        source_domain_api_name=str(row["source_domain_api_name"]),
+        relation_type=str(row["relation_type"] or "SUB_DOMAIN_OF"),
+        target_domain_api_name=str(row["target_domain_api_name"]),
+        description=str(row["description"] or ""),
+        source_doc_ids=list(json.loads(row["source_doc_ids_json"] or "[]")),
+        created_at=_parse_dt(str(row["created_at"])),
+        updated_at=_parse_dt(str(row["updated_at"])),
+    )
+
+
+def _row_to_ontology_action_type(row: sqlite3.Row) -> OntologyActionType:
+    name = str(row["name"])
+    params = [
+        PropertySpec.model_validate(p)
+        for p in json.loads(row["parameters_json"] or "[]")
+    ]
+    return OntologyActionType(
+        name=name,
+        api_name=str(row["api_name"]) or name,
+        display_name=str(row["display_name"]) or name,
+        description=str(row["description"] or ""),
+        target_object_types=list(json.loads(row["target_object_types_json"] or "[]")),
+        effect=str(row["effect"] or ""),
+        parameters=params,
+        domain_api_names=list(json.loads(row["domain_api_names_json"] or "[]")),
+        source_doc_ids=list(json.loads(row["source_doc_ids_json"] or "[]")),
+        version=int(row["version"]) if row["version"] else 1,
+        created_at=_parse_dt(str(row["created_at"])),
+        updated_at=_parse_dt(str(row["updated_at"])),
+    )
+
+
+def _row_to_ontology_function(row: sqlite3.Row) -> OntologyFunction:
+    name = str(row["name"])
+    return OntologyFunction(
+        name=name,
+        api_name=str(row["api_name"]) or name,
+        display_name=str(row["display_name"]) or name,
+        description=str(row["description"] or ""),
+        input_types=list(json.loads(row["input_types_json"] or "[]")),
+        output_type=str(row["output_type"] or ""),
+        domain_api_names=list(json.loads(row["domain_api_names_json"] or "[]")),
+        source_doc_ids=list(json.loads(row["source_doc_ids_json"] or "[]")),
+        version=int(row["version"]) if row["version"] else 1,
+        created_at=_parse_dt(str(row["created_at"])),
+        updated_at=_parse_dt(str(row["updated_at"])),
+    )
+
+
+SCHEMA_VERSION = 13
 
 
 class Database:
@@ -1600,12 +1734,152 @@ class Database:
                 ON ontology_value_types(domain)
             """
         )
+        self.conn.execute("PRAGMA user_version = 12;")
+
+    def _migrate_to_v13(self) -> None:
+        """迁移至模式 v13：支持多级多结果业务域关系、动作/函数表与 Palantir 实体/关联物化表目录。"""
+        domain_cols = {
+            str(r["name"])
+            for r in self.conn.execute("PRAGMA table_info(ontology_domains)").fetchall()
+        }
+        if domain_cols:
+            for col_name, col_ddl in (
+                ("parent_api_name", "TEXT NOT NULL DEFAULT ''"),
+                ("hierarchy_path", "TEXT NOT NULL DEFAULT ''"),
+                ("path_api_names_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("level", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col_name not in domain_cols:
+                    self.conn.execute(
+                        f"ALTER TABLE ontology_domains ADD COLUMN {col_name} {col_ddl}"
+                    )
+            self.conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_ontology_domains_parent
+                    ON ontology_domains(parent_api_name)
+                """
+            )
+
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ontology_domain_links (
+                id TEXT PRIMARY KEY,
+                source_domain_api_name TEXT NOT NULL,
+                relation_type TEXT NOT NULL DEFAULT 'SUB_DOMAIN_OF',
+                target_domain_api_name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                source_doc_ids_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(source_domain_api_name, relation_type, target_domain_api_name),
+                FOREIGN KEY (source_domain_api_name)
+                    REFERENCES ontology_domains(api_name) ON DELETE CASCADE,
+                FOREIGN KEY (target_domain_api_name)
+                    REFERENCES ontology_domains(api_name) ON DELETE CASCADE
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_domain_links_source
+                ON ontology_domain_links(source_domain_api_name, relation_type)
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_domain_links_target
+                ON ontology_domain_links(target_domain_api_name, relation_type)
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ontology_object_tables (
+                object_type_name TEXT PRIMARY KEY,
+                table_name TEXT NOT NULL UNIQUE,
+                primary_key_column TEXT NOT NULL DEFAULT 'object_id',
+                title_column TEXT NOT NULL DEFAULT 'title',
+                columns_json TEXT NOT NULL DEFAULT '[]',
+                schema_version INTEGER NOT NULL DEFAULT 1,
+                row_count INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ontology_link_tables (
+                link_type_api_name TEXT PRIMARY KEY,
+                table_name TEXT NOT NULL UNIQUE,
+                source_object_types_json TEXT NOT NULL DEFAULT '[]',
+                target_object_types_json TEXT NOT NULL DEFAULT '[]',
+                cardinality TEXT NOT NULL DEFAULT 'MANY_TO_MANY',
+                schema_version INTEGER NOT NULL DEFAULT 1,
+                row_count INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ontology_action_types (
+                name TEXT PRIMARY KEY,
+                api_name TEXT NOT NULL DEFAULT '',
+                display_name TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                target_object_types_json TEXT NOT NULL DEFAULT '[]',
+                effect TEXT NOT NULL DEFAULT '',
+                parameters_json TEXT NOT NULL DEFAULT '[]',
+                domain_api_names_json TEXT NOT NULL DEFAULT '[]',
+                source_doc_ids_json TEXT NOT NULL DEFAULT '[]',
+                version INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ontology_functions (
+                name TEXT PRIMARY KEY,
+                api_name TEXT NOT NULL DEFAULT '',
+                display_name TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                input_types_json TEXT NOT NULL DEFAULT '[]',
+                output_type TEXT NOT NULL DEFAULT '',
+                domain_api_names_json TEXT NOT NULL DEFAULT '[]',
+                source_doc_ids_json TEXT NOT NULL DEFAULT '[]',
+                version INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+
+        # 将既有对象类型、关系类型、实体与关系实例幂等回填至独立物化表（obj_* / lnk_*）
+        from doc_tor.storage.relational import OntologyRelationalStore
+
+        OntologyRelationalStore(self).sync_all_unlocked(self.conn)
         self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
     def initialize(self) -> None:
         """Create schema tables and apply pending migrations idempotently."""
         with self._lock:
             current_version = self.schema_version()
+            existing_domain_cols = {
+                str(r["name"])
+                for r in self.conn.execute("PRAGMA table_info(ontology_domains)").fetchall()
+            }
+            if existing_domain_cols:
+                for col, col_spec in (
+                    ("parent_api_name", "TEXT NOT NULL DEFAULT ''"),
+                    ("hierarchy_path", "TEXT NOT NULL DEFAULT ''"),
+                    ("path_api_names_json", "TEXT NOT NULL DEFAULT '[]'"),
+                    ("level", "INTEGER NOT NULL DEFAULT 0"),
+                ):
+                    if col not in existing_domain_cols:
+                        self.conn.execute(
+                            f"ALTER TABLE ontology_domains ADD COLUMN {col} {col_spec}"
+                        )
             existing_type_cols = {
                 str(r["name"])
                 for r in self.conn.execute("PRAGMA table_info(ontology_types)").fetchall()
@@ -1769,6 +2043,28 @@ class Database:
                         or "parent_type" not in type_cols
                     ):
                         self._migrate_to_v12()
+                if current_version < 13:
+                    self._migrate_to_v13()
+                elif current_version == 13:
+                    tables = {
+                        str(r["name"])
+                        for r in self.conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type = 'table'"
+                        ).fetchall()
+                    }
+                    dom_cols = {
+                        str(r["name"])
+                        for r in self.conn.execute("PRAGMA table_info(ontology_domains)").fetchall()
+                    }
+                    if (
+                        "ontology_domain_links" not in tables
+                        or "ontology_object_tables" not in tables
+                        or "ontology_link_tables" not in tables
+                        or "ontology_action_types" not in tables
+                        or "ontology_functions" not in tables
+                        or "parent_api_name" not in dom_cols
+                    ):
+                        self._migrate_to_v13()
                 elif current_version < SCHEMA_VERSION:
                     self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
@@ -1872,6 +2168,8 @@ class Database:
             self.conn.execute("DELETE FROM chunks_fts WHERE document_id = ?", (doc_id,))
             self._cleanup_interfaces_for_document_unlocked(doc_id)
             self._cleanup_value_types_for_document_unlocked(doc_id)
+            self._cleanup_action_types_for_document_unlocked(doc_id)
+            self._cleanup_functions_for_document_unlocked(doc_id)
             cur = self.conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
         return cur.rowcount > 0
 
@@ -2387,6 +2685,321 @@ class Database:
         """Retract doc_id provenance from OntologyValueTypes and GC orphaned definitions."""
         with self._lock, self.conn:
             return self._cleanup_value_types_for_document_unlocked(doc_id)
+
+    # -- Palantir 多级业务域关系（ontology_domain_links） --
+
+    def upsert_domain_link(self, link: DomainLink) -> DomainLink:
+        """创建或更新业务域之间的有向关系（SUB_DOMAIN_OF / RELATED_DOMAIN 等）。"""
+        now = datetime.now(UTC)
+        rel = (link.relation_type or "SUB_DOMAIN_OF").strip().upper()
+        src = link.source_domain_api_name.strip()
+        tgt = link.target_domain_api_name.strip()
+        if not src or not tgt or src == tgt:
+            raise ValueError("业务域关系的源域与目标域必须非空且互不相同。")
+
+        with self._lock, self.conn:
+            existing = self.conn.execute(
+                """
+                SELECT * FROM ontology_domain_links
+                WHERE source_domain_api_name = ?
+                  AND relation_type = ?
+                  AND target_domain_api_name = ?
+                """,
+                (src, rel, tgt),
+            ).fetchone()
+            if existing is not None:
+                prev = _row_to_domain_link(existing)
+                merged_docs = list(dict.fromkeys([*prev.source_doc_ids, *link.source_doc_ids]))
+                new_desc = (
+                    link.description
+                    if len(link.description) > len(prev.description)
+                    else prev.description
+                )
+                self.conn.execute(
+                    """
+                    UPDATE ontology_domain_links
+                    SET description = ?, source_doc_ids_json = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        new_desc,
+                        json.dumps(merged_docs, ensure_ascii=False),
+                        now.isoformat(),
+                        prev.id,
+                    ),
+                )
+                return prev.model_copy(
+                    update={
+                        "description": new_desc,
+                        "source_doc_ids": merged_docs,
+                        "updated_at": now,
+                    }
+                )
+
+            item = link.model_copy(
+                update={
+                    "id": link.id or str(uuid.uuid4()),
+                    "source_domain_api_name": src,
+                    "relation_type": rel,
+                    "target_domain_api_name": tgt,
+                    "updated_at": now,
+                }
+            )
+            self.conn.execute(
+                """
+                INSERT INTO ontology_domain_links (
+                    id, source_domain_api_name, relation_type, target_domain_api_name,
+                    description, source_doc_ids_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item.id,
+                    item.source_domain_api_name,
+                    item.relation_type,
+                    item.target_domain_api_name,
+                    item.description,
+                    json.dumps(item.source_doc_ids, ensure_ascii=False),
+                    item.created_at.isoformat(),
+                    item.updated_at.isoformat(),
+                ),
+            )
+            return item
+
+    def list_domain_links(
+        self,
+        *,
+        domain_api_name: str | None = None,
+        relation_type: str | None = None,
+    ) -> list[DomainLink]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if domain_api_name and domain_api_name.strip():
+            d = domain_api_name.strip()
+            clauses.append("(source_domain_api_name = ? OR target_domain_api_name = ?)")
+            params.extend([d, d])
+        if relation_type and relation_type.strip():
+            clauses.append("relation_type = ?")
+            params.append(relation_type.strip().upper())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            rows = self.conn.execute(
+                f"SELECT * FROM ontology_domain_links {where} "
+                "ORDER BY relation_type ASC, source_domain_api_name ASC, "
+                "target_domain_api_name ASC",
+                tuple(params),
+            ).fetchall()
+        return [_row_to_domain_link(r) for r in rows]
+
+    def delete_domain_link(self, link_id: str) -> bool:
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                "DELETE FROM ontology_domain_links WHERE id = ?", (link_id,)
+            )
+        return cur.rowcount > 0
+
+    # -- Palantir 动力学层：动作类型（ActionTypes）与函数（Functions） --
+
+    def upsert_action_type(self, action_type: OntologyActionType) -> OntologyActionType:
+        now = datetime.now(UTC)
+        norm = action_type.model_copy(
+            update={
+                "api_name": action_type.api_name or action_type.name,
+                "display_name": action_type.display_name or action_type.name,
+                "updated_at": now,
+            }
+        )
+        with self._lock, self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO ontology_action_types (
+                    name, api_name, display_name, description, target_object_types_json,
+                    effect, parameters_json, domain_api_names_json, source_doc_ids_json,
+                    version, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(name) DO UPDATE SET
+                    api_name=excluded.api_name,
+                    display_name=excluded.display_name,
+                    description=excluded.description,
+                    target_object_types_json=excluded.target_object_types_json,
+                    effect=excluded.effect,
+                    parameters_json=excluded.parameters_json,
+                    domain_api_names_json=excluded.domain_api_names_json,
+                    source_doc_ids_json=excluded.source_doc_ids_json,
+                    version=excluded.version,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    norm.name,
+                    norm.api_name,
+                    norm.display_name,
+                    norm.description,
+                    json.dumps(norm.target_object_types, ensure_ascii=False),
+                    norm.effect,
+                    json.dumps([p.model_dump() for p in norm.parameters], ensure_ascii=False),
+                    json.dumps(norm.domain_api_names, ensure_ascii=False),
+                    json.dumps(norm.source_doc_ids, ensure_ascii=False),
+                    int(norm.version),
+                    norm.created_at.isoformat(),
+                    norm.updated_at.isoformat(),
+                ),
+            )
+        return norm
+
+    def get_action_type(self, name: str) -> OntologyActionType | None:
+        key = (name or "").strip()
+        if not key:
+            return None
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM ontology_action_types WHERE name = ? OR api_name = ? LIMIT 1",
+                (key, key),
+            ).fetchone()
+        return _row_to_ontology_action_type(row) if row else None
+
+    def list_action_types(
+        self,
+        *,
+        domain: str | None = None,
+        document_id: str | None = None,
+    ) -> list[OntologyActionType]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM ontology_action_types ORDER BY name ASC"
+            ).fetchall()
+        items = [_row_to_ontology_action_type(r) for r in rows]
+        if domain and domain.strip():
+            dom = domain.strip().lower()
+            items = [it for it in items if any(d.lower() == dom for d in it.domain_api_names)]
+        if document_id and document_id.strip():
+            did = document_id.strip()
+            items = [it for it in items if did in it.source_doc_ids]
+        return items
+
+    def _cleanup_action_types_for_document_unlocked(self, doc_id: str) -> dict[str, int]:
+        rows = self.conn.execute(
+            "SELECT name, source_doc_ids_json FROM ontology_action_types"
+        ).fetchall()
+        now = datetime.now(UTC).isoformat()
+        deleted = 0
+        updated = 0
+        for row in rows:
+            doc_ids: list[str] = list(json.loads(row["source_doc_ids_json"] or "[]"))
+            if doc_id not in doc_ids:
+                continue
+            remaining = [d for d in doc_ids if d != doc_id]
+            if not remaining:
+                self.conn.execute(
+                    "DELETE FROM ontology_action_types WHERE name = ?", (row["name"],)
+                )
+                deleted += 1
+            else:
+                self.conn.execute(
+                    "UPDATE ontology_action_types SET source_doc_ids_json = ?, updated_at = ? "
+                    "WHERE name = ?",
+                    (json.dumps(remaining, ensure_ascii=False), now, row["name"]),
+                )
+                updated += 1
+        return {"deleted": deleted, "updated": updated}
+
+    def upsert_function(self, func: OntologyFunction) -> OntologyFunction:
+        now = datetime.now(UTC)
+        norm = func.model_copy(
+            update={
+                "api_name": func.api_name or func.name,
+                "display_name": func.display_name or func.name,
+                "updated_at": now,
+            }
+        )
+        with self._lock, self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO ontology_functions (
+                    name, api_name, display_name, description, input_types_json,
+                    output_type, domain_api_names_json, source_doc_ids_json,
+                    version, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(name) DO UPDATE SET
+                    api_name=excluded.api_name,
+                    display_name=excluded.display_name,
+                    description=excluded.description,
+                    input_types_json=excluded.input_types_json,
+                    output_type=excluded.output_type,
+                    domain_api_names_json=excluded.domain_api_names_json,
+                    source_doc_ids_json=excluded.source_doc_ids_json,
+                    version=excluded.version,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    norm.name,
+                    norm.api_name,
+                    norm.display_name,
+                    norm.description,
+                    json.dumps(norm.input_types, ensure_ascii=False),
+                    norm.output_type,
+                    json.dumps(norm.domain_api_names, ensure_ascii=False),
+                    json.dumps(norm.source_doc_ids, ensure_ascii=False),
+                    int(norm.version),
+                    norm.created_at.isoformat(),
+                    norm.updated_at.isoformat(),
+                ),
+            )
+        return norm
+
+    def get_function(self, name: str) -> OntologyFunction | None:
+        key = (name or "").strip()
+        if not key:
+            return None
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM ontology_functions WHERE name = ? OR api_name = ? LIMIT 1",
+                (key, key),
+            ).fetchone()
+        return _row_to_ontology_function(row) if row else None
+
+    def list_functions(
+        self,
+        *,
+        domain: str | None = None,
+        document_id: str | None = None,
+    ) -> list[OntologyFunction]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM ontology_functions ORDER BY name ASC"
+            ).fetchall()
+        items = [_row_to_ontology_function(r) for r in rows]
+        if domain and domain.strip():
+            dom = domain.strip().lower()
+            items = [it for it in items if any(d.lower() == dom for d in it.domain_api_names)]
+        if document_id and document_id.strip():
+            did = document_id.strip()
+            items = [it for it in items if did in it.source_doc_ids]
+        return items
+
+    def _cleanup_functions_for_document_unlocked(self, doc_id: str) -> dict[str, int]:
+        rows = self.conn.execute(
+            "SELECT name, source_doc_ids_json FROM ontology_functions"
+        ).fetchall()
+        now = datetime.now(UTC).isoformat()
+        deleted = 0
+        updated = 0
+        for row in rows:
+            doc_ids: list[str] = list(json.loads(row["source_doc_ids_json"] or "[]"))
+            if doc_id not in doc_ids:
+                continue
+            remaining = [d for d in doc_ids if d != doc_id]
+            if not remaining:
+                self.conn.execute(
+                    "DELETE FROM ontology_functions WHERE name = ?", (row["name"],)
+                )
+                deleted += 1
+            else:
+                self.conn.execute(
+                    "UPDATE ontology_functions SET source_doc_ids_json = ?, updated_at = ? "
+                    "WHERE name = ?",
+                    (json.dumps(remaining, ensure_ascii=False), now, row["name"]),
+                )
+                updated += 1
+        return {"deleted": deleted, "updated": updated}
 
     # -- Conversations --
 
