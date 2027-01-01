@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections import Counter
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -26,7 +27,7 @@ from doc_tor.models.ontology import (
     OntologyRule,
     RelationLink,
 )
-from doc_tor.ontology.evaluator import _is_requirement_label
+from doc_tor.ontology.evaluator import _is_requirement_label, _normalize_relation_api
 from doc_tor.ontology.linkml import _to_snake_case
 from doc_tor.ontology.query import (
     AggregationSpec,
@@ -46,7 +47,7 @@ from doc_tor.ontology.resolution import (
     entity_stem_keys,
     fold_cjk_variants,
 )
-from doc_tor.storage.graph import normalize_entity_name
+from doc_tor.storage.graph import normalize_entity_name, normalize_property_key
 
 if TYPE_CHECKING:
     from doc_tor.ontology.query import OntologyQueryService
@@ -409,21 +410,34 @@ class SimulateLinkChange(BaseModel):
 
     source: str | None = None
     relation_type: str = ""
+    link_type: str | None = None
+    slot: str | None = None
     target: str = ""
+    target_type: str | None = None
+    target_object_type: str | None = None
+    source_type: str | None = None
+    source_object_type: str | None = None
+    direction: str = "outgoing"
     status: str = "active"
     condition: str = ""
     properties: dict[str, Any] = Field(default_factory=dict)
 
 
 class SimulateChangeRequest(BaseModel):
-    """In-memory Kinetic What-If guardrail simulation payload."""
+    """Unified Kinetic What-If simulation & hypothetical new-Object pre-validation payload."""
+
+    model_config = ConfigDict(populate_by_name=True)
 
     entity: str | None = None
-    object_type: str = "Concept"
+    entity_id: str | None = None
+    object_type: str | None = None
     domain: str | None = None
     set_properties: dict[str, Any] = Field(default_factory=dict)
+    properties: dict[str, Any] = Field(default_factory=dict)
     add_links: list[SimulateLinkChange | dict[str, Any]] = Field(default_factory=list)
+    links: list[SimulateLinkChange | dict[str, Any]] = Field(default_factory=list)
     remove_links: list[SimulateLinkChange | dict[str, Any]] = Field(default_factory=list)
+    include_inherited: bool = True
 
 
 _ACCESS_REL_FAMILY: frozenset[str] = frozenset(
@@ -543,7 +557,9 @@ def _coerce_link_change(
         extra = raw.model_extra or {}
         rel = (
             (raw.relation_type or "").strip()
-            or str(extra.get("link_type") or extra.get("relation") or "").strip()
+            or (raw.link_type or "").strip()
+            or (raw.slot or "").strip()
+            or str(extra.get("relation") or "").strip()
         )
         src = (
             (raw.source or "").strip()
@@ -557,14 +573,19 @@ def _coerce_link_change(
         return raw.model_copy(
             update={
                 "source": src or None,
-                "relation_type": rel.upper(),
+                "relation_type": _normalize_relation_api(rel) if rel else "",
                 "target": tgt,
+                "direction": (raw.direction or "outgoing").strip().lower(),
                 "status": (raw.status or "active").strip().lower(),
             }
         )
     if isinstance(raw, dict):
         rel = str(
-            raw.get("relation_type") or raw.get("link_type") or raw.get("relation") or ""
+            raw.get("relation_type")
+            or raw.get("link_type")
+            or raw.get("relation")
+            or raw.get("slot")
+            or ""
         ).strip()
         src = (
             str(raw.get("source") or "").strip()
@@ -577,8 +598,15 @@ def _coerce_link_change(
         )
         return SimulateLinkChange(
             source=src or None,
-            relation_type=rel.upper(),
+            relation_type=_normalize_relation_api(rel) if rel else "",
+            link_type=str(raw.get("link_type") or "").strip() or None,
+            slot=str(raw.get("slot") or "").strip() or None,
             target=tgt,
+            target_type=str(raw.get("target_type") or "").strip() or None,
+            target_object_type=str(raw.get("target_object_type") or "").strip() or None,
+            source_type=str(raw.get("source_type") or "").strip() or None,
+            source_object_type=str(raw.get("source_object_type") or "").strip() or None,
+            direction=str(raw.get("direction") or "outgoing").strip().lower(),
             status=str(raw.get("status") or "active").strip().lower(),
             condition=str(raw.get("condition") or ""),
             properties=dict(raw.get("properties") or {}),
@@ -910,11 +938,110 @@ def _constraint_matches_entity(
     return not chk_target and not chk_matched
 
 
+_META_PROPERTY_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "type",
+        "name",
+        "aliases",
+        "summary",
+        "source_document_id",
+        "entity_type",
+        "object_type",
+    }
+)
+
+
+def _build_simulation_recommendations(
+    *,
+    mode: str,
+    object_type: str,
+    violations: list[dict[str, Any]],
+    warnings: list[dict[str, Any]],
+    triggered_rules: list[dict[str, Any]],
+    missing_required_properties: list[str],
+    missing_required_links: list[str],
+    suggested_types: list[str] | None = None,
+) -> list[str]:
+    recs: list[str] = []
+    if suggested_types and any(v.get("code") == "unknown_object_type" for v in violations):
+        recs.append(
+            "Use a registered ObjectType from the Ontology schema: "
+            f"{', '.join(suggested_types[:8])}."
+        )
+    if missing_required_properties:
+        recs.append(
+            f"Provide required property value(s) on '{object_type}': "
+            f"{', '.join(missing_required_properties[:8])}."
+        )
+    if missing_required_links:
+        recs.append(
+            f"Provide required link(s) on '{object_type}': "
+            f"{', '.join(missing_required_links[:8])}."
+        )
+    for w in warnings:
+        if w.get("code") == "interface_instantiation":
+            impls = w.get("implementing_object_types") or []
+            if impls:
+                recs.append(
+                    f"Instantiate a concrete implementing ObjectType instead of Interface "
+                    f"'{object_type}': {', '.join(impls[:8])}."
+                )
+    vt_bad = [v for v in violations if v.get("code") == "invalid_value_type"]
+    if vt_bad:
+        props_s = ", ".join(str(v.get("property") or "") for v in vt_bad[:5])
+        recs.append(f"Align property value(s) ({props_s}) with their declared ValueType options.")
+    bound_bad = [
+        v
+        for v in violations
+        if v.get("code") in {"below_minimum", "above_maximum", "constraint_breach"}
+    ]
+    if bound_bad:
+        recs.append(
+            f"Adjust {len(bound_bad)} out-of-range / breached property value(s) to stay within "
+            "Ontology constraint thresholds."
+        )
+    link_bad = [
+        v
+        for v in violations
+        if v.get("code")
+        in {
+            "prohibited_link_violation",
+            "broken_required_link",
+            "invalid_link_source_type",
+            "invalid_link_target_type",
+            "cardinality_violation",
+            "prohibited_link_status",
+        }
+    ]
+    if link_bad:
+        recs.append(
+            f"Resolve {len(link_bad)} link guardrail or LinkType schema violation(s) "
+            "before applying."
+        )
+    if triggered_rules:
+        actions = [str(r.get("action") or r.get("name") or "") for r in triggered_rules[:3]]
+        recs.append(
+            f"Review {len(triggered_rules)} triggered Ontology rule action(s): "
+            + "; ".join(a for a in actions if a)
+            + "."
+        )
+    if not recs and not violations and not warnings:
+        if mode == "new_object":
+            recs.append(
+                f"Candidate '{object_type}' satisfies all Ontology schema, Interface, ValueType, "
+                "LinkType, Constraint, and Rule guardrails."
+            )
+        else:
+            recs.append("Proposed mutation satisfies all Ontology guardrails and is safe to apply.")
+    return recs
+
+
 def execute_simulate_change(
     engine: OntologyQueryService,
     req: SimulateChangeRequest | dict[str, Any],
 ) -> dict[str, Any]:
-    """Run an isolated in-memory Kinetic What-If guardrail simulation (zero SQLite writes)."""
+    """Run unified in-memory Kinetic What-If simulation & new-Object pre-validation."""
     if isinstance(req, dict):
         req = SimulateChangeRequest.model_validate(req)
 
@@ -924,6 +1051,17 @@ def execute_simulate_change(
     type_ancestors: dict[str, set[str]] = (
         reasoner.get_type_ancestors_map() if reasoner is not None else {}
     )
+
+    # Merge alias fields cleanly
+    effective_set_properties: dict[str, Any] = {
+        **dict(req.properties or {}),
+        **dict(req.set_properties or {}),
+    }
+    effective_add_links: list[SimulateLinkChange | dict[str, Any]] = [
+        *list(req.add_links or []),
+        *list(req.links or []),
+    ]
+    entity_ref = (req.entity or req.entity_id or "").strip() or None
 
     # Deep-clone ontology state strictly in memory
     baseline_entities: list[EntityInstance] = [
@@ -943,29 +1081,135 @@ def execute_simulate_change(
         c.model_copy(deep=True) for c in engine.graph_store.list_constraints()
     ]
 
-    # Resolve or synthesize target entity in `simulated_entities`
-    base_target = _resolve_snapshot_entity(req.entity, baseline_entities)
-    sim_target = _resolve_snapshot_entity(req.entity, simulated_entities)
-    is_hypothetical = False
+    # Determine mode: existing_object vs new_object
+    base_target = _resolve_snapshot_entity(entity_ref, baseline_entities) if entity_ref else None
+    sim_target = _resolve_snapshot_entity(entity_ref, simulated_entities) if entity_ref else None
+    mode = "existing_object" if base_target is not None else "new_object"
+    is_hypothetical = mode == "new_object"
     baseline_target_props: dict[str, Any] = (
         dict(base_target.properties) if base_target is not None else {}
     )
 
-    if req.entity and req.entity.strip():
-        if sim_target is None:
-            is_hypothetical = True
-            sim_target = EntityInstance(
-                id=f"sim:{uuid.uuid4()}",
-                name=req.entity.strip(),
-                entity_type=(req.object_type or "Concept").strip() or "Concept",
-                canonical_key=canonicalize_entity_key(req.entity),
-                properties={},
-            )
-            simulated_entities.append(sim_target)
-        if req.set_properties:
-            _apply_simulated_properties(sim_target, req.set_properties)
+    explicit_object_type = (req.object_type or "").strip()
+    target_type_query = (
+        base_target.entity_type
+        if base_target is not None
+        else (explicit_object_type or ("Concept" if entity_ref else ""))
+    )
 
-    # Optionally scope constraints & rules by domain (keeping entity-matched ones)
+    val_ctx: dict[str, Any] | None = None
+    if reasoner is not None and target_type_query and hasattr(reasoner, "get_validation_context"):
+        val_ctx = reasoner.get_validation_context(
+            target_type_query,
+            domain=req.domain,
+            include_inherited=req.include_inherited,
+        )
+
+    # Reject explicitly unknown object_type in new_object schema pre-validation mode
+    if (
+        mode == "new_object"
+        and entity_ref is None
+        and explicit_object_type
+        and val_ctx is not None
+        and not val_ctx["found"]
+    ):
+        unknown_viol = {
+            "code": "unknown_object_type",
+            "severity": "hard",
+            "property": None,
+            "message": (
+                f"ObjectType '{explicit_object_type}' is not registered in the Ontology schema."
+            ),
+        }
+        suggested = list(val_ctx.get("suggested_types") or [])
+        recs = _build_simulation_recommendations(
+            mode="new_object",
+            object_type=explicit_object_type,
+            violations=[unknown_viol],
+            warnings=[],
+            triggered_rules=[],
+            missing_required_properties=[],
+            missing_required_links=[],
+            suggested_types=suggested,
+        )
+        obj_info = {
+            "id": None,
+            "name": str(
+                effective_set_properties.get("name") or f"Candidate {explicit_object_type}"
+            ),
+            "object_type": explicit_object_type,
+            "implements": [],
+            "parent_type": None,
+            "hypothetical": True,
+            "baseline_properties": {},
+            "simulated_properties": dict(effective_set_properties),
+        }
+        return {
+            "ontology_revision": current_rev,
+            "mode": "new_object",
+            "verdict": "block",
+            "valid": False,
+            "passed": False,
+            "allowed": False,
+            "summary": f"BLOCKED new_object '{explicit_object_type}': unknown ObjectType.",
+            "object": obj_info,
+            "entity": obj_info,
+            "violations": [unknown_viol],
+            "warnings": [],
+            "triggered_rules": [],
+            "checked_properties": [],
+            "checked_constraints": [],
+            "checked_rules": [],
+            "checked_links": [],
+            "recommendations": recs,
+            "suggested_types": suggested,
+            "missing_required_properties": [],
+            "applicable_link_types": [],
+            "baseline_compliance": {"score": 100.0, "grade": "N/A", "counts": {}},
+            "simulated_compliance": {"score": 100.0, "grade": "N/A", "counts": {}},
+            "newly_breached_constraints": [],
+            "all_breached_constraints": [],
+            "soft_warnings": [],
+            "degraded_margins": [],
+            "prohibited_link_violations": [],
+            "broken_required_links": [],
+            "link_violations": [],
+            "reasons": [f"[UNKNOWN_OBJECT_TYPE] {unknown_viol['message']}"],
+        }
+
+    resolved_type_name = (
+        str(val_ctx["name"])
+        if val_ctx is not None and val_ctx.get("found")
+        else (target_type_query or "Concept")
+    )
+    resolved_implements: list[str] = (
+        list(val_ctx.get("effective_interfaces") or [])
+        if val_ctx is not None and val_ctx.get("found")
+        else []
+    )
+    resolved_parent_type: str | None = (
+        val_ctx.get("parent_type") if val_ctx is not None and val_ctx.get("found") else None
+    )
+
+    if sim_target is None and (entity_ref or target_type_query):
+        candidate_name = (
+            entity_ref
+            or str(effective_set_properties.get("name") or f"Candidate {resolved_type_name}")
+        )
+        sim_target = EntityInstance(
+            id=f"sim:{uuid.uuid4()}",
+            name=candidate_name,
+            entity_type=resolved_type_name,
+            canonical_key=canonicalize_entity_key(candidate_name),
+            properties={},
+        )
+        simulated_entities.append(sim_target)
+
+    if sim_target is not None and effective_set_properties:
+        _apply_simulated_properties(sim_target, effective_set_properties)
+
+    # Optionally scope constraints & rules by domain (keeping target-matched ones)
+    effective_ancestors = type_ancestors if req.include_inherited else {}
     if req.domain and req.domain.strip():
         want_dom = req.domain.strip().lower()
         constraints = [
@@ -973,7 +1217,7 @@ def execute_simulate_change(
             for c in all_constraints
             if want_dom in [d.lower() for d in doc_to_domains.get(c.document_id, ["general"])]
             or _constraint_matches_entity(
-                c.target_entity, "", sim_target, type_ancestors=type_ancestors
+                c.target_entity, "", sim_target, type_ancestors=effective_ancestors
             )
         ]
         rules = [
@@ -984,7 +1228,7 @@ def execute_simulate_change(
                 sim_target is not None
                 and any(
                     _constraint_matches_entity(
-                        s, "", sim_target, type_ancestors=type_ancestors
+                        s, "", sim_target, type_ancestors=effective_ancestors
                     )
                     for s in r.subject_entities
                 )
@@ -997,24 +1241,129 @@ def execute_simulate_change(
     ent_by_id_base = {e.id: e for e in baseline_entities}
     ent_by_id_sim = {e.id: e for e in simulated_entities}
 
-    # --- Check 1: `add_links` against prohibited links, FORBIDDEN constraints & must_not rules ---
+    # --- Interface instantiation warning (if attempting to instantiate an Interface directly) ---
+    interface_warnings: list[dict[str, Any]] = []
+    if mode == "new_object" and val_ctx is not None and val_ctx.get("kind") == "interface":
+        impl_types = list(val_ctx.get("implementing_object_types") or [])
+        interface_warnings.append(
+            {
+                "code": "interface_instantiation",
+                "severity": "warning",
+                "property": None,
+                "implementing_object_types": impl_types,
+                "message": (
+                    f"'{resolved_type_name}' is an Ontology Interface (abstract contract); "
+                    "instantiate a concrete implementing ObjectType."
+                ),
+            }
+        )
+
+    # --- Step 1: Unified Schema Property & ValueType Validation (via ConstraintEvaluator) ---
+    schema_prop_violations: list[dict[str, Any]] = []
+    schema_prop_warnings: list[dict[str, Any]] = []
+    missing_required_properties: list[str] = []
+    checked_properties: list[dict[str, Any]] = []
+    checked_violation_keys: set[tuple[str, str]] = set()
+
+    has_declared_schema_specs = bool(
+        val_ctx is not None
+        and val_ctx.get("found")
+        and val_ctx.get("property_specs")
+        and not val_ctx.get("is_default_seed")
+    )
+    if has_declared_schema_specs and val_ctx is not None and sim_target is not None:
+        props_to_validate = (
+            dict(sim_target.properties)
+            if mode == "new_object"
+            else dict(effective_set_properties)
+        )
+        ignored_prop_keys = _META_PROPERTY_KEYS | set(val_ctx.get("relation_slot_names") or ())
+        prop_val_res = engine.evaluator.validate_object_properties(
+            object_type=resolved_type_name,
+            properties=props_to_validate,
+            property_specs=list(val_ctx["property_specs"]),
+            value_types=dict(val_ctx.get("value_types") or {}),
+            ignored_keys=ignored_prop_keys,
+            check_required=(mode == "new_object"),
+            allow_undeclared=(
+                mode == "existing_object" and not val_ctx.get("strict_schema", False)
+            ),
+            include_inherited=req.include_inherited,
+        )
+        schema_prop_violations = prop_val_res["violations"]
+        schema_prop_warnings = prop_val_res["warnings"]
+        missing_required_properties = prop_val_res["missing_required_properties"]
+        checked_properties = prop_val_res["checked_properties"]
+        checked_violation_keys = prop_val_res["checked_violation_keys"]
+
+    # --- Step 2: Stateful Link Guardrails + Schema LinkType Validation ---
     prohibited_link_violations: list[dict[str, Any]] = []
     seen_prohibited: set[tuple[str, str, str]] = set()
+    normalized_schema_links: list[dict[str, Any]] = []
+    stateful_checked_links: list[dict[str, Any]] = []
 
-    for idx, raw_add in enumerate(req.add_links):
+    for idx, raw_add in enumerate(effective_add_links):
         add_spec = _coerce_link_change(
-            raw_add, sim_target.name if sim_target is not None else req.entity
+            raw_add, sim_target.name if sim_target is not None else entity_ref
         )
-        if not add_spec.source:
+        has_peer_type = bool(
+            add_spec.target_type
+            or add_spec.target_object_type
+            or (
+                add_spec.direction == "incoming"
+                and (add_spec.source_type or add_spec.source_object_type)
+            )
+        )
+        if not add_spec.source and not has_peer_type:
             raise ValueError(
                 f"add_links[{idx}] requires a source entity "
                 "(provide 'source' on the link or top-level 'entity')."
             )
-        if not add_spec.target:
-            raise ValueError(f"add_links[{idx}] requires a non-empty 'target' entity.")
-        rel_upper = (add_spec.relation_type or "RELATED_TO").upper()
-        src_ent = _resolve_snapshot_entity(add_spec.source, simulated_entities)
-        tgt_ent = _resolve_snapshot_entity(add_spec.target, simulated_entities)
+        if not add_spec.target and not has_peer_type:
+            raise ValueError(
+                f"add_links[{idx}] requires a non-empty 'target' entity or 'target_type'."
+            )
+
+        rel_upper = add_spec.relation_type or "RELATED_TO"
+        src_ent = (
+            _resolve_snapshot_entity(add_spec.source, simulated_entities)
+            if add_spec.source
+            else None
+        )
+        tgt_ent = (
+            _resolve_snapshot_entity(add_spec.target, simulated_entities)
+            if add_spec.target
+            else None
+        )
+
+        # Prepare schema-level link dict (enriching peer_type from resolved entity if available)
+        inferred_target_type = (
+            add_spec.target_type
+            or add_spec.target_object_type
+            or (tgt_ent.entity_type if tgt_ent is not None else "")
+        )
+        inferred_source_type = (
+            add_spec.source_type
+            or add_spec.source_object_type
+            or (src_ent.entity_type if src_ent is not None else "")
+        )
+        normalized_schema_links.append(
+            {
+                "relation_type": add_spec.relation_type,
+                "link_type": add_spec.link_type,
+                "slot": add_spec.slot,
+                "target": add_spec.target,
+                "target_type": inferred_target_type,
+                "source_type": inferred_source_type,
+                "direction": add_spec.direction,
+                "status": add_spec.status,
+            }
+        )
+
+        # Run stateful link guardrails whenever concrete source + target refs are provided
+        if not (add_spec.source and add_spec.target):
+            continue
+
         src_display = src_ent.name if src_ent else add_spec.source
         tgt_display = tgt_ent.name if tgt_ent else add_spec.target
         src_keys = _entity_identity_keys(add_spec.source, src_ent)
@@ -1025,8 +1374,8 @@ def execute_simulate_change(
             canonicalize_entity_key(tgt_display),
         )
 
-        # 1a. Match against existing `prohibited` RelationLinks
         matched_violation = False
+        # 2a. Match against existing `prohibited` RelationLinks
         for lk in baseline_links:
             if (lk.status or "").lower() != "prohibited":
                 continue
@@ -1052,7 +1401,9 @@ def execute_simulate_change(
                 matched_violation = True
                 prohibited_link_violations.append(
                     {
+                        "code": "prohibited_link_violation",
                         "type": "prohibited_link_violation",
+                        "severity": "hard",
                         "source": src_display,
                         "relation_type": rel_upper,
                         "target": tgt_display,
@@ -1068,7 +1419,7 @@ def execute_simulate_change(
                 )
                 break
 
-        # 1b. Match against `prohibition`/`forbidden` OntologyConstraints
+        # 2b. Match against `prohibition`/`forbidden` OntologyConstraints
         if not matched_violation and dedup_sig not in seen_prohibited:
             for c in constraints:
                 if c.constraint_type != "prohibition" and c.operator != "forbidden":
@@ -1084,7 +1435,9 @@ def execute_simulate_change(
                     matched_violation = True
                     prohibited_link_violations.append(
                         {
+                            "code": "prohibited_link_violation",
                             "type": "prohibited_link_violation",
+                            "severity": "hard",
                             "source": src_display,
                             "relation_type": rel_upper,
                             "target": tgt_display,
@@ -1100,7 +1453,7 @@ def execute_simulate_change(
                     )
                     break
 
-        # 1c. Match against `must_not` OntologyRules
+        # 2c. Match against `must_not` OntologyRules
         if not matched_violation and dedup_sig not in seen_prohibited:
             for r in rules:
                 if (r.modality or "").lower() != "must_not":
@@ -1115,7 +1468,9 @@ def execute_simulate_change(
                     matched_violation = True
                     prohibited_link_violations.append(
                         {
+                            "code": "prohibited_link_violation",
                             "type": "prohibited_link_violation",
+                            "severity": "hard",
                             "source": src_display,
                             "relation_type": rel_upper,
                             "target": tgt_display,
@@ -1131,13 +1486,25 @@ def execute_simulate_change(
                     )
                     break
 
+        stateful_checked_links.append(
+            {
+                "action": "add",
+                "source": src_display,
+                "relation_type": rel_upper,
+                "target": tgt_display,
+                "status": add_spec.status or "active",
+                "result": "violation" if matched_violation else "pass",
+                "issue_codes": ["prohibited_link_violation"] if matched_violation else [],
+            }
+        )
+
         # Apply non-violating simulated link to in-memory graph
         if not matched_violation:
             if tgt_ent is None:
                 tgt_ent = EntityInstance(
                     id=f"sim:{uuid.uuid4()}",
                     name=add_spec.target,
-                    entity_type="Concept",
+                    entity_type=inferred_target_type or "Concept",
                     canonical_key=canonicalize_entity_key(add_spec.target),
                 )
                 simulated_entities.append(tgt_ent)
@@ -1146,7 +1513,7 @@ def execute_simulate_change(
                 src_ent = EntityInstance(
                     id=f"sim:{uuid.uuid4()}",
                     name=add_spec.source,
-                    entity_type="Concept",
+                    entity_type=inferred_source_type or "Concept",
                     canonical_key=canonicalize_entity_key(add_spec.source),
                 )
                 simulated_entities.append(src_ent)
@@ -1163,13 +1530,55 @@ def execute_simulate_change(
                 )
             )
 
-    # --- Check 2: `remove_links` against `required` RelationLinks & `must` dependency rules ---
+    # Schema-level LinkType validation (endpoint Interface/ObjectType contracts + cardinality)
+    schema_link_violations: list[dict[str, Any]] = []
+    schema_link_warnings: list[dict[str, Any]] = []
+    missing_required_links: list[str] = []
+    schema_checked_links: list[dict[str, Any]] = []
+    applicable_link_types: list[dict[str, Any]] = []
+
+    if val_ctx is not None and val_ctx.get("found") and val_ctx.get("link_types"):
+        rel_prop_counts: Counter[str] = Counter()
+        rel_slot_names = set(val_ctx.get("relation_slot_names") or ())
+        for pk, pv in effective_set_properties.items():
+            if pk in rel_slot_names and pv not in (None, "", []):
+                rel_from_slot = _normalize_relation_api(pk)
+                rel_prop_counts[rel_from_slot] += len(pv) if isinstance(pv, list) else 1
+        should_check_links = bool(
+            normalized_schema_links
+            or (mode == "new_object" and not val_ctx.get("is_default_seed"))
+        )
+        if should_check_links:
+            lk_val_res = engine.evaluator.validate_object_links(
+                object_type=resolved_type_name,
+                type_contracts=set(val_ctx.get("type_contracts") or {resolved_type_name}),
+                proposed_links=normalized_schema_links,
+                link_types=dict(val_ctx["link_types"]),
+                required_relation_slots=list(val_ctx.get("required_relation_slots") or []),
+                resolve_type_contracts=val_ctx.get("resolve_type_contracts"),
+                relation_property_counts=dict(rel_prop_counts),
+                check_required_links=(
+                    mode == "new_object" and not val_ctx.get("is_default_seed")
+                ),
+            )
+            schema_link_violations = lk_val_res["violations"]
+            schema_link_warnings = lk_val_res["warnings"]
+            missing_required_links = lk_val_res["missing_required_links"]
+            schema_checked_links = lk_val_res["checked_links"]
+            applicable_link_types = lk_val_res["applicable_link_types"]
+            if missing_required_links:
+                missing_required_properties = [
+                    *missing_required_properties,
+                    *[m for m in missing_required_links if m not in missing_required_properties],
+                ]
+
+    # --- Step 3: `remove_links` against `required` RelationLinks & `must` dependency rules ---
     broken_required_links: list[dict[str, Any]] = []
     seen_broken: set[tuple[str, str, str]] = set()
 
     for idx, raw_rem in enumerate(req.remove_links):
         rem_spec = _coerce_link_change(
-            raw_rem, sim_target.name if sim_target is not None else req.entity
+            raw_rem, sim_target.name if sim_target is not None else entity_ref
         )
         if not rem_spec.source:
             raise ValueError(
@@ -1220,7 +1629,9 @@ def execute_simulate_change(
                     seen_broken.add(dedup_sig)
                     broken_required_links.append(
                         {
+                            "code": "broken_required_link",
                             "type": "broken_required_link",
+                            "severity": "hard",
                             "source": src_display,
                             "relation_type": rel_upper or lk.relation_type,
                             "target": tgt_display,
@@ -1235,7 +1646,6 @@ def execute_simulate_change(
                         }
                     )
 
-        # Also check `must` dependency rules if no `required` link row matched
         if not matched_required:
             for r in rules:
                 if (r.modality or "").lower() != "must" or (r.condition or "").strip():
@@ -1254,11 +1664,14 @@ def execute_simulate_change(
                         eff_rel,
                         canonicalize_entity_key(tgt_display),
                     )
+                    matched_required = True
                     if dedup_sig not in seen_broken:
                         seen_broken.add(dedup_sig)
                         broken_required_links.append(
                             {
+                                "code": "broken_required_link",
                                 "type": "broken_required_link",
+                                "severity": "hard",
                                 "source": src_display,
                                 "relation_type": eff_rel,
                                 "target": tgt_display,
@@ -1273,6 +1686,18 @@ def execute_simulate_change(
                             }
                         )
                     break
+
+        stateful_checked_links.append(
+            {
+                "action": "remove",
+                "source": src_display,
+                "relation_type": rel_upper or "*",
+                "target": tgt_display,
+                "status": "removed",
+                "result": "violation" if matched_required else "pass",
+                "issue_codes": ["broken_required_link"] if matched_required else [],
+            }
+        )
 
         # Remove matching links from in-memory simulated_links snapshot
         simulated_links = [
@@ -1301,14 +1726,14 @@ def execute_simulate_change(
             )
         ]
 
-    # --- Check 3: Baseline vs Simulated Constraint Evaluation & Margin Deltas ---
+    # --- Step 4: Baseline vs Simulated Constraint Evaluation & Margin Deltas ---
     baseline_report = engine.evaluator.evaluate(
         scope="baseline",
         title="Baseline Compliance Snapshot",
         entities=baseline_entities,
         constraints=constraints,
         links=baseline_links,
-        type_ancestors=type_ancestors,
+        type_ancestors=effective_ancestors,
     )
     simulated_report = engine.evaluator.evaluate(
         scope="simulated",
@@ -1316,7 +1741,7 @@ def execute_simulate_change(
         entities=simulated_entities,
         constraints=constraints,
         links=simulated_links,
-        type_ancestors=type_ancestors,
+        type_ancestors=effective_ancestors,
     )
 
     base_check_by_id = {chk.constraint_id: chk for chk in baseline_report.checks}
@@ -1324,6 +1749,7 @@ def execute_simulate_change(
     newly_breached_constraints: list[dict[str, Any]] = []
     soft_warnings: list[dict[str, Any]] = []
     degraded_margins: list[dict[str, Any]] = []
+    checked_constraints: list[dict[str, Any]] = []
 
     for sim_chk in simulated_report.checks:
         base_chk = base_check_by_id.get(sim_chk.constraint_id)
@@ -1332,6 +1758,15 @@ def execute_simulate_change(
         dumped["baseline_actual_value"] = base_chk.actual_value if base_chk else ""
         dumped["baseline_margin"] = base_chk.margin if base_chk else None
         dumped["baseline_margin_display"] = base_chk.margin_display if base_chk else ""
+
+        matches_target = _constraint_matches_entity(
+            sim_chk.target_entity,
+            sim_chk.matched_entity,
+            sim_target,
+            type_ancestors=effective_ancestors,
+        )
+        if matches_target or sim_target is None:
+            checked_constraints.append(dumped)
 
         if sim_chk.status == EvaluationStatus.BREACH.value:
             all_breached_constraints.append(dumped)
@@ -1342,12 +1777,7 @@ def execute_simulate_change(
         elif sim_chk.status == EvaluationStatus.WARNING.value and (
             base_chk is None
             or base_chk.status != EvaluationStatus.WARNING.value
-            or _constraint_matches_entity(
-                sim_chk.target_entity,
-                sim_chk.matched_entity,
-                sim_target,
-                type_ancestors=type_ancestors,
-            )
+            or matches_target
         ):
             soft_warnings.append(dumped)
 
@@ -1376,16 +1806,70 @@ def execute_simulate_change(
                 }
             )
 
-    # --- Check 4: Conditional / `if_then` OntologyRule Triggering ---
+    # --- Step 5: Conditional OntologyRules & Schema Invariants ---
     triggered_rules = _evaluate_conditional_rules(
         rules,
         target_ent=sim_target,
-        set_properties=req.set_properties,
+        set_properties=effective_set_properties,
         all_entities=simulated_entities,
-        type_ancestors=type_ancestors,
+        type_ancestors=effective_ancestors,
     )
+    rule_violations: list[dict[str, Any]] = []
+    for tr in triggered_rules:
+        if str(tr.get("modality", "")).lower() == "must_not":
+            rule_violations.append(
+                {
+                    "code": "prohibited_rule_triggered",
+                    "severity": "hard",
+                    "rule_id": tr["rule_id"],
+                    "property": tr.get("matched_property"),
+                    "message": (
+                        f"Prohibited rule '{tr['name']}' triggered: "
+                        f"IF {tr['condition']} -> {tr['action']}"
+                    ),
+                }
+            )
 
-    # --- Check 5: Verdict & Human-Readable Summary ---
+    if val_ctx is not None and val_ctx.get("schema_rules"):
+        contracts = set(val_ctx.get("type_contracts") or {resolved_type_name})
+        closure_norms = {normalize_entity_name(n) for n in contracts}
+        sr_viols, sr_triggered = engine.evaluator.evaluate_schema_rules(
+            schema_rules=list(val_ctx["schema_rules"]),
+            properties=effective_set_properties,
+            type_closure_norms=closure_norms,
+            domain=req.domain,
+            already_triggered_names={str(tr.get("name") or "") for tr in triggered_rules},
+        )
+        rule_violations.extend(sr_viols)
+        triggered_rules.extend(sr_triggered)
+
+    triggered_rule_ids = {str(tr.get("rule_id") or "") for tr in triggered_rules}
+    checked_rules: list[dict[str, Any]] = []
+    for r in rules:
+        if (
+            sim_target is not None
+            and r.subject_entities
+            and not any(
+                _constraint_matches_entity(s, "", sim_target, type_ancestors=effective_ancestors)
+                for s in r.subject_entities
+            )
+        ):
+            continue
+        checked_rules.append(
+            {
+                "id": r.id,
+                "name": r.name,
+                "rule_type": r.rule_type,
+                "modality": r.modality,
+                "status": r.status,
+                "condition": r.condition,
+                "action": r.action,
+                "subject_entities": list(r.subject_entities),
+                "triggered": r.id in triggered_rule_ids,
+            }
+        )
+
+    # --- Step 6: Unified Violations, Warnings, Verdict, Summary & Recommendations ---
     relevant_hard_breaches = [
         c
         for c in all_breached_constraints
@@ -1396,12 +1880,65 @@ def execute_simulate_change(
                 str(c.get("target_entity", "")),
                 str(c.get("matched_entity", "")),
                 sim_target,
-                type_ancestors=type_ancestors,
+                type_ancestors=effective_ancestors,
             )
         )
     ]
 
+    constraint_violations: list[dict[str, Any]] = []
+    for hb in relevant_hard_breaches:
+        prop_norm = normalize_property_key(str(hb.get("target_property") or ""))
+        op_key = str(hb.get("operator") or hb.get("constraint_type") or "")
+        if (prop_norm, op_key) in checked_violation_keys:
+            continue
+        checked_violation_keys.add((prop_norm, op_key))
+        constraint_violations.append(
+            {
+                "code": "constraint_breach",
+                "severity": str(hb.get("severity") or "hard"),
+                "constraint_id": hb.get("constraint_id"),
+                "constraint_name": hb.get("constraint_name"),
+                "property": hb.get("matched_property") or hb.get("target_property"),
+                "actual": hb.get("actual_value"),
+                "expected": f"{hb.get('operator', '')} {hb.get('expected_value', '')}".strip(),
+                "margin": hb.get("margin_display") or "",
+                "message": hb.get("explanation") or "",
+            }
+        )
+
+    unified_violations: list[dict[str, Any]] = [
+        *schema_prop_violations,
+        *schema_link_violations,
+        *prohibited_link_violations,
+        *broken_required_links,
+        *constraint_violations,
+        *rule_violations,
+    ]
+    unified_warnings: list[dict[str, Any]] = [
+        *interface_warnings,
+        *schema_prop_warnings,
+        *schema_link_warnings,
+        *[
+            {
+                "code": "constraint_low_headroom",
+                "severity": str(sw.get("severity") or "warning"),
+                "constraint_id": sw.get("constraint_id"),
+                "constraint_name": sw.get("constraint_name"),
+                "property": sw.get("matched_property") or sw.get("target_property"),
+                "actual": sw.get("actual_value"),
+                "margin": sw.get("margin_display") or "",
+                "message": sw.get("explanation") or "",
+            }
+            for sw in soft_warnings
+        ],
+    ]
+    checked_links = [*schema_checked_links, *stateful_checked_links]
+
     reasons: list[str] = []
+    for sv in schema_prop_violations:
+        reasons.append(f"[{str(sv.get('code', 'SCHEMA')).upper()}] {sv.get('message', '')}")
+    for slv in schema_link_violations:
+        reasons.append(f"[{str(slv.get('code', 'LINK_SCHEMA')).upper()}] {slv.get('message', '')}")
     for hb in relevant_hard_breaches:
         reasons.append(
             f"[HARD_CONSTRAINT_BREACH] {hb.get('matched_entity') or hb.get('target_entity')}."
@@ -1412,6 +1949,8 @@ def execute_simulate_change(
         reasons.append(f"[PROHIBITED_LINK] {pv['message']}")
     for br in broken_required_links:
         reasons.append(f"[BROKEN_REQUIRED_LINK] {br['message']}")
+    for rv in rule_violations:
+        reasons.append(f"[{str(rv.get('code', 'RULE')).upper()}] {rv.get('message', '')}")
     for tr in triggered_rules:
         reasons.append(
             f"[TRIGGERED_RULE] IF {tr['condition']} -> {tr['action']} "
@@ -1423,54 +1962,87 @@ def execute_simulate_change(
             f"{sw.get('matched_property') or sw.get('target_property')}="
             f"{sw.get('actual_value')} ({sw.get('margin_display')})"
         )
+    for w in [*interface_warnings, *schema_prop_warnings, *schema_link_warnings]:
+        reasons.append(f"[{str(w.get('code', 'WARNING')).upper()}] {w.get('message', '')}")
 
-    if relevant_hard_breaches or prohibited_link_violations or broken_required_links:
+    if unified_violations:
         verdict = "block"
-    elif soft_warnings or triggered_rules:
+    elif unified_warnings or triggered_rules:
         verdict = "warn"
     else:
         verdict = "allow"
 
-    ent_label = sim_target.name if sim_target is not None else (req.entity or "global")
+    valid = verdict != "block"
+    ent_label = sim_target.name if sim_target is not None else (entity_ref or resolved_type_name)
     if verdict == "block":
         summary = (
-            f"BLOCKED change on {ent_label}: "
-            f"{len(relevant_hard_breaches)} hard constraint breach(es), "
-            f"{len(prohibited_link_violations)} prohibited link violation(s), "
-            f"{len(broken_required_links)} broken required dependency(ies), "
-            f"{len(triggered_rules)} conditional rule(s) triggered."
+            f"BLOCKED ({mode}) on {ent_label}: "
+            f"{len(unified_violations)} violation(s) "
+            f"({len(schema_prop_violations)} schema property, "
+            f"{len(relevant_hard_breaches)} constraint breach, "
+            f"{len(prohibited_link_violations) + len(schema_link_violations)} link, "
+            f"{len(broken_required_links)} broken required dependency), "
+            f"{len(triggered_rules)} triggered rule(s)."
         )
     elif verdict == "warn":
         summary = (
-            f"WARNING on {ent_label}: "
-            f"{len(triggered_rules)} conditional alert rule(s) triggered, "
-            f"{len(soft_warnings)} soft/headroom warning(s)."
+            f"WARNING ({mode}) on {ent_label}: "
+            f"{len(triggered_rules)} triggered rule(s), "
+            f"{len(unified_warnings)} warning(s)."
         )
     else:
         summary = (
-            f"ALLOWED change on {ent_label}: "
-            "all ontology constraints and link guardrails passed."
+            f"ALLOWED ({mode}) on {ent_label}: "
+            "all Ontology schema, Interface, ValueType, constraint, and link guardrails passed."
         )
+
+    recommendations = _build_simulation_recommendations(
+        mode=mode,
+        object_type=resolved_type_name,
+        violations=unified_violations,
+        warnings=unified_warnings,
+        triggered_rules=triggered_rules,
+        missing_required_properties=missing_required_properties,
+        missing_required_links=missing_required_links,
+    )
+
+    obj_payload = {
+        "id": sim_target.id if sim_target is not None else None,
+        "name": sim_target.name if sim_target is not None else entity_ref,
+        "object_type": (
+            sim_target.entity_type if sim_target is not None else resolved_type_name
+        ),
+        "implements": resolved_implements,
+        "parent_type": resolved_parent_type,
+        "hypothetical": is_hypothetical,
+        "baseline_properties": baseline_target_props,
+        "simulated_properties": (
+            dict(sim_target.properties)
+            if sim_target is not None
+            else dict(effective_set_properties)
+        ),
+    }
 
     return {
         "ontology_revision": current_rev,
+        "mode": mode,
         "verdict": verdict,
-        "allowed": verdict != "block",
+        "valid": valid,
+        "passed": valid,
+        "allowed": valid,
         "summary": summary,
-        "entity": {
-            "id": sim_target.id if sim_target is not None else None,
-            "name": sim_target.name if sim_target is not None else req.entity,
-            "object_type": (
-                sim_target.entity_type if sim_target is not None else req.object_type
-            ),
-            "hypothetical": is_hypothetical,
-            "baseline_properties": baseline_target_props,
-            "simulated_properties": (
-                dict(sim_target.properties)
-                if sim_target is not None
-                else dict(req.set_properties)
-            ),
-        },
+        "object": obj_payload,
+        "entity": obj_payload,
+        "violations": unified_violations,
+        "warnings": unified_warnings,
+        "triggered_rules": triggered_rules,
+        "checked_properties": checked_properties,
+        "checked_constraints": checked_constraints,
+        "checked_rules": checked_rules,
+        "checked_links": checked_links,
+        "recommendations": recommendations,
+        "missing_required_properties": missing_required_properties,
+        "applicable_link_types": applicable_link_types,
         "baseline_compliance": {
             "score": baseline_report.score,
             "grade": baseline_report.grade,
@@ -1487,8 +2059,11 @@ def execute_simulate_change(
         "degraded_margins": degraded_margins,
         "prohibited_link_violations": prohibited_link_violations,
         "broken_required_links": broken_required_links,
-        "link_violations": [*prohibited_link_violations, *broken_required_links],
-        "triggered_rules": triggered_rules,
+        "link_violations": [
+            *prohibited_link_violations,
+            *broken_required_links,
+            *schema_link_violations,
+        ],
         "reasons": reasons,
     }
 

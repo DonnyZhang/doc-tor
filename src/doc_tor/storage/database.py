@@ -18,6 +18,12 @@ from doc_tor.models.drive import (
     DriveWatchConfig,
     LinkMLArtifactRef,
 )
+from doc_tor.models.ontology import (
+    OntologyInterface,
+    OntologyValueType,
+    PropertySpec,
+    ValueTypeOption,
+)
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS documents (
@@ -71,6 +77,8 @@ CREATE TABLE IF NOT EXISTS ontology_types (
     description TEXT NOT NULL DEFAULT '',
     properties_json TEXT NOT NULL DEFAULT '[]',
     allowed_relations_json TEXT NOT NULL DEFAULT '[]',
+    implements_json TEXT NOT NULL DEFAULT '[]',
+    parent_type TEXT,
     api_name TEXT NOT NULL DEFAULT '',
     display_name TEXT NOT NULL DEFAULT '',
     primary_key TEXT NOT NULL DEFAULT 'id',
@@ -462,6 +470,45 @@ CREATE TABLE IF NOT EXISTS document_linkml_packages (
     updated_at TEXT NOT NULL,
     FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS ontology_interfaces (
+    name TEXT PRIMARY KEY,
+    id TEXT NOT NULL DEFAULT '',
+    api_name TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL DEFAULT '',
+    domain TEXT NOT NULL DEFAULT '',
+    domain_api_names_json TEXT NOT NULL DEFAULT '[]',
+    description TEXT NOT NULL DEFAULT '',
+    properties_json TEXT NOT NULL DEFAULT '[]',
+    allowed_relations_json TEXT NOT NULL DEFAULT '[]',
+    extends_json TEXT NOT NULL DEFAULT '[]',
+    source_document_ids_json TEXT NOT NULL DEFAULT '[]',
+    version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ontology_interfaces_domain
+    ON ontology_interfaces(domain);
+
+CREATE TABLE IF NOT EXISTS ontology_value_types (
+    name TEXT PRIMARY KEY,
+    id TEXT NOT NULL DEFAULT '',
+    api_name TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL DEFAULT '',
+    domain TEXT NOT NULL DEFAULT '',
+    domain_api_names_json TEXT NOT NULL DEFAULT '[]',
+    description TEXT NOT NULL DEFAULT '',
+    base_type TEXT NOT NULL DEFAULT 'string',
+    permissible_values_json TEXT NOT NULL DEFAULT '[]',
+    source_document_ids_json TEXT NOT NULL DEFAULT '[]',
+    version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ontology_value_types_domain
+    ON ontology_value_types(domain);
 """
 
 
@@ -646,7 +693,60 @@ def _row_to_drive_sync_job(row: sqlite3.Row) -> DriveSyncJob:
     )
 
 
-SCHEMA_VERSION = 11
+def _row_to_ontology_interface(row: sqlite3.Row) -> OntologyInterface:
+    name = str(row["name"])
+    props = [PropertySpec.model_validate(p) for p in json.loads(row["properties_json"])]
+    domain_api_names = list(json.loads(row["domain_api_names_json"]))
+    domain = str(row["domain"]) or (domain_api_names[0] if domain_api_names else "")
+    return OntologyInterface(
+        id=str(row["id"]) or name,
+        name=name,
+        api_name=str(row["api_name"]) or name,
+        display_name=str(row["display_name"]) or name,
+        domain=domain,
+        domain_api_names=domain_api_names,
+        description=str(row["description"]),
+        properties=props,
+        allowed_relations=list(json.loads(row["allowed_relations_json"])),
+        extends=list(json.loads(row["extends_json"])),
+        source_document_ids=list(json.loads(row["source_document_ids_json"])),
+        version=int(row["version"]) if row["version"] else 1,
+        created_at=_parse_dt(str(row["created_at"])),
+        updated_at=_parse_dt(str(row["updated_at"])),
+    )
+
+
+def _row_to_ontology_value_type(row: sqlite3.Row) -> OntologyValueType:
+    name = str(row["name"])
+    raw_pv = json.loads(row["permissible_values_json"])
+    permissible_values: list[ValueTypeOption] = []
+    for item in raw_pv:
+        if isinstance(item, dict):
+            if "value" not in item and "text" in item:
+                item = {**item, "value": item["text"]}
+            permissible_values.append(ValueTypeOption.model_validate(item))
+        elif isinstance(item, str) and item.strip():
+            permissible_values.append(ValueTypeOption(value=item.strip()))
+    domain_api_names = list(json.loads(row["domain_api_names_json"]))
+    domain = str(row["domain"]) or (domain_api_names[0] if domain_api_names else "")
+    return OntologyValueType(
+        id=str(row["id"]) or name,
+        name=name,
+        api_name=str(row["api_name"]) or name,
+        display_name=str(row["display_name"]) or name,
+        domain=domain,
+        domain_api_names=domain_api_names,
+        description=str(row["description"]),
+        base_type=str(row["base_type"]) or "string",
+        permissible_values=permissible_values,
+        source_document_ids=list(json.loads(row["source_document_ids_json"])),
+        version=int(row["version"]) if row["version"] else 1,
+        created_at=_parse_dt(str(row["created_at"])),
+        updated_at=_parse_dt(str(row["updated_at"])),
+    )
+
+
+SCHEMA_VERSION = 12
 
 
 class Database:
@@ -1432,12 +1532,92 @@ class Database:
             )
             """
         )
+        self.conn.execute("PRAGMA user_version = 11;")
+
+    def _migrate_to_v12(self) -> None:
+        """Migrate databases below v12 to materialize Palantir Interfaces & ValueTypes."""
+        type_cols = {
+            str(r["name"])
+            for r in self.conn.execute("PRAGMA table_info(ontology_types)").fetchall()
+        }
+        if type_cols:
+            if "implements_json" not in type_cols:
+                self.conn.execute(
+                    "ALTER TABLE ontology_types "
+                    "ADD COLUMN implements_json TEXT NOT NULL DEFAULT '[]'"
+                )
+            if "parent_type" not in type_cols:
+                self.conn.execute("ALTER TABLE ontology_types ADD COLUMN parent_type TEXT")
+
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ontology_interfaces (
+                name TEXT PRIMARY KEY,
+                id TEXT NOT NULL DEFAULT '',
+                api_name TEXT NOT NULL DEFAULT '',
+                display_name TEXT NOT NULL DEFAULT '',
+                domain TEXT NOT NULL DEFAULT '',
+                domain_api_names_json TEXT NOT NULL DEFAULT '[]',
+                description TEXT NOT NULL DEFAULT '',
+                properties_json TEXT NOT NULL DEFAULT '[]',
+                allowed_relations_json TEXT NOT NULL DEFAULT '[]',
+                extends_json TEXT NOT NULL DEFAULT '[]',
+                source_document_ids_json TEXT NOT NULL DEFAULT '[]',
+                version INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_ontology_interfaces_domain
+                ON ontology_interfaces(domain)
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ontology_value_types (
+                name TEXT PRIMARY KEY,
+                id TEXT NOT NULL DEFAULT '',
+                api_name TEXT NOT NULL DEFAULT '',
+                display_name TEXT NOT NULL DEFAULT '',
+                domain TEXT NOT NULL DEFAULT '',
+                domain_api_names_json TEXT NOT NULL DEFAULT '[]',
+                description TEXT NOT NULL DEFAULT '',
+                base_type TEXT NOT NULL DEFAULT 'string',
+                permissible_values_json TEXT NOT NULL DEFAULT '[]',
+                source_document_ids_json TEXT NOT NULL DEFAULT '[]',
+                version INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_ontology_value_types_domain
+                ON ontology_value_types(domain)
+            """
+        )
         self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
     def initialize(self) -> None:
         """Create schema tables and apply pending migrations idempotently."""
         with self._lock:
             current_version = self.schema_version()
+            existing_type_cols = {
+                str(r["name"])
+                for r in self.conn.execute("PRAGMA table_info(ontology_types)").fetchall()
+            }
+            if existing_type_cols:
+                if "implements_json" not in existing_type_cols:
+                    self.conn.execute(
+                        "ALTER TABLE ontology_types "
+                        "ADD COLUMN implements_json TEXT NOT NULL DEFAULT '[]'"
+                    )
+                if "parent_type" not in existing_type_cols:
+                    self.conn.execute("ALTER TABLE ontology_types ADD COLUMN parent_type TEXT")
             existing_entity_cols = {
                 str(r["name"])
                 for r in self.conn.execute("PRAGMA table_info(entities)").fetchall()
@@ -1569,6 +1749,26 @@ class Database:
                     }
                     if "document_linkml_packages" not in tables:
                         self._migrate_to_v11()
+                if current_version < 12:
+                    self._migrate_to_v12()
+                elif current_version == 12:
+                    tables = {
+                        str(r["name"])
+                        for r in self.conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type = 'table'"
+                        ).fetchall()
+                    }
+                    type_cols = {
+                        str(r["name"])
+                        for r in self.conn.execute("PRAGMA table_info(ontology_types)").fetchall()
+                    }
+                    if (
+                        "ontology_interfaces" not in tables
+                        or "ontology_value_types" not in tables
+                        or "implements_json" not in type_cols
+                        or "parent_type" not in type_cols
+                    ):
+                        self._migrate_to_v12()
                 elif current_version < SCHEMA_VERSION:
                     self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
@@ -1670,6 +1870,8 @@ class Database:
     def delete_document(self, doc_id: str) -> bool:
         with self._lock, self.conn:
             self.conn.execute("DELETE FROM chunks_fts WHERE document_id = ?", (doc_id,))
+            self._cleanup_interfaces_for_document_unlocked(doc_id)
+            self._cleanup_value_types_for_document_unlocked(doc_id)
             cur = self.conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
         return cur.rowcount > 0
 
@@ -1886,6 +2088,305 @@ class Database:
             }
             for row in rows
         ]
+
+    # -- Palantir Ontology Interfaces --
+
+    def upsert_interface(self, interface: OntologyInterface) -> OntologyInterface:
+        """Insert or update a first-class OntologyInterface definition."""
+        now = datetime.now(UTC)
+        normalized = interface.model_copy(
+            update={
+                "id": interface.id or interface.name,
+                "api_name": interface.api_name or interface.name,
+                "display_name": interface.display_name or interface.name,
+                "updated_at": now,
+            }
+        )
+        domain_api_names = list(normalized.domain_api_names)
+        domain = normalized.domain
+        if domain and domain not in domain_api_names:
+            domain_api_names = [domain, *domain_api_names]
+        elif not domain and domain_api_names:
+            domain = domain_api_names[0]
+        normalized = normalized.model_copy(
+            update={"domain": domain, "domain_api_names": domain_api_names}
+        )
+        with self._lock, self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO ontology_interfaces (
+                    name, id, api_name, display_name, domain, domain_api_names_json,
+                    description, properties_json, allowed_relations_json, extends_json,
+                    source_document_ids_json, version, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(name) DO UPDATE SET
+                    id=excluded.id,
+                    api_name=excluded.api_name,
+                    display_name=excluded.display_name,
+                    domain=excluded.domain,
+                    domain_api_names_json=excluded.domain_api_names_json,
+                    description=excluded.description,
+                    properties_json=excluded.properties_json,
+                    allowed_relations_json=excluded.allowed_relations_json,
+                    extends_json=excluded.extends_json,
+                    source_document_ids_json=excluded.source_document_ids_json,
+                    version=excluded.version,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    normalized.name,
+                    normalized.id,
+                    normalized.api_name,
+                    normalized.display_name,
+                    normalized.domain,
+                    json.dumps(normalized.domain_api_names, ensure_ascii=False),
+                    normalized.description,
+                    json.dumps(
+                        [p.model_dump() for p in normalized.properties], ensure_ascii=False
+                    ),
+                    json.dumps(normalized.allowed_relations, ensure_ascii=False),
+                    json.dumps(normalized.extends, ensure_ascii=False),
+                    json.dumps(normalized.source_document_ids, ensure_ascii=False),
+                    int(normalized.version),
+                    normalized.created_at.isoformat(),
+                    normalized.updated_at.isoformat(),
+                ),
+            )
+        return normalized
+
+    def get_interface(self, name: str) -> OntologyInterface | None:
+        """Fetch an OntologyInterface by name, api_name, or id."""
+        key = (name or "").strip()
+        if not key:
+            return None
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT * FROM ontology_interfaces
+                WHERE name = ? OR api_name = ? OR id = ?
+                LIMIT 1
+                """,
+                (key, key, key),
+            ).fetchone()
+        return _row_to_ontology_interface(row) if row else None
+
+    def list_interfaces(
+        self,
+        *,
+        domain: str | None = None,
+        document_id: str | None = None,
+    ) -> list[OntologyInterface]:
+        """List stored OntologyInterfaces, optionally filtered by domain or source document_id."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM ontology_interfaces ORDER BY name ASC"
+            ).fetchall()
+        items = [_row_to_ontology_interface(r) for r in rows]
+        if domain and domain.strip():
+            dom = domain.strip()
+            items = [
+                it for it in items if it.domain == dom or dom in it.domain_api_names
+            ]
+        if document_id and document_id.strip():
+            did = document_id.strip()
+            items = [it for it in items if did in it.source_document_ids]
+        return items
+
+    def delete_interface(self, name: str) -> bool:
+        """Delete an OntologyInterface by name, api_name, or id."""
+        key = (name or "").strip()
+        if not key:
+            return False
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                "DELETE FROM ontology_interfaces WHERE name = ? OR api_name = ? OR id = ?",
+                (key, key, key),
+            )
+        return cur.rowcount > 0
+
+    def _cleanup_interfaces_for_document_unlocked(self, doc_id: str) -> dict[str, int]:
+        rows = self.conn.execute(
+            "SELECT name, source_document_ids_json FROM ontology_interfaces"
+        ).fetchall()
+        now = datetime.now(UTC).isoformat()
+        deleted = 0
+        updated = 0
+        for row in rows:
+            doc_ids: list[str] = list(json.loads(row["source_document_ids_json"]))
+            if doc_id not in doc_ids:
+                continue
+            remaining = [d for d in doc_ids if d != doc_id]
+            if not remaining:
+                self.conn.execute(
+                    "DELETE FROM ontology_interfaces WHERE name = ?", (row["name"],)
+                )
+                deleted += 1
+            else:
+                self.conn.execute(
+                    """
+                    UPDATE ontology_interfaces
+                    SET source_document_ids_json = ?, updated_at = ?
+                    WHERE name = ?
+                    """,
+                    (json.dumps(remaining, ensure_ascii=False), now, row["name"]),
+                )
+                updated += 1
+        return {"deleted": deleted, "updated": updated}
+
+    def cleanup_interfaces_for_document(self, doc_id: str) -> dict[str, int]:
+        """Retract doc_id provenance from OntologyInterfaces and GC orphaned definitions."""
+        with self._lock, self.conn:
+            return self._cleanup_interfaces_for_document_unlocked(doc_id)
+
+    # -- Palantir Ontology ValueTypes --
+
+    def upsert_value_type(self, value_type: OntologyValueType) -> OntologyValueType:
+        """Insert or update a first-class OntologyValueType definition."""
+        now = datetime.now(UTC)
+        normalized = value_type.model_copy(
+            update={
+                "id": value_type.id or value_type.name,
+                "api_name": value_type.api_name or value_type.name,
+                "display_name": value_type.display_name or value_type.name,
+                "updated_at": now,
+            }
+        )
+        domain_api_names = list(normalized.domain_api_names)
+        domain = normalized.domain
+        if domain and domain not in domain_api_names:
+            domain_api_names = [domain, *domain_api_names]
+        elif not domain and domain_api_names:
+            domain = domain_api_names[0]
+        normalized = normalized.model_copy(
+            update={"domain": domain, "domain_api_names": domain_api_names}
+        )
+        with self._lock, self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO ontology_value_types (
+                    name, id, api_name, display_name, domain, domain_api_names_json,
+                    description, base_type, permissible_values_json,
+                    source_document_ids_json, version, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(name) DO UPDATE SET
+                    id=excluded.id,
+                    api_name=excluded.api_name,
+                    display_name=excluded.display_name,
+                    domain=excluded.domain,
+                    domain_api_names_json=excluded.domain_api_names_json,
+                    description=excluded.description,
+                    base_type=excluded.base_type,
+                    permissible_values_json=excluded.permissible_values_json,
+                    source_document_ids_json=excluded.source_document_ids_json,
+                    version=excluded.version,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    normalized.name,
+                    normalized.id,
+                    normalized.api_name,
+                    normalized.display_name,
+                    normalized.domain,
+                    json.dumps(normalized.domain_api_names, ensure_ascii=False),
+                    normalized.description,
+                    normalized.base_type or "string",
+                    json.dumps(
+                        [opt.model_dump() for opt in normalized.permissible_values],
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(normalized.source_document_ids, ensure_ascii=False),
+                    int(normalized.version),
+                    normalized.created_at.isoformat(),
+                    normalized.updated_at.isoformat(),
+                ),
+            )
+        return normalized
+
+    def get_value_type(self, name: str) -> OntologyValueType | None:
+        """Fetch an OntologyValueType by name, api_name, or id."""
+        key = (name or "").strip()
+        if not key:
+            return None
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT * FROM ontology_value_types
+                WHERE name = ? OR api_name = ? OR id = ?
+                LIMIT 1
+                """,
+                (key, key, key),
+            ).fetchone()
+        return _row_to_ontology_value_type(row) if row else None
+
+    def list_value_types(
+        self,
+        *,
+        domain: str | None = None,
+        document_id: str | None = None,
+    ) -> list[OntologyValueType]:
+        """List stored OntologyValueTypes, optionally filtered by domain or source document_id."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM ontology_value_types ORDER BY name ASC"
+            ).fetchall()
+        items = [_row_to_ontology_value_type(r) for r in rows]
+        if domain and domain.strip():
+            dom = domain.strip()
+            items = [
+                it for it in items if it.domain == dom or dom in it.domain_api_names
+            ]
+        if document_id and document_id.strip():
+            did = document_id.strip()
+            items = [it for it in items if did in it.source_document_ids]
+        return items
+
+    def delete_value_type(self, name: str) -> bool:
+        """Delete an OntologyValueType by name, api_name, or id."""
+        key = (name or "").strip()
+        if not key:
+            return False
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                "DELETE FROM ontology_value_types WHERE name = ? OR api_name = ? OR id = ?",
+                (key, key, key),
+            )
+        return cur.rowcount > 0
+
+    def _cleanup_value_types_for_document_unlocked(self, doc_id: str) -> dict[str, int]:
+        rows = self.conn.execute(
+            "SELECT name, source_document_ids_json FROM ontology_value_types"
+        ).fetchall()
+        now = datetime.now(UTC).isoformat()
+        deleted = 0
+        updated = 0
+        for row in rows:
+            doc_ids: list[str] = list(json.loads(row["source_document_ids_json"]))
+            if doc_id not in doc_ids:
+                continue
+            remaining = [d for d in doc_ids if d != doc_id]
+            if not remaining:
+                self.conn.execute(
+                    "DELETE FROM ontology_value_types WHERE name = ?", (row["name"],)
+                )
+                deleted += 1
+            else:
+                self.conn.execute(
+                    """
+                    UPDATE ontology_value_types
+                    SET source_document_ids_json = ?, updated_at = ?
+                    WHERE name = ?
+                    """,
+                    (json.dumps(remaining, ensure_ascii=False), now, row["name"]),
+                )
+                updated += 1
+        return {"deleted": deleted, "updated": updated}
+
+    def cleanup_value_types_for_document(self, doc_id: str) -> dict[str, int]:
+        """Retract doc_id provenance from OntologyValueTypes and GC orphaned definitions."""
+        with self._lock, self.conn:
+            return self._cleanup_value_types_for_document_unlocked(doc_id)
 
     # -- Conversations --
 

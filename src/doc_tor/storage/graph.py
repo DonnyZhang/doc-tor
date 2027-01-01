@@ -22,8 +22,10 @@ from doc_tor.models.ontology import (
     LinkTypeDefinition,
     OntologyConstraint,
     OntologyEvolutionEvent,
+    OntologyInterface,
     OntologyRule,
     OntologyType,
+    OntologyValueType,
     PropertyFact,
     PropertySpec,
     RelationLink,
@@ -292,6 +294,16 @@ def _row_to_type(row: sqlite3.Row) -> OntologyType:
         ),
         properties=props,
         allowed_relations=json.loads(row["allowed_relations_json"]),
+        implements=(
+            json.loads(row["implements_json"])
+            if "implements_json" in keys and row["implements_json"]
+            else []
+        ),
+        parent_type=(
+            str(row["parent_type"])
+            if "parent_type" in keys and row["parent_type"]
+            else None
+        ),
         domain_api_names=(
             json.loads(row["domain_api_names_json"])
             if "domain_api_names_json" in keys and row["domain_api_names_json"]
@@ -556,10 +568,10 @@ class OntologyGraphStore:
                 """
                 INSERT INTO ontology_types (
                     name, api_name, display_name, description, primary_key, title_property,
-                    properties_json, allowed_relations_json, domain_api_names_json,
-                    source_doc_ids_json, status, locked, version, updated_at
+                    properties_json, allowed_relations_json, implements_json, parent_type,
+                    domain_api_names_json, source_doc_ids_json, status, locked, version, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(name) DO UPDATE SET
                     api_name=excluded.api_name,
                     display_name=excluded.display_name,
@@ -568,6 +580,8 @@ class OntologyGraphStore:
                     title_property=excluded.title_property,
                     properties_json=excluded.properties_json,
                     allowed_relations_json=excluded.allowed_relations_json,
+                    implements_json=excluded.implements_json,
+                    parent_type=excluded.parent_type,
                     domain_api_names_json=excluded.domain_api_names_json,
                     source_doc_ids_json=excluded.source_doc_ids_json,
                     status=excluded.status,
@@ -586,6 +600,8 @@ class OntologyGraphStore:
                         [p.model_dump() for p in normalized.properties], ensure_ascii=False
                     ),
                     json.dumps(normalized.allowed_relations, ensure_ascii=False),
+                    json.dumps(normalized.implements, ensure_ascii=False),
+                    normalized.parent_type,
                     json.dumps(normalized.domain_api_names, ensure_ascii=False),
                     json.dumps(normalized.source_doc_ids, ensure_ascii=False),
                     normalized.status,
@@ -612,6 +628,58 @@ class OntologyGraphStore:
         if domain:
             return [t for t in types if domain in t.domain_api_names]
         return types
+
+    # -- Palantir Ontology Interfaces --
+
+    def upsert_interface(self, interface: OntologyInterface) -> OntologyInterface:
+        persisted = self.db.upsert_interface(interface)
+        with self.db.lock:
+            self._invalidate_cache()
+        return persisted
+
+    def get_interface(self, name: str) -> OntologyInterface | None:
+        return self.db.get_interface(name)
+
+    def list_interfaces(
+        self,
+        *,
+        domain: str | None = None,
+        document_id: str | None = None,
+    ) -> list[OntologyInterface]:
+        return self.db.list_interfaces(domain=domain, document_id=document_id)
+
+    def delete_interface(self, name: str) -> bool:
+        deleted = self.db.delete_interface(name)
+        if deleted:
+            with self.db.lock:
+                self._invalidate_cache()
+        return deleted
+
+    # -- Palantir Ontology ValueTypes --
+
+    def upsert_value_type(self, value_type: OntologyValueType) -> OntologyValueType:
+        persisted = self.db.upsert_value_type(value_type)
+        with self.db.lock:
+            self._invalidate_cache()
+        return persisted
+
+    def get_value_type(self, name: str) -> OntologyValueType | None:
+        return self.db.get_value_type(name)
+
+    def list_value_types(
+        self,
+        *,
+        domain: str | None = None,
+        document_id: str | None = None,
+    ) -> list[OntologyValueType]:
+        return self.db.list_value_types(domain=domain, document_id=document_id)
+
+    def delete_value_type(self, name: str) -> bool:
+        deleted = self.db.delete_value_type(name)
+        if deleted:
+            with self.db.lock:
+                self._invalidate_cache()
+        return deleted
 
     # -- Dynamic Business Domains --
 
@@ -2283,7 +2351,19 @@ class OntologyGraphStore:
                     )
                     updated_entities += 1
 
-            if deleted_facts or deleted_links or deleted_entities or updated_entities:
+            iface_cleanup = self.db._cleanup_interfaces_for_document_unlocked(doc_id)
+            vt_cleanup = self.db._cleanup_value_types_for_document_unlocked(doc_id)
+
+            if (
+                deleted_facts
+                or deleted_links
+                or deleted_entities
+                or updated_entities
+                or iface_cleanup["deleted"]
+                or iface_cleanup["updated"]
+                or vt_cleanup["deleted"]
+                or vt_cleanup["updated"]
+            ):
                 self._invalidate_cache()
 
         return {
@@ -2291,6 +2371,10 @@ class OntologyGraphStore:
             "deleted_links": deleted_links,
             "deleted_entities": deleted_entities,
             "updated_entities": updated_entities,
+            "deleted_interfaces": iface_cleanup["deleted"],
+            "updated_interfaces": iface_cleanup["updated"],
+            "deleted_value_types": vt_cleanup["deleted"],
+            "updated_value_types": vt_cleanup["updated"],
         }
 
     def export_graph_dict(self, scope: str | None = None) -> dict[str, Any]:
@@ -2328,6 +2412,8 @@ class OntologyGraphStore:
             "entities",
             "entity_links",
             "ontology_types",
+            "ontology_interfaces",
+            "ontology_value_types",
             "entity_property_facts",
             "entities_fts",
             "entity_vectors",

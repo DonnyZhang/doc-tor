@@ -25,11 +25,14 @@ from doc_tor.models.ontology import (
     LinkTypeDefinition,
     OntologyConstraint,
     OntologyEvolutionEvent,
+    OntologyInterface,
     OntologyRule,
     OntologyType,
+    OntologyValueType,
     PropertyFact,
     PropertySpec,
     RelationLink,
+    ValueTypeOption,
 )
 from doc_tor.ontology.linkml import validate_linkml_schema
 from doc_tor.storage.graph import (
@@ -210,6 +213,8 @@ class LinkMLImportResult(BaseModel):
     domains: list[str] = Field(default_factory=list)
     domains_created: int = 0
     object_types_upserted: int = 0
+    interfaces_upserted: int = 0
+    value_types_upserted: int = 0
     link_types_upserted: int = 0
     entities_upserted: int = 0
     entities_merged: int = 0
@@ -851,6 +856,157 @@ def _collect_schema_slot_defs(
     return ordered_slot_names, merged_usage, inline_attributes
 
 
+def _is_interface_class(cls_name: str, cls_def: Any) -> bool:
+    """Return True when a LinkML class represents a Palantir Interface (abstract or mixin)."""
+    if not cls_name or cls_name in _HELPER_CLASS_NAMES:
+        return False
+    if not isinstance(cls_def, dict):
+        return False
+    if bool(cls_def.get("tree_root")):
+        return False
+    return bool(cls_def.get("abstract")) or bool(cls_def.get("mixin"))
+
+
+def _collect_direct_slot_defs(
+    cls_name: str,
+    classes_dict: dict[str, Any],
+) -> tuple[list[str], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Collect slots, slot_usage, and inline attributes declared directly on ``cls_name``."""
+    cdef = classes_dict.get(cls_name)
+    if not isinstance(cdef, dict):
+        return [], {}, {}
+
+    ordered_slot_names: list[str] = []
+    merged_usage: dict[str, dict[str, Any]] = {}
+    inline_attributes: dict[str, dict[str, Any]] = {}
+
+    for s_name in cdef.get("slots") or []:
+        s_str = str(s_name).strip()
+        if s_str and s_str not in ordered_slot_names:
+            ordered_slot_names.append(s_str)
+    slot_usage = cdef.get("slot_usage")
+    if isinstance(slot_usage, dict):
+        for u_name, u_def in slot_usage.items():
+            u_str = str(u_name).strip()
+            if not u_str:
+                continue
+            if u_str not in ordered_slot_names:
+                ordered_slot_names.append(u_str)
+            if isinstance(u_def, dict):
+                merged_usage[u_str] = dict(u_def)
+    attrs = cdef.get("attributes")
+    if isinstance(attrs, dict):
+        for a_name, a_def in attrs.items():
+            a_str = str(a_name).strip()
+            if not a_str:
+                continue
+            if a_str not in ordered_slot_names:
+                ordered_slot_names.append(a_str)
+            if isinstance(a_def, dict):
+                inline_attributes[a_str] = dict(a_def)
+
+    return ordered_slot_names, merged_usage, inline_attributes
+
+
+def _resolve_interface_extends(
+    cls_name: str,
+    classes_dict: dict[str, Any],
+    interface_class_names: set[str],
+) -> list[str]:
+    """Return direct parent interface names declared via ``is_a`` or ``mixins``."""
+    cdef = classes_dict.get(cls_name)
+    if not isinstance(cdef, dict):
+        return []
+    extends: list[str] = []
+    parent = cdef.get("is_a")
+    if isinstance(parent, str):
+        p_name = parent.strip()
+        if (
+            p_name
+            and p_name != cls_name
+            and p_name not in _HELPER_CLASS_NAMES
+            and (p_name in interface_class_names or isinstance(classes_dict.get(p_name), dict))
+        ):
+            extends.append(p_name)
+    raw_mixins = cdef.get("mixins")
+    mixin_candidates: list[str] = []
+    if isinstance(raw_mixins, list):
+        mixin_candidates = [str(m or "").strip() for m in raw_mixins]
+    elif isinstance(raw_mixins, str):
+        mixin_candidates = [raw_mixins.strip()]
+    for mx_name in mixin_candidates:
+        if (
+            mx_name
+            and mx_name != cls_name
+            and mx_name not in _HELPER_CLASS_NAMES
+            and mx_name not in extends
+        ):
+            extends.append(mx_name)
+    return extends
+
+
+def _resolve_class_hierarchy(
+    cls_name: str,
+    classes_dict: dict[str, Any],
+    interface_class_names: set[str],
+) -> tuple[list[str], str | None]:
+    """Resolve ``(implements, parent_type)`` for a concrete LinkML class.
+
+    ``parent_type`` is set when ``is_a`` points to another concrete (non-abstract, non-mixin,
+    non-helper) LinkML class. ``implements`` collects all Interface names inherited directly or
+    transitively through ``is_a`` and ``mixins`` in deterministic direct-first order.
+    """
+    cdef = classes_dict.get(cls_name)
+    if not isinstance(cdef, dict):
+        return [], None
+
+    parent_type: str | None = None
+    raw_is_a = cdef.get("is_a")
+    if isinstance(raw_is_a, str):
+        p_name = raw_is_a.strip()
+        if (
+            p_name
+            and p_name != cls_name
+            and p_name not in _HELPER_CLASS_NAMES
+            and p_name not in interface_class_names
+        ):
+            p_def = classes_dict.get(p_name)
+            if not (isinstance(p_def, dict) and bool(p_def.get("tree_root"))):
+                parent_type = p_name
+
+    implements: list[str] = []
+    visited: set[str] = {cls_name}
+    queue: list[tuple[str, bool]] = []
+
+    def _enqueue_parents(target: str) -> None:
+        tdef = classes_dict.get(target)
+        if not isinstance(tdef, dict):
+            return
+        t_is_a = tdef.get("is_a")
+        if isinstance(t_is_a, str) and t_is_a.strip():
+            queue.append((t_is_a.strip(), False))
+        t_mixins = tdef.get("mixins")
+        if isinstance(t_mixins, list):
+            for mx in t_mixins:
+                mx_name = str(mx or "").strip()
+                if mx_name:
+                    queue.append((mx_name, True))
+        elif isinstance(t_mixins, str) and t_mixins.strip():
+            queue.append((t_mixins.strip(), True))
+
+    _enqueue_parents(cls_name)
+    while queue:
+        anc_name, from_mixin = queue.pop(0)
+        if not anc_name or anc_name in visited or anc_name in _HELPER_CLASS_NAMES:
+            continue
+        visited.add(anc_name)
+        if (anc_name in interface_class_names or from_mixin) and anc_name not in implements:
+            implements.append(anc_name)
+        _enqueue_parents(anc_name)
+
+    return implements, parent_type
+
+
 _EMBEDDED_BUNDLE_META_KEYS: tuple[str, ...] = (
     "document_id",
     "document_title",
@@ -1272,27 +1428,130 @@ class LinkMLImporter:
                         observed_prop_counts.get((e_type, nk), 0) + 1
                     )
 
-        # 2. ObjectTypes (OntologyType)
+        # 2. ValueTypes (OntologyValueType), Interfaces (OntologyInterface), & ObjectTypes
+        value_types_upserted = 0
+        for parsed_enum in extract_schema_enums(schema_dict):
+            vt_name = str(parsed_enum.get("name") or "").strip()
+            if not vt_name:
+                continue
+            incoming_opts = [
+                ValueTypeOption(
+                    value=str(v.get("text") or "").strip(),
+                    description=str(v.get("description") or "").strip(),
+                    meaning=str(v.get("meaning") or "").strip(),
+                )
+                for v in parsed_enum.get("values") or []
+                if str(v.get("text") or "").strip()
+            ]
+            existing_vt = self.graph_store.get_value_type(vt_name)
+            merged_vt = self._merge_ontology_value_type(
+                vt_name=vt_name,
+                incoming_description=str(parsed_enum.get("description") or "").strip(),
+                incoming_options=incoming_opts,
+                target_domains=list(domain_api_names),
+                doc_id=doc_id,
+                existing_vt=existing_vt,
+            )
+            self.graph_store.upsert_value_type(merged_vt)
+            value_types_upserted += 1
+
         object_types_upserted = 0
+        interfaces_upserted = 0
         imported_object_types: list[str] = []
         type_domains_map: dict[str, list[str]] = {}
         slot_units_by_class: dict[tuple[str, str], str] = {}
         type_initial_existing: dict[str, OntologyType | None] = {}
         schema_link_types_meta: dict[str, dict[str, Any]] = {}
 
-        # Determine all classes to import from schema + any undeclared instantiated entity types
+        interface_class_names: set[str] = {
+            str(cls_name).strip()
+            for cls_name, cls_def in classes_dict.items()
+            if _is_interface_class(str(cls_name).strip(), cls_def)
+        }
+
+        for cls_name, cls_def in classes_dict.items():
+            iface_key = str(cls_name).strip()
+            if not iface_key or iface_key not in interface_class_names:
+                continue
+            iface_mapping = cls_def if isinstance(cls_def, dict) else {}
+            iface_ann = (
+                iface_mapping.get("annotations")
+                if isinstance(iface_mapping.get("annotations"), dict)
+                else {}
+            )
+            iface_domains = class_domain_map.get(iface_key) or list(domain_api_names)
+            iface_specs, iface_rel_names, iface_rel_defs = (
+                self._build_property_specs_and_relations_for_class(
+                    cls_name=iface_key,
+                    classes_dict=classes_dict,
+                    slots_dict=slots_dict,
+                    enums_dict=enums_dict,
+                    default_range=default_range,
+                    observed_prop_counts=observed_prop_counts,
+                    direct_only=True,
+                )
+            )
+            for rel_def in iface_rel_defs:
+                rel_api = rel_def["api_name"]
+                entry = schema_link_types_meta.setdefault(
+                    rel_api,
+                    {
+                        "src_types": set(),
+                        "tgt_types": set(),
+                        "statuses": {LinkStatus.ACTIVE.value},
+                        "descriptions": [],
+                        "display_names": [],
+                        "cardinalities": set(),
+                        "domains": set(),
+                    },
+                )
+                entry["src_types"].add(iface_key)
+                entry["tgt_types"].add(rel_def["target_class"])
+                entry["cardinalities"].add(rel_def["cardinality"])
+                entry["domains"].update(iface_domains)
+                if rel_def["description"]:
+                    entry["descriptions"].append(rel_def["description"])
+                if rel_def["display_name"]:
+                    entry["display_names"].append(rel_def["display_name"])
+
+            iface_extends = _resolve_interface_extends(
+                iface_key, classes_dict, interface_class_names
+            )
+            existing_iface = self.graph_store.get_interface(iface_key)
+            iface_display = (
+                str(
+                    iface_ann.get("doc_tor_display_name") or iface_mapping.get("title") or ""
+                ).strip()
+                or (existing_iface.display_name if existing_iface else iface_key)
+            )
+            merged_iface = self._merge_ontology_interface(
+                iface_name=iface_key,
+                display_name=iface_display,
+                incoming_description=str(iface_mapping.get("description") or "").strip(),
+                incoming_specs=iface_specs,
+                incoming_relations=iface_rel_names,
+                incoming_extends=iface_extends,
+                target_domains=iface_domains,
+                doc_id=doc_id,
+                existing_iface=existing_iface,
+            )
+            self.graph_store.upsert_interface(merged_iface)
+            interfaces_upserted += 1
+
+        # Determine all concrete ObjectType classes + any undeclared instantiated entity types
         candidate_class_names: list[str] = []
         for cls_name, cls_def in classes_dict.items():
             cls_key = str(cls_name).strip()
             if not cls_key:
                 continue
             cls_mapping = cls_def if isinstance(cls_def, dict) else {}
-            is_helper = (
+            is_helper_or_interface = (
                 cls_key in _HELPER_CLASS_NAMES
                 or bool(cls_mapping.get("tree_root"))
                 or bool(cls_mapping.get("abstract"))
+                or bool(cls_mapping.get("mixin"))
             )
-            if is_helper and cls_key not in instantiated_types:
+            if is_helper_or_interface and cls_key not in instantiated_types:
                 continue
             candidate_class_names.append(cls_key)
 
@@ -1349,6 +1608,10 @@ class LinkMLImporter:
                 if spec.unit:
                     slot_units_by_class[(cls_name, normalize_property_key(spec.name))] = spec.unit
 
+            incoming_implements, incoming_parent_type = _resolve_class_hierarchy(
+                cls_name, classes_dict, interface_class_names
+            )
+
             existing_type = self.graph_store.get_type(cls_name)
             type_initial_existing[cls_name] = existing_type
             display_name = (
@@ -1363,6 +1626,8 @@ class LinkMLImporter:
                 incoming_description=incoming_desc,
                 incoming_specs=incoming_specs,
                 incoming_relations=schema_rel_names,
+                incoming_implements=incoming_implements,
+                incoming_parent_type=incoming_parent_type,
                 target_domains=cls_domains,
                 doc_id=doc_id,
                 existing_type=existing_type,
@@ -1948,7 +2213,8 @@ class LinkMLImporter:
                 target_api_name=schema_name,
                 summary=(
                     f"Imported LinkML package '{schema_name}' ({len(domain_api_names)} domain(s), "
-                    f"{object_types_upserted} object type(s), {entities_upserted} entity(ies), "
+                    f"{object_types_upserted} object type(s), {interfaces_upserted} interface(s), "
+                    f"{value_types_upserted} value type(s), {entities_upserted} entity(ies), "
                     f"{links_upserted} link(s), {rules_upserted} rule(s), "
                     f"{constraints_upserted} constraint(s))."
                 ),
@@ -1958,6 +2224,8 @@ class LinkMLImporter:
                     "domains": domain_api_names,
                     "domains_created": domains_created,
                     "object_types_upserted": object_types_upserted,
+                    "interfaces_upserted": interfaces_upserted,
+                    "value_types_upserted": value_types_upserted,
                     "link_types_upserted": link_types_upserted,
                     "entities_upserted": entities_upserted,
                     "entities_merged": entities_merged,
@@ -1980,6 +2248,8 @@ class LinkMLImporter:
             domains=domain_api_names,
             domains_created=domains_created,
             object_types_upserted=object_types_upserted,
+            interfaces_upserted=interfaces_upserted,
+            value_types_upserted=value_types_upserted,
             link_types_upserted=link_types_upserted,
             entities_upserted=entities_upserted,
             entities_merged=entities_merged,
@@ -2021,12 +2291,15 @@ class LinkMLImporter:
                 t.display_name,
                 t.description,
                 sorted(t.allowed_relations),
+                list(t.implements),
+                t.parent_type or "",
                 sorted(t.domain_api_names),
                 sorted(t.source_doc_ids),
                 sorted(
                     (
                         p.name,
                         p.value_type,
+                        p.value_type_name or "",
                         p.description,
                         bool(p.required),
                         p.unit,
@@ -2042,6 +2315,52 @@ class LinkMLImporter:
                 ),
             )
             for t in self.graph_store.list_types()
+        )
+        interfaces = sorted(
+            (
+                iface.name,
+                iface.display_name,
+                iface.domain,
+                sorted(iface.domain_api_names),
+                iface.description,
+                sorted(iface.allowed_relations),
+                list(iface.extends),
+                sorted(iface.source_document_ids),
+                sorted(
+                    (
+                        p.name,
+                        p.value_type,
+                        p.value_type_name or "",
+                        p.description,
+                        bool(p.required),
+                        p.unit,
+                        p.min_value,
+                        p.max_value,
+                        sorted(p.enum_values),
+                        p.pattern,
+                        bool(p.multivalued),
+                        list(p.examples),
+                    )
+                    for p in iface.properties
+                ),
+            )
+            for iface in self.graph_store.list_interfaces()
+        )
+        value_types = sorted(
+            (
+                vt.name,
+                vt.display_name,
+                vt.domain,
+                sorted(vt.domain_api_names),
+                vt.description,
+                vt.base_type,
+                sorted(
+                    (opt.value, opt.description, opt.meaning)
+                    for opt in vt.permissible_values
+                ),
+                sorted(vt.source_document_ids),
+            )
+            for vt in self.graph_store.list_value_types()
         )
         link_types = sorted(
             (
@@ -2133,6 +2452,8 @@ class LinkMLImporter:
                 "doc_domains": doc_domains,
                 "domains": domains,
                 "types": types,
+                "interfaces": interfaces,
+                "value_types": value_types,
                 "link_types": link_types,
                 "entities": entities,
                 "links": links,
@@ -2303,10 +2624,16 @@ class LinkMLImporter:
         enums_dict: dict[str, Any],
         default_range: str,
         observed_prop_counts: dict[tuple[str, str], int],
+        direct_only: bool = False,
     ) -> tuple[list[PropertySpec], list[str], list[dict[str, Any]]]:
-        ordered_slot_names, merged_usage, inline_attributes = _collect_schema_slot_defs(
-            cls_name, classes_dict, slots_dict
-        )
+        if direct_only:
+            ordered_slot_names, merged_usage, inline_attributes = _collect_direct_slot_defs(
+                cls_name, classes_dict
+            )
+        else:
+            ordered_slot_names, merged_usage, inline_attributes = _collect_schema_slot_defs(
+                cls_name, classes_dict, slots_dict
+            )
 
         specs: list[PropertySpec] = []
         schema_relations: list[str] = []
@@ -2367,9 +2694,11 @@ class LinkMLImporter:
                 continue
 
             enum_values: list[str] = []
+            value_type_name: str | None = None
             if rng in enums_dict:
                 enum_values = _extract_enum_values(enums_dict.get(rng))
                 value_type = "enum"
+                value_type_name = rng
             else:
                 value_type = _RANGE_TO_VALUE_TYPE.get(rng.lower(), rng or "string")
 
@@ -2392,6 +2721,7 @@ class LinkMLImporter:
                 PropertySpec(
                     name=slot_name,
                     value_type=value_type,
+                    value_type_name=value_type_name,
                     description=description,
                     required=required,
                     unit=unit,
@@ -2429,35 +2759,14 @@ class LinkMLImporter:
         return specs, schema_relations
 
     @staticmethod
-    def _merge_ontology_type(
-        *,
-        cls_name: str,
-        display_name: str,
-        incoming_description: str,
+    def _merge_property_spec_lists(
+        existing_props: list[PropertySpec],
         incoming_specs: list[PropertySpec],
-        incoming_relations: list[str],
-        target_domains: list[str],
-        doc_id: str,
-        existing_type: OntologyType | None,
-    ) -> OntologyType:
-        if existing_type is None:
-            return OntologyType(
-                name=cls_name,
-                api_name=cls_name,
-                display_name=display_name or cls_name,
-                description=incoming_description,
-                properties=sorted(incoming_specs, key=lambda p: p.name.lower()),
-                allowed_relations=sorted(set(incoming_relations)),
-                domain_api_names=sorted(set(target_domains)),
-                source_doc_ids=[doc_id],
-                status="active",
-                locked=False,
-                version=1,
-            )
-
-        already_from_doc = doc_id in existing_type.source_doc_ids
+        *,
+        already_from_doc: bool,
+    ) -> tuple[list[PropertySpec], bool]:
         merged_props_map: dict[str, PropertySpec] = {
-            normalize_property_key(p.name): p for p in existing_type.properties
+            normalize_property_key(p.name): p for p in existing_props
         }
         props_changed = False
 
@@ -2473,6 +2782,7 @@ class LinkMLImporter:
                     if (prev.value_type == "string" and inc.value_type != "string")
                     else prev.value_type
                 )
+                new_vtype_name = prev.value_type_name or inc.value_type_name
                 new_desc = prev.description or inc.description
                 new_req = prev.required or inc.required
                 new_unit = prev.unit or inc.unit
@@ -2490,6 +2800,7 @@ class LinkMLImporter:
                 updated_spec = prev.model_copy(
                     update={
                         "value_type": new_vtype,
+                        "value_type_name": new_vtype_name,
                         "description": new_desc,
                         "required": new_req,
                         "unit": new_unit,
@@ -2506,8 +2817,51 @@ class LinkMLImporter:
                     props_changed = True
                 merged_props_map[nk] = updated_spec
 
-        merged_props = sorted(merged_props_map.values(), key=lambda p: p.name.lower())
+        return sorted(merged_props_map.values(), key=lambda p: p.name.lower()), props_changed
+
+    @classmethod
+    def _merge_ontology_type(
+        cls,
+        *,
+        cls_name: str,
+        display_name: str,
+        incoming_description: str,
+        incoming_specs: list[PropertySpec],
+        incoming_relations: list[str],
+        target_domains: list[str],
+        doc_id: str,
+        existing_type: OntologyType | None,
+        incoming_implements: list[str] | None = None,
+        incoming_parent_type: str | None = None,
+    ) -> OntologyType:
+        clean_implements = _merge_unique([], incoming_implements or [])
+        clean_parent = (incoming_parent_type or "").strip() or None
+        if existing_type is None:
+            return OntologyType(
+                name=cls_name,
+                api_name=cls_name,
+                display_name=display_name or cls_name,
+                description=incoming_description,
+                properties=sorted(incoming_specs, key=lambda p: p.name.lower()),
+                allowed_relations=sorted(set(incoming_relations)),
+                implements=clean_implements,
+                parent_type=clean_parent,
+                domain_api_names=sorted(set(target_domains)),
+                source_doc_ids=[doc_id],
+                status="active",
+                locked=False,
+                version=1,
+            )
+
+        already_from_doc = doc_id in existing_type.source_doc_ids
+        merged_props, props_changed = cls._merge_property_spec_lists(
+            existing_type.properties,
+            incoming_specs,
+            already_from_doc=already_from_doc,
+        )
         merged_rels = sorted(_merge_unique(existing_type.allowed_relations, incoming_relations))
+        merged_implements = _merge_unique(existing_type.implements, clean_implements)
+        new_parent_type = existing_type.parent_type or clean_parent
         merged_domains = sorted(_merge_unique(existing_type.domain_api_names, target_domains))
         merged_docs = _merge_unique(existing_type.source_doc_ids, [doc_id])
 
@@ -2524,6 +2878,8 @@ class LinkMLImporter:
         changed = (
             props_changed
             or merged_rels != existing_type.allowed_relations
+            or merged_implements != existing_type.implements
+            or new_parent_type != existing_type.parent_type
             or merged_domains != existing_type.domain_api_names
             or merged_docs != existing_type.source_doc_ids
             or new_display != existing_type.display_name
@@ -2535,9 +2891,167 @@ class LinkMLImporter:
                 "description": new_desc,
                 "properties": merged_props,
                 "allowed_relations": merged_rels,
+                "implements": merged_implements,
+                "parent_type": new_parent_type,
                 "domain_api_names": merged_domains,
                 "source_doc_ids": merged_docs,
                 "version": existing_type.version + (1 if changed else 0),
+            }
+        )
+
+    @classmethod
+    def _merge_ontology_interface(
+        cls,
+        *,
+        iface_name: str,
+        display_name: str,
+        incoming_description: str,
+        incoming_specs: list[PropertySpec],
+        incoming_relations: list[str],
+        incoming_extends: list[str],
+        target_domains: list[str],
+        doc_id: str,
+        existing_iface: OntologyInterface | None,
+    ) -> OntologyInterface:
+        sorted_domains = sorted(set(target_domains))
+        clean_extends = _merge_unique([], incoming_extends)
+        if existing_iface is None:
+            return OntologyInterface(
+                id=iface_name,
+                name=iface_name,
+                api_name=iface_name,
+                display_name=display_name or iface_name,
+                domain=sorted_domains[0] if sorted_domains else "",
+                domain_api_names=sorted_domains,
+                description=incoming_description,
+                properties=sorted(incoming_specs, key=lambda p: p.name.lower()),
+                allowed_relations=sorted(set(incoming_relations)),
+                extends=clean_extends,
+                source_document_ids=[doc_id],
+                version=1,
+            )
+
+        already_from_doc = doc_id in existing_iface.source_document_ids
+        merged_props, props_changed = cls._merge_property_spec_lists(
+            existing_iface.properties,
+            incoming_specs,
+            already_from_doc=already_from_doc,
+        )
+        merged_rels = sorted(_merge_unique(existing_iface.allowed_relations, incoming_relations))
+        merged_extends = _merge_unique(existing_iface.extends, clean_extends)
+        merged_domains = sorted(_merge_unique(existing_iface.domain_api_names, sorted_domains))
+        merged_domain = existing_iface.domain or (merged_domains[0] if merged_domains else "")
+        merged_docs = _merge_unique(existing_iface.source_document_ids, [doc_id])
+
+        new_display = existing_iface.display_name
+        if display_name and display_name != iface_name and (
+            not existing_iface.display_name or existing_iface.display_name == iface_name
+        ):
+            new_display = display_name
+        new_desc = existing_iface.description
+        if incoming_description and (
+            not existing_iface.description
+            or len(incoming_description) > len(existing_iface.description)
+        ):
+            new_desc = incoming_description
+
+        changed = (
+            props_changed
+            or merged_rels != existing_iface.allowed_relations
+            or merged_extends != existing_iface.extends
+            or merged_domains != existing_iface.domain_api_names
+            or merged_domain != existing_iface.domain
+            or merged_docs != existing_iface.source_document_ids
+            or new_display != existing_iface.display_name
+            or new_desc != existing_iface.description
+        )
+        return existing_iface.model_copy(
+            update={
+                "display_name": new_display,
+                "domain": merged_domain,
+                "domain_api_names": merged_domains,
+                "description": new_desc,
+                "properties": merged_props,
+                "allowed_relations": merged_rels,
+                "extends": merged_extends,
+                "source_document_ids": merged_docs,
+                "version": existing_iface.version + (1 if changed else 0),
+            }
+        )
+
+    @staticmethod
+    def _merge_ontology_value_type(
+        *,
+        vt_name: str,
+        incoming_description: str,
+        incoming_options: list[ValueTypeOption],
+        target_domains: list[str],
+        doc_id: str,
+        existing_vt: OntologyValueType | None,
+    ) -> OntologyValueType:
+        sorted_domains = sorted(set(target_domains))
+        if existing_vt is None:
+            return OntologyValueType(
+                id=vt_name,
+                name=vt_name,
+                api_name=vt_name,
+                display_name=vt_name,
+                domain=sorted_domains[0] if sorted_domains else "",
+                domain_api_names=sorted_domains,
+                description=incoming_description,
+                base_type="string",
+                permissible_values=list(incoming_options),
+                source_document_ids=[doc_id],
+                version=1,
+            )
+
+        opts_by_val: dict[str, ValueTypeOption] = {
+            opt.value: opt for opt in existing_vt.permissible_values
+        }
+        opts_order = [opt.value for opt in existing_vt.permissible_values]
+        opts_changed = False
+        for inc in incoming_options:
+            prev = opts_by_val.get(inc.value)
+            if prev is None:
+                opts_by_val[inc.value] = inc
+                opts_order.append(inc.value)
+                opts_changed = True
+            else:
+                new_desc = prev.description or inc.description
+                new_meaning = prev.meaning or inc.meaning
+                updated_opt = prev.model_copy(
+                    update={"description": new_desc, "meaning": new_meaning}
+                )
+                if updated_opt != prev:
+                    opts_changed = True
+                opts_by_val[inc.value] = updated_opt
+
+        merged_opts = [opts_by_val[val] for val in opts_order]
+        merged_domains = sorted(_merge_unique(existing_vt.domain_api_names, sorted_domains))
+        merged_domain = existing_vt.domain or (merged_domains[0] if merged_domains else "")
+        merged_docs = _merge_unique(existing_vt.source_document_ids, [doc_id])
+        new_desc = existing_vt.description
+        if incoming_description and (
+            not existing_vt.description
+            or len(incoming_description) > len(existing_vt.description)
+        ):
+            new_desc = incoming_description
+
+        changed = (
+            opts_changed
+            or merged_domains != existing_vt.domain_api_names
+            or merged_domain != existing_vt.domain
+            or merged_docs != existing_vt.source_document_ids
+            or new_desc != existing_vt.description
+        )
+        return existing_vt.model_copy(
+            update={
+                "domain": merged_domain,
+                "domain_api_names": merged_domains,
+                "description": new_desc,
+                "permissible_values": merged_opts,
+                "source_document_ids": merged_docs,
+                "version": existing_vt.version + (1 if changed else 0),
             }
         )
 
@@ -2938,7 +3452,11 @@ class LinkMLImporter:
                 if not cls_key or cls_key in _HELPER_CLASS_NAMES:
                     continue
                 cls_mapping = cls_def if isinstance(cls_def, dict) else {}
-                if bool(cls_mapping.get("tree_root")) or bool(cls_mapping.get("abstract")):
+                if (
+                    bool(cls_mapping.get("tree_root"))
+                    or bool(cls_mapping.get("abstract"))
+                    or bool(cls_mapping.get("mixin"))
+                ):
                     continue
 
                 ordered_slot_names, merged_usage, inline_attributes = _collect_schema_slot_defs(

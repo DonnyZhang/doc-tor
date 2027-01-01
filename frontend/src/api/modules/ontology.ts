@@ -76,11 +76,15 @@ export interface ObjectSetPipelinePayload {
 
 export interface SimulateChangePayload {
   entity?: string | null;
+  entity_id?: string | null;
   object_type?: string;
   domain?: string | null;
+  properties?: Record<string, unknown>;
   set_properties?: Record<string, unknown>;
+  links?: SimulateLinkChange[];
   add_links?: SimulateLinkChange[];
   remove_links?: SimulateLinkChange[];
+  include_inherited?: boolean;
 }
 
 export interface LinkQueryPayload {

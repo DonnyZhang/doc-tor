@@ -1,4 +1,4 @@
-"""Regression tests for persisted LinkML packages, rich TBox dissection, and v2 filters."""
+"""Regression tests for persisted LinkML packages, rich schema dissection, and v2 filters."""
 
 from __future__ import annotations
 
@@ -209,7 +209,7 @@ def test_schema_only_drive_auto_import_persists_linkml_and_populates_endpoints(
     app = _make_app(tmp_path)
     with TestClient(app) as client:
         kb = app.state.kb
-        assert kb.db.schema_version() == SCHEMA_VERSION == 11
+        assert kb.db.schema_version() == SCHEMA_VERSION == 12
 
         watch = kb.drive.create_watch(
             name="Bond Watch",
@@ -276,7 +276,7 @@ def test_schema_only_drive_auto_import_persists_linkml_and_populates_endpoints(
         assert resp_dl.status_code == 200
         assert "BondTrade" in resp_dl.text
 
-        # 4. GET /api/v1/documents/{doc_id}/dissection returns full TBox even with 0 entities
+        # 4. GET /api/v1/documents/{doc_id}/dissection returns full schema with 0 instances
         resp_dissect = client.get(f"/api/v1/documents/{doc_id}/dissection")
         assert resp_dissect.status_code == 200
         dissect = resp_dissect.json()

@@ -770,7 +770,7 @@ def test_v10_migration_deduplicates_legacy_watches_links_and_facts(tmp_path: Pat
     try:
         assert upgraded.schema_version() == 9
         upgraded.initialize()
-        assert upgraded.schema_version() == SCHEMA_VERSION == 11
+        assert upgraded.schema_version() == SCHEMA_VERSION == 12
 
         # 验证重复 watch 被禁用并清空 resolved_folder_id，原同步项已迁移至 w_keep
         w_keep = upgraded.get_drive_watch("w_keep")

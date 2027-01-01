@@ -4,7 +4,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from doc_tor.models.document import utc_now
 
@@ -23,10 +23,11 @@ class LinkStatus(StrEnum):
 
 
 class PropertySpec(BaseModel):
-    """Definition of a property on an ontology ObjectType / entity class."""
+    """Definition of a property on an ontology ObjectType or Interface."""
 
     name: str
     value_type: str = "string"
+    value_type_name: str | None = None
     description: str = ""
     required: bool = False
     unit: str = ""
@@ -37,6 +38,89 @@ class PropertySpec(BaseModel):
     pattern: str = ""
     multivalued: bool = False
     examples: list[str] = Field(default_factory=list)
+
+
+class ValueTypeOption(BaseModel):
+    """Single permissible value within a Palantir OntologyValueType."""
+
+    value: str
+    description: str = ""
+    meaning: str = ""
+
+    @property
+    def text(self) -> str:
+        """Alias for ``value`` matching LinkML permissible value dict payloads."""
+        return self.value
+
+
+class OntologyInterface(BaseModel):
+    """First-class Palantir Ontology Interface defining a shared property/link contract."""
+
+    id: str = ""
+    name: str
+    api_name: str = ""
+    display_name: str = ""
+    domain: str = ""
+    domain_api_names: list[str] = Field(default_factory=list)
+    description: str = ""
+    properties: list[PropertySpec] = Field(default_factory=list)
+    allowed_relations: list[str] = Field(default_factory=list)
+    extends: list[str] = Field(default_factory=list)
+    source_document_ids: list[str] = Field(default_factory=list)
+    version: int = 1
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+    @model_validator(mode="after")
+    def _normalize_identifiers_and_domains(self) -> "OntologyInterface":
+        if not self.api_name:
+            self.api_name = self.name
+        if not self.display_name:
+            self.display_name = self.name
+        if not self.id:
+            self.id = self.name
+        if self.domain and self.domain not in self.domain_api_names:
+            self.domain_api_names = [self.domain, *self.domain_api_names]
+        elif not self.domain and self.domain_api_names:
+            self.domain = self.domain_api_names[0]
+        return self
+
+
+class OntologyValueType(BaseModel):
+    """First-class Palantir Ontology ValueType defining a named domain value constraint."""
+
+    id: str = ""
+    name: str
+    api_name: str = ""
+    display_name: str = ""
+    domain: str = ""
+    domain_api_names: list[str] = Field(default_factory=list)
+    description: str = ""
+    base_type: str = "string"
+    permissible_values: list[ValueTypeOption] = Field(default_factory=list)
+    source_document_ids: list[str] = Field(default_factory=list)
+    version: int = 1
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+    @model_validator(mode="after")
+    def _normalize_identifiers_and_domains(self) -> "OntologyValueType":
+        if not self.api_name:
+            self.api_name = self.name
+        if not self.display_name:
+            self.display_name = self.name
+        if not self.id:
+            self.id = self.name
+        if self.domain and self.domain not in self.domain_api_names:
+            self.domain_api_names = [self.domain, *self.domain_api_names]
+        elif not self.domain and self.domain_api_names:
+            self.domain = self.domain_api_names[0]
+        return self
+
+    @property
+    def permissible_value_names(self) -> list[str]:
+        """Return ordered string values of all permissible options."""
+        return [opt.value for opt in self.permissible_values]
 
 
 class OntologyType(BaseModel):
@@ -50,6 +134,8 @@ class OntologyType(BaseModel):
     title_property: str = "name"
     properties: list[PropertySpec] = Field(default_factory=list)
     allowed_relations: list[str] = Field(default_factory=list)
+    implements: list[str] = Field(default_factory=list)
+    parent_type: str | None = None
     domain_api_names: list[str] = Field(default_factory=list)
     source_doc_ids: list[str] = Field(default_factory=list)
     status: str = "active"  # active | experimental | deprecated

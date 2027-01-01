@@ -205,13 +205,13 @@ def test_drive_rest_api_mcp_16_tools_and_cli(tmp_path: Path) -> None:
         assert up_res.status_code == 200
         assert up_res.json()["rel_path"] == "metrology/wafer_metrology.md"
 
-        # 2. MCP tools/list -> 23 tools, resources/list -> 6 resources including drive://inbox
+        # 2. MCP tools/list -> 21 tools, resources/list -> 6 resources including drive://inbox
         mcp_tools = client.post(
             "/mcp",
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
         ).json()["result"]["tools"]
         tool_names = {t["name"] for t in mcp_tools}
-        assert len(mcp_tools) == 23
+        assert len(mcp_tools) == 21
         assert {
             "drive_list_watches",
             "drive_scan_pending",

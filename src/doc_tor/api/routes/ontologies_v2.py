@@ -2,10 +2,10 @@
 
 Provides standardized queries over the dynamically evolved document ontology:
 - Unified Business Domain Query & Governance (curate, lock, merge, assign document)
-- Unified ObjectType & LinkType Metamodel Catalog + Schema Evolution Timeline
+- Unified ObjectType, Interface, ValueType & LinkType Metamodel Catalog + Evolution Timeline
 - Unified Object / ObjectSet Query (`where` filter AST, unit-aware comparisons, aggregations)
-- Unified Stateful Link Query & Multi-hop `searchAround` & Shortest Path Query
-- Unified Business Rules & Live-Evaluated Constraints Queries
+- Unified Stateful Link Query, Multi-hop `searchAround`, Shortest Path & Kinetic Simulation
+- Unified Business Rules, Live-Evaluated Constraints & Polymorphic Path/Hierarchy/Impact Analysis
 - Domain-scoped LinkML Schema + Typed Data Instances Export
 """
 
@@ -31,7 +31,6 @@ from doc_tor.ontology.query import (
     SearchAroundRequest,
 )
 from doc_tor.ontology.reasoning import (
-    CandidateValidationRequest,
     ImpactAnalysisRequest,
     SchemaPathRequest,
     SchemaQueryRequest,
@@ -380,7 +379,7 @@ def query_object_set(payload: ObjectSetPipelineRequest, request: Request) -> dic
 
 @router.post("/simulate")
 def simulate_ontology_change(payload: SimulateChangeRequest, request: Request) -> dict[str, Any]:
-    """Run an in-memory Kinetic What-If guardrail simulation without mutating SQLite."""
+    """Run unified Kinetic What-If simulation (existing_object edits & new_object validation)."""
     try:
         return _kb(request).ontology_query.simulate_change(payload)
     except ValueError as exc:
@@ -523,37 +522,98 @@ def export_domain_linkml(
 
 
 # ---------------------------------------------------------------------------
-# 4b. LinkML TBox Schema Query, Reasoning, Candidate Validation & Diagnostics
+# 4b. Unified Palantir Ontology Schema, Interfaces, ValueTypes, Reasoning & Diagnostics
 # ---------------------------------------------------------------------------
 
 
-@router.post("/schema/query")
-def query_tbox_schema(payload: SchemaQueryRequest, request: Request) -> dict[str, Any]:
-    """Query merged LinkML TBox (classes with is_a/inherited slots, link types, enums, packages)."""
+@router.get("/schema")
+def get_ontology_schema(
+    request: Request,
+    domain: str | None = Query(default=None),
+    document_id: str | None = Query(default=None),
+    object_type: str | None = Query(default=None),
+    interface: str | None = Query(default=None),
+    value_type: str | None = Query(default=None),
+    link_type: str | None = Query(default=None),
+    search: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+    kind: str = Query(default="all"),
+    include_inherited: bool = Query(default=True),
+    include_rules: bool = Query(default=False),
+    include_constraints: bool = Query(default=False),
+) -> dict[str, Any]:
+    """Inspect unified Palantir Ontology schema (ObjectTypes, Interfaces, ValueTypes, LinkTypes)."""
     try:
-        return _kb(request).ontology_query.query_schema(
-            domain=payload.domain,
-            document_id=payload.document_id,
-            object_type=payload.object_type,
-            query=payload.query,
-            kind=payload.kind,
-            include_inherited=payload.include_inherited,
+        return _kb(request).ontology_query.get_schema(
+            domain=domain,
+            document_id=document_id,
+            object_type=object_type,
+            interface=interface,
+            value_type=value_type,
+            link_type=link_type,
+            search=search,
+            query=q,
+            kind=kind,
+            include_inherited=include_inherited,
+            include_rules=include_rules,
+            include_constraints=include_constraints,
         )
     except ValueError as exc:
         _raise_query_http_error(exc)
 
 
-@router.get("/enums")
-def list_ontology_enums(
+@router.post("/schema/query")
+def query_ontology_schema(payload: SchemaQueryRequest, request: Request) -> dict[str, Any]:
+    """Query unified Palantir Ontology schema via structured POST payload."""
+    try:
+        return _kb(request).ontology_query.get_schema(
+            domain=payload.domain,
+            document_id=payload.document_id,
+            object_type=payload.object_type,
+            interface=payload.interface,
+            value_type=payload.value_type,
+            link_type=payload.link_type,
+            search=payload.search,
+            query=payload.query,
+            kind=payload.kind,
+            include_inherited=payload.include_inherited,
+            include_rules=payload.include_rules,
+            include_constraints=payload.include_constraints,
+        )
+    except ValueError as exc:
+        _raise_query_http_error(exc)
+
+
+@router.get("/interfaces")
+def list_ontology_interfaces(
     request: Request,
     domain: str | None = Query(default=None),
     document_id: str | None = Query(default=None),
+    search: str | None = Query(default=None),
     q: str | None = Query(default=None),
 ) -> dict[str, Any]:
-    """List LinkML Enum definitions with permissible value descriptions and CURIE meanings."""
-    return _kb(request).ontology_query.list_enums(
+    """List materialized Palantir Interfaces with extensions and implementing ObjectTypes."""
+    return _kb(request).ontology_query.list_interfaces(
         domain=domain,
         document_id=document_id,
+        search=search,
+        query=q,
+    )
+
+
+@router.get("/value-types")
+def list_ontology_value_types(
+    request: Request,
+    domain: str | None = Query(default=None),
+    document_id: str | None = Query(default=None),
+    search: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """List materialized Palantir Ontology ValueTypes with permissible values and bindings."""
+    return _kb(request).ontology_query.list_value_types(
+        domain=domain,
+        document_id=document_id,
+        search=search,
         query=q,
     )
 
@@ -564,20 +624,52 @@ def list_linkml_packages(
     document_id: str | None = Query(default=None),
     domain: str | None = Query(default=None),
 ) -> dict[str, Any]:
-    """List persisted imported LinkML packages with provenance and TBox element counts."""
+    """List persisted imported LinkML interchange packages with provenance and element counts."""
     return _kb(request).ontology_query.list_packages(
         document_id=document_id,
         domain=domain,
     )
 
 
-@router.post("/reasoning/paths")
-def reason_tbox_paths(payload: SchemaPathRequest, request: Request) -> dict[str, Any]:
-    """Find multi-hop TBox reasoning paths between ObjectTypes via LinkTypes and is_a."""
+@router.get("/reasoning/paths")
+def get_reason_schema_paths(
+    request: Request,
+    source_type: str = Query(...),
+    target_type: str = Query(...),
+    polymorphic: bool = Query(default=True),
+    include_interface_bindings: bool = Query(default=True),
+    include_inheritance: bool | None = Query(default=None),
+    directed: bool = Query(default=False),
+    max_depth: int = Query(default=5, ge=1, le=10),
+    max_paths: int = Query(default=10, ge=1, le=50),
+    domain: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """Find multi-hop business LinkType paths with polymorphic Interface endpoint matching."""
     try:
-        return _kb(request).ontology_query.reason_schema_paths(
+        return _kb(request).ontology_query.reason_paths(
+            source_type=source_type,
+            target_type=target_type,
+            polymorphic=polymorphic,
+            include_interface_bindings=include_interface_bindings,
+            include_inheritance=include_inheritance,
+            directed=directed,
+            max_depth=max_depth,
+            max_paths=max_paths,
+            domain=domain,
+        )
+    except ValueError as exc:
+        _raise_query_http_error(exc)
+
+
+@router.post("/reasoning/paths")
+def reason_schema_paths(payload: SchemaPathRequest, request: Request) -> dict[str, Any]:
+    """Find multi-hop business LinkType paths with polymorphic Interface endpoint matching."""
+    try:
+        return _kb(request).ontology_query.reason_paths(
             source_type=payload.source_type,
             target_type=payload.target_type,
+            polymorphic=payload.polymorphic,
+            include_interface_bindings=payload.include_interface_bindings,
             include_inheritance=payload.include_inheritance,
             directed=payload.directed,
             max_depth=payload.max_depth,
@@ -589,21 +681,43 @@ def reason_tbox_paths(payload: SchemaPathRequest, request: Request) -> dict[str,
 
 
 @router.get("/reasoning/hierarchy")
-def analyze_tbox_hierarchy(
+def analyze_schema_hierarchy(
     request: Request,
     object_type: str | None = Query(default=None),
+    interface: str | None = Query(default=None),
     domain: str | None = Query(default=None),
 ) -> dict[str, Any]:
-    """Inspect LinkML class taxonomy tree, ancestors/descendants, and effective inherited schema."""
+    """Inspect ObjectType & Interface contract hierarchy, bindings, and effective schemas."""
     return _kb(request).ontology_query.analyze_type_hierarchy(
         object_type=object_type,
+        interface=interface,
         domain=domain,
     )
 
 
+@router.get("/reasoning/impact")
+def get_analyze_schema_impact(
+    request: Request,
+    target: str = Query(...),
+    target_kind: str = Query(default="auto"),
+    domain: str | None = Query(default=None),
+    max_depth: int = Query(default=3, ge=1, le=8),
+) -> dict[str, Any]:
+    """Run blast-radius analysis for an ObjectType, Interface, LinkType, ValueType, or Property."""
+    try:
+        return _kb(request).ontology_query.analyze_impact(
+            target=target,
+            target_kind=target_kind,
+            domain=domain,
+            max_depth=max_depth,
+        )
+    except ValueError as exc:
+        _raise_query_http_error(exc)
+
+
 @router.post("/reasoning/impact")
-def analyze_tbox_impact(payload: ImpactAnalysisRequest, request: Request) -> dict[str, Any]:
-    """Run blast-radius & dependency analysis for an ObjectType, LinkType, Slot, or Enum."""
+def analyze_schema_impact(payload: ImpactAnalysisRequest, request: Request) -> dict[str, Any]:
+    """Run blast-radius analysis for an ObjectType, Interface, LinkType, ValueType, or Property."""
     try:
         return _kb(request).ontology_query.analyze_impact(
             target=payload.target,
@@ -615,38 +729,90 @@ def analyze_tbox_impact(payload: ImpactAnalysisRequest, request: Request) -> dic
         _raise_query_http_error(exc)
 
 
-@router.post("/reasoning/validate")
-def validate_candidate_against_tbox(
-    payload: CandidateValidationRequest, request: Request
-) -> dict[str, Any]:
-    """Validate a candidate object & proposed links against LinkML TBox, constraints, and rules."""
-    try:
-        return _kb(request).ontology_query.reason_validate_candidate(
-            object_type=payload.object_type,
-            properties=payload.properties,
-            links=payload.links,
-            domain=payload.domain,
-            include_inherited=payload.include_inherited,
-        )
-    except ValueError as exc:
-        _raise_query_http_error(exc)
-
-
 @router.get("/diagnostics")
 def get_ontology_diagnostics(
     request: Request,
     domain: str | None = Query(default=None),
 ) -> dict[str, Any]:
-    """Return ontology schema health, coverage, orphans, unused enums, and schema conflicts."""
+    """Return Palantir Ontology Manager health, flat counts, coverage, and conflict diagnostics."""
     return _kb(request).ontology_query.diagnose_ontology(domain=domain)
 
 
 # ---------------------------------------------------------------------------
 # 5. Palantir OSDK v2 Direct Domain/ObjectType Resource Routes
 #    (Registered last so literal routes like /summary, /domains, /objects,
-#     /objectSets, /entities, /simulate, /schema, /reasoning, /diagnostics
-#     are never shadowed.)
+#     /objectSets, /entities, /simulate, /schema, /interfaces, /value-types,
+#     /packages, /reasoning, /diagnostics are never shadowed.)
 # ---------------------------------------------------------------------------
+
+
+_RESERVED_DOMAIN_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "summary",
+        "evolution",
+        "rebuild",
+        "domains",
+        "objecttypes",
+        "linktypes",
+        "interfaces",
+        "value-types",
+        "enums",
+        "packages",
+        "objects",
+        "objectsets",
+        "object-sets",
+        "entities",
+        "simulate",
+        "links",
+        "paths",
+        "rules",
+        "constraints",
+        "schema",
+        "reasoning",
+        "diagnostics",
+    }
+)
+
+
+@router.get("/{domain_api_name}/schema")
+def get_domain_ontology_schema(
+    domain_api_name: str,
+    request: Request,
+    document_id: str | None = Query(default=None),
+    object_type: str | None = Query(default=None),
+    interface: str | None = Query(default=None),
+    value_type: str | None = Query(default=None),
+    link_type: str | None = Query(default=None),
+    search: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+    kind: str = Query(default="all"),
+    include_inherited: bool = Query(default=True),
+    include_rules: bool = Query(default=False),
+    include_constraints: bool = Query(default=False),
+) -> dict[str, Any]:
+    """Inspect unified Palantir Ontology schema scoped to a specific BusinessDomain."""
+    if domain_api_name.strip().lower() in _RESERVED_DOMAIN_SEGMENTS:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Route '/api/v2/ontologies/{domain_api_name}/schema' not found",
+        )
+    try:
+        return _kb(request).ontology_query.get_schema(
+            domain=domain_api_name,
+            document_id=document_id,
+            object_type=object_type,
+            interface=interface,
+            value_type=value_type,
+            link_type=link_type,
+            search=search,
+            query=q,
+            kind=kind,
+            include_inherited=include_inherited,
+            include_rules=include_rules,
+            include_constraints=include_constraints,
+        )
+    except ValueError as exc:
+        _raise_query_http_error(exc)
 
 
 @router.get("/{domain_api_name}/objects/{object_type}")

@@ -862,6 +862,8 @@ export interface OntologySummaryV2 {
     domains: number;
     object_types: number;
     link_types: number;
+    interfaces?: number;
+    value_types?: number;
     objects: number;
     links: number;
     rules: number;
@@ -1017,21 +1019,38 @@ export interface SimulateComplianceSummary {
 
 export interface SimulateChangeResponse {
   ontology_revision: number;
+  mode?: "existing_object" | "new_object" | string;
   verdict: "allow" | "warn" | "block" | string;
+  valid?: boolean;
+  passed?: boolean;
   allowed?: boolean;
   summary: string;
   baseline_score?: number;
   simulated_score?: number;
   baseline_compliance?: SimulateComplianceSummary;
   simulated_compliance?: SimulateComplianceSummary;
-  entity?: {
+  object?: {
     id: string | null;
     name: string | null;
     object_type: string;
+    implements?: string[];
+    parent_type?: string | null;
     hypothetical: boolean;
     baseline_properties: Record<string, unknown>;
     simulated_properties: Record<string, unknown>;
   };
+  entity?: {
+    id: string | null;
+    name: string | null;
+    object_type: string;
+    implements?: string[];
+    parent_type?: string | null;
+    hypothetical: boolean;
+    baseline_properties: Record<string, unknown>;
+    simulated_properties: Record<string, unknown>;
+  };
+  violations?: Array<Record<string, unknown>>;
+  warnings?: Array<Record<string, unknown>>;
   newly_breached_constraints: SimulatedConstraintBreach[];
   all_breached_constraints: SimulatedConstraintBreach[];
   soft_warnings?: SimulatedConstraintBreach[];

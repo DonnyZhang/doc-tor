@@ -207,24 +207,47 @@ def _tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "ontology_get_schema",
             "description": (
-                "Inspect dynamically evolved ObjectTypes (with LinkML is_a hierarchy), LinkTypes, "
-                "Enums, and optional LinkML packages, or export a standard LinkML YAML schema "
-                "(including zero-ABox merged TBox exports) for a domain or the whole KB."
+                "Inspect the unified Palantir Ontology schema (ObjectTypes with implemented "
+                "Interfaces and parent_type, Interfaces, ValueTypes, LinkTypes, properties, "
+                "LinkML packages, and optional rules/constraints) or export a standard LinkML "
+                "YAML schema (format='linkml') for a domain or the whole KB."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "domain": {"type": "string"},
                     "document_id": {"type": "string"},
-                    "query": {"type": "string"},
+                    "object_type": {"type": "string"},
+                    "interface": {"type": "string"},
+                    "value_type": {"type": "string"},
+                    "link_type": {"type": "string"},
+                    "search": {
+                        "type": "string",
+                        "description": "Keyword filter across ontology schema elements.",
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": [
+                            "all",
+                            "object_types",
+                            "interfaces",
+                            "value_types",
+                            "link_types",
+                            "properties",
+                            "packages",
+                            "rules",
+                            "constraints",
+                        ],
+                        "default": "all",
+                    },
+                    "include_inherited": {"type": "boolean", "default": True},
+                    "include_rules": {"type": "boolean", "default": False},
+                    "include_constraints": {"type": "boolean", "default": False},
                     "format": {
                         "type": "string",
                         "enum": ["catalog", "linkml"],
                         "default": "catalog",
                     },
-                    "include_enums": {"type": "boolean", "default": True},
-                    "include_hierarchy": {"type": "boolean", "default": True},
-                    "include_packages": {"type": "boolean", "default": False},
                 },
             },
         },
@@ -275,19 +298,61 @@ def _tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "ontology_simulate_change",
             "description": (
-                "Run an in-memory Kinetic What-If guardrail simulation (zero SQLite mutation) "
-                "testing hypothetical property updates and link additions/removals against "
-                "ontology constraints, prohibited/required links, and IF_THEN rules."
+                "Run unified in-memory Kinetic What-If guardrail simulation and hypothetical "
+                "new-Object pre-validation (zero SQLite mutation). Supports BOTH existing-Object "
+                "mutation (entity/entity_id + set_properties/add_links/remove_links) AND "
+                "hypothetical new-Object pre-validation (object_type + properties/set_properties "
+                "+ links/add_links + domain + include_inherited) against ObjectType/Interface "
+                "property contracts, ValueTypes, LinkType endpoints & cardinality, quantitative "
+                "and policy constraints, stateful links, and conditional/invariant rules."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "entity": {"type": "string"},
-                    "object_type": {"type": "string", "default": "Concept"},
+                    "entity": {
+                        "type": "string",
+                        "description": "Existing Object name or ID for existing_object mode.",
+                    },
+                    "entity_id": {
+                        "type": "string",
+                        "description": "Alias for entity (existing Object ID).",
+                    },
+                    "object_type": {
+                        "type": "string",
+                        "description": (
+                            "Target ObjectType for hypothetical new_object pre-validation."
+                        ),
+                    },
                     "domain": {"type": "string"},
-                    "set_properties": {"type": "object"},
-                    "add_links": {"type": "array", "items": {"type": "object"}},
-                    "remove_links": {"type": "array", "items": {"type": "object"}},
+                    "properties": {
+                        "type": "object",
+                        "description": (
+                            "Candidate property payload for new_object pre-validation "
+                            "(alias of set_properties)."
+                        ),
+                    },
+                    "set_properties": {
+                        "type": "object",
+                        "description": "Property updates to simulate in memory.",
+                    },
+                    "links": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                        "description": (
+                            "Proposed links for new_object pre-validation (alias of add_links)."
+                        ),
+                    },
+                    "add_links": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                        "description": "Proposed links to add in memory.",
+                    },
+                    "remove_links": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                        "description": "Existing links to remove in memory.",
+                    },
+                    "include_inherited": {"type": "boolean", "default": True},
                 },
             },
         },
@@ -338,43 +403,12 @@ def _tool_definitions() -> list[dict[str, Any]]:
             },
         },
         {
-            "name": "ontology_query_tbox",
-            "description": (
-                "Query the merged LinkML TBox ontology schema (works even with 0 ABox entities): "
-                "inspect ObjectTypes with is_a/mixins/ancestors/descendants/effective inherited "
-                "slots, LinkTypes, Enums (with descriptions & CURIE meanings), Slots, and "
-                "imported LinkML packages."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "domain": {"type": "string"},
-                    "document_id": {"type": "string"},
-                    "object_type": {"type": "string"},
-                    "query": {"type": "string"},
-                    "kind": {
-                        "type": "string",
-                        "enum": [
-                            "all",
-                            "object_types",
-                            "classes",
-                            "link_types",
-                            "enums",
-                            "slots",
-                            "packages",
-                        ],
-                        "default": "all",
-                    },
-                    "include_inherited": {"type": "boolean", "default": True},
-                },
-            },
-        },
-        {
             "name": "ontology_reason_paths",
             "description": (
-                "Perform multi-hop LinkML TBox schema path reasoning between two ObjectTypes "
-                "across LinkType edges and is_a inheritance (including inherited relations from "
-                "superclasses), returning composed cardinalities and join explanations."
+                "Perform multi-hop business LinkType path reasoning between two ObjectTypes or "
+                "Interfaces using Interface-polymorphic LinkType endpoint matching, returning "
+                "endpoint contracts, interface bindings, composed cardinalities, and join "
+                "explanations."
             ),
             "inputSchema": {
                 "type": "object",
@@ -382,7 +416,8 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "properties": {
                     "source_type": {"type": "string"},
                     "target_type": {"type": "string"},
-                    "include_inheritance": {"type": "boolean", "default": True},
+                    "polymorphic": {"type": "boolean", "default": True},
+                    "include_interface_bindings": {"type": "boolean", "default": True},
                     "directed": {"type": "boolean", "default": False},
                     "max_depth": {"type": "integer", "default": 5, "minimum": 1, "maximum": 10},
                     "max_paths": {"type": "integer", "default": 10, "minimum": 1, "maximum": 50},
@@ -393,9 +428,10 @@ def _tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "ontology_analyze_impact",
             "description": (
-                "Run deterministic blast-radius and dependency impact analysis for any LinkML "
-                "ObjectType, LinkType, Slot, or Enum (subclasses, referencing LinkTypes, using "
-                "classes/slots, governing rules/constraints, provenance packages, and ABox counts)."
+                "Run deterministic blast-radius and dependency impact analysis for any Palantir "
+                "ObjectType, Interface, LinkType, ValueType, or Property (implementing "
+                "ObjectTypes, child types, referencing LinkTypes, using properties, governing "
+                "rules/constraints, provenance packages, and affected Objects)."
             ),
             "inputSchema": {
                 "type": "object",
@@ -404,7 +440,14 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "target": {"type": "string"},
                     "target_kind": {
                         "type": "string",
-                        "enum": ["auto", "object_type", "link_type", "slot", "enum"],
+                        "enum": [
+                            "auto",
+                            "object_type",
+                            "interface",
+                            "link_type",
+                            "value_type",
+                            "property",
+                        ],
                         "default": "auto",
                     },
                     "domain": {"type": "string"},
@@ -413,32 +456,14 @@ def _tool_definitions() -> list[dict[str, Any]]:
             },
         },
         {
-            "name": "ontology_reason_validate",
-            "description": (
-                "Zero-ABox TBox + constraint + rule validation: validate a candidate object's "
-                "attributes (required, value_type, min/max, enum, pattern, multivalued) and "
-                "proposed links (polymorphic is_a endpoints + cardinality) against imported "
-                "LinkML schemas, inherited constraints, and conditional/invariant rules."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "required": ["object_type"],
-                "properties": {
-                    "object_type": {"type": "string"},
-                    "properties": {"type": "object", "default": {}},
-                    "links": {"type": "array", "items": {"type": "object"}, "default": []},
-                    "domain": {"type": "string"},
-                    "include_inherited": {"type": "boolean", "default": True},
-                },
-            },
-        },
-        {
             "name": "ontology_diagnose_schema",
             "description": (
-                "Run deterministic LinkML ontology schema health and coverage diagnostics "
-                "(TBox vs ABox counts, imported packages, domain coverage, orphan classes, "
-                "uninstantiated classes, unused enums, missing descriptions, dangling refs, "
-                "and cross-package conflicts)."
+                "Run deterministic Palantir Ontology Manager health diagnostics: flat ontology "
+                "counts (object_types, link_types, interfaces, value_types, rules, constraints, "
+                "objects, links, domains, linkml_packages, documents), domain coverage, "
+                "unpopulated_object_types, unlinked_object_types, unregistered_object_types, "
+                "unused_value_types, missing descriptions, dangling references, and cross-package "
+                "conflicts."
             ),
             "inputSchema": {
                 "type": "object",
@@ -583,7 +608,10 @@ def _resource_definitions() -> list[dict[str, Any]]:
         {
             "uri": "ontology://summary",
             "name": "Dynamic Ontology Summary",
-            "description": "Live revision, counts, and active BusinessDomains overview.",
+            "description": (
+                "Live revision, ontology counts (including Interfaces and ValueTypes), "
+                "and active BusinessDomains overview."
+            ),
             "mimeType": "application/json",
         },
         {
@@ -599,20 +627,21 @@ def _resource_definitions() -> list[dict[str, Any]]:
             "mimeType": "application/yaml",
         },
         {
-            "uri": "ontology://tbox",
-            "name": "Merged LinkML TBox Schema & Hierarchy",
+            "uri": "ontology://schema",
+            "name": "Unified Palantir Ontology Schema",
             "description": (
-                "Full merged LinkML TBox index including classes with is_a hierarchy, inherited "
-                "slots, LinkTypes, Enums, and imported LinkML packages."
+                "Unified Ontology schema including ObjectTypes, Interfaces, ValueTypes, "
+                "LinkTypes, properties, LinkML packages, and type/interface hierarchies."
             ),
             "mimeType": "application/json",
         },
         {
             "uri": "ontology://diagnostics",
-            "name": "Ontology Schema Diagnostics",
+            "name": "Ontology Manager Diagnostics",
             "description": (
-                "Deterministic schema health score, TBox/ABox coverage, orphan classes, "
-                "unused enums, dangling references, and cross-package conflict report."
+                "Deterministic Ontology Manager health score, flat counts, domain coverage, "
+                "unpopulated/unlinked/unregistered ObjectTypes, unused ValueTypes, dangling "
+                "references, and cross-package conflict report."
             ),
             "mimeType": "application/json",
         },
@@ -747,10 +776,6 @@ class OntologyMCPServer:
         if name == "ontology_get_schema":
             domain = args.get("domain")
             document_id = str(args.get("document_id") or "").strip() or None
-            query_str = str(args.get("query") or "").strip() or None
-            include_enums = bool(args.get("include_enums", True))
-            include_hierarchy = bool(args.get("include_hierarchy", True))
-            include_packages = bool(args.get("include_packages", False))
             fmt = str(args.get("format") or "catalog").lower()
             if fmt == "linkml":
                 built = (
@@ -761,50 +786,20 @@ class OntologyMCPServer:
                 if built is None:
                     raise ValueError(f"Domain '{domain}' not found")
                 return built.model_dump(mode="json")
-            object_types = q.list_object_types(
+            return q.get_schema(
                 domain=domain,
-                query=query_str,
                 document_id=document_id,
+                object_type=str(args.get("object_type") or "").strip() or None,
+                interface=str(args.get("interface") or "").strip() or None,
+                value_type=str(args.get("value_type") or "").strip() or None,
+                link_type=str(args.get("link_type") or "").strip() or None,
+                search=str(args.get("search") or "").strip() or None,
+                query=str(args.get("query") or "").strip() or None,
+                kind=str(args.get("kind") or "all"),
+                include_inherited=bool(args.get("include_inherited", True)),
+                include_rules=bool(args.get("include_rules", False)),
+                include_constraints=bool(args.get("include_constraints", False)),
             )
-            if include_hierarchy:
-                tbox_classes = {
-                    c["name"]: c
-                    for c in q.query_schema(
-                        domain=domain,
-                        document_id=document_id,
-                        query=query_str,
-                        kind="object_types",
-                        include_inherited=True,
-                    )["object_types"]
-                }
-                for ot in object_types:
-                    tcls = tbox_classes.get(ot["name"])
-                    if tcls is not None:
-                        ot["is_a"] = tcls["is_a"]
-                        ot["mixins"] = tcls["mixins"]
-                        ot["abstract"] = tcls["abstract"]
-                        ot["ancestors"] = tcls["ancestors"]
-                        ot["descendants"] = tcls["descendants"]
-                        ot["identifier_slots"] = tcls["identifier_slots"]
-            resp: dict[str, Any] = {
-                "ontology_revision": self.kb.graph_store.get_ontology_revision(),
-                "domain": domain,
-                "document_id": document_id,
-                "object_types": object_types,
-                "link_types": q.list_link_types(domain=domain, document_id=document_id),
-            }
-            if include_enums:
-                resp["enums"] = q.list_enums(
-                    domain=domain,
-                    document_id=document_id,
-                    query=query_str,
-                )["data"]
-            if include_packages:
-                resp["packages"] = q.list_packages(
-                    document_id=document_id,
-                    domain=domain,
-                )["data"]
-            return resp
         if name == "ontology_get_evolution":
             events = self.kb.graph_store.list_evolution_events(
                 domain=args.get("domain"),
@@ -856,24 +851,18 @@ class OntologyMCPServer:
                     "merged_entity": merged.model_dump(mode="json"),
                 }
             raise ValueError(f"Unsupported action '{action}'. Expected 'suggest' or 'merge'.")
-        if name == "ontology_query_tbox":
-            return q.query_schema(
-                domain=args.get("domain"),
-                document_id=args.get("document_id"),
-                object_type=args.get("object_type"),
-                query=args.get("query"),
-                kind=str(args.get("kind") or "all"),
-                include_inherited=bool(args.get("include_inherited", True)),
-            )
         if name == "ontology_reason_paths":
             src = str(args.get("source_type") or "").strip()
             tgt = str(args.get("target_type") or "").strip()
             if not src or not tgt:
                 raise ValueError("Both 'source_type' and 'target_type' are required.")
-            return q.reason_schema_paths(
+            inc_inh = args.get("include_inheritance")
+            return q.reason_paths(
                 source_type=src,
                 target_type=tgt,
-                include_inheritance=bool(args.get("include_inheritance", True)),
+                polymorphic=bool(args.get("polymorphic", True)),
+                include_interface_bindings=bool(args.get("include_interface_bindings", True)),
+                include_inheritance=bool(inc_inh) if inc_inh is not None else None,
                 directed=bool(args.get("directed", False)),
                 max_depth=int(args.get("max_depth", 5)),
                 max_paths=int(args.get("max_paths", 10)),
@@ -888,23 +877,6 @@ class OntologyMCPServer:
                 target_kind=str(args.get("target_kind") or "auto"),
                 domain=args.get("domain"),
                 max_depth=int(args.get("max_depth", 3)),
-            )
-        if name == "ontology_reason_validate":
-            obj_type = str(args.get("object_type") or "").strip()
-            if not obj_type:
-                raise ValueError("Missing required parameter 'object_type'.")
-            raw_props = args.get("properties")
-            if raw_props is not None and not isinstance(raw_props, dict):
-                raise ValueError("'properties' must be a JSON object.")
-            raw_links = args.get("links")
-            if raw_links is not None and not isinstance(raw_links, list):
-                raise ValueError("'links' must be a JSON array.")
-            return q.reason_validate_candidate(
-                object_type=obj_type,
-                properties=raw_props or {},
-                links=raw_links or [],
-                domain=args.get("domain"),
-                include_inherited=bool(args.get("include_inherited", True)),
             )
         if name == "ontology_diagnose_schema":
             return q.diagnose_ontology(domain=args.get("domain"))
@@ -1057,14 +1029,16 @@ class OntologyMCPServer:
                     {"uri": uri, "mimeType": "application/yaml", "text": built.yaml_text}
                 ]
             }
-        if uri == "ontology://tbox":
-            tbox = self.kb.ontology_query.query_schema(kind="all", include_inherited=True)
+        if uri == "ontology://schema":
+            schema = self.kb.ontology_query.get_schema(kind="all", include_inherited=True)
             hierarchy = self.kb.ontology_query.analyze_type_hierarchy()
             payload = {
-                **tbox,
+                **schema,
                 "roots": hierarchy["roots"],
-                "abstract_roots": hierarchy["abstract_roots"],
+                "interface_roots": hierarchy["interface_roots"],
+                "interface_bindings": hierarchy["interface_bindings"],
                 "hierarchy_tree": hierarchy["tree"],
+                "interface_tree": hierarchy["interface_tree"],
             }
             text = json.dumps(payload, ensure_ascii=False, indent=2)
             return {"contents": [{"uri": uri, "mimeType": "application/json", "text": text}]}

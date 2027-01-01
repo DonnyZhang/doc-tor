@@ -1242,7 +1242,7 @@ class KnowledgeBase:
             for e in doc_entities
         ]
 
-        # Parse stored raw LinkML schema (if any) to enrich TBox dissection fields
+        # Parse stored raw LinkML schema (if any) to enrich schema dissection fields
         raw_pkg = self.db.get_document_linkml_package(document_id)
         schema_dict: dict[str, Any] | None = None
         if raw_pkg and raw_pkg["schema_yaml"].strip():
@@ -1425,10 +1425,28 @@ class KnowledgeBase:
                             }
                         )
 
-        # Build enums from stored schema_yaml (fallback to PropertySpec.enum_values)
+        # Build enums from schema_yaml (fallback to stored ValueTypes / PropertySpec.enum_values)
         enums_out: list[dict[str, Any]] = []
         if schema_dict is not None:
             enums_out = extract_schema_enums(schema_dict)
+        if not enums_out:
+            doc_vtypes = self.graph_store.list_value_types(document_id=document_id)
+            if doc_vtypes:
+                enums_out = [
+                    {
+                        "name": vt.name,
+                        "description": vt.description,
+                        "values": [
+                            {
+                                "text": opt.value,
+                                "description": opt.description,
+                                "meaning": opt.meaning,
+                            }
+                            for opt in vt.permissible_values
+                        ],
+                    }
+                    for vt in doc_vtypes
+                ]
         if not enums_out and fallback_enums_map:
             enums_out = [
                 {"name": name, "description": "", "values": vals}
@@ -1762,7 +1780,17 @@ class KnowledgeBase:
         dissection = self.get_document_dissection(document_id)
         if dissection is None:
             return None
-        return LinkMLSchemaBuilder().build_from_dissection(dissection)
+        doc_otypes = [
+            ot for ot in self.graph_store.list_types() if document_id in ot.source_doc_ids
+        ]
+        doc_ifaces = self.graph_store.list_interfaces(document_id=document_id)
+        doc_vtypes = self.graph_store.list_value_types(document_id=document_id)
+        return LinkMLSchemaBuilder().build_from_dissection(
+            dissection,
+            object_types=doc_otypes or None,
+            interfaces=doc_ifaces or None,
+            value_types=doc_vtypes or None,
+        )
 
     def export_text_linkml(
         self,
@@ -1795,12 +1823,25 @@ class KnowledgeBase:
             else f"doc-tor Knowledge Base ({len(docs)} documents)"
         )
         entities = self.graph_store.list_entities()
-        if not entities and self.ontology_query.reasoner.has_tbox_schema():
+        if not entities and self.ontology_query.reasoner.has_ontology_schema():
             return self.ontology_query.reasoner.export_merged_linkml(
                 domain=None,
                 title=title,
                 source_id="knowledge_base",
             )
+        entity_type_names = {e.entity_type for e in entities}
+        kb_otypes = [
+            ot
+            for ot in self.graph_store.list_types()
+            if ot.source_doc_ids
+            or ot.implements
+            or ot.parent_type
+            or ot.properties
+            or ot.name in entity_type_names
+            or ot.api_name in entity_type_names
+        ]
+        kb_ifaces = self.graph_store.list_interfaces()
+        kb_vtypes = self.graph_store.list_value_types()
         extraction = ExtractionResult(
             entities=entities,
             links=self.graph_store.list_links(),
@@ -1811,6 +1852,9 @@ class KnowledgeBase:
             title=title,
             source_id="knowledge_base",
             extraction=extraction,
+            object_types=kb_otypes or None,
+            interfaces=kb_ifaces or None,
+            value_types=kb_vtypes or None,
         )
 
     def import_linkml_package(
@@ -1999,6 +2043,8 @@ class KnowledgeBase:
                     f"Imported LinkML package '{result.schema_name}' into rev "
                     f"#{result.ontology_revision}: {len(result.domains)} domain(s), "
                     f"{result.object_types_upserted} object type(s), "
+                    f"{result.interfaces_upserted} interface(s), "
+                    f"{result.value_types_upserted} value type(s), "
                     f"{result.entities_upserted} entity(ies), {result.links_upserted} link(s), "
                     f"{result.rules_upserted} rule(s), {result.constraints_upserted} constraint(s)."
                 ),

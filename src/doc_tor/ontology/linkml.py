@@ -21,6 +21,10 @@ from doc_tor.models.ontology import (
     EntityInstance,
     ExtractionResult,
     LinkStatus,
+    OntologyInterface,
+    OntologyType,
+    OntologyValueType,
+    PropertySpec,
     RelationLink,
 )
 from doc_tor.ontology.evaluator import _canonical_metric_key, parse_quantity
@@ -293,6 +297,34 @@ def _coerce_value_for_range(raw: Any, target_range: str) -> Any:
     return sval
 
 
+def _safe_linkml_id(raw: str, fallback: str = "DomainEntity") -> str:
+    """Preserve valid LinkML NCNames verbatim; otherwise convert to PascalCase."""
+    cleaned = unicodedata.normalize("NFKC", raw or "").strip()
+    if cleaned and _NCNAME_RE.match(cleaned):
+        return cleaned
+    return _to_pascal_case(cleaned, fallback=fallback)
+
+
+_RESERVED_BASE_SLOTS = frozenset(
+    {
+        "id",
+        "type",
+        "name",
+        "aliases",
+        "summary",
+        "source_document_id",
+        "source_entity",
+        "target_entity",
+        "relation_type",
+        "link_status",
+        "condition",
+        "evidence_excerpt",
+        "entities",
+        "stateful_links",
+    }
+)
+
+
 class LinkMLSchemaBuilder:
     """Build a valid, rich LinkML YAML schema from any dissected document or KB snapshot."""
 
@@ -302,6 +334,9 @@ class LinkMLSchemaBuilder:
         *,
         schema_id_base: str = "https://doc-tor.local/schemas",
         version: str = "1.0.0",
+        object_types: list[OntologyType] | None = None,
+        interfaces: list[OntologyInterface] | None = None,
+        value_types: list[OntologyValueType] | None = None,
     ) -> LinkMLBuildResult:
         """Compile a DocumentDissection into a LinkML schema + validation report."""
         norm_entities: list[EntityInstance] = []
@@ -357,6 +392,9 @@ class LinkMLSchemaBuilder:
             extraction=extraction,
             schema_id_base=schema_id_base,
             version=version,
+            object_types=object_types,
+            interfaces=interfaces,
+            value_types=value_types,
         )
 
     def build(
@@ -367,8 +405,11 @@ class LinkMLSchemaBuilder:
         extraction: ExtractionResult,
         schema_id_base: str = "https://doc-tor.local/schemas",
         version: str = "1.0.0",
+        object_types: list[OntologyType] | None = None,
+        interfaces: list[OntologyInterface] | None = None,
+        value_types: list[OntologyValueType] | None = None,
     ) -> LinkMLBuildResult:
-        """Compile an ExtractionResult into a complete LinkML schema."""
+        """Compile an ExtractionResult (+ optional stored Palantir schema) into LinkML YAML."""
         norm_title = unicodedata.normalize("NFKC", title or "Untitled").strip()
         schema_name = _to_snake_case(norm_title, prefix="doc_ontology")
         schema_id = f"{schema_id_base.rstrip('/')}/{schema_name}"
@@ -388,6 +429,13 @@ class LinkMLSchemaBuilder:
         for ent in entities:
             cls_name = _to_pascal_case(ent.entity_type or "Concept", fallback="Concept")
             entities_by_class.setdefault(cls_name, []).append(ent)
+
+        # Register stored Palantir ObjectTypes (including schema-only types with 0 instances)
+        stored_otypes_by_cls: dict[str, OntologyType] = {}
+        for ot in object_types or []:
+            ot_cls = _safe_linkml_id(ot.name, fallback="Concept")
+            stored_otypes_by_cls[ot_cls] = ot
+            entities_by_class.setdefault(ot_cls, [])
 
         if not entities_by_class:
             entities_by_class["Document"] = []
@@ -478,6 +526,25 @@ class LinkMLSchemaBuilder:
                 },
             },
         }
+
+        stored_vt_name_map: dict[str, str] = {}
+        for vt in value_types or []:
+            vt_id = _safe_linkml_id(vt.name, fallback="ValueType")
+            stored_vt_name_map[vt.name] = vt_id
+            pv_map: dict[str, dict[str, Any]] = {}
+            for opt in vt.permissible_values:
+                opt_entry: dict[str, Any] = {}
+                if opt.description:
+                    opt_entry["description"] = opt.description
+                if opt.meaning:
+                    opt_entry["meaning"] = opt.meaning
+                pv_map[opt.value] = opt_entry
+            vt_def: dict[str, Any] = {
+                "description": vt.description or f"ValueType '{vt_id}'.",
+            }
+            if pv_map:
+                vt_def["permissible_values"] = pv_map
+            enums[vt_id] = vt_def
 
         # Map (class_name, raw_prop_key) -> slot_name, and track observed values per slot
         slot_values: dict[str, list[str]] = {}
@@ -691,6 +758,94 @@ class LinkMLSchemaBuilder:
                 rule_entry["annotations"]["evidence_excerpt"] = rule.evidence_excerpt[:200]
             class_rules.setdefault(target_cls, []).append(rule_entry)
 
+        def register_stored_property_spec(
+            target_cls_name: str,
+            spec: PropertySpec,
+            *,
+            attach_to_class: bool = True,
+        ) -> str:
+            raw_slot = unicodedata.normalize("NFKC", spec.name or "").strip()
+            if raw_slot and _NCNAME_RE.match(raw_slot) and raw_slot not in _RESERVED_BASE_SLOTS:
+                slot_name = raw_slot
+            else:
+                slot_name = _to_snake_case(raw_slot or "prop", prefix="prop")
+                if slot_name in _RESERVED_BASE_SLOTS:
+                    slot_name = f"attr_{slot_name}"
+
+            # Resolve slot range: ValueType enum > builtin > inline enum > string
+            slot_range = "string"
+            if spec.value_type_name:
+                vt_target = stored_vt_name_map.get(
+                    spec.value_type_name,
+                    _safe_linkml_id(spec.value_type_name, fallback="ValueType"),
+                )
+                if vt_target in enums:
+                    slot_range = vt_target
+            if slot_range == "string":
+                if spec.value_type in _LINKML_BUILTIN_TYPES or spec.value_type in enums:
+                    slot_range = spec.value_type
+                elif spec.enum_values:
+                    enum_id = f"{_to_pascal_case(slot_name, fallback='Allowed')}Enum"
+                    if enum_id not in enums:
+                        enums[enum_id] = {
+                            "description": (
+                                spec.description or f"Permissible values for {slot_name}."
+                            ),
+                            "permissible_values": {
+                                v: {"description": f"Allowed value '{v}'"} for v in spec.enum_values
+                            },
+                        }
+                    slot_range = enum_id
+
+            slot_def: dict[str, Any] = {
+                "range": slot_range,
+                "description": spec.description or f"Property '{spec.name}'.",
+            }
+            if spec.required:
+                slot_def["required"] = True
+            if spec.multivalued:
+                slot_def["multivalued"] = True
+            if spec.min_value is not None:
+                slot_def["minimum_value"] = spec.min_value
+            if spec.max_value is not None:
+                slot_def["maximum_value"] = spec.max_value
+            if spec.pattern:
+                slot_def["pattern"] = spec.pattern
+            if spec.unit:
+                if spec.unit in {"%", "ms", "s"}:
+                    slot_def["unit"] = {"ucum_code": spec.unit}
+                else:
+                    slot_def["annotations"] = {"unit": spec.unit}
+            if spec.examples:
+                slot_def["examples"] = [{"value": ex} for ex in spec.examples]
+
+            if slot_name not in slots:
+                slots[slot_name] = slot_def
+            else:
+                existing_slot = slots[slot_name]
+                if existing_slot.get("range") == "string" and slot_range != "string":
+                    existing_slot["range"] = slot_range
+                if spec.description and existing_slot.get("description", "").startswith(
+                    "Extracted property "
+                ):
+                    existing_slot["description"] = spec.description
+                if spec.pattern and "pattern" not in existing_slot:
+                    existing_slot["pattern"] = spec.pattern
+                if spec.multivalued and not existing_slot.get("multivalued"):
+                    existing_slot["multivalued"] = True
+                if spec.examples and "examples" not in existing_slot:
+                    existing_slot["examples"] = [{"value": ex} for ex in spec.examples]
+                if spec.unit and "unit" not in existing_slot:
+                    if spec.unit in {"%", "ms", "s"}:
+                        existing_slot["unit"] = {"ucum_code": spec.unit}
+                    else:
+                        existing_slot.setdefault("annotations", {})["unit"] = spec.unit
+
+            raw_prop_to_slot.setdefault(normalize_entity_name(spec.name), slot_name)
+            if attach_to_class and slot_name not in class_slots.setdefault(target_cls_name, []):
+                class_slots[target_cls_name].append(slot_name)
+            return slot_name
+
         # Assemble LinkML classes section
         classes: dict[str, dict[str, Any]] = {
             "DocumentOntologyModel": {
@@ -723,15 +878,89 @@ class LinkMLSchemaBuilder:
             },
         }
 
+        # Emit stored Palantir Interfaces as abstract/mixin LinkML classes
+        interface_id_map: dict[str, str] = {}
+        for iface in interfaces or []:
+            iface_id = _safe_linkml_id(iface.name, fallback="OntologyInterface")
+            interface_id_map[iface.name] = iface_id
+
+        emitted_interface_ids: set[str] = set()
+        for iface in interfaces or []:
+            iface_id = interface_id_map[iface.name]
+            if iface_id in classes:
+                continue
+            iface_slot_names: list[str] = []
+            for spec in iface.properties:
+                s_name = register_stored_property_spec(
+                    iface_id, spec, attach_to_class=False
+                )
+                if s_name not in iface_slot_names:
+                    iface_slot_names.append(s_name)
+            iface_def: dict[str, Any] = {
+                "abstract": True,
+                "mixin": True,
+                "description": iface.description
+                or f"Shared Palantir Ontology Interface '{iface_id}'.",
+            }
+            resolved_extends: list[str] = []
+            for ext in iface.extends:
+                ext_id = interface_id_map.get(ext, _safe_linkml_id(ext, fallback="Interface"))
+                if (
+                    ext_id != iface_id
+                    and (ext_id in interface_id_map.values() or ext_id in classes)
+                    and ext_id not in resolved_extends
+                ):
+                    resolved_extends.append(ext_id)
+            if len(resolved_extends) == 1:
+                iface_def["is_a"] = resolved_extends[0]
+            elif len(resolved_extends) > 1:
+                iface_def["mixins"] = resolved_extends
+            if iface_slot_names:
+                iface_def["slots"] = sorted(set(iface_slot_names))
+            classes[iface_id] = iface_def
+            emitted_interface_ids.add(iface_id)
+
+        # Register stored ObjectType PropertySpecs before building concrete class definitions
+        for cls_name, ot in stored_otypes_by_cls.items():
+            for spec in ot.properties:
+                register_stored_property_spec(cls_name, spec, attach_to_class=True)
+
         for cls_name in sorted(entities_by_class):
             cls_entities = entities_by_class[cls_name]
+            stored_ot = stored_otypes_by_cls.get(cls_name)
+            parent_cls = "OntologyEntity"
+            if stored_ot and stored_ot.parent_type:
+                cand_parent = _safe_linkml_id(stored_ot.parent_type, fallback="Concept")
+                if cand_parent in entities_by_class and cand_parent != cls_name:
+                    parent_cls = cand_parent
+
             cls_def: dict[str, Any] = {
-                "is_a": "OntologyEntity",
+                "is_a": parent_cls,
                 "description": (
-                    f"Modeled {cls_name} entity class ({len(cls_entities)} observed "
-                    f"instance(s) in '{norm_title}')."
+                    stored_ot.description
+                    if stored_ot and stored_ot.description
+                    else (
+                        f"Modeled {cls_name} entity class ({len(cls_entities)} observed "
+                        f"instance(s) in '{norm_title}')."
+                    )
                 ),
             }
+            if stored_ot and stored_ot.implements:
+                impl_mixins: list[str] = []
+                for impl in stored_ot.implements:
+                    impl_id = interface_id_map.get(
+                        impl, _safe_linkml_id(impl, fallback="Interface")
+                    )
+                    if (
+                        impl_id in emitted_interface_ids
+                        and impl_id != cls_name
+                        and impl_id != parent_cls
+                        and impl_id not in impl_mixins
+                    ):
+                        impl_mixins.append(impl_id)
+                if impl_mixins:
+                    cls_def["mixins"] = impl_mixins
+
             cls_slot_list = sorted(set(class_slots.get(cls_name, [])))
             if cls_slot_list:
                 cls_def["slots"] = cls_slot_list
@@ -754,7 +983,7 @@ class LinkMLSchemaBuilder:
         if "type" not in classes["OntologyEntity"]["slots"]:
             classes["OntologyEntity"]["slots"].insert(1, "type")
 
-        # Build LinkML-conforming ABox data instances list (entities + stateful_links)
+        # Build LinkML-conforming data instances list (objects + stateful_links)
         entity_id_map: dict[str, str] = {}
         used_ids: set[str] = set()
         for ent in entities:
@@ -874,8 +1103,10 @@ class LinkMLSchemaBuilder:
         stats = {
             "classes": len(classes),
             "domain_classes": len(entities_by_class),
+            "interfaces": len(emitted_interface_ids),
             "slots": len(slots),
             "enums": len(enums),
+            "value_types": len(enums),
             "rules": sum(len(v) for v in class_rules.values()),
             "constraints": len(constraints),
             "entities_modeled": len(entities),
@@ -987,6 +1218,16 @@ def validate_linkml_schema(schema_dict: dict[str, Any]) -> list[LinkMLValidation
                     message=f"Class '{cls_name}' inherits from undefined class '{parent}'.",
                 )
             )
+        raw_mixins = (cls_def or {}).get("mixins") or []
+        mixin_list = [raw_mixins] if isinstance(raw_mixins, str) else list(raw_mixins)
+        for mx_name in mixin_list:
+            if mx_name and mx_name not in classes:
+                issues.append(
+                    LinkMLValidationIssue(
+                        path=f"classes.{cls_name}.mixins",
+                        message=f"Class '{cls_name}' mixes in undefined class '{mx_name}'.",
+                    )
+                )
         for s_name in (cls_def or {}).get("slots") or []:
             if s_name not in slots:
                 issues.append(

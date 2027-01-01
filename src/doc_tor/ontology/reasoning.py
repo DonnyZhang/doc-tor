@@ -1,19 +1,19 @@
-"""LinkML TBox Ontology Schema Indexer, Reasoner, Validator, and Diagnostics Engine.
+"""Palantir Ontology Schema Indexer, Path Reasoner, Impact Analyzer & Diagnostics Engine.
 
-Provides deterministic, zero-LLM TBox analysis and reasoning over imported LinkML schemas
-(``document_linkml_packages``) merged with ``OntologyType``, ``LinkTypeDefinition``,
-``OntologyRule``, ``OntologyConstraint``, and ``BusinessDomain`` records.
+Reads materialized ``OntologyType`` (ObjectTypes), ``OntologyInterface`` (Interfaces),
+``OntologyValueType`` (ValueTypes), ``LinkTypeDefinition`` (LinkTypes), ``OntologyRule``,
+``OntologyConstraint``, ``EntityInstance`` (Objects), ``RelationLink`` (Links), and
+``BusinessDomain`` records directly from the unified SQLite Ontology Store, with graceful
+fallback to ``document_linkml_packages`` YAML for legacy rows imported prior to v12.
 
-Designed to work identically whether ABox instance counts are zero (schema-only LinkML
-imports) or richly populated.
+Validation logic is converged in ``doc_tor.ontology.evaluator`` and
+``doc_tor.ontology.kinetic`` (single source of truth).
 """
 
 from __future__ import annotations
 
 import hashlib
-import re
 import threading
-import unicodedata
 from collections import Counter, deque
 from dataclasses import dataclass, field
 from typing import Any
@@ -24,15 +24,13 @@ from pydantic import BaseModel, Field
 from doc_tor.models.ontology import (
     BusinessDomain,
     EntityInstance,
-    EvaluationStatus,
     LinkStatus,
     OntologyConstraint,
     OntologyRule,
+    PropertySpec,
 )
-from doc_tor.ontology.evaluator import ConstraintEvaluator, _safe_regex_search, parse_quantity
+from doc_tor.ontology.evaluator import ConstraintEvaluator
 from doc_tor.ontology.linkml import (
-    _ISO_DATE_RE,
-    _ISO_DATETIME_RE,
     _LINKML_BUILTIN_TYPES,
     _NCNAME_RE,
     LinkMLBuildResult,
@@ -83,13 +81,6 @@ _RESERVED_BASE_SLOTS: frozenset[str] = frozenset(
     }
 )
 
-_SIMPLE_EXPR_RE = re.compile(
-    r"^\s*(?P<lhs>[A-Za-z_][A-Za-z0-9_.-]*)\s*(?P<op>>=|<=|!=|==|>|<|=)\s*(?P<rhs>.+?)\s*$"
-)
-_INT_STR_RE = re.compile(r"^[+-]?\d+$")
-_BOOL_TRUE = frozenset({"true", "yes", "1", "是"})
-_BOOL_FALSE = frozenset({"false", "no", "0", "否"})
-
 
 # ---------------------------------------------------------------------------
 # Request Schemas (shared by REST API v2 and MCP Server)
@@ -97,22 +88,30 @@ _BOOL_FALSE = frozenset({"false", "no", "0", "否"})
 
 
 class SchemaQueryRequest(BaseModel):
-    """Query filter payload for TBox schema exploration."""
+    """Unified Palantir Ontology schema inspection request."""
 
     domain: str | None = None
     document_id: str | None = None
     object_type: str | None = None
-    query: str | None = None
+    interface: str | None = None
+    value_type: str | None = None
+    link_type: str | None = None
+    search: str | None = None
+    query: str | None = None  # backward-compatible alias for `search`
     kind: str = "all"
     include_inherited: bool = True
+    include_rules: bool = False
+    include_constraints: bool = False
 
 
 class SchemaPathRequest(BaseModel):
-    """Multi-hop TBox reasoning request between two ObjectTypes."""
+    """Multi-hop LinkType path reasoning request between ObjectTypes / Interfaces."""
 
     source_type: str
     target_type: str
-    include_inheritance: bool = True
+    polymorphic: bool = True
+    include_interface_bindings: bool = True
+    include_inheritance: bool | None = None  # backward-compatible alias for `polymorphic`
     directed: bool = False
     max_depth: int = Field(default=5, ge=1, le=10)
     max_paths: int = Field(default=10, ge=1, le=50)
@@ -123,13 +122,13 @@ class ImpactAnalysisRequest(BaseModel):
     """Blast-radius and dependency impact analysis request."""
 
     target: str
-    target_kind: str = "auto"  # auto | object_type | link_type | slot | enum
+    target_kind: str = "auto"  # auto | object_type | interface | link_type | value_type | property
     domain: str | None = None
     max_depth: int = Field(default=3, ge=1, le=8)
 
 
 class CandidateValidationRequest(BaseModel):
-    """Zero-ABox candidate object + links validation request against TBox/Constraints/Rules."""
+    """Candidate new-Object pre-validation payload (delegates to Kinetic simulation)."""
 
     object_type: str
     properties: dict[str, Any] = Field(default_factory=dict)
@@ -183,102 +182,112 @@ def _compose_cardinality(cards: list[str]) -> str:
     return "ONE_TO_ONE"
 
 
-def _eval_simple_expression(expr: str, props: dict[str, Any]) -> tuple[bool | None, str, Any]:
-    """Evaluate a simple ``slot <op> value`` expression against candidate properties.
-
-    Returns ``(result_or_None_if_not_evaluable, matched_slot, actual_value)``.
-    """
-    m = _SIMPLE_EXPR_RE.match(expr or "")
-    if not m:
-        return None, "", None
-    lhs = m.group("lhs").strip()
-    op = m.group("op").strip()
-    rhs = m.group("rhs").strip().strip("'\"`“”‘’")
-
-    # Match lhs against candidate props (exact or normalized)
-    lhs_norm = normalize_property_key(lhs)
-    matched_key = ""
-    actual_val: Any = None
-    found = False
-    for k, v in props.items():
-        if k == lhs or normalize_property_key(str(k)) == lhs_norm:
-            matched_key = str(k)
-            actual_val = v
-            found = True
-            break
-    if not found or actual_val is None or str(actual_val).strip() == "":
-        return None, "", None
-
-    if op == "=":
-        op = "=="
-
-    act_q = parse_quantity(actual_val)
-    rhs_q = parse_quantity(rhs)
-    if act_q is not None and rhs_q is not None:
-        a_num, b_num = act_q.raw_value, rhs_q.raw_value
-        if act_q.family == rhs_q.family and rhs_q.scale > 0:
-            a_num = act_q.base_value / rhs_q.scale
-        if op == ">":
-            return a_num > b_num, matched_key, actual_val
-        if op == ">=":
-            return a_num >= b_num, matched_key, actual_val
-        if op == "<":
-            return a_num < b_num, matched_key, actual_val
-        if op == "<=":
-            return a_num <= b_num, matched_key, actual_val
-        if op == "==":
-            return abs(a_num - b_num) < 1e-9, matched_key, actual_val
-        if op == "!=":
-            return abs(a_num - b_num) >= 1e-9, matched_key, actual_val
-
-    if op in {"==", "!="}:
-        eq = str(actual_val).strip().lower() == rhs.strip().lower()
-        return (eq if op == "==" else not eq), matched_key, actual_val
-
-    return None, matched_key, actual_val
+def _prop_spec_to_dict(
+    prop: PropertySpec,
+    value_types_catalog: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    vt_name = (prop.value_type_name or "").strip()
+    if not vt_name and prop.value_type in value_types_catalog:
+        vt_name = prop.value_type
+    permissible: list[str] = []
+    if vt_name and vt_name in value_types_catalog:
+        permissible = [v["value"] for v in value_types_catalog[vt_name]["permissible_values"]]
+    for ev in prop.enum_values:
+        if ev and ev not in permissible:
+            permissible.append(ev)
+    return {
+        "name": prop.name,
+        "value_type": vt_name or prop.value_type or "string",
+        "value_type_name": vt_name or None,
+        "base_type": (
+            value_types_catalog[vt_name]["base_type"]
+            if vt_name and vt_name in value_types_catalog
+            else (prop.value_type or "string")
+        ),
+        "description": prop.description,
+        "required": prop.required,
+        "identifier": False,
+        "unit": prop.unit,
+        "min_value": prop.min_value,
+        "max_value": prop.max_value,
+        "permissible_values": permissible,
+        "pattern": prop.pattern,
+        "multivalued": prop.multivalued,
+        "examples": list(prop.examples),
+        "inherited_from": None,
+    }
 
 
 # ---------------------------------------------------------------------------
-# Internal Cached TBox Index Data Structures
+# Internal Cached Palantir Ontology Schema Index Data Structures
 # ---------------------------------------------------------------------------
 
 
 @dataclass
-class _TBoxClass:
+class _SchemaInterface:
     name: str
     api_name: str
     display_name: str
     description: str = ""
-    is_a: str = ""
-    mixins: list[str] = field(default_factory=list)
-    abstract: bool = False
-    tree_root: bool = False
+    extends: list[str] = field(default_factory=list)
+    all_extends: list[str] = field(default_factory=list)
+    direct_implementing_object_types: list[str] = field(default_factory=list)
+    implementing_object_types: list[str] = field(default_factory=list)
+    child_interfaces: list[str] = field(default_factory=list)
+    from_linkml_package: bool = False
+    identifier_slots: list[str] = field(default_factory=list)
+    own_slots: dict[str, dict[str, Any]] = field(default_factory=dict)
+    slot_usage_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
+    own_properties: list[dict[str, Any]] = field(default_factory=list)
+    inherited_properties: list[dict[str, Any]] = field(default_factory=list)
+    effective_properties: list[dict[str, Any]] = field(default_factory=list)
+    own_relations: list[str] = field(default_factory=list)
+    effective_relations: list[str] = field(default_factory=list)
+    required_relation_slots: list[dict[str, Any]] = field(default_factory=list)
+    domains: list[str] = field(default_factory=list)
+    source_doc_ids: list[str] = field(default_factory=list)
+    package_names: list[str] = field(default_factory=list)
+
+
+@dataclass
+class _SchemaObjectType:
+    name: str
+    api_name: str
+    display_name: str
+    description: str = ""
+    implements: list[str] = field(default_factory=list)
+    effective_interfaces: list[str] = field(default_factory=list)
+    parent_type: str | None = None
+    parent_chain: list[str] = field(default_factory=list)
+    child_object_types: list[str] = field(default_factory=list)
+    descendant_object_types: list[str] = field(default_factory=list)
+    primary_key: str = "id"
+    title_property: str = "name"
     is_default_seed: bool = False
     from_linkml_package: bool = False
     identifier_slots: list[str] = field(default_factory=list)
     own_slots: dict[str, dict[str, Any]] = field(default_factory=dict)
     slot_usage_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
     own_properties: list[dict[str, Any]] = field(default_factory=list)
+    inherited_properties: list[dict[str, Any]] = field(default_factory=list)
     effective_properties: list[dict[str, Any]] = field(default_factory=list)
     own_relations: list[str] = field(default_factory=list)
     effective_relations: list[str] = field(default_factory=list)
     required_relation_slots: list[dict[str, Any]] = field(default_factory=list)
-    ancestors: list[str] = field(default_factory=list)
-    descendants: list[str] = field(default_factory=list)
-    direct_children: list[str] = field(default_factory=list)
     domains: list[str] = field(default_factory=list)
     source_doc_ids: list[str] = field(default_factory=list)
     package_names: list[str] = field(default_factory=list)
-    instance_count: int = 0
+    object_count: int = 0
 
 
 @dataclass
-class _TBoxIndex:
+class _SchemaIndex:
     revision: int
-    classes: dict[str, _TBoxClass]
+    object_types: dict[str, _SchemaObjectType]
+    interfaces: dict[str, _SchemaInterface]
     link_types: dict[str, dict[str, Any]]
-    enums: dict[str, dict[str, Any]]
-    slots: dict[str, dict[str, Any]]
+    value_types: dict[str, dict[str, Any]]
+    properties: dict[str, dict[str, Any]]
     packages: list[dict[str, Any]]
     raw_schemas: dict[str, dict[str, Any]]
     domains: dict[str, BusinessDomain]
@@ -289,11 +298,11 @@ class _TBoxIndex:
     schema_rules: list[dict[str, Any]]
     constraints: list[OntologyConstraint]
     entities: list[EntityInstance]
-    abox_links: list[Any]
+    instance_links: list[Any]
     conflicts: list[dict[str, Any]]
     dangling_references: list[dict[str, Any]]
     type_ancestors_map: dict[str, set[str]]
-    has_non_seed_classes: bool
+    has_non_seed_types: bool
 
 
 # ---------------------------------------------------------------------------
@@ -302,7 +311,7 @@ class _TBoxIndex:
 
 
 class OntologySchemaReasoner:
-    """Cached TBox index & deterministic ontology reasoning engine."""
+    """Cached Palantir Ontology schema index & deterministic reasoning engine."""
 
     def __init__(
         self,
@@ -316,14 +325,15 @@ class OntologySchemaReasoner:
         self.evaluator = evaluator or ConstraintEvaluator()
         self._lock = threading.RLock()
         self._cache_key: tuple[Any, ...] | None = None
-        self._cached_index: _TBoxIndex | None = None
+        self._cached_index: _SchemaIndex | None = None
 
     # -- Cache & Index Building --
 
     def _compute_cache_key(
         self,
-    ) -> tuple[int, tuple[tuple[str, str, str, str], ...], list[dict[str, Any]]]:
+    ) -> tuple[int, int, tuple[tuple[str, str, str, str], ...], list[dict[str, Any]]]:
         rev = self.graph_store.get_ontology_revision()
+        cache_ver = int(getattr(self.graph_store, "cache_version", 0))
         pkgs = self.db.list_document_linkml_packages()
         fp = tuple(
             (
@@ -334,12 +344,12 @@ class OntologySchemaReasoner:
             )
             for p in pkgs
         )
-        return rev, fp, pkgs
+        return rev, cache_ver, fp, pkgs
 
-    def _get_index(self) -> _TBoxIndex:
+    def _get_index(self) -> _SchemaIndex:
         with self._lock:
-            rev, fp, pkgs = self._compute_cache_key()
-            key = (rev, fp)
+            rev, cache_ver, fp, pkgs = self._compute_cache_key()
+            key = (rev, cache_ver, fp)
             if self._cache_key == key and self._cached_index is not None:
                 return self._cached_index
             idx = self._build_index(rev, pkgs)
@@ -353,30 +363,34 @@ class OntologySchemaReasoner:
             self._cached_index = None
 
     def get_type_ancestors_map(self) -> dict[str, set[str]]:
-        """Return ``{class_name: {ancestor_class_names...}}`` for inheritance-aware matching."""
+        """Return ``{type_name: {parent_types..., implemented_interfaces...}}`` for matching."""
         return self._get_index().type_ancestors_map
 
-    def has_tbox_schema(self, *, domain: str | None = None) -> bool:
-        """Return True when imported LinkML packages or non-seed TBox schema definitions exist."""
+    def has_ontology_schema(self, *, domain: str | None = None) -> bool:
+        """Return True when registered ObjectTypes, Interfaces, LinkTypes, or packages exist."""
         idx = self._get_index()
         if domain and domain.strip():
             dom_low = domain.strip().lower()
-            has_pkg = any(dom_low in [d.lower() for d in p["domains"]] for p in idx.packages)
-            if has_pkg:
+            if any(dom_low in [d.lower() for d in p["domains"]] for p in idx.packages):
                 return True
-            has_cls = any(
-                not c.is_default_seed and dom_low in [d.lower() for d in c.domains]
-                for c in idx.classes.values()
-            )
-            has_lt = any(
+            if any(
+                not ot.is_default_seed and dom_low in [d.lower() for d in ot.domains]
+                for ot in idx.object_types.values()
+            ):
+                return True
+            if any(
+                dom_low in [d.lower() for d in iface.domains]
+                for iface in idx.interfaces.values()
+            ):
+                return True
+            return any(
                 dom_low in [d.lower() for d in lt["domains"]] for lt in idx.link_types.values()
             )
-            return has_cls or has_lt
-        if idx.packages or idx.link_types:
+        if idx.packages or idx.link_types or idx.interfaces or idx.value_types:
             return True
-        return idx.has_non_seed_classes
+        return idx.has_non_seed_types
 
-    def _build_index(self, rev: int, pkgs: list[dict[str, Any]]) -> _TBoxIndex:
+    def _build_index(self, rev: int, pkgs: list[dict[str, Any]]) -> _SchemaIndex:
         docs = self.db.list_documents()
         doc_titles = {d.id: d.title for d in docs}
         domains_list = self.graph_store.list_domains()
@@ -394,37 +408,138 @@ class OntologySchemaReasoner:
                     if dom.api_name not in doc_to_domains.get(did, []):
                         doc_to_domains.setdefault(did, []).append(dom.api_name)
 
+        # 1. Read materialized first-class Palantir Ontology records directly from SQLite
         entities = self.graph_store.list_entities()
-        abox_links = self.graph_store.list_links()
+        instance_links = self.graph_store.list_links()
         rules = self.graph_store.list_rules()
         constraints = self.graph_store.list_constraints()
         stored_otypes = self.graph_store.list_types()
         stored_ltypes = self.graph_store.list_link_types()
+        stored_interfaces = (
+            self.graph_store.list_interfaces()
+            if hasattr(self.graph_store, "list_interfaces")
+            else []
+        )
+        stored_value_types = (
+            self.graph_store.list_value_types()
+            if hasattr(self.graph_store, "list_value_types")
+            else []
+        )
 
         inst_counts: Counter[str] = Counter(e.entity_type for e in entities)
-        link_counts: Counter[str] = Counter(lk.relation_type.upper() for lk in abox_links)
+        link_counts: Counter[str] = Counter(lk.relation_type.upper() for lk in instance_links)
 
-        classes: dict[str, _TBoxClass] = {}
-        slots_catalog: dict[str, dict[str, Any]] = {}
-        enums_catalog: dict[str, dict[str, Any]] = {}
+        object_types: dict[str, _SchemaObjectType] = {}
+        interfaces: dict[str, _SchemaInterface] = {}
+        value_types_catalog: dict[str, dict[str, Any]] = {}
         link_types_catalog: dict[str, dict[str, Any]] = {}
+        properties_catalog: dict[str, dict[str, Any]] = {}
         packages_out: list[dict[str, Any]] = []
         raw_schemas: dict[str, dict[str, Any]] = {}
         schema_rules_all: list[dict[str, Any]] = []
         conflicts: list[dict[str, Any]] = []
         dangling_refs: list[dict[str, Any]] = []
 
-        # Track per-package definitions to detect cross-package conflicts
-        slot_origin_types: dict[
-            tuple[str, str], list[tuple[str, str, float | None, float | None]]
-        ] = {}
-        class_origin_isa: dict[str, list[tuple[str, str]]] = {}
-        enum_origin_vals: dict[str, list[tuple[str, set[str]]]] = {}
+        # 1a. Seed materialized ValueTypes from SQLite
+        for vt in stored_value_types:
+            vt_name = vt.name.strip()
+            if not vt_name:
+                continue
+            vt_doms = list(vt.domain_api_names)
+            if vt.domain and vt.domain not in vt_doms:
+                vt_doms.append(vt.domain)
+            pvals = [
+                {
+                    "value": opt.value,
+                    "description": opt.description,
+                    "meaning": opt.meaning,
+                }
+                for opt in vt.permissible_values
+            ]
+            value_types_catalog[vt_name] = {
+                "rid": f"ri.doc-tor.value-type.{vt.api_name or vt_name}",
+                "id": vt.id,
+                "name": vt_name,
+                "api_name": vt.api_name or vt_name,
+                "display_name": vt.display_name or vt_name,
+                "description": vt.description,
+                "base_type": vt.base_type or "string",
+                "permissible_values": pvals,
+                "value_count": len(pvals),
+                "used_by_properties": [],
+                "used_by_object_types": [],
+                "used_by_interfaces": [],
+                "domains": vt_doms,
+                "source_doc_ids": list(vt.source_document_ids),
+            }
 
-        # 1. Seed LinkTypes from SQLite OntologyGraphStore
+        # 1b. Seed materialized Interfaces from SQLite
+        for iface in stored_interfaces:
+            iname = iface.name.strip()
+            if not iname:
+                continue
+            iface_doms = list(iface.domain_api_names)
+            if iface.domain and iface.domain not in iface_doms:
+                iface_doms.append(iface.domain)
+            s_iface = _SchemaInterface(
+                name=iname,
+                api_name=iface.api_name or iname,
+                display_name=iface.display_name or iname,
+                description=iface.description,
+                extends=[e for e in iface.extends if e and e not in _HELPER_CLASS_NAMES],
+                own_relations=list(iface.allowed_relations),
+                domains=iface_doms,
+                source_doc_ids=list(iface.source_document_ids),
+            )
+            for prop in iface.properties:
+                if prop.name in _ENTITY_META_SLOTS:
+                    continue
+                s_iface.own_slots[prop.name] = _prop_spec_to_dict(prop, value_types_catalog)
+            interfaces[iname] = s_iface
+
+        # 1c. Seed materialized ObjectTypes from SQLite
+        for ot in stored_otypes:
+            ot_name = ot.name.strip()
+            if not ot_name or ot_name in interfaces:
+                continue
+            is_seed = (
+                ot_name in _DEFAULT_SEED_TYPE_NAMES
+                and not ot.source_doc_ids
+                and not ot.domain_api_names
+                and not ot.implements
+                and not ot.parent_type
+                and inst_counts.get(ot_name, 0) == 0
+            )
+            s_ot = _SchemaObjectType(
+                name=ot_name,
+                api_name=ot.api_name or ot_name,
+                display_name=ot.display_name or ot_name,
+                description=ot.description,
+                implements=[i for i in ot.implements if i and i not in _HELPER_CLASS_NAMES],
+                parent_type=(
+                    ot.parent_type
+                    if ot.parent_type and ot.parent_type not in _HELPER_CLASS_NAMES
+                    else None
+                ),
+                primary_key=ot.primary_key or "id",
+                title_property=ot.title_property or "name",
+                is_default_seed=is_seed,
+                own_relations=list(ot.allowed_relations),
+                domains=list(ot.domain_api_names),
+                source_doc_ids=list(ot.source_doc_ids),
+                object_count=inst_counts.get(ot_name, 0),
+            )
+            for prop in ot.properties:
+                if prop.name in _ENTITY_META_SLOTS:
+                    continue
+                s_ot.own_slots[prop.name] = _prop_spec_to_dict(prop, value_types_catalog)
+            object_types[ot_name] = s_ot
+
+        # 1d. Seed materialized LinkTypes from SQLite
         for lt in stored_ltypes:
             api = lt.api_name.strip().upper()
             link_types_catalog[api] = {
+                "rid": f"ri.doc-tor.link-type.{api}",
                 "api_name": api,
                 "display_name": lt.display_name or api.replace("_", " ").title(),
                 "description": lt.description,
@@ -432,17 +547,26 @@ class OntologySchemaReasoner:
                 "target_object_types": list(lt.target_object_types),
                 "declared_source_types": [],
                 "declared_target_types": [],
+                "resolved_source_object_types": [],
+                "resolved_target_object_types": [],
                 "cardinality": lt.cardinality,
                 "allowed_statuses": list(lt.allowed_statuses) or [LinkStatus.ACTIVE.value],
                 "domains": list(lt.domain_api_names),
                 "source_doc_ids": list(lt.source_doc_ids),
                 "link_count": link_counts.get(api, 0),
-                "slot_name": "",
+                "property_name": "",
                 "required": False,
                 "multivalued": lt.cardinality not in {"ONE_TO_ONE", "MANY_TO_ONE"},
             }
 
-        # 2. Parse all persisted document_linkml_packages (oldest -> newest so latest enriches)
+        # 2. Enrich with persisted LinkML packages (provenance, schema rules, conflicts,
+        #    slot_usage/identifier metadata, and graceful fallback for pre-v12 legacy rows)
+        slot_origin_types: dict[
+            tuple[str, str], list[tuple[str, str, float | None, float | None]]
+        ] = {}
+        class_origin_isa: dict[str, list[tuple[str, str]]] = {}
+        vt_origin_vals: dict[str, list[tuple[str, set[str]]]] = {}
+
         for pkg in reversed(pkgs):
             doc_id = pkg["document_id"]
             raw_yaml = pkg["schema_yaml"]
@@ -465,46 +589,47 @@ class OntologySchemaReasoner:
             slots_dict = parsed.get("slots") if isinstance(parsed.get("slots"), dict) else {}
             enums_dict = parsed.get("enums") if isinstance(parsed.get("enums"), dict) else {}
 
-            # 2a. Enums
+            # 2a. ValueTypes (conflict tracking + legacy fallback if not materialized in SQLite)
             pkg_enums = extract_schema_enums(parsed)
-            pkg_enum_names: list[str] = []
+            pkg_vt_names: list[str] = []
             for en in pkg_enums:
                 ename = en["name"]
-                pkg_enum_names.append(ename)
+                pkg_vt_names.append(ename)
                 val_texts = {v["text"] for v in en["values"]}
-                enum_origin_vals.setdefault(ename, []).append((schema_name, val_texts))
-                existing_en = enums_catalog.get(ename)
-                if existing_en is None:
-                    enums_catalog[ename] = {
+                vt_origin_vals.setdefault(ename, []).append((schema_name, val_texts))
+                if ename not in value_types_catalog:
+                    pvals = [
+                        {
+                            "value": v["text"],
+                            "description": v.get("description") or "",
+                            "meaning": v.get("meaning") or "",
+                        }
+                        for v in en["values"]
+                    ]
+                    value_types_catalog[ename] = {
+                        "rid": f"ri.doc-tor.value-type.{ename}",
+                        "id": "",
                         "name": ename,
-                        "description": en["description"],
-                        "values": list(en["values"]),
-                        "value_count": len(en["values"]),
-                        "used_by_slots": [],
-                        "used_by_classes": [],
+                        "api_name": ename,
+                        "display_name": ename,
+                        "description": en.get("description") or "",
+                        "base_type": "string",
+                        "permissible_values": pvals,
+                        "value_count": len(pvals),
+                        "used_by_properties": [],
+                        "used_by_object_types": [],
+                        "used_by_interfaces": [],
                         "domains": list(pkg_domains),
                         "source_doc_ids": [doc_id],
                     }
                 else:
-                    if en["description"] and not existing_en["description"]:
-                        existing_en["description"] = en["description"]
-                    existing_by_text = {v["text"]: v for v in existing_en["values"]}
-                    for v in en["values"]:
-                        if v["text"] not in existing_by_text:
-                            existing_en["values"].append(v)
-                        else:
-                            prev_v = existing_by_text[v["text"]]
-                            if v["description"] and not prev_v["description"]:
-                                prev_v["description"] = v["description"]
-                            if v["meaning"] and not prev_v["meaning"]:
-                                prev_v["meaning"] = v["meaning"]
-                    existing_en["value_count"] = len(existing_en["values"])
-                    existing_en["domains"] = _merge_unique(existing_en["domains"], pkg_domains)
-                    existing_en["source_doc_ids"] = _merge_unique(
-                        existing_en["source_doc_ids"], [doc_id]
+                    existing_vt = value_types_catalog[ename]
+                    existing_vt["domains"] = _merge_unique(existing_vt["domains"], pkg_domains)
+                    existing_vt["source_doc_ids"] = _merge_unique(
+                        existing_vt["source_doc_ids"], [doc_id]
                     )
 
-            # 2b. Schema-level & class-level rules
+            # 2b. Schema-level & class-level rules / invariants
             pkg_rules = extract_schema_rules(parsed)
             for sr in pkg_rules:
                 schema_rules_all.append(
@@ -516,99 +641,37 @@ class OntologySchemaReasoner:
                     }
                 )
 
-            # 2c. Top-level slots
-            for s_name, s_raw in slots_dict.items():
-                s_key = str(s_name).strip()
-                if not s_key:
+            # Identify abstract / mixin classes in this YAML package
+            pkg_interface_names: set[str] = set()
+            for cn, craw in classes_dict.items():
+                ck = str(cn).strip()
+                if not ck or ck in _HELPER_CLASS_NAMES:
                     continue
-                s_def = s_raw if isinstance(s_raw, dict) else {}
-                rng = str(s_def.get("range") or default_range).strip() or "string"
-                is_rel = (
-                    rng in classes_dict and rng not in enums_dict and rng not in _HELPER_CLASS_NAMES
-                )
-                enum_name = rng if rng in enums_dict else ""
-                enum_vals = (
-                    [v["text"] for v in enums_catalog[enum_name]["values"]]
-                    if enum_name and enum_name in enums_catalog
-                    else []
-                )
-                vtype = (
-                    "enum"
-                    if enum_name
-                    else (rng if is_rel else _RANGE_TO_VALUE_TYPE.get(rng.lower(), "string"))
-                )
-                min_v = _to_optional_float(s_def.get("minimum_value"))
-                max_v = _to_optional_float(s_def.get("maximum_value"))
-                slot_entry = {
-                    "name": s_key,
-                    "title": str(s_def.get("title") or "").strip(),
-                    "description": str(s_def.get("description") or "").strip(),
-                    "range": rng,
-                    "value_type": vtype,
-                    "required": bool(s_def.get("required", False)),
-                    "identifier": bool(s_def.get("identifier", False)),
-                    "multivalued": bool(s_def.get("multivalued", False)),
-                    "min_value": min_v,
-                    "max_value": max_v,
-                    "pattern": str(s_def.get("pattern") or "").strip(),
-                    "unit": _extract_unit_from_defs(s_def, {}),
-                    "enum_name": enum_name,
-                    "enum_values": enum_vals,
-                    "examples": _extract_examples(s_def, {}),
-                    "is_relation": is_rel,
-                    "used_by_classes": [],
-                    "domains": list(pkg_domains),
-                    "source_doc_ids": [doc_id],
-                }
-                if enum_name and enum_name in enums_catalog:
-                    enums_catalog[enum_name]["used_by_slots"] = _merge_unique(
-                        enums_catalog[enum_name]["used_by_slots"], [s_key]
-                    )
-                if s_key not in slots_catalog:
-                    slots_catalog[s_key] = slot_entry
-                else:
-                    prev_s = slots_catalog[s_key]
-                    if slot_entry["description"] and not prev_s["description"]:
-                        prev_s["description"] = slot_entry["description"]
-                    if slot_entry["title"] and not prev_s["title"]:
-                        prev_s["title"] = slot_entry["title"]
-                    if prev_s["range"] == "string" and slot_entry["range"] != "string":
-                        prev_s["range"] = slot_entry["range"]
-                        prev_s["value_type"] = slot_entry["value_type"]
-                    prev_s["required"] = prev_s["required"] or slot_entry["required"]
-                    prev_s["identifier"] = prev_s["identifier"] or slot_entry["identifier"]
-                    prev_s["multivalued"] = prev_s["multivalued"] or slot_entry["multivalued"]
-                    if slot_entry["min_value"] is not None:
-                        prev_s["min_value"] = slot_entry["min_value"]
-                    if slot_entry["max_value"] is not None:
-                        prev_s["max_value"] = slot_entry["max_value"]
-                    if slot_entry["pattern"] and not prev_s["pattern"]:
-                        prev_s["pattern"] = slot_entry["pattern"]
-                    if slot_entry["unit"] and not prev_s["unit"]:
-                        prev_s["unit"] = slot_entry["unit"]
-                    if slot_entry["enum_name"] and not prev_s["enum_name"]:
-                        prev_s["enum_name"] = slot_entry["enum_name"]
-                    prev_s["enum_values"] = _merge_unique(
-                        prev_s["enum_values"], slot_entry["enum_values"]
-                    )
-                    prev_s["examples"] = _merge_unique(prev_s["examples"], slot_entry["examples"])
-                    prev_s["is_relation"] = prev_s["is_relation"] or slot_entry["is_relation"]
-                    prev_s["domains"] = _merge_unique(prev_s["domains"], pkg_domains)
-                    prev_s["source_doc_ids"] = _merge_unique(prev_s["source_doc_ids"], [doc_id])
+                cdef = craw if isinstance(craw, dict) else {}
+                if bool(cdef.get("abstract")) or bool(cdef.get("mixin")):
+                    pkg_interface_names.add(ck)
 
-            # 2d. Classes (including abstract domain classes, skipping pure helper containers)
-            pkg_class_names: list[str] = []
+            # 2c. Classes -> enrich materialized Interfaces & ObjectTypes (+ legacy fallback)
+            pkg_ot_names: list[str] = []
+            pkg_iface_list: list[str] = []
             for cls_name, cls_raw in classes_dict.items():
                 cls_key = str(cls_name).strip()
                 if not cls_key:
                     continue
                 cls_def = cls_raw if isinstance(cls_raw, dict) else {}
-                is_helper = cls_key in _HELPER_CLASS_NAMES or (
-                    bool(cls_def.get("tree_root")) and cls_key in _HELPER_CLASS_NAMES
-                )
-                if is_helper and inst_counts.get(cls_key, 0) == 0:
+                if cls_key in _HELPER_CLASS_NAMES and inst_counts.get(cls_key, 0) == 0:
                     continue
-                pkg_class_names.append(cls_key)
+
+                is_iface = (
+                    cls_key in interfaces
+                    or cls_key in pkg_interface_names
+                    or bool(cls_def.get("abstract"))
+                    or bool(cls_def.get("mixin"))
+                )
+                if is_iface:
+                    pkg_iface_list.append(cls_key)
+                else:
+                    pkg_ot_names.append(cls_key)
 
                 cls_ann = (
                     cls_def.get("annotations")
@@ -639,51 +702,86 @@ class OntologySchemaReasoner:
                     cls_ann.get("doc_tor_display_name") or cls_def.get("title") or cls_key
                 ).strip()
                 desc = str(cls_def.get("description") or "").strip()
-                is_abs = bool(cls_def.get("abstract", False))
-                is_root = bool(cls_def.get("tree_root", False))
 
-                tcls = classes.get(cls_key)
-                if tcls is None:
-                    tcls = _TBoxClass(
-                        name=cls_key,
-                        api_name=cls_key,
-                        display_name=display_name or cls_key,
-                        description=desc,
-                        is_a=eff_is_a,
-                        mixins=mixins_list,
-                        abstract=is_abs,
-                        tree_root=is_root,
-                        is_default_seed=False,
-                        from_linkml_package=True,
-                        domains=list(pkg_domains),
-                        source_doc_ids=[doc_id],
-                        package_names=[schema_name],
-                        instance_count=inst_counts.get(cls_key, 0),
-                    )
-                    classes[cls_key] = tcls
+                target_node: _SchemaInterface | _SchemaObjectType
+                if is_iface:
+                    s_iface = interfaces.get(cls_key)
+                    if s_iface is None:
+                        s_iface = _SchemaInterface(
+                            name=cls_key,
+                            api_name=cls_key,
+                            display_name=display_name or cls_key,
+                            description=desc,
+                            extends=_merge_unique(
+                                [eff_is_a] if eff_is_a else [],
+                                mixins_list,
+                            ),
+                            from_linkml_package=True,
+                            domains=list(pkg_domains),
+                            source_doc_ids=[doc_id],
+                            package_names=[schema_name],
+                        )
+                        interfaces[cls_key] = s_iface
+                    else:
+                        s_iface.from_linkml_package = True
+                        if desc and not s_iface.description:
+                            s_iface.description = desc
+                        if eff_is_a:
+                            s_iface.extends = _merge_unique(s_iface.extends, [eff_is_a])
+                        s_iface.extends = _merge_unique(s_iface.extends, mixins_list)
+                        s_iface.domains = _merge_unique(s_iface.domains, pkg_domains)
+                        s_iface.source_doc_ids = _merge_unique(s_iface.source_doc_ids, [doc_id])
+                        s_iface.package_names = _merge_unique(
+                            s_iface.package_names, [schema_name]
+                        )
+                    target_node = s_iface
                 else:
-                    tcls.from_linkml_package = True
-                    tcls.is_default_seed = False
-                    if desc and not tcls.description:
-                        tcls.description = desc
-                    if display_name and display_name != cls_key and tcls.display_name == cls_key:
-                        tcls.display_name = display_name
-                    if eff_is_a and not tcls.is_a:
-                        tcls.is_a = eff_is_a
-                    tcls.mixins = _merge_unique(tcls.mixins, mixins_list)
-                    tcls.abstract = tcls.abstract or is_abs
-                    tcls.tree_root = tcls.tree_root or is_root
-                    tcls.domains = _merge_unique(tcls.domains, pkg_domains)
-                    tcls.source_doc_ids = _merge_unique(tcls.source_doc_ids, [doc_id])
-                    tcls.package_names = _merge_unique(tcls.package_names, [schema_name])
+                    s_ot = object_types.get(cls_key)
+                    if s_ot is None:
+                        impls = list(mixins_list)
+                        parent_t: str | None = None
+                        if eff_is_a:
+                            if eff_is_a in interfaces or eff_is_a in pkg_interface_names:
+                                impls = _merge_unique([eff_is_a], impls)
+                            else:
+                                parent_t = eff_is_a
+                        s_ot = _SchemaObjectType(
+                            name=cls_key,
+                            api_name=cls_key,
+                            display_name=display_name or cls_key,
+                            description=desc,
+                            implements=impls,
+                            parent_type=parent_t,
+                            is_default_seed=False,
+                            from_linkml_package=True,
+                            domains=list(pkg_domains),
+                            source_doc_ids=[doc_id],
+                            package_names=[schema_name],
+                            object_count=inst_counts.get(cls_key, 0),
+                        )
+                        object_types[cls_key] = s_ot
+                    else:
+                        s_ot.from_linkml_package = True
+                        s_ot.is_default_seed = False
+                        if desc and not s_ot.description:
+                            s_ot.description = desc
+                        if eff_is_a:
+                            if eff_is_a in interfaces or eff_is_a in pkg_interface_names:
+                                s_ot.implements = _merge_unique(s_ot.implements, [eff_is_a])
+                            elif not s_ot.parent_type:
+                                s_ot.parent_type = eff_is_a
+                        s_ot.implements = _merge_unique(s_ot.implements, mixins_list)
+                        s_ot.domains = _merge_unique(s_ot.domains, pkg_domains)
+                        s_ot.source_doc_ids = _merge_unique(s_ot.source_doc_ids, [doc_id])
+                        s_ot.package_names = _merge_unique(s_ot.package_names, [schema_name])
+                    target_node = s_ot
 
-                # Collect own slots + inline attributes + slot_usage overrides
+                # Enrich slots / inline attributes / slot_usage overrides / required relations
                 direct_slot_names: list[str] = []
                 for s_item in cls_def.get("slots") or []:
                     s_str = str(s_item or "").strip()
                     if s_str and s_str not in direct_slot_names:
                         direct_slot_names.append(s_str)
-
                 inline_attrs = (
                     cls_def.get("attributes") if isinstance(cls_def.get("attributes"), dict) else {}
                 )
@@ -698,8 +796,8 @@ class OntologySchemaReasoner:
                 for u_name, u_val in slot_usage.items():
                     u_str = str(u_name).strip()
                     if u_str and isinstance(u_val, dict):
-                        tcls.slot_usage_overrides[u_str] = {
-                            **tcls.slot_usage_overrides.get(u_str, {}),
+                        target_node.slot_usage_overrides[u_str] = {
+                            **target_node.slot_usage_overrides.get(u_str, {}),
                             **u_val,
                         }
 
@@ -721,8 +819,8 @@ class OntologySchemaReasoner:
                         if u_def.get("identifier") is not None
                         else s_def.get("identifier", False)
                     )
-                    if is_id and s_name not in tcls.identifier_slots:
-                        tcls.identifier_slots.append(s_name)
+                    if is_id and s_name not in target_node.identifier_slots:
+                        target_node.identifier_slots.append(s_name)
 
                     is_req = bool(
                         u_def["required"]
@@ -760,15 +858,15 @@ class OntologySchemaReasoner:
                         and rng not in enums_dict
                         and rng not in _HELPER_CLASS_NAMES
                     )
-                    enum_name = rng if rng in enums_dict else ""
-                    enum_vals = (
-                        [v["text"] for v in enums_catalog[enum_name]["values"]]
-                        if enum_name and enum_name in enums_catalog
+                    vt_name = rng if rng in value_types_catalog or rng in enums_dict else ""
+                    pvals = (
+                        [v["value"] for v in value_types_catalog[vt_name]["permissible_values"]]
+                        if vt_name and vt_name in value_types_catalog
                         else []
                     )
-                    vtype = (
-                        "enum"
-                        if enum_name
+                    base_type = (
+                        value_types_catalog[vt_name]["base_type"]
+                        if vt_name and vt_name in value_types_catalog
                         else (
                             rng if is_rel_slot else _RANGE_TO_VALUE_TYPE.get(rng.lower(), "string")
                         )
@@ -778,49 +876,15 @@ class OntologySchemaReasoner:
                         (schema_name, rng, min_v, max_v)
                     )
 
-                    # Register/update in global slots catalog (for inline attributes too)
-                    if s_name not in slots_catalog:
-                        slots_catalog[s_name] = {
-                            "name": s_name,
-                            "title": str(s_def.get("title") or "").strip(),
-                            "description": s_desc,
-                            "range": rng,
-                            "value_type": vtype,
-                            "required": is_req,
-                            "identifier": is_id,
-                            "multivalued": is_mv,
-                            "min_value": min_v,
-                            "max_value": max_v,
-                            "pattern": pat,
-                            "unit": unit_str,
-                            "enum_name": enum_name,
-                            "enum_values": enum_vals,
-                            "examples": examples,
-                            "is_relation": is_rel_slot,
-                            "used_by_classes": [cls_key],
-                            "domains": list(pkg_domains),
-                            "source_doc_ids": [doc_id],
-                        }
-                    else:
-                        slots_catalog[s_name]["used_by_classes"] = _merge_unique(
-                            slots_catalog[s_name]["used_by_classes"], [cls_key]
-                        )
-
-                    if enum_name and enum_name in enums_catalog:
-                        enums_catalog[enum_name]["used_by_slots"] = _merge_unique(
-                            enums_catalog[enum_name]["used_by_slots"], [s_name]
-                        )
-                        enums_catalog[enum_name]["used_by_classes"] = _merge_unique(
-                            enums_catalog[enum_name]["used_by_classes"], [cls_key]
-                        )
-
                     if is_rel_slot:
                         rel_api = _normalize_relation_type(s_def.get("title") or s_name)
-                        tcls.own_relations = _merge_unique(tcls.own_relations, [rel_api])
+                        target_node.own_relations = _merge_unique(
+                            target_node.own_relations, [rel_api]
+                        )
                         if is_req:
-                            tcls.required_relation_slots.append(
+                            target_node.required_relation_slots.append(
                                 {
-                                    "slot_name": s_name,
+                                    "property_name": s_name,
                                     "relation_type": rel_api,
                                     "target_type": rng,
                                     "multivalued": is_mv,
@@ -829,6 +893,7 @@ class OntologySchemaReasoner:
                         card = "ONE_TO_MANY" if is_mv else "ONE_TO_ONE"
                         if rel_api not in link_types_catalog:
                             link_types_catalog[rel_api] = {
+                                "rid": f"ri.doc-tor.link-type.{rel_api}",
                                 "api_name": rel_api,
                                 "display_name": str(s_def.get("title") or "").strip()
                                 or rel_api.replace("_", " ").title(),
@@ -837,12 +902,14 @@ class OntologySchemaReasoner:
                                 "target_object_types": [rng],
                                 "declared_source_types": [cls_key],
                                 "declared_target_types": [rng],
+                                "resolved_source_object_types": [],
+                                "resolved_target_object_types": [],
                                 "cardinality": card,
                                 "allowed_statuses": [LinkStatus.ACTIVE.value],
                                 "domains": list(pkg_domains),
                                 "source_doc_ids": [doc_id],
                                 "link_count": link_counts.get(rel_api, 0),
-                                "slot_name": s_name,
+                                "property_name": s_name,
                                 "required": is_req,
                                 "multivalued": is_mv,
                             }
@@ -864,30 +931,40 @@ class OntologySchemaReasoner:
                             lt_entry["source_doc_ids"] = _merge_unique(
                                 lt_entry["source_doc_ids"], [doc_id]
                             )
-                            if not lt_entry["slot_name"]:
-                                lt_entry["slot_name"] = s_name
+                            if not lt_entry["property_name"]:
+                                lt_entry["property_name"] = s_name
                             if s_desc and not lt_entry["description"]:
                                 lt_entry["description"] = s_desc
                             lt_entry["required"] = lt_entry["required"] or is_req
                             lt_entry["multivalued"] = lt_entry["multivalued"] or is_mv
                     elif s_name not in _ENTITY_META_SLOTS:
-                        tcls.own_slots[s_name] = {
-                            "name": s_name,
-                            "value_type": vtype,
-                            "range": rng,
-                            "description": s_desc,
-                            "required": is_req,
-                            "identifier": is_id,
-                            "unit": unit_str,
-                            "min_value": min_v,
-                            "max_value": max_v,
-                            "enum_name": enum_name,
-                            "enum_values": enum_vals,
-                            "pattern": pat,
-                            "multivalued": is_mv,
-                            "examples": examples,
-                            "inherited_from": None,
-                        }
+                        existing_prop = target_node.own_slots.get(s_name)
+                        if existing_prop is None:
+                            target_node.own_slots[s_name] = {
+                                "name": s_name,
+                                "value_type": vt_name or base_type,
+                                "value_type_name": vt_name or None,
+                                "base_type": base_type,
+                                "description": s_desc,
+                                "required": is_req,
+                                "identifier": is_id,
+                                "unit": unit_str,
+                                "min_value": min_v,
+                                "max_value": max_v,
+                                "permissible_values": pvals,
+                                "pattern": pat,
+                                "multivalued": is_mv,
+                                "examples": examples,
+                                "inherited_from": None,
+                            }
+                        else:
+                            existing_prop["identifier"] = existing_prop["identifier"] or is_id
+                            if vt_name and not existing_prop.get("value_type_name"):
+                                existing_prop["value_type_name"] = vt_name
+                                existing_prop["value_type"] = vt_name
+                                existing_prop["permissible_values"] = pvals
+                            if not existing_prop.get("description") and s_desc:
+                                existing_prop["description"] = s_desc
 
             packages_out.append(
                 {
@@ -901,227 +978,407 @@ class OntologySchemaReasoner:
                     "import_mode": pkg["import_mode"],
                     "domains": pkg_domains,
                     "updated_at": pkg["updated_at"],
-                    "class_count": len(pkg_class_names),
-                    "slot_count": len(slots_dict),
-                    "enum_count": len(pkg_enum_names),
+                    "object_type_count": len(pkg_ot_names),
+                    "interface_count": len(pkg_iface_list),
+                    "value_type_count": len(pkg_vt_names),
                     "schema_rule_count": len(pkg_rules),
-                    "classes": pkg_class_names,
-                    "enums": pkg_enum_names,
+                    "object_types": pkg_ot_names,
+                    "interfaces": pkg_iface_list,
+                    "value_types": pkg_vt_names,
                 }
             )
 
-        # Keep packages ordered newest-first (matching list_document_linkml_packages)
         packages_out.reverse()
 
-        # 3. Merge SQLite OntologyTypes into TBox classes
-        for ot in stored_otypes:
-            cls_key = ot.name.strip()
-            if not cls_key:
-                continue
-            is_seed = (
-                cls_key in _DEFAULT_SEED_TYPE_NAMES
-                and not ot.source_doc_ids
-                and not ot.domain_api_names
-                and inst_counts.get(cls_key, 0) == 0
-                and cls_key not in classes
-            )
-            tcls = classes.get(cls_key)
-            if tcls is None:
-                tcls = _TBoxClass(
-                    name=cls_key,
-                    api_name=ot.api_name or cls_key,
-                    display_name=ot.display_name or cls_key,
-                    description=ot.description,
-                    is_default_seed=is_seed,
-                    from_linkml_package=False,
-                    domains=list(ot.domain_api_names),
-                    source_doc_ids=list(ot.source_doc_ids),
-                    instance_count=inst_counts.get(cls_key, 0),
-                )
-                classes[cls_key] = tcls
-            else:
-                if ot.description and not tcls.description:
-                    tcls.description = ot.description
-                if ot.display_name and ot.display_name != cls_key and tcls.display_name == cls_key:
-                    tcls.display_name = ot.display_name
-                tcls.domains = _merge_unique(tcls.domains, list(ot.domain_api_names))
-                tcls.source_doc_ids = _merge_unique(tcls.source_doc_ids, list(ot.source_doc_ids))
-                tcls.instance_count = inst_counts.get(cls_key, 0)
-
-            tcls.own_relations = _merge_unique(tcls.own_relations, list(ot.allowed_relations))
-
-            # Merge PropertySpecs not already populated from LinkML package
-            for prop in ot.properties:
-                if prop.name in _ENTITY_META_SLOTS:
-                    continue
-                if prop.name not in tcls.own_slots and not tcls.from_linkml_package:
-                    tcls.own_slots[prop.name] = {
-                        "name": prop.name,
-                        "value_type": prop.value_type,
-                        "range": prop.value_type,
-                        "description": prop.description,
-                        "required": prop.required,
-                        "identifier": False,
-                        "unit": prop.unit,
-                        "min_value": prop.min_value,
-                        "max_value": prop.max_value,
-                        "enum_name": "",
-                        "enum_values": list(prop.enum_values),
-                        "pattern": prop.pattern,
-                        "multivalued": prop.multivalued,
-                        "examples": list(prop.examples),
-                        "inherited_from": None,
-                    }
-                    if not is_seed and prop.name not in slots_catalog:
-                        slots_catalog[prop.name] = {
-                            "name": prop.name,
-                            "title": "",
-                            "description": prop.description,
-                            "range": prop.value_type,
-                            "value_type": prop.value_type,
-                            "required": prop.required,
-                            "identifier": False,
-                            "multivalued": prop.multivalued,
-                            "min_value": prop.min_value,
-                            "max_value": prop.max_value,
-                            "pattern": prop.pattern,
-                            "unit": prop.unit,
-                            "enum_name": "",
-                            "enum_values": list(prop.enum_values),
-                            "examples": list(prop.examples),
-                            "is_relation": False,
-                            "used_by_classes": [cls_key],
-                            "domains": list(ot.domain_api_names),
-                            "source_doc_ids": list(ot.source_doc_ids),
-                        }
-                    elif not is_seed and prop.name in slots_catalog:
-                        slots_catalog[prop.name]["used_by_classes"] = _merge_unique(
-                            slots_catalog[prop.name]["used_by_classes"], [cls_key]
-                        )
-
-        # 4. Resolve inheritance graph (ancestors, descendants, direct_children) + effective slots
-        def _resolve_ancestors(cls_name: str) -> list[str]:
+        # 3. Resolve Interface extension hierarchy & ObjectType implementation/parent graph
+        def _resolve_interface_extends(iname: str) -> list[str]:
             ordered: list[str] = []
-            visited: set[str] = {cls_name}
-            queue: deque[str] = deque()
-            node = classes.get(cls_name)
-            if node is None:
-                return []
-            if node.is_a:
-                queue.append(node.is_a)
-            for mx in node.mixins:
-                queue.append(mx)
-            while queue:
-                curr = queue.popleft()
+            visited: set[str] = {iname}
+            q: deque[str] = deque(interfaces[iname].extends if iname in interfaces else [])
+            while q:
+                curr = q.popleft()
                 if not curr or curr in visited or curr in _HELPER_CLASS_NAMES:
                     continue
                 visited.add(curr)
                 ordered.append(curr)
-                parent_node = classes.get(curr)
-                if parent_node is not None:
-                    if parent_node.is_a:
-                        queue.append(parent_node.is_a)
-                    for pmx in parent_node.mixins:
-                        queue.append(pmx)
+                if curr in interfaces:
+                    for nxt in interfaces[curr].extends:
+                        if nxt not in visited:
+                            q.append(nxt)
             return ordered
 
+        for iname, iface in interfaces.items():
+            iface.all_extends = _resolve_interface_extends(iname)
+            for parent_i in iface.extends:
+                if parent_i in interfaces and iname not in interfaces[parent_i].child_interfaces:
+                    interfaces[parent_i].child_interfaces.append(iname)
+
+        for iface in interfaces.values():
+            iface.child_interfaces.sort()
+
         type_ancestors_map: dict[str, set[str]] = {}
-        for cls_name, tcls in classes.items():
-            ancs = _resolve_ancestors(cls_name)
-            tcls.ancestors = ancs
-            if ancs:
-                type_ancestors_map[cls_name] = set(ancs)
-                type_ancestors_map[normalize_entity_name(cls_name)] = set(ancs)
-            if tcls.is_a and tcls.is_a in classes:
-                parent_cls = classes[tcls.is_a]
-                if cls_name not in parent_cls.direct_children:
-                    parent_cls.direct_children.append(cls_name)
-            for anc in ancs:
-                if anc in classes and cls_name not in classes[anc].descendants:
-                    classes[anc].descendants.append(cls_name)
+        for iname, iface in interfaces.items():
+            if iface.all_extends:
+                type_ancestors_map[iname] = set(iface.all_extends)
+                type_ancestors_map[normalize_entity_name(iname)] = set(iface.all_extends)
 
-        for tcls in classes.values():
-            tcls.direct_children.sort()
-            tcls.descendants.sort()
+        # Clean up any ObjectType whose parent_type is actually an Interface
+        for ot in object_types.values():
+            if ot.parent_type and ot.parent_type in interfaces:
+                ot.implements = _merge_unique([ot.parent_type], ot.implements)
+                ot.parent_type = None
 
-        # Compute own_properties, effective_properties (applying slot_usage overrides),
-        # effective_relations, and inherited identifier_slots for every class
-        for cls_name, tcls in classes.items():
-            tcls.own_properties = sorted(
-                tcls.own_slots.values(), key=lambda p: str(p["name"]).lower()
+        # Resolve parent_chain and effective_interfaces for every ObjectType
+        for ot_name, ot in object_types.items():
+            p_chain: list[str] = []
+            seen_p: set[str] = {ot_name}
+            curr_p = ot.parent_type
+            while curr_p and curr_p not in seen_p and curr_p not in _HELPER_CLASS_NAMES:
+                seen_p.add(curr_p)
+                p_chain.append(curr_p)
+                parent_ot = object_types.get(curr_p)
+                curr_p = parent_ot.parent_type if parent_ot is not None else None
+            ot.parent_chain = p_chain
+
+            if (
+                ot.parent_type
+                and ot.parent_type in object_types
+                and ot_name not in object_types[ot.parent_type].child_object_types
+            ):
+                object_types[ot.parent_type].child_object_types.append(ot_name)
+            for anc_p in p_chain:
+                if (
+                    anc_p in object_types
+                    and ot_name not in object_types[anc_p].descendant_object_types
+                ):
+                    object_types[anc_p].descendant_object_types.append(ot_name)
+
+        # Direct & effective Interfaces implemented by each ObjectType
+        for ot_name, ot in object_types.items():
+            eff_ifaces: list[str] = []
+            # Walk own implements, then parent_chain implements, expanding Interface.all_extends
+            seed_ifaces = list(ot.implements)
+            for anc_p in ot.parent_chain:
+                if anc_p in object_types:
+                    seed_ifaces = _merge_unique(seed_ifaces, object_types[anc_p].implements)
+            for iname in seed_ifaces:
+                if iname not in eff_ifaces:
+                    eff_ifaces.append(iname)
+                if iname in interfaces:
+                    for ext_i in interfaces[iname].all_extends:
+                        if ext_i not in eff_ifaces:
+                            eff_ifaces.append(ext_i)
+            ot.effective_interfaces = eff_ifaces
+
+            # Register ObjectType on every implemented Interface
+            for direct_i in ot.implements:
+                if direct_i in interfaces and (
+                    ot_name not in interfaces[direct_i].direct_implementing_object_types
+                ):
+                    interfaces[direct_i].direct_implementing_object_types.append(ot_name)
+            for eff_i in eff_ifaces:
+                if eff_i in interfaces and (
+                    ot_name not in interfaces[eff_i].implementing_object_types
+                ):
+                    interfaces[eff_i].implementing_object_types.append(ot_name)
+
+            contracts = set(ot.parent_chain) | set(ot.effective_interfaces)
+            if contracts:
+                type_ancestors_map[ot_name] = contracts
+                type_ancestors_map[normalize_entity_name(ot_name)] = contracts
+
+        for iface in interfaces.values():
+            iface.direct_implementing_object_types.sort()
+            iface.implementing_object_types.sort()
+        for ot in object_types.values():
+            ot.child_object_types.sort()
+            ot.descendant_object_types.sort()
+
+        def _prune_inherited_endpoints(ep_list: list[str]) -> list[str]:
+            ep_set = set(ep_list)
+            pruned: list[str] = []
+            for ep in ep_list:
+                if ep in object_types:
+                    ot_obj = object_types[ep]
+                    ancs = set(ot_obj.parent_chain) | set(ot_obj.effective_interfaces)
+                    if ancs & ep_set:
+                        continue
+                elif ep in interfaces and (set(interfaces[ep].all_extends) & ep_set):
+                    continue
+                if ep not in pruned:
+                    pruned.append(ep)
+            return pruned
+
+        for lt_def in link_types_catalog.values():
+            if not lt_def["declared_source_types"] and lt_def["source_object_types"]:
+                lt_def["declared_source_types"] = _prune_inherited_endpoints(
+                    lt_def["source_object_types"]
+                )
+            if not lt_def["declared_target_types"] and lt_def["target_object_types"]:
+                lt_def["declared_target_types"] = _prune_inherited_endpoints(
+                    lt_def["target_object_types"]
+                )
+
+        # 4. Compute own vs inherited vs effective properties & relations
+        for iname, iface in interfaces.items():
+            iface.own_properties = sorted(
+                iface.own_slots.values(), key=lambda p: str(p["name"]).lower()
             )
             eff_map: dict[str, dict[str, Any]] = {}
             eff_rels: list[str] = []
-            eff_id_slots: list[str] = []
+            eff_ids: list[str] = []
             eff_req_rels: list[dict[str, Any]] = []
 
-            # Walk ancestors farthest -> closest so closer ancestors override farther ones
-            for anc_name in reversed(tcls.ancestors):
-                anc_cls = classes.get(anc_name)
-                if anc_cls is None:
+            for ext_name in reversed(iface.all_extends):
+                ext_iface = interfaces.get(ext_name)
+                if ext_iface is None:
                     continue
-                for id_s in anc_cls.identifier_slots:
-                    if id_s not in eff_id_slots:
-                        eff_id_slots.append(id_s)
-                for p in anc_cls.own_properties:
+                eff_ids = _merge_unique(eff_ids, ext_iface.identifier_slots)
+                for p in ext_iface.own_slots.values():
                     copied = dict(p)
-                    copied["inherited_from"] = anc_name
+                    copied["inherited_from"] = ext_name
                     eff_map[p["name"]] = copied
-                for u_name, u_def in anc_cls.slot_usage_overrides.items():
+                for u_name, u_def in ext_iface.slot_usage_overrides.items():
                     if u_name in eff_map:
                         eff_map[u_name] = self._apply_slot_usage_override(
-                            eff_map[u_name], u_def, enums_catalog
+                            eff_map[u_name], u_def, value_types_catalog
                         )
-                eff_rels = _merge_unique(eff_rels, anc_cls.own_relations)
-                eff_req_rels.extend(anc_cls.required_relation_slots)
+                eff_rels = _merge_unique(eff_rels, ext_iface.own_relations)
+                eff_req_rels.extend(ext_iface.required_relation_slots)
 
-            # Own slots override inherited ones
-            for id_s in tcls.identifier_slots:
-                if id_s not in eff_id_slots:
-                    eff_id_slots.append(id_s)
-            for p in tcls.own_properties:
+            eff_ids = _merge_unique(eff_ids, iface.identifier_slots)
+            for p in iface.own_properties:
                 eff_map[p["name"]] = dict(p)
-            for u_name, u_def in tcls.slot_usage_overrides.items():
+            for u_name, u_def in iface.slot_usage_overrides.items():
                 if u_name in eff_map:
                     eff_map[u_name] = self._apply_slot_usage_override(
-                        eff_map[u_name], u_def, enums_catalog
+                        eff_map[u_name], u_def, value_types_catalog
                     )
-            eff_rels = _merge_unique(eff_rels, tcls.own_relations)
-            eff_req_rels.extend(tcls.required_relation_slots)
+            eff_rels = _merge_unique(eff_rels, iface.own_relations)
+            eff_req_rels.extend(iface.required_relation_slots)
 
-            # Also include any LinkType declaring cls_name or an ancestor as source
-            cls_and_ancs = {cls_name, *tcls.ancestors}
+            iface_contracts = {iname, *iface.all_extends}
             for lt_api, lt_def in link_types_catalog.items():
-                if any(st in cls_and_ancs for st in lt_def["source_object_types"]):
+                if any(st in iface_contracts for st in lt_def["source_object_types"]):
                     eff_rels = _merge_unique(eff_rels, [lt_api])
 
-            tcls.identifier_slots = eff_id_slots
-            tcls.effective_properties = sorted(
+            iface.identifier_slots = eff_ids
+            iface.effective_properties = sorted(
                 eff_map.values(), key=lambda p: str(p["name"]).lower()
             )
-            tcls.effective_relations = sorted(eff_rels)
-            # Deduplicate required_relation_slots
-            seen_req_rels: set[str] = set()
-            dedup_req_rels: list[dict[str, Any]] = []
-            for rr in eff_req_rels:
-                if rr["relation_type"] not in seen_req_rels:
-                    seen_req_rels.add(rr["relation_type"])
-                    dedup_req_rels.append(rr)
-            tcls.required_relation_slots = dedup_req_rels
+            iface.inherited_properties = [
+                p for p in iface.effective_properties if p.get("inherited_from") is not None
+            ]
+            iface.effective_relations = sorted(eff_rels)
+            iface.required_relation_slots = _dedup_required_relations(eff_req_rels)
 
-        # 5. Detect cross-package conflicts & dangling references
+        for ot_name, ot in object_types.items():
+            # Filter out properties that belong purely to parent/interface unless overridden
+            ot.own_properties = sorted(
+                ot.own_slots.values(), key=lambda p: str(p["name"]).lower()
+            )
+            eff_map = {}
+            eff_rels = []
+            eff_ids = []
+            eff_req_rels = []
+
+            # Walk implemented Interfaces first (farthest -> closest), then parent ObjectTypes
+            for iname in reversed(ot.effective_interfaces):
+                iface = interfaces.get(iname)
+                if iface is None:
+                    continue
+                eff_ids = _merge_unique(eff_ids, iface.identifier_slots)
+                for p in iface.own_properties:
+                    copied = dict(p)
+                    copied["inherited_from"] = iname
+                    eff_map[p["name"]] = copied
+                for u_name, u_def in iface.slot_usage_overrides.items():
+                    if u_name in eff_map:
+                        eff_map[u_name] = self._apply_slot_usage_override(
+                            eff_map[u_name], u_def, value_types_catalog
+                        )
+                eff_rels = _merge_unique(eff_rels, iface.own_relations)
+                eff_req_rels.extend(iface.required_relation_slots)
+
+            for p_name in reversed(ot.parent_chain):
+                parent_ot = object_types.get(p_name)
+                if parent_ot is None:
+                    continue
+                eff_ids = _merge_unique(eff_ids, parent_ot.identifier_slots)
+                for p in parent_ot.own_properties:
+                    copied = dict(p)
+                    copied["inherited_from"] = p_name
+                    eff_map[p["name"]] = copied
+                for u_name, u_def in parent_ot.slot_usage_overrides.items():
+                    if u_name in eff_map:
+                        eff_map[u_name] = self._apply_slot_usage_override(
+                            eff_map[u_name], u_def, value_types_catalog
+                        )
+                eff_rels = _merge_unique(eff_rels, parent_ot.own_relations)
+                eff_req_rels.extend(parent_ot.required_relation_slots)
+
+            eff_ids = _merge_unique(eff_ids, ot.identifier_slots)
+            # Mark materialized properties that came solely from an Interface/parent as inherited
+            own_cleaned: list[dict[str, Any]] = []
+            for p in ot.own_properties:
+                prev_inh = eff_map.get(p["name"])
+                if (
+                    prev_inh is not None
+                    and p["name"] not in ot.slot_usage_overrides
+                    and p.get("value_type") == prev_inh.get("value_type")
+                    and p.get("min_value") == prev_inh.get("min_value")
+                    and p.get("max_value") == prev_inh.get("max_value")
+                    and p.get("pattern") == prev_inh.get("pattern")
+                    and p.get("required") == prev_inh.get("required")
+                ):
+                    continue
+                eff_map[p["name"]] = dict(p)
+                own_cleaned.append(dict(p))
+
+            for u_name, u_def in ot.slot_usage_overrides.items():
+                if u_name in eff_map:
+                    eff_map[u_name] = self._apply_slot_usage_override(
+                        eff_map[u_name], u_def, value_types_catalog
+                    )
+
+            eff_rels = _merge_unique(eff_rels, ot.own_relations)
+            eff_req_rels.extend(ot.required_relation_slots)
+
+            ot_contracts = {ot_name, *ot.parent_chain, *ot.effective_interfaces}
+            for lt_api, lt_def in link_types_catalog.items():
+                if any(st in ot_contracts for st in lt_def["source_object_types"]):
+                    eff_rels = _merge_unique(eff_rels, [lt_api])
+
+            ot.own_properties = own_cleaned
+            ot.identifier_slots = eff_ids
+            ot.effective_properties = sorted(
+                eff_map.values(), key=lambda p: str(p["name"]).lower()
+            )
+            ot.inherited_properties = [
+                p for p in ot.effective_properties if p.get("inherited_from") is not None
+            ]
+            ot.effective_relations = sorted(eff_rels)
+            ot.required_relation_slots = _dedup_required_relations(eff_req_rels)
+
+        # 5. Populate properties_catalog, ValueType usage back-references, & LinkType resolutions
+        def _register_property(
+            prop: dict[str, Any],
+            *,
+            owner_name: str,
+            owner_kind: str,
+            owner_domains: list[str],
+            owner_docs: list[str],
+        ) -> None:
+            pname = str(prop["name"])
+            vt_name = str(prop.get("value_type_name") or "").strip()
+            if vt_name and vt_name in value_types_catalog:
+                vt_rec = value_types_catalog[vt_name]
+                vt_rec["used_by_properties"] = _merge_unique(
+                    vt_rec["used_by_properties"], [pname]
+                )
+                if owner_kind == "object_type":
+                    vt_rec["used_by_object_types"] = _merge_unique(
+                        vt_rec["used_by_object_types"], [owner_name]
+                    )
+                else:
+                    vt_rec["used_by_interfaces"] = _merge_unique(
+                        vt_rec["used_by_interfaces"], [owner_name]
+                    )
+            if pname not in properties_catalog:
+                properties_catalog[pname] = {
+                    "name": pname,
+                    "description": prop.get("description") or "",
+                    "value_type": prop.get("value_type") or "string",
+                    "value_type_name": vt_name or None,
+                    "base_type": prop.get("base_type") or prop.get("value_type") or "string",
+                    "required": bool(prop.get("required", False)),
+                    "identifier": bool(prop.get("identifier", False)),
+                    "multivalued": bool(prop.get("multivalued", False)),
+                    "min_value": prop.get("min_value"),
+                    "max_value": prop.get("max_value"),
+                    "pattern": prop.get("pattern") or "",
+                    "unit": prop.get("unit") or "",
+                    "permissible_values": list(prop.get("permissible_values") or []),
+                    "examples": list(prop.get("examples") or []),
+                    "used_by_object_types": [owner_name] if owner_kind == "object_type" else [],
+                    "used_by_interfaces": [owner_name] if owner_kind == "interface" else [],
+                    "domains": list(owner_domains),
+                    "source_doc_ids": list(owner_docs),
+                }
+            else:
+                prev = properties_catalog[pname]
+                if not prev["description"] and prop.get("description"):
+                    prev["description"] = prop["description"]
+                if vt_name and not prev["value_type_name"]:
+                    prev["value_type_name"] = vt_name
+                    prev["value_type"] = vt_name
+                prev["permissible_values"] = _merge_unique(
+                    prev["permissible_values"], list(prop.get("permissible_values") or [])
+                )
+                if owner_kind == "object_type":
+                    prev["used_by_object_types"] = _merge_unique(
+                        prev["used_by_object_types"], [owner_name]
+                    )
+                else:
+                    prev["used_by_interfaces"] = _merge_unique(
+                        prev["used_by_interfaces"], [owner_name]
+                    )
+                prev["domains"] = _merge_unique(prev["domains"], owner_domains)
+                prev["source_doc_ids"] = _merge_unique(prev["source_doc_ids"], owner_docs)
+
+        for iname, iface in interfaces.items():
+            for prop in iface.own_properties:
+                _register_property(
+                    prop,
+                    owner_name=iname,
+                    owner_kind="interface",
+                    owner_domains=iface.domains,
+                    owner_docs=iface.source_doc_ids,
+                )
+
+        for ot_name, ot in object_types.items():
+            if ot.is_default_seed:
+                continue
+            for prop in ot.effective_properties:
+                _register_property(
+                    prop,
+                    owner_name=ot_name,
+                    owner_kind="object_type",
+                    owner_domains=ot.domains,
+                    owner_docs=ot.source_doc_ids,
+                )
+
+        def _expand_concrete_endpoints(ep_list: list[str]) -> list[str]:
+            out: list[str] = []
+            for ep in ep_list:
+                if ep in interfaces:
+                    out = _merge_unique(out, interfaces[ep].implementing_object_types)
+                elif ep in object_types:
+                    out = _merge_unique(out, [ep, *object_types[ep].descendant_object_types])
+            return sorted(out)
+
+        for lt in link_types_catalog.values():
+            lt["resolved_source_object_types"] = _expand_concrete_endpoints(
+                lt["source_object_types"]
+            )
+            lt["resolved_target_object_types"] = _expand_concrete_endpoints(
+                lt["target_object_types"]
+            )
+
+        # 6. Detect cross-package conflicts & dangling references
         for cls_key, entries in class_origin_isa.items():
             distinct_parents = {p for _, p in entries if p}
             if len(distinct_parents) > 1:
                 conflicts.append(
                     {
-                        "kind": "conflicting_is_a",
+                        "kind": "conflicting_parent_type",
                         "target": cls_key,
                         "details": [
-                            {"package": pkg_n, "is_a": parent} for pkg_n, parent in entries
+                            {"package": pkg_n, "parent_type": parent}
+                            for pkg_n, parent in entries
                         ],
                         "message": (
-                            f"Class '{cls_key}' declares conflicting is_a superclasses "
+                            f"Type '{cls_key}' declares conflicting parent/interface contracts "
                             f"{sorted(distinct_parents)} across imported LinkML packages."
                         ),
                     }
@@ -1134,11 +1391,11 @@ class OntologySchemaReasoner:
             if len(ranges) > 1:
                 conflicts.append(
                     {
-                        "kind": "slot_range_conflict",
+                        "kind": "property_range_conflict",
                         "target": f"{cls_key}.{s_name}",
                         "details": [{"package": pkg_n, "range": r} for pkg_n, r, _, _ in entries],
                         "message": (
-                            f"Slot '{cls_key}.{s_name}' declares conflicting ranges "
+                            f"Property '{cls_key}.{s_name}' declares conflicting value types "
                             f"{sorted(ranges)} across packages."
                         ),
                     }
@@ -1155,8 +1412,9 @@ class OntologySchemaReasoner:
                             for pkg_n, _, lo, hi in entries
                         ],
                         "message": (
-                            f"Slot '{cls_key}.{s_name}' has incompatible bounds across packages: "
-                            f"max(minimum_value)={max(mins):g} > min(maximum_value)={min(maxs):g}."
+                            f"Property '{cls_key}.{s_name}' has incompatible bounds across "
+                            f"packages: max(min_value)={max(mins):g} > "
+                            f"min(max_value)={min(maxs):g}."
                         ),
                     }
                 )
@@ -1170,79 +1428,107 @@ class OntologySchemaReasoner:
                             for pkg_n, _, lo, hi in entries
                         ],
                         "message": (
-                            f"Slot '{cls_key}.{s_name}' specifies different numeric bounds "
+                            f"Property '{cls_key}.{s_name}' specifies divergent numeric bounds "
                             "across imported LinkML packages."
                         ),
                     }
                 )
 
-        for ename, entries in enum_origin_vals.items():
+        for vt_name, entries in vt_origin_vals.items():
             if len(entries) <= 1:
                 continue
             first_set = entries[0][1]
             if any(val_set != first_set for _, val_set in entries[1:]):
                 conflicts.append(
                     {
-                        "kind": "enum_value_divergence",
-                        "target": ename,
+                        "kind": "value_type_divergence",
+                        "target": vt_name,
                         "details": [
-                            {"package": pkg_n, "values": sorted(vs)} for pkg_n, vs in entries
+                            {"package": pkg_n, "permissible_values": sorted(vs)}
+                            for pkg_n, vs in entries
                         ],
                         "message": (
-                            f"Enum '{ename}' defines divergent permissible_values across packages."
+                            f"ValueType '{vt_name}' defines divergent permissible_values "
+                            "across imported LinkML packages."
                         ),
                     }
                 )
 
-        for cls_key, tcls in classes.items():
-            if tcls.is_a and tcls.is_a not in classes and tcls.is_a not in _HELPER_CLASS_NAMES:
+        all_known_types = set(object_types.keys()) | set(interfaces.keys()) | _HELPER_CLASS_NAMES
+        for ot_name, ot in object_types.items():
+            if ot.parent_type and ot.parent_type not in all_known_types:
                 dangling_refs.append(
                     {
-                        "kind": "undefined_is_a",
-                        "source": cls_key,
-                        "target": tcls.is_a,
+                        "kind": "undefined_parent_type",
+                        "source": ot_name,
+                        "target": ot.parent_type,
                         "message": (
-                            f"Class '{cls_key}' inherits from undefined class '{tcls.is_a}'."
+                            f"ObjectType '{ot_name}' references undefined parent_type "
+                            f"'{ot.parent_type}'."
                         ),
                     }
                 )
-            for mx in tcls.mixins:
-                if mx not in classes and mx not in _HELPER_CLASS_NAMES:
+            for impl in ot.implements:
+                if impl not in all_known_types:
                     dangling_refs.append(
                         {
-                            "kind": "undefined_mixin",
-                            "source": cls_key,
-                            "target": mx,
-                            "message": f"Class '{cls_key}' uses undefined mixin '{mx}'.",
+                            "kind": "undefined_interface",
+                            "source": ot_name,
+                            "target": impl,
+                            "message": (
+                                f"ObjectType '{ot_name}' implements undefined Interface '{impl}'."
+                            ),
                         }
                     )
 
-        for s_name, s_def in slots_catalog.items():
-            rng = s_def["range"]
+        for iname, iface in interfaces.items():
+            for ext in iface.extends:
+                if ext not in all_known_types:
+                    dangling_refs.append(
+                        {
+                            "kind": "undefined_interface",
+                            "source": iname,
+                            "target": ext,
+                            "message": (
+                                f"Interface '{iname}' extends undefined Interface '{ext}'."
+                            ),
+                        }
+                    )
+
+        builtin_vtypes = {"enum", "string", "integer", "float", "boolean", "date", "datetime"}
+        for pname, p_def in properties_catalog.items():
+            vt_ref = str(p_def.get("value_type") or "")
             if (
-                rng
-                and rng.lower() not in _LINKML_BUILTIN_TYPES
-                and rng not in classes
-                and rng not in enums_catalog
-                and rng not in _HELPER_CLASS_NAMES
+                vt_ref
+                and vt_ref.lower() not in _LINKML_BUILTIN_TYPES
+                and vt_ref.lower() not in builtin_vtypes
+                and vt_ref not in all_known_types
+                and vt_ref not in value_types_catalog
             ):
                 dangling_refs.append(
                     {
-                        "kind": "undefined_slot_range",
-                        "source": s_name,
-                        "target": rng,
-                        "message": f"Slot '{s_name}' references undefined range '{rng}'.",
+                        "kind": "undefined_property_range",
+                        "source": pname,
+                        "target": vt_ref,
+                        "message": (
+                            f"Property '{pname}' references undefined ValueType/type '{vt_ref}'."
+                        ),
                     }
                 )
 
-        has_non_seed = any(not c.is_default_seed for c in classes.values())
+        has_non_seed = bool(
+            interfaces
+            or value_types_catalog
+            or any(not ot.is_default_seed for ot in object_types.values())
+        )
 
-        return _TBoxIndex(
+        return _SchemaIndex(
             revision=rev,
-            classes=classes,
+            object_types=object_types,
+            interfaces=interfaces,
             link_types=link_types_catalog,
-            enums=enums_catalog,
-            slots=slots_catalog,
+            value_types=value_types_catalog,
+            properties=properties_catalog,
             packages=packages_out,
             raw_schemas=raw_schemas,
             domains=domains_map,
@@ -1253,18 +1539,18 @@ class OntologySchemaReasoner:
             schema_rules=schema_rules_all,
             constraints=constraints,
             entities=entities,
-            abox_links=abox_links,
+            instance_links=instance_links,
             conflicts=conflicts,
             dangling_references=dangling_refs,
             type_ancestors_map=type_ancestors_map,
-            has_non_seed_classes=has_non_seed,
+            has_non_seed_types=has_non_seed,
         )
 
     @staticmethod
     def _apply_slot_usage_override(
         prop: dict[str, Any],
         u_def: dict[str, Any],
-        enums_catalog: dict[str, dict[str, Any]],
+        value_types_catalog: dict[str, dict[str, Any]],
     ) -> dict[str, Any]:
         updated = dict(prop)
         if u_def.get("required") is not None:
@@ -1281,108 +1567,370 @@ class OntologySchemaReasoner:
             updated["description"] = str(u_def["description"]).strip()
         if u_def.get("range"):
             rng = str(u_def["range"]).strip()
-            updated["range"] = rng
-            if rng in enums_catalog:
-                updated["enum_name"] = rng
-                updated["enum_values"] = [v["text"] for v in enums_catalog[rng]["values"]]
-                updated["value_type"] = "enum"
+            if rng in value_types_catalog:
+                updated["value_type_name"] = rng
+                updated["value_type"] = rng
+                updated["base_type"] = value_types_catalog[rng]["base_type"]
+                updated["permissible_values"] = [
+                    v["value"] for v in value_types_catalog[rng]["permissible_values"]
+                ]
             else:
                 updated["value_type"] = _RANGE_TO_VALUE_TYPE.get(rng.lower(), rng)
+                updated["base_type"] = updated["value_type"]
         return updated
 
+    # -- Type Resolution Helpers --
+
     @staticmethod
-    def _resolve_class_name(idx: _TBoxIndex, raw_name: str) -> str | None:
+    def _resolve_object_type_name(idx: _SchemaIndex, raw_name: str) -> str | None:
         cleaned = (raw_name or "").strip()
         if not cleaned:
             return None
-        if cleaned in idx.classes:
+        if cleaned in idx.object_types:
             return cleaned
         low = cleaned.lower()
         norm = normalize_entity_name(cleaned)
-        for cname, tcls in idx.classes.items():
-            if cname.lower() == low or tcls.api_name.lower() == low:
-                return cname
-        for cname, tcls in idx.classes.items():
+        for name, ot in idx.object_types.items():
+            if name.lower() == low or ot.api_name.lower() == low:
+                return name
+        for name, ot in idx.object_types.items():
             if (
-                normalize_entity_name(cname) == norm
-                or normalize_entity_name(tcls.display_name) == norm
+                normalize_entity_name(name) == norm
+                or normalize_entity_name(ot.display_name) == norm
             ):
-                return cname
+                return name
         return None
 
-    def _active_classes(
+    @staticmethod
+    def _resolve_interface_name(idx: _SchemaIndex, raw_name: str) -> str | None:
+        cleaned = (raw_name or "").strip()
+        if not cleaned:
+            return None
+        if cleaned in idx.interfaces:
+            return cleaned
+        low = cleaned.lower()
+        norm = normalize_entity_name(cleaned)
+        for name, iface in idx.interfaces.items():
+            if name.lower() == low or iface.api_name.lower() == low:
+                return name
+        for name, iface in idx.interfaces.items():
+            if (
+                normalize_entity_name(name) == norm
+                or normalize_entity_name(iface.display_name) == norm
+            ):
+                return name
+        return None
+
+    @staticmethod
+    def _resolve_value_type_name(idx: _SchemaIndex, raw_name: str) -> str | None:
+        cleaned = (raw_name or "").strip()
+        if not cleaned:
+            return None
+        if cleaned in idx.value_types:
+            return cleaned
+        low = cleaned.lower()
+        for name, vt in idx.value_types.items():
+            if name.lower() == low or str(vt.get("api_name", "")).lower() == low:
+                return name
+        return None
+
+    @staticmethod
+    def _resolve_link_type_name(idx: _SchemaIndex, raw_name: str) -> str | None:
+        cleaned = (raw_name or "").strip()
+        if not cleaned:
+            return None
+        up = _normalize_relation_type(cleaned)
+        if up in idx.link_types:
+            return up
+        low = cleaned.lower()
+        for api, lt in idx.link_types.items():
+            if api.lower() == low or str(lt.get("property_name", "")).lower() == low:
+                return api
+        return None
+
+    def _resolve_any_type(self, idx: _SchemaIndex, raw_name: str) -> tuple[str, str] | None:
+        ot = self._resolve_object_type_name(idx, raw_name)
+        if ot is not None:
+            return "object_type", ot
+        iface = self._resolve_interface_name(idx, raw_name)
+        if iface is not None:
+            return "interface", iface
+        return None
+
+    def _type_contracts(self, idx: _SchemaIndex, raw_name: str) -> set[str]:
+        found = self._resolve_any_type(idx, raw_name)
+        if found is None:
+            return {raw_name} if raw_name else set()
+        kind, name = found
+        if kind == "object_type":
+            ot = idx.object_types[name]
+            return {name, *ot.parent_chain, *ot.effective_interfaces}
+        iface = idx.interfaces[name]
+        return {name, *iface.all_extends}
+
+    def _active_object_types(
         self,
-        idx: _TBoxIndex,
+        idx: _SchemaIndex,
         *,
         domain: str | None = None,
         document_id: str | None = None,
         include_seed_defaults: bool = False,
-    ) -> dict[str, _TBoxClass]:
+    ) -> dict[str, _SchemaObjectType]:
         dom_low = (domain or "").strip().lower()
         doc_clean = (document_id or "").strip()
-        out: dict[str, _TBoxClass] = {}
-        for cname, tcls in idx.classes.items():
+        out: dict[str, _SchemaObjectType] = {}
+        for name, ot in idx.object_types.items():
             if (
                 not include_seed_defaults
-                and tcls.is_default_seed
-                and (idx.has_non_seed_classes or dom_low or doc_clean)
+                and ot.is_default_seed
+                and (idx.has_non_seed_types or dom_low or doc_clean)
             ):
                 continue
-            if dom_low and dom_low not in [d.lower() for d in tcls.domains]:
+            if dom_low and dom_low not in [d.lower() for d in ot.domains]:
                 continue
-            if doc_clean and doc_clean not in tcls.source_doc_ids:
+            if doc_clean and doc_clean not in ot.source_doc_ids:
                 continue
-            out[cname] = tcls
+            out[name] = ot
         return out
 
-    def _serialize_class(
+    def _active_interfaces(
         self,
-        idx: _TBoxIndex,
-        tcls: _TBoxClass,
+        idx: _SchemaIndex,
+        *,
+        domain: str | None = None,
+        document_id: str | None = None,
+    ) -> dict[str, _SchemaInterface]:
+        dom_low = (domain or "").strip().lower()
+        doc_clean = (document_id or "").strip()
+        out: dict[str, _SchemaInterface] = {}
+        for name, iface in idx.interfaces.items():
+            if dom_low and dom_low not in [d.lower() for d in iface.domains]:
+                continue
+            if doc_clean and doc_clean not in iface.source_doc_ids:
+                continue
+            out[name] = iface
+        return out
+
+    # -- Validation Context Provider (consumed by `kinetic.py` single source of truth) --
+
+    def get_validation_context(
+        self,
+        type_name: str,
+        *,
+        domain: str | None = None,
+        include_inherited: bool = True,
+    ) -> dict[str, Any]:
+        """Return resolved ObjectType/Interface contracts, properties, ValueTypes & LinkTypes."""
+        idx = self._get_index()
+        suggested = sorted(self._active_object_types(idx, domain=domain).keys())[:20]
+        resolved = self._resolve_any_type(idx, type_name)
+        if resolved is None:
+            return {
+                "found": False,
+                "kind": "unknown",
+                "name": type_name,
+                "is_default_seed": False,
+                "strict_schema": False,
+                "implements": [],
+                "effective_interfaces": [],
+                "parent_type": None,
+                "parent_chain": [],
+                "implementing_object_types": [],
+                "type_contracts": set(),
+                "property_specs": [],
+                "value_types": idx.value_types,
+                "link_types": idx.link_types,
+                "required_relation_slots": [],
+                "relation_slot_names": set(),
+                "schema_rules": idx.schema_rules,
+                "suggested_types": suggested,
+                "resolve_type_contracts": lambda t: self._type_contracts(idx, t),
+                "has_non_seed_schema": idx.has_non_seed_types,
+            }
+
+        kind, name = resolved
+        if kind == "object_type":
+            ot = idx.object_types[name]
+            contracts = (
+                {name, *ot.parent_chain, *ot.effective_interfaces}
+                if include_inherited
+                else {name}
+            )
+            prop_specs = ot.effective_properties if include_inherited else ot.own_properties
+            req_rels = (
+                ot.required_relation_slots
+                if include_inherited
+                else [
+                    rr
+                    for rr in ot.required_relation_slots
+                    if rr["relation_type"] in ot.own_relations
+                ]
+            )
+            rel_slot_names = {
+                str(lt.get("property_name") or "")
+                for lt in idx.link_types.values()
+                if lt.get("property_name") and (set(lt["source_object_types"]) & contracts)
+            }
+            return {
+                "found": True,
+                "kind": "object_type",
+                "name": name,
+                "is_default_seed": ot.is_default_seed,
+                "strict_schema": ot.from_linkml_package or bool(ot.implements),
+                "implements": list(ot.implements),
+                "effective_interfaces": list(ot.effective_interfaces) if include_inherited else [],
+                "parent_type": ot.parent_type,
+                "parent_chain": list(ot.parent_chain) if include_inherited else [],
+                "implementing_object_types": [],
+                "type_contracts": contracts,
+                "property_specs": list(prop_specs),
+                "value_types": idx.value_types,
+                "link_types": idx.link_types,
+                "required_relation_slots": list(req_rels),
+                "relation_slot_names": rel_slot_names,
+                "schema_rules": idx.schema_rules,
+                "suggested_types": suggested,
+                "resolve_type_contracts": lambda t: self._type_contracts(idx, t),
+                "has_non_seed_schema": idx.has_non_seed_types,
+            }
+
+        iface = idx.interfaces[name]
+        contracts = {name, *iface.all_extends} if include_inherited else {name}
+        prop_specs = iface.effective_properties if include_inherited else iface.own_properties
+        req_rels = (
+            iface.required_relation_slots
+            if include_inherited
+            else [
+                rr
+                for rr in iface.required_relation_slots
+                if rr["relation_type"] in iface.own_relations
+            ]
+        )
+        rel_slot_names = {
+            str(lt.get("property_name") or "")
+            for lt in idx.link_types.values()
+            if lt.get("property_name") and (set(lt["source_object_types"]) & contracts)
+        }
+        return {
+            "found": True,
+            "kind": "interface",
+            "name": name,
+            "is_default_seed": False,
+            "strict_schema": True,
+            "implements": list(iface.extends),
+            "effective_interfaces": list(iface.all_extends) if include_inherited else [],
+            "parent_type": None,
+            "parent_chain": [],
+            "implementing_object_types": list(iface.implementing_object_types),
+            "type_contracts": contracts,
+            "property_specs": list(prop_specs),
+            "value_types": idx.value_types,
+            "link_types": idx.link_types,
+            "required_relation_slots": list(req_rels),
+            "relation_slot_names": rel_slot_names,
+            "schema_rules": idx.schema_rules,
+            "suggested_types": suggested,
+            "resolve_type_contracts": lambda t: self._type_contracts(idx, t),
+            "has_non_seed_schema": idx.has_non_seed_types,
+        }
+
+    # -- Serialization Helpers --
+
+    def _serialize_object_type(
+        self,
+        idx: _SchemaIndex,
+        ot: _SchemaObjectType,
         *,
         include_inherited: bool = True,
     ) -> dict[str, Any]:
-        cls_and_ancs = {normalize_entity_name(tcls.name)}
+        contracts = {normalize_entity_name(ot.name)}
         if include_inherited:
-            cls_and_ancs |= {normalize_entity_name(a) for a in tcls.ancestors}
+            contracts |= {
+                normalize_entity_name(c) for c in (*ot.parent_chain, *ot.effective_interfaces)
+            }
         rule_count = sum(
             1
             for r in idx.rules
-            if any(normalize_entity_name(s) in cls_and_ancs for s in r.subject_entities)
+            if any(normalize_entity_name(s) in contracts for s in r.subject_entities)
         )
         constraint_count = sum(
-            1 for c in idx.constraints if normalize_entity_name(c.target_entity) in cls_and_ancs
+            1 for c in idx.constraints if normalize_entity_name(c.target_entity) in contracts
         )
-        props = tcls.effective_properties if include_inherited else tcls.own_properties
+        props = ot.effective_properties if include_inherited else ot.own_properties
         return {
-            "rid": f"ri.doc-tor.object-type.{tcls.api_name or tcls.name}",
-            "name": tcls.name,
-            "api_name": tcls.api_name,
-            "display_name": tcls.display_name,
-            "description": tcls.description,
-            "is_a": tcls.is_a,
-            "mixins": list(tcls.mixins),
-            "abstract": tcls.abstract,
-            "tree_root": tcls.tree_root,
-            "ancestors": list(tcls.ancestors),
-            "descendants": list(tcls.descendants),
-            "direct_children": list(tcls.direct_children),
-            "identifier_slots": list(tcls.identifier_slots),
-            "own_properties": list(tcls.own_properties),
-            "effective_properties": list(tcls.effective_properties),
+            "rid": f"ri.doc-tor.object-type.{ot.api_name or ot.name}",
+            "name": ot.name,
+            "api_name": ot.api_name,
+            "display_name": ot.display_name,
+            "description": ot.description,
+            "primary_key": ot.primary_key,
+            "title_property": ot.title_property,
+            "implements": list(ot.implements),
+            "effective_interfaces": list(ot.effective_interfaces),
+            "parent_type": ot.parent_type,
+            "parent_chain": list(ot.parent_chain),
+            "child_object_types": list(ot.child_object_types),
+            "identifier_slots": list(ot.identifier_slots),
+            "own_properties": list(ot.own_properties),
+            "inherited_properties": list(ot.inherited_properties),
+            "effective_properties": list(ot.effective_properties),
             "properties": list(props),
-            "allowed_relations": list(tcls.own_relations),
-            "effective_relations": list(tcls.effective_relations),
-            "domains": list(tcls.domains),
-            "source_doc_ids": list(tcls.source_doc_ids),
-            "package_names": list(tcls.package_names),
-            "instance_count": tcls.instance_count,
+            "allowed_relations": list(ot.own_relations),
+            "effective_relations": list(ot.effective_relations),
+            "domains": list(ot.domains),
+            "source_doc_ids": list(ot.source_doc_ids),
+            "package_names": list(ot.package_names),
+            "object_count": ot.object_count,
+            "rule_count": rule_count,
+            "constraint_count": constraint_count,
+        }
+
+    def _serialize_interface(
+        self,
+        idx: _SchemaIndex,
+        iface: _SchemaInterface,
+        *,
+        include_inherited: bool = True,
+    ) -> dict[str, Any]:
+        contracts = {normalize_entity_name(iface.name)}
+        if include_inherited:
+            contracts |= {normalize_entity_name(e) for e in iface.all_extends}
+        rule_count = sum(
+            1
+            for r in idx.rules
+            if any(normalize_entity_name(s) in contracts for s in r.subject_entities)
+        )
+        constraint_count = sum(
+            1 for c in idx.constraints if normalize_entity_name(c.target_entity) in contracts
+        )
+        props = iface.effective_properties if include_inherited else iface.own_properties
+        return {
+            "rid": f"ri.doc-tor.interface.{iface.api_name or iface.name}",
+            "name": iface.name,
+            "api_name": iface.api_name,
+            "display_name": iface.display_name,
+            "description": iface.description,
+            "extends": list(iface.extends),
+            "all_extends": list(iface.all_extends),
+            "child_interfaces": list(iface.child_interfaces),
+            "direct_implementing_object_types": list(iface.direct_implementing_object_types),
+            "implementing_object_types": list(iface.implementing_object_types),
+            "identifier_slots": list(iface.identifier_slots),
+            "own_properties": list(iface.own_properties),
+            "inherited_properties": list(iface.inherited_properties),
+            "effective_properties": list(iface.effective_properties),
+            "properties": list(props),
+            "allowed_relations": list(iface.own_relations),
+            "effective_relations": list(iface.effective_relations),
+            "domains": list(iface.domains),
+            "source_doc_ids": list(iface.source_doc_ids),
+            "package_names": list(iface.package_names),
             "rule_count": rule_count,
             "constraint_count": constraint_count,
         }
 
     # -----------------------------------------------------------------------
-    # 1. TBox Schema Query + Convenience Enum / Package Catalogs
+    # 1. Unified Palantir Ontology Schema Inspection (`query_schema` / `get_schema`)
     # -----------------------------------------------------------------------
 
     def query_schema(
@@ -1391,51 +1939,173 @@ class OntologySchemaReasoner:
         domain: str | None = None,
         document_id: str | None = None,
         object_type: str | None = None,
+        interface: str | None = None,
+        value_type: str | None = None,
+        link_type: str | None = None,
+        search: str | None = None,
         query: str | None = None,
         kind: str = "all",
         include_inherited: bool = True,
+        include_rules: bool = False,
+        include_constraints: bool = False,
     ) -> dict[str, Any]:
-        """Query the merged LinkML TBox across classes, link types, enums, slots, and packages."""
+        """Query unified Palantir Ontology schema (ObjectTypes, Interfaces, ValueTypes, etc.)."""
         idx = self._get_index()
         dom_low = (domain or "").strip().lower()
         doc_clean = (document_id or "").strip()
-        q_folded = fold_cjk_variants((query or "").strip()).lower()
+        effective_search = (search if search is not None else query) or ""
+        q_folded = fold_cjk_variants(effective_search.strip()).lower()
+
         norm_kind = (kind or "all").strip().lower()
-        if norm_kind == "classes":
-            norm_kind = "object_types"
+        kind_aliases = {
+            "classes": "object_types",
+            "enums": "value_types",
+            "slots": "properties",
+            "linkml_packages": "packages",
+        }
+        norm_kind = kind_aliases.get(norm_kind, norm_kind)
 
-        # Resolve optional object_type focus (allowing even default seed if explicitly named)
-        focus_cls_name: str | None = None
-        if object_type and object_type.strip():
-            focus_cls_name = self._resolve_class_name(idx, object_type)
+        # Resolve focus filters
+        focus_ot_name = (
+            self._resolve_object_type_name(idx, object_type)
+            if object_type and object_type.strip()
+            else None
+        )
+        focus_iface_name = (
+            self._resolve_interface_name(idx, interface)
+            if interface and interface.strip()
+            else None
+        )
+        # Allow passing an Interface name in `object_type` gracefully if not found as ObjectType
+        if (
+            object_type
+            and object_type.strip()
+            and focus_ot_name is None
+            and focus_iface_name is None
+        ):
+            maybe_iface = self._resolve_interface_name(idx, object_type)
+            if maybe_iface is not None:
+                focus_iface_name = maybe_iface
 
-        scoped_classes = self._active_classes(
+        focus_vt_name = (
+            self._resolve_value_type_name(idx, value_type)
+            if value_type and value_type.strip()
+            else None
+        )
+        focus_lt_name = (
+            self._resolve_link_type_name(idx, link_type)
+            if link_type and link_type.strip()
+            else None
+        )
+
+        # Compute focus contract closures
+        focus_contracts: set[str] = set()
+        if focus_ot_name and focus_ot_name in idx.object_types:
+            ot_obj = idx.object_types[focus_ot_name]
+            focus_contracts.add(focus_ot_name)
+            if include_inherited:
+                focus_contracts.update(ot_obj.parent_chain)
+                focus_contracts.update(ot_obj.effective_interfaces)
+        if focus_iface_name and focus_iface_name in idx.interfaces:
+            iface_obj = idx.interfaces[focus_iface_name]
+            focus_contracts.add(focus_iface_name)
+            if include_inherited:
+                focus_contracts.update(iface_obj.all_extends)
+                focus_contracts.update(iface_obj.implementing_object_types)
+
+        # Scoped ObjectTypes
+        scoped_ots = self._active_object_types(
             idx,
             domain=domain,
             document_id=document_id,
             include_seed_defaults=bool(
-                focus_cls_name and idx.classes[focus_cls_name].is_default_seed
+                focus_ot_name and idx.object_types[focus_ot_name].is_default_seed
             ),
         )
-        if object_type and object_type.strip():
-            if focus_cls_name and focus_cls_name in scoped_classes:
-                scoped_classes = {focus_cls_name: scoped_classes[focus_cls_name]}
-            elif focus_cls_name and focus_cls_name in idx.classes and not dom_low and not doc_clean:
-                scoped_classes = {focus_cls_name: idx.classes[focus_cls_name]}
+        if object_type and object_type.strip() and not (
+            focus_ot_name is None and focus_iface_name is not None
+        ):
+            if focus_ot_name and focus_ot_name in scoped_ots:
+                scoped_ots = {focus_ot_name: scoped_ots[focus_ot_name]}
+            elif (
+                focus_ot_name
+                and focus_ot_name in idx.object_types
+                and not dom_low
+                and not doc_clean
+            ):
+                scoped_ots = {focus_ot_name: idx.object_types[focus_ot_name]}
             else:
-                scoped_classes = {}
+                scoped_ots = {}
+        if interface and interface.strip():
+            if focus_iface_name and focus_iface_name in idx.interfaces:
+                impl_set = set(idx.interfaces[focus_iface_name].implementing_object_types)
+                scoped_ots = {k: v for k, v in scoped_ots.items() if k in impl_set}
+            else:
+                scoped_ots = {}
+        if value_type and value_type.strip():
+            if focus_vt_name and focus_vt_name in idx.value_types:
+                vt_ots = set(idx.value_types[focus_vt_name]["used_by_object_types"])
+                scoped_ots = {k: v for k, v in scoped_ots.items() if k in vt_ots}
+            else:
+                scoped_ots = {}
+        if link_type and link_type.strip():
+            if focus_lt_name and focus_lt_name in idx.link_types:
+                lt_obj = idx.link_types[focus_lt_name]
+                ep_ots = (
+                    set(lt_obj["source_object_types"])
+                    | set(lt_obj["target_object_types"])
+                    | set(lt_obj["resolved_source_object_types"])
+                    | set(lt_obj["resolved_target_object_types"])
+                )
+                scoped_ots = {k: v for k, v in scoped_ots.items() if k in ep_ots}
+            else:
+                scoped_ots = {}
 
-        focus_type_closure: set[str] = set()
-        if focus_cls_name and focus_cls_name in idx.classes:
-            focus_type_closure.add(focus_cls_name)
-            if include_inherited:
-                focus_type_closure.update(idx.classes[focus_cls_name].ancestors)
+        # Scoped Interfaces
+        scoped_ifaces = self._active_interfaces(idx, domain=domain, document_id=document_id)
+        if interface and interface.strip():
+            if focus_iface_name and focus_iface_name in scoped_ifaces:
+                scoped_ifaces = {focus_iface_name: scoped_ifaces[focus_iface_name]}
+            elif (
+                focus_iface_name
+                and focus_iface_name in idx.interfaces
+                and not dom_low
+                and not doc_clean
+            ):
+                scoped_ifaces = {focus_iface_name: idx.interfaces[focus_iface_name]}
+            else:
+                scoped_ifaces = {}
+        elif focus_ot_name and focus_ot_name in idx.object_types:
+            ot_ifaces = set(
+                idx.object_types[focus_ot_name].effective_interfaces
+                if include_inherited
+                else idx.object_types[focus_ot_name].implements
+            )
+            scoped_ifaces = {k: v for k, v in scoped_ifaces.items() if k in ot_ifaces}
+        elif object_type and object_type.strip():
+            if focus_iface_name and focus_iface_name in scoped_ifaces:
+                scoped_ifaces = {focus_iface_name: scoped_ifaces[focus_iface_name]}
+            else:
+                scoped_ifaces = {}
+        if value_type and value_type.strip():
+            if focus_vt_name and focus_vt_name in idx.value_types:
+                vt_ifaces = set(idx.value_types[focus_vt_name]["used_by_interfaces"])
+                scoped_ifaces = {k: v for k, v in scoped_ifaces.items() if k in vt_ifaces}
+            else:
+                scoped_ifaces = {}
+        if link_type and link_type.strip():
+            if focus_lt_name and focus_lt_name in idx.link_types:
+                lt_obj = idx.link_types[focus_lt_name]
+                ep_set = set(lt_obj["source_object_types"]) | set(lt_obj["target_object_types"])
+                scoped_ifaces = {k: v for k, v in scoped_ifaces.items() if k in ep_set}
+            else:
+                scoped_ifaces = {}
 
-        # ObjectTypes
+        # 1a. ObjectTypes
         object_types_out: list[dict[str, Any]] = []
         if norm_kind in {"all", "object_types"}:
-            for tcls in scoped_classes.values():
-                rec = self._serialize_class(idx, tcls, include_inherited=include_inherited)
+            for ot in scoped_ots.values():
+                rec = self._serialize_object_type(idx, ot, include_inherited=include_inherited)
                 if q_folded:
                     blob = fold_cjk_variants(
                         " ".join(
@@ -1443,7 +2113,8 @@ class OntologySchemaReasoner:
                                 rec["name"],
                                 rec["display_name"],
                                 rec["description"],
-                                rec["is_a"],
+                                rec["parent_type"] or "",
+                                " ".join(rec["implements"]),
                                 " ".join(p["name"] for p in rec["properties"]),
                                 " ".join(rec["effective_relations"]),
                             ]
@@ -1452,9 +2123,32 @@ class OntologySchemaReasoner:
                     if q_folded not in blob:
                         continue
                 object_types_out.append(rec)
-            object_types_out.sort(key=lambda x: (x["abstract"], -x["instance_count"], x["name"]))
+            object_types_out.sort(key=lambda x: (-x["object_count"], x["name"]))
 
-        # LinkTypes
+        # 1b. Interfaces
+        interfaces_out: list[dict[str, Any]] = []
+        if norm_kind in {"all", "interfaces"}:
+            for iface in scoped_ifaces.values():
+                rec = self._serialize_interface(idx, iface, include_inherited=include_inherited)
+                if q_folded:
+                    blob = fold_cjk_variants(
+                        " ".join(
+                            [
+                                rec["name"],
+                                rec["display_name"],
+                                rec["description"],
+                                " ".join(rec["extends"]),
+                                " ".join(rec["implementing_object_types"]),
+                                " ".join(p["name"] for p in rec["properties"]),
+                            ]
+                        )
+                    ).lower()
+                    if q_folded not in blob:
+                        continue
+                interfaces_out.append(rec)
+            interfaces_out.sort(key=lambda x: (-len(x["implementing_object_types"]), x["name"]))
+
+        # 1c. LinkTypes
         link_types_out: list[dict[str, Any]] = []
         if norm_kind in {"all", "link_types"}:
             for lt in idx.link_types.values():
@@ -1462,11 +2156,18 @@ class OntologySchemaReasoner:
                     continue
                 if doc_clean and doc_clean not in lt["source_doc_ids"]:
                     continue
-                if object_type and object_type.strip():
-                    if not focus_type_closure:
+                if link_type and link_type.strip() and lt["api_name"] != focus_lt_name:
+                    continue
+                if (object_type and object_type.strip()) or (interface and interface.strip()):
+                    if not focus_contracts:
                         continue
-                    endpoints = set(lt["source_object_types"]) | set(lt["target_object_types"])
-                    if not (endpoints & focus_type_closure):
+                    endpoints = (
+                        set(lt["source_object_types"])
+                        | set(lt["target_object_types"])
+                        | set(lt["resolved_source_object_types"])
+                        | set(lt["resolved_target_object_types"])
+                    )
+                    if not (endpoints & focus_contracts):
                         continue
                 if q_folded:
                     blob = fold_cjk_variants(
@@ -1475,7 +2176,7 @@ class OntologySchemaReasoner:
                                 lt["api_name"],
                                 lt["display_name"],
                                 lt["description"],
-                                lt["slot_name"],
+                                lt["property_name"],
                                 " ".join(lt["source_object_types"]),
                                 " ".join(lt["target_object_types"]),
                             ]
@@ -1483,69 +2184,80 @@ class OntologySchemaReasoner:
                     ).lower()
                     if q_folded not in blob:
                         continue
-                link_types_out.append({**lt, "rid": f"ri.doc-tor.link-type.{lt['api_name']}"})
+                link_types_out.append(dict(lt))
             link_types_out.sort(key=lambda x: (-x["link_count"], x["api_name"]))
 
-        # Enums
-        enums_out: list[dict[str, Any]] = []
-        if norm_kind in {"all", "enums"}:
-            for en in idx.enums.values():
-                if dom_low and dom_low not in [d.lower() for d in en["domains"]]:
+        # 1d. ValueTypes
+        value_types_out: list[dict[str, Any]] = []
+        if norm_kind in {"all", "value_types"}:
+            for vt in idx.value_types.values():
+                if dom_low and dom_low not in [d.lower() for d in vt["domains"]]:
                     continue
-                if doc_clean and doc_clean not in en["source_doc_ids"]:
+                if doc_clean and doc_clean not in vt["source_doc_ids"]:
                     continue
-                if object_type and object_type.strip():
-                    if not focus_type_closure:
+                if value_type and value_type.strip() and vt["name"] != focus_vt_name:
+                    continue
+                if (object_type and object_type.strip()) or (interface and interface.strip()):
+                    if not focus_contracts:
                         continue
-                    if not (set(en["used_by_classes"]) & focus_type_closure):
+                    vt_users = set(vt["used_by_object_types"]) | set(vt["used_by_interfaces"])
+                    if not (vt_users & focus_contracts):
                         continue
                 if q_folded:
                     blob = fold_cjk_variants(
                         " ".join(
                             [
-                                en["name"],
-                                en["description"],
-                                " ".join(v["text"] for v in en["values"]),
-                                " ".join(v["description"] for v in en["values"]),
+                                vt["name"],
+                                vt["display_name"],
+                                vt["description"],
+                                " ".join(v["value"] for v in vt["permissible_values"]),
+                                " ".join(v["description"] for v in vt["permissible_values"]),
                             ]
                         )
                     ).lower()
                     if q_folded not in blob:
                         continue
-                enums_out.append(dict(en))
-            enums_out.sort(key=lambda x: x["name"])
+                value_types_out.append(dict(vt))
+            value_types_out.sort(key=lambda x: x["name"])
 
-        # Slots
-        slots_out: list[dict[str, Any]] = []
-        if norm_kind in {"all", "slots"}:
-            for s in idx.slots.values():
-                if dom_low and dom_low not in [d.lower() for d in s["domains"]]:
+        # 1e. Properties
+        properties_out: list[dict[str, Any]] = []
+        if norm_kind in {"all", "properties"}:
+            for prop in idx.properties.values():
+                if dom_low and dom_low not in [d.lower() for d in prop["domains"]]:
                     continue
-                if doc_clean and doc_clean not in s["source_doc_ids"]:
+                if doc_clean and doc_clean not in prop["source_doc_ids"]:
                     continue
-                if object_type and object_type.strip():
-                    if not focus_type_closure:
+                if (
+                    value_type
+                    and value_type.strip()
+                    and prop.get("value_type_name") != focus_vt_name
+                ):
+                    continue
+                if (object_type and object_type.strip()) or (interface and interface.strip()):
+                    if not focus_contracts:
                         continue
-                    if not (set(s["used_by_classes"]) & focus_type_closure):
+                    prop_users = set(prop["used_by_object_types"]) | set(prop["used_by_interfaces"])
+                    if not (prop_users & focus_contracts):
                         continue
                 if q_folded:
                     blob = fold_cjk_variants(
                         " ".join(
                             [
-                                s["name"],
-                                s["title"],
-                                s["description"],
-                                s["range"],
-                                " ".join(s["used_by_classes"]),
+                                prop["name"],
+                                prop["description"],
+                                str(prop["value_type"]),
+                                " ".join(prop["used_by_object_types"]),
+                                " ".join(prop["used_by_interfaces"]),
                             ]
                         )
                     ).lower()
                     if q_folded not in blob:
                         continue
-                slots_out.append(dict(s))
-            slots_out.sort(key=lambda x: x["name"])
+                properties_out.append(dict(prop))
+            properties_out.sort(key=lambda x: x["name"])
 
-        # Packages
+        # 1f. LinkML Packages (interchange provenance)
         packages_out: list[dict[str, Any]] = []
         if norm_kind in {"all", "packages"}:
             for pkg in idx.packages:
@@ -1553,10 +2265,11 @@ class OntologySchemaReasoner:
                     continue
                 if doc_clean and pkg["document_id"] != doc_clean:
                     continue
-                if object_type and object_type.strip():
-                    if not focus_type_closure:
+                if (object_type and object_type.strip()) or (interface and interface.strip()):
+                    if not focus_contracts:
                         continue
-                    if not (set(pkg["classes"]) & focus_type_closure):
+                    pkg_types = set(pkg["object_types"]) | set(pkg["interfaces"])
+                    if not (pkg_types & focus_contracts):
                         continue
                 if q_folded:
                     blob = fold_cjk_variants(
@@ -1568,7 +2281,8 @@ class OntologySchemaReasoner:
                                 pkg["schema_name"],
                                 pkg["title"],
                                 pkg["description"],
-                                " ".join(pkg["classes"]),
+                                " ".join(pkg["object_types"]),
+                                " ".join(pkg["interfaces"]),
                             ]
                         )
                     ).lower()
@@ -1576,48 +2290,139 @@ class OntologySchemaReasoner:
                         continue
                 packages_out.append(dict(pkg))
 
-        return {
+        # 1g. Optional Rules & Constraints
+        focus_norms = {normalize_entity_name(c) for c in focus_contracts}
+        rules_out: list[dict[str, Any]] | None = None
+        if include_rules or norm_kind == "rules":
+            rules_out = []
+            for r in idx.rules:
+                r_doms = idx.doc_to_domains.get(r.document_id, [])
+                if dom_low and dom_low not in [d.lower() for d in r_doms]:
+                    continue
+                if doc_clean and r.document_id != doc_clean:
+                    continue
+                if focus_norms and not any(
+                    normalize_entity_name(s) in focus_norms for s in r.subject_entities
+                ):
+                    continue
+                if q_folded:
+                    blob = fold_cjk_variants(
+                        f"{r.name} {r.condition} {r.action} {' '.join(r.subject_entities)}"
+                    ).lower()
+                    if q_folded not in blob:
+                        continue
+                dumped_r = r.model_dump(mode="json")
+                dumped_r["rid"] = f"ri.doc-tor.rule.{r.id}"
+                dumped_r["domains"] = r_doms
+                rules_out.append(dumped_r)
+
+        constraints_out: list[dict[str, Any]] | None = None
+        if include_constraints or norm_kind == "constraints":
+            constraints_out = []
+            for c in idx.constraints:
+                c_doms = idx.doc_to_domains.get(c.document_id, [])
+                if dom_low and dom_low not in [d.lower() for d in c_doms]:
+                    continue
+                if doc_clean and c.document_id != doc_clean:
+                    continue
+                if focus_norms and normalize_entity_name(c.target_entity) not in focus_norms:
+                    continue
+                if q_folded:
+                    blob = fold_cjk_variants(
+                        f"{c.name} {c.target_entity} {c.target_property} {c.expression}"
+                    ).lower()
+                    if q_folded not in blob:
+                        continue
+                dumped_c = c.model_dump(mode="json")
+                dumped_c["rid"] = f"ri.doc-tor.constraint.{c.id}"
+                dumped_c["domains"] = c_doms
+                constraints_out.append(dumped_c)
+
+        counts: dict[str, int] = {
+            "object_types": len(object_types_out),
+            "interfaces": len(interfaces_out),
+            "link_types": len(link_types_out),
+            "value_types": len(value_types_out),
+            "properties": len(properties_out),
+            "linkml_packages": len(packages_out),
+        }
+        if rules_out is not None:
+            counts["rules"] = len(rules_out)
+        if constraints_out is not None:
+            counts["constraints"] = len(constraints_out)
+
+        result: dict[str, Any] = {
             "ontology_revision": idx.revision,
             "kind": norm_kind,
             "filters": {
                 "domain": domain,
                 "document_id": document_id,
                 "object_type": object_type,
-                "query": query,
+                "interface": interface,
+                "value_type": value_type,
+                "link_type": link_type,
+                "search": effective_search or None,
                 "include_inherited": include_inherited,
+                "include_rules": include_rules,
+                "include_constraints": include_constraints,
             },
-            "counts": {
-                "object_types": len(object_types_out),
-                "link_types": len(link_types_out),
-                "enums": len(enums_out),
-                "slots": len(slots_out),
-                "packages": len(packages_out),
-            },
+            "counts": counts,
             "object_types": object_types_out,
+            "interfaces": interfaces_out,
             "link_types": link_types_out,
-            "enums": enums_out,
-            "slots": slots_out,
-            "packages": packages_out,
+            "value_types": value_types_out,
+            "properties": properties_out,
+            "linkml_packages": packages_out,
         }
+        if rules_out is not None:
+            result["rules"] = rules_out
+        if constraints_out is not None:
+            result["constraints"] = constraints_out
+        return result
 
-    def list_enums(
+    get_schema = query_schema
+
+    def list_interfaces(
         self,
         *,
         domain: str | None = None,
         document_id: str | None = None,
+        search: str | None = None,
         query: str | None = None,
     ) -> dict[str, Any]:
         res = self.query_schema(
             domain=domain,
             document_id=document_id,
-            query=query,
-            kind="enums",
+            search=search if search is not None else query,
+            kind="interfaces",
         )
         return {
             "ontology_revision": res["ontology_revision"],
-            "total_count": len(res["enums"]),
-            "data": res["enums"],
+            "total_count": len(res["interfaces"]),
+            "data": res["interfaces"],
         }
+
+    def list_value_types(
+        self,
+        *,
+        domain: str | None = None,
+        document_id: str | None = None,
+        search: str | None = None,
+        query: str | None = None,
+    ) -> dict[str, Any]:
+        res = self.query_schema(
+            domain=domain,
+            document_id=document_id,
+            search=search if search is not None else query,
+            kind="value_types",
+        )
+        return {
+            "ontology_revision": res["ontology_revision"],
+            "total_count": len(res["value_types"]),
+            "data": res["value_types"],
+        }
+
+    list_enums = list_value_types
 
     def list_packages(
         self,
@@ -1632,61 +2437,78 @@ class OntologySchemaReasoner:
         )
         return {
             "ontology_revision": res["ontology_revision"],
-            "total_count": len(res["packages"]),
-            "data": res["packages"],
+            "total_count": len(res["linkml_packages"]),
+            "data": res["linkml_packages"],
         }
 
     # -----------------------------------------------------------------------
-    # 2. Multi-Hop Schema Path Reasoning (LinkTypes + is_a / Inherited Edges)
+    # 2. Multi-Hop LinkType Path Reasoning (Polymorphic Interface Endpoints)
     # -----------------------------------------------------------------------
 
-    def reason_schema_paths(
+    def reason_paths(
         self,
         *,
         source_type: str,
         target_type: str,
-        include_inheritance: bool = True,
+        polymorphic: bool = True,
+        include_interface_bindings: bool = True,
+        include_inheritance: bool | None = None,
         directed: bool = False,
         max_depth: int = 5,
         max_paths: int = 10,
         domain: str | None = None,
     ) -> dict[str, Any]:
-        """Find multi-hop TBox reasoning paths between two ObjectTypes via LinkTypes + is_a."""
+        """Find multi-hop business LinkType paths resolving polymorphic Interface endpoints.
+
+        Separates Interface polymorphism from LinkType graph traversal: edges in the search
+        graph are strictly business ``LinkType``s (never raw ``is_a`` / ``mixin`` hops).
+        When ``polymorphic=True``, LinkTypes targeting or originating from an Interface
+        (or parent ObjectType) resolve polymorphically to implementing/child ObjectTypes,
+        recording the enabling Interface/contract binding on each hop.
+        """
         idx = self._get_index()
-        src_cls = self._resolve_class_name(idx, source_type)
-        tgt_cls = self._resolve_class_name(idx, target_type)
-        if src_cls is None or tgt_cls is None:
+        use_poly = polymorphic if include_inheritance is None else bool(include_inheritance)
+        src_resolved = self._resolve_any_type(idx, source_type)
+        tgt_resolved = self._resolve_any_type(idx, target_type)
+        if src_resolved is None or tgt_resolved is None:
             missing = []
-            if src_cls is None:
+            if src_resolved is None:
                 missing.append(f"source_type '{source_type}'")
-            if tgt_cls is None:
+            if tgt_resolved is None:
                 missing.append(f"target_type '{target_type}'")
             return {
                 "ontology_revision": idx.revision,
                 "found": False,
-                "source_type": src_cls or source_type,
-                "target_type": tgt_cls or target_type,
-                "include_inheritance": include_inheritance,
+                "source_type": src_resolved[1] if src_resolved else source_type,
+                "target_type": tgt_resolved[1] if tgt_resolved else target_type,
+                "polymorphic": use_poly,
+                "include_interface_bindings": include_interface_bindings,
                 "directed": directed,
                 "max_depth": max_depth,
                 "path_count": 0,
                 "paths": [],
-                "error": f"Unknown ObjectType(s) in TBox: {', '.join(missing)}.",
+                "error": (
+                    "Unknown ObjectType or Interface in Ontology schema: "
+                    f"{', '.join(missing)}."
+                ),
             }
 
+        src_kind, src_name = src_resolved
+        tgt_kind, tgt_name = tgt_resolved
         dom_low = (domain or "").strip().lower()
-        scoped_class_names = set(
-            self._active_classes(idx, domain=domain, include_seed_defaults=True).keys()
-        )
-        # Always include endpoints and their ancestors so inheritance bridges remain traversable
-        scoped_class_names.update({src_cls, tgt_cls})
-        if include_inheritance:
-            scoped_class_names.update(idx.classes[src_cls].ancestors)
-            scoped_class_names.update(idx.classes[tgt_cls].ancestors)
 
-        # Build TBox adjacency multigraph
-        # Edge dict: {to, edge_kind, relation_type, direction, cardinality,
-        #             inherited_from, slot_name, required, description, priority}
+        scoped_nodes = set(
+            self._active_object_types(idx, domain=domain, include_seed_defaults=True).keys()
+        ) | set(self._active_interfaces(idx, domain=domain).keys())
+        scoped_nodes.update({src_name, tgt_name})
+
+        def _expand_endpoint_variants(raw_ep: str) -> list[str]:
+            if raw_ep in idx.interfaces:
+                return _merge_unique([raw_ep], idx.interfaces[raw_ep].implementing_object_types)
+            if raw_ep in idx.object_types:
+                return _merge_unique([raw_ep], idx.object_types[raw_ep].descendant_object_types)
+            return [raw_ep]
+
         adj: dict[str, list[dict[str, Any]]] = {}
         seen_edge_sigs: set[tuple[str, str, str, str, str]] = set()
 
@@ -1703,20 +2525,20 @@ class OntologySchemaReasoner:
             seen_edge_sigs.add(sig)
             adj.setdefault(frm, []).append(edge)
 
-        # 2a. LinkType edges (direct + inherited from superclasses)
         for lt in idx.link_types.values():
             if dom_low and dom_low not in [d.lower() for d in lt["domains"]]:
                 continue
             direct_srcs = lt["declared_source_types"] or lt["source_object_types"]
             direct_tgts = lt["declared_target_types"] or lt["target_object_types"]
             for raw_src in direct_srcs:
-                if raw_src not in idx.classes:
+                if raw_src not in idx.object_types and raw_src not in idx.interfaces:
                     continue
                 for raw_tgt in direct_tgts:
-                    if raw_tgt not in idx.classes:
+                    if raw_tgt not in idx.object_types and raw_tgt not in idx.interfaces:
                         continue
-                    # Direct edge
-                    if raw_src in scoped_class_names and raw_tgt in scoped_class_names:
+
+                    # Direct business LinkType edge
+                    if raw_src in scoped_nodes and raw_tgt in scoped_nodes:
                         _add_edge(
                             raw_src,
                             {
@@ -1725,8 +2547,10 @@ class OntologySchemaReasoner:
                                 "relation_type": lt["api_name"],
                                 "direction": "outgoing",
                                 "cardinality": lt["cardinality"],
-                                "inherited_from": None,
-                                "slot_name": lt["slot_name"],
+                                "via_source_contract": None,
+                                "via_target_contract": None,
+                                "interface_bindings": {},
+                                "property_name": lt["property_name"],
                                 "required": lt["required"],
                                 "description": lt["description"],
                                 "priority": 0,
@@ -1741,36 +2565,55 @@ class OntologySchemaReasoner:
                                     "relation_type": lt["api_name"],
                                     "direction": "incoming",
                                     "cardinality": _invert_cardinality(lt["cardinality"]),
-                                    "inherited_from": None,
-                                    "slot_name": lt["slot_name"],
+                                    "via_source_contract": None,
+                                    "via_target_contract": None,
+                                    "interface_bindings": {},
+                                    "property_name": lt["property_name"],
                                     "required": lt["required"],
                                     "description": lt["description"],
                                     "priority": 0,
                                 },
                             )
-                    # Inherited polymorphic edges for subclasses of raw_src / raw_tgt
-                    if include_inheritance:
-                        src_variants = [raw_src, *idx.classes[raw_src].descendants]
-                        tgt_variants = [raw_tgt, *idx.classes[raw_tgt].descendants]
+
+                    # Polymorphic LinkType resolution via Interface implementations & parent types
+                    if use_poly:
+                        src_variants = _expand_endpoint_variants(raw_src)
+                        tgt_variants = _expand_endpoint_variants(raw_tgt)
                         for sv in src_variants:
-                            if sv not in scoped_class_names:
+                            if sv not in scoped_nodes:
                                 continue
                             for tv in tgt_variants:
-                                if tv not in scoped_class_names:
+                                if tv not in scoped_nodes or (sv == raw_src and tv == raw_tgt):
                                     continue
-                                if sv == raw_src and tv == raw_tgt:
-                                    continue
-                                inh_from = raw_src if sv != raw_src else raw_tgt
+                                via_src = raw_src if sv != raw_src else None
+                                via_tgt = raw_tgt if tv != raw_tgt else None
+                                bindings: dict[str, Any] = {}
+                                if via_src:
+                                    k_src = (
+                                        "source_interface"
+                                        if via_src in idx.interfaces
+                                        else "source_parent_type"
+                                    )
+                                    bindings[k_src] = via_src
+                                if via_tgt:
+                                    k_tgt = (
+                                        "target_interface"
+                                        if via_tgt in idx.interfaces
+                                        else "target_parent_type"
+                                    )
+                                    bindings[k_tgt] = via_tgt
                                 _add_edge(
                                     sv,
                                     {
                                         "to": tv,
-                                        "edge_kind": "inherited_link_type",
+                                        "edge_kind": "polymorphic_link_type",
                                         "relation_type": lt["api_name"],
                                         "direction": "outgoing",
                                         "cardinality": lt["cardinality"],
-                                        "inherited_from": inh_from,
-                                        "slot_name": lt["slot_name"],
+                                        "via_source_contract": via_src,
+                                        "via_target_contract": via_tgt,
+                                        "interface_bindings": bindings,
+                                        "property_name": lt["property_name"],
                                         "required": lt["required"],
                                         "description": lt["description"],
                                         "priority": 1,
@@ -1781,105 +2624,33 @@ class OntologySchemaReasoner:
                                         tv,
                                         {
                                             "to": sv,
-                                            "edge_kind": "inherited_link_type",
+                                            "edge_kind": "polymorphic_link_type",
                                             "relation_type": lt["api_name"],
                                             "direction": "incoming",
                                             "cardinality": _invert_cardinality(lt["cardinality"]),
-                                            "inherited_from": inh_from,
-                                            "slot_name": lt["slot_name"],
+                                            "via_source_contract": via_src,
+                                            "via_target_contract": via_tgt,
+                                            "interface_bindings": bindings,
+                                            "property_name": lt["property_name"],
                                             "required": lt["required"],
                                             "description": lt["description"],
                                             "priority": 1,
                                         },
                                     )
 
-        # 2b. Explicit is_a & mixin edges
-        if include_inheritance:
-            for cname in scoped_class_names:
-                tcls = idx.classes.get(cname)
-                if tcls is None:
-                    continue
-                if tcls.is_a and tcls.is_a in scoped_class_names:
-                    _add_edge(
-                        cname,
-                        {
-                            "to": tcls.is_a,
-                            "edge_kind": "is_a",
-                            "relation_type": "IS_A",
-                            "direction": "outgoing",
-                            "cardinality": "MANY_TO_ONE",
-                            "inherited_from": None,
-                            "slot_name": "is_a",
-                            "required": True,
-                            "description": f"{cname} inherits from {tcls.is_a}.",
-                            "priority": 2,
-                        },
-                    )
-                    if not directed:
-                        _add_edge(
-                            tcls.is_a,
-                            {
-                                "to": cname,
-                                "edge_kind": "is_a",
-                                "relation_type": "HAS_SUBCLASS",
-                                "direction": "incoming",
-                                "cardinality": "ONE_TO_MANY",
-                                "inherited_from": None,
-                                "slot_name": "is_a",
-                                "required": False,
-                                "description": f"{tcls.is_a} is specialized by subclass {cname}.",
-                                "priority": 2,
-                            },
-                        )
-                for mx in tcls.mixins:
-                    if mx in scoped_class_names:
-                        _add_edge(
-                            cname,
-                            {
-                                "to": mx,
-                                "edge_kind": "mixin",
-                                "relation_type": "USES_MIXIN",
-                                "direction": "outgoing",
-                                "cardinality": "MANY_TO_ONE",
-                                "inherited_from": None,
-                                "slot_name": "mixins",
-                                "required": False,
-                                "description": f"{cname} mixes in {mx}.",
-                                "priority": 2,
-                            },
-                        )
-                        if not directed:
-                            _add_edge(
-                                mx,
-                                {
-                                    "to": cname,
-                                    "edge_kind": "mixin",
-                                    "relation_type": "MIXED_INTO",
-                                    "direction": "incoming",
-                                    "cardinality": "ONE_TO_MANY",
-                                    "inherited_from": None,
-                                    "slot_name": "mixins",
-                                    "required": False,
-                                    "description": f"Mixin {mx} is used by {cname}.",
-                                    "priority": 2,
-                                },
-                            )
-
         for edges in adj.values():
             edges.sort(key=lambda e: (e["priority"], e["relation_type"], e["to"], e["direction"]))
 
-        # Bounded BFS collecting simple paths ordered by fewest hops then edge priority
         raw_paths: list[tuple[list[str], list[dict[str, Any]]]] = []
-        if src_cls == tgt_cls:
-            # Check for 1-hop self-referential LinkTypes first
-            for edge in adj.get(src_cls, []):
-                if edge["to"] == tgt_cls:
-                    raw_paths.append(([src_cls, tgt_cls], [edge]))
+        if src_name == tgt_name:
+            for edge in adj.get(src_name, []):
+                if edge["to"] == tgt_name:
+                    raw_paths.append(([src_name, tgt_name], [edge]))
             if not raw_paths:
-                raw_paths.append(([src_cls], []))
+                raw_paths.append(([src_name], []))
         else:
             queue: deque[tuple[str, list[str], list[dict[str, Any]]]] = deque(
-                [(src_cls, [src_cls], [])]
+                [(src_name, [src_name], [])]
             )
             max_expansions = 4000
             expansions = 0
@@ -1894,12 +2665,11 @@ class OntologySchemaReasoner:
                         continue
                     next_nodes = [*nodes, nxt]
                     next_steps = [*steps, {**edge, "from_type": curr, "to_type": nxt}]
-                    if nxt == tgt_cls:
+                    if nxt == tgt_name:
                         raw_paths.append((next_nodes, next_steps))
                     elif len(next_steps) < max_depth:
                         queue.append((nxt, next_nodes, next_steps))
 
-        # Sort: fewest hops -> lower priority sum (prefer direct link_types) -> deterministic label
         def _path_sort_key(item: tuple[list[str], list[dict[str, Any]]]) -> tuple[int, int, str]:
             _, stps = item
             prio = sum(int(s.get("priority", 0)) for s in stps)
@@ -1914,46 +2684,62 @@ class OntologySchemaReasoner:
             clean_steps: list[dict[str, Any]] = []
             explain_parts: list[str] = [nodes[0]]
             cards: list[str] = []
-            uses_inheritance = False
+            uses_polymorphism = False
+            via_interfaces: list[str] = []
             for st in steps:
                 cards.append(st["cardinality"])
-                if st["edge_kind"] in {"is_a", "mixin", "inherited_link_type"}:
-                    uses_inheritance = True
-                slot_note = f", slot='{st['slot_name']}'" if st.get("slot_name") else ""
-                inh_note = (
-                    f", inherited_from={st['inherited_from']}" if st.get("inherited_from") else ""
-                )
+                if st["edge_kind"] == "polymorphic_link_type":
+                    uses_polymorphism = True
+                bindings = dict(st.get("interface_bindings") or {})
+                for bk in ("source_interface", "target_interface"):
+                    if bk in bindings and bindings[bk] not in via_interfaces:
+                        via_interfaces.append(bindings[bk])
+                prop_note = f", property='{st['property_name']}'" if st.get("property_name") else ""
+                via_notes: list[str] = []
+                if include_interface_bindings:
+                    if st.get("via_source_contract"):
+                        via_notes.append(f"via {st['via_source_contract']}")
+                    if st.get("via_target_contract"):
+                        via_notes.append(f"-> {st['via_target_contract']}")
+                via_str = f", {' '.join(via_notes)}" if via_notes else ""
                 if st["direction"] == "outgoing":
                     explain_parts.append(
-                        f"-[{st['relation_type']} ({st['cardinality']}{slot_note}{inh_note})]-> "
+                        f"-[{st['relation_type']} ({st['cardinality']}{prop_note}{via_str})]-> "
                         f"{st['to_type']}"
                     )
                 else:
                     explain_parts.append(
-                        f"<-[{st['relation_type']} ({st['cardinality']}{slot_note}{inh_note})]- "
+                        f"<-[{st['relation_type']} ({st['cardinality']}{prop_note}{via_str})]- "
                         f"{st['to_type']}"
                     )
-                clean_steps.append(
-                    {
-                        "from_type": st["from_type"],
-                        "to_type": st["to_type"],
-                        "edge_kind": st["edge_kind"],
-                        "relation_type": st["relation_type"],
-                        "direction": st["direction"],
-                        "cardinality": st["cardinality"],
-                        "inherited_from": st["inherited_from"],
-                        "slot_name": st["slot_name"],
-                        "required": st["required"],
-                        "description": st["description"],
-                    }
-                )
+                step_entry: dict[str, Any] = {
+                    "from_type": st["from_type"],
+                    "to_type": st["to_type"],
+                    "edge_kind": st["edge_kind"],
+                    "relation_type": st["relation_type"],
+                    "direction": st["direction"],
+                    "cardinality": st["cardinality"],
+                    "property_name": st["property_name"],
+                    "required": st["required"],
+                    "description": st["description"],
+                }
+                if include_interface_bindings:
+                    step_entry["via_source_contract"] = st.get("via_source_contract")
+                    step_entry["via_target_contract"] = st.get("via_target_contract")
+                    step_entry["interface_bindings"] = bindings
+                clean_steps.append(step_entry)
+            if include_interface_bindings:
+                for mid in nodes[1:-1]:
+                    if mid in idx.interfaces and mid not in via_interfaces:
+                        via_interfaces.append(mid)
             formatted_paths.append(
                 {
                     "hop_count": len(clean_steps),
                     "nodes": nodes,
                     "steps": clean_steps,
                     "effective_cardinality": _compose_cardinality(cards),
-                    "uses_inheritance": uses_inheritance,
+                    "uses_polymorphism": uses_polymorphism,
+                    "via_interfaces": via_interfaces if include_interface_bindings else [],
                     "join_explanation": " ".join(explain_parts),
                 }
             )
@@ -1961,69 +2747,101 @@ class OntologySchemaReasoner:
         return {
             "ontology_revision": idx.revision,
             "found": bool(formatted_paths),
-            "source_type": src_cls,
-            "target_type": tgt_cls,
-            "include_inheritance": include_inheritance,
+            "source_type": src_name,
+            "source_kind": src_kind,
+            "target_type": tgt_name,
+            "target_kind": tgt_kind,
+            "polymorphic": use_poly,
+            "include_interface_bindings": include_interface_bindings,
             "directed": directed,
             "max_depth": max_depth,
             "path_count": len(formatted_paths),
             "paths": formatted_paths,
         }
 
+    reason_schema_paths = reason_paths
+
     # -----------------------------------------------------------------------
-    # 3. Type Hierarchy & Effective Inheritance Analysis
+    # 3. ObjectType & Interface Contract Hierarchy Analysis
     # -----------------------------------------------------------------------
 
     def analyze_type_hierarchy(
         self,
         *,
         object_type: str | None = None,
+        interface: str | None = None,
         domain: str | None = None,
     ) -> dict[str, Any]:
-        """Return taxonomy tree, abstract roots, and per-type effective schema/rules/constraints."""
+        """Return ObjectType hierarchy, Interface contracts, bindings, and effective schemas."""
         idx = self._get_index()
-        focus_cls: str | None = None
-        if object_type and object_type.strip():
-            focus_cls = self._resolve_class_name(idx, object_type)
-            if focus_cls is None:
+        focus_kind: str | None = None
+        focus_name: str | None = None
+        focus_query = (object_type or interface or "").strip()
+        if focus_query:
+            resolved = (
+                ("interface", self._resolve_interface_name(idx, interface))
+                if interface and interface.strip()
+                else self._resolve_any_type(idx, focus_query)
+            )
+            if resolved is None or resolved[1] is None:
                 return {
                     "ontology_revision": idx.revision,
                     "found": False,
                     "object_type": object_type,
-                    "error": f"ObjectType '{object_type}' not found in TBox.",
+                    "interface": interface,
+                    "error": f"Type '{focus_query}' not found in Ontology schema.",
                     "roots": [],
-                    "abstract_roots": [],
+                    "interface_roots": [],
+                    "interface_bindings": {},
                     "tree": [],
-                    "types": [],
+                    "interface_tree": [],
+                    "object_types": [],
+                    "interfaces": [],
                 }
+            focus_kind, focus_name = resolved
 
-        scoped = self._active_classes(
+        scoped_ots = self._active_object_types(
             idx,
             domain=domain,
-            include_seed_defaults=bool(focus_cls and idx.classes[focus_cls].is_default_seed),
+            include_seed_defaults=bool(
+                focus_kind == "object_type"
+                and focus_name
+                and idx.object_types[focus_name].is_default_seed
+            ),
         )
-        if focus_cls and focus_cls not in scoped:
-            scoped[focus_cls] = idx.classes[focus_cls]
-            for anc in idx.classes[focus_cls].ancestors:
-                if anc in idx.classes:
-                    scoped[anc] = idx.classes[anc]
+        scoped_ifaces = self._active_interfaces(idx, domain=domain)
 
-        def _type_detail(tcls: _TBoxClass) -> dict[str, Any]:
-            own_names = {p["name"] for p in tcls.own_properties}
-            inherited_props = [
-                p for p in tcls.effective_properties if p.get("inherited_from") is not None
-            ]
-            # LinkTypes (own vs inherited)
+        if focus_kind == "object_type" and focus_name and focus_name not in scoped_ots:
+            scoped_ots[focus_name] = idx.object_types[focus_name]
+            for anc in idx.object_types[focus_name].parent_chain:
+                if anc in idx.object_types:
+                    scoped_ots[anc] = idx.object_types[anc]
+            for iname in idx.object_types[focus_name].effective_interfaces:
+                if iname in idx.interfaces:
+                    scoped_ifaces[iname] = idx.interfaces[iname]
+        elif focus_kind == "interface" and focus_name and focus_name not in scoped_ifaces:
+            scoped_ifaces[focus_name] = idx.interfaces[focus_name]
+            for ext in idx.interfaces[focus_name].all_extends:
+                if ext in idx.interfaces:
+                    scoped_ifaces[ext] = idx.interfaces[ext]
+
+        def _collect_effective_logic(
+            name: str, contracts_ordered: list[str]
+        ) -> tuple[
+            list[dict[str, Any]],
+            list[dict[str, Any]],
+            list[dict[str, Any]],
+            list[dict[str, Any]],
+        ]:
             own_ltypes: list[dict[str, Any]] = []
             inherited_ltypes: list[dict[str, Any]] = []
-            anc_set = set(tcls.ancestors)
             for lt in idx.link_types.values():
                 lt_srcs = lt["declared_source_types"] or lt["source_object_types"]
                 lt_tgts = lt["declared_target_types"] or lt["target_object_types"]
-                direct_out = tcls.name in lt_srcs
-                direct_in = tcls.name in lt_tgts
-                inh_out = [a for a in tcls.ancestors if a in lt_srcs]
-                inh_in = [a for a in tcls.ancestors if a in lt_tgts]
+                direct_out = name in lt_srcs
+                direct_in = name in lt_tgts
+                inh_out = [c for c in contracts_ordered if c in lt_srcs]
+                inh_in = [c for c in contracts_ordered if c in lt_tgts]
                 if direct_out or direct_in:
                     own_ltypes.append(
                         {
@@ -2036,7 +2854,7 @@ class OntologySchemaReasoner:
                             "source_object_types": lt["source_object_types"],
                             "target_object_types": lt["target_object_types"],
                             "cardinality": lt["cardinality"],
-                            "slot_name": lt["slot_name"],
+                            "property_name": lt["property_name"],
                         }
                     )
                 elif inh_out or inh_in:
@@ -2052,25 +2870,24 @@ class OntologySchemaReasoner:
                             "source_object_types": lt["source_object_types"],
                             "target_object_types": lt["target_object_types"],
                             "cardinality": lt["cardinality"],
-                            "slot_name": lt["slot_name"],
+                            "property_name": lt["property_name"],
                         }
                     )
 
-            # Effective rules & constraints (own + inherited from ancestors)
-            self_norm = normalize_entity_name(tcls.name)
-            anc_norms = {normalize_entity_name(a): a for a in anc_set}
+            self_norm = normalize_entity_name(name)
+            contract_norms = {normalize_entity_name(c): c for c in contracts_ordered}
             eff_rules: list[dict[str, Any]] = []
             for r in idx.rules:
-                matched_anc: str | None = None
+                matched_c: str | None = None
                 is_direct = False
                 for subj in r.subject_entities:
                     sn = normalize_entity_name(subj)
                     if sn == self_norm:
                         is_direct = True
                         break
-                    if sn in anc_norms:
-                        matched_anc = anc_norms[sn]
-                if is_direct or matched_anc:
+                    if sn in contract_norms:
+                        matched_c = contract_norms[sn]
+                if is_direct or matched_c:
                     eff_rules.append(
                         {
                             "id": r.id,
@@ -2080,14 +2897,14 @@ class OntologySchemaReasoner:
                             "status": r.status,
                             "condition": r.condition,
                             "action": r.action,
-                            "inherited_from": None if is_direct else matched_anc,
+                            "inherited_from": None if is_direct else matched_c,
                         }
                     )
 
             eff_constraints: list[dict[str, Any]] = []
             for c in idx.constraints:
                 cn = normalize_entity_name(c.target_entity)
-                if cn == self_norm:
+                if cn == self_norm or cn in contract_norms:
                     eff_constraints.append(
                         {
                             "id": c.id,
@@ -2098,109 +2915,200 @@ class OntologySchemaReasoner:
                             "value": c.value,
                             "expression": c.expression,
                             "severity": c.severity,
-                            "inherited_from": None,
+                            "inherited_from": None if cn == self_norm else contract_norms[cn],
                         }
                     )
-                elif cn in anc_norms:
-                    eff_constraints.append(
-                        {
-                            "id": c.id,
-                            "name": c.name,
-                            "constraint_type": c.constraint_type,
-                            "target_property": c.target_property,
-                            "operator": c.operator,
-                            "value": c.value,
-                            "expression": c.expression,
-                            "severity": c.severity,
-                            "inherited_from": anc_norms[cn],
-                        }
-                    )
+            return own_ltypes, inherited_ltypes, eff_rules, eff_constraints
 
-            ref_enums = sorted(
-                {p["enum_name"] for p in tcls.effective_properties if p.get("enum_name")}
+        def _ot_detail(ot: _SchemaObjectType) -> dict[str, Any]:
+            contracts = [*ot.parent_chain, *ot.effective_interfaces]
+            own_lt, inh_lt, eff_r, eff_c = _collect_effective_logic(ot.name, contracts)
+            ref_vts = sorted(
+                {
+                    str(p["value_type_name"])
+                    for p in ot.effective_properties
+                    if p.get("value_type_name")
+                }
             )
             return {
-                "name": tcls.name,
-                "display_name": tcls.display_name,
-                "description": tcls.description,
-                "is_a": tcls.is_a,
-                "mixins": list(tcls.mixins),
-                "abstract": tcls.abstract,
-                "tree_root": tcls.tree_root,
-                "ancestors": list(tcls.ancestors),
-                "descendants": list(tcls.descendants),
-                "direct_children": list(tcls.direct_children),
-                "identifier_slots": list(tcls.identifier_slots),
-                "own_properties": list(tcls.own_properties),
-                "inherited_properties": inherited_props,
-                "effective_properties": list(tcls.effective_properties),
-                "own_property_count": len(own_names),
-                "effective_property_count": len(tcls.effective_properties),
-                "own_link_types": own_ltypes,
-                "inherited_link_types": inherited_ltypes,
-                "effective_link_types": [*own_ltypes, *inherited_ltypes],
-                "effective_rules": eff_rules,
-                "effective_constraints": eff_constraints,
-                "referenced_enums": ref_enums,
-                "domains": list(tcls.domains),
-                "source_doc_ids": list(tcls.source_doc_ids),
-                "instance_count": tcls.instance_count,
+                "kind": "object_type",
+                "name": ot.name,
+                "display_name": ot.display_name,
+                "description": ot.description,
+                "implements": list(ot.implements),
+                "effective_interfaces": list(ot.effective_interfaces),
+                "parent_type": ot.parent_type,
+                "parent_chain": list(ot.parent_chain),
+                "child_object_types": list(ot.child_object_types),
+                "descendant_object_types": list(ot.descendant_object_types),
+                "identifier_slots": list(ot.identifier_slots),
+                "own_properties": list(ot.own_properties),
+                "inherited_properties": list(ot.inherited_properties),
+                "effective_properties": list(ot.effective_properties),
+                "own_property_count": len(ot.own_properties),
+                "effective_property_count": len(ot.effective_properties),
+                "own_link_types": own_lt,
+                "inherited_link_types": inh_lt,
+                "effective_link_types": [*own_lt, *inh_lt],
+                "effective_rules": eff_r,
+                "effective_constraints": eff_c,
+                "referenced_value_types": ref_vts,
+                "domains": list(ot.domains),
+                "source_doc_ids": list(ot.source_doc_ids),
+                "object_count": ot.object_count,
+            }
+
+        def _iface_detail(iface: _SchemaInterface) -> dict[str, Any]:
+            own_lt, inh_lt, eff_r, eff_c = _collect_effective_logic(iface.name, iface.all_extends)
+            ref_vts = sorted(
+                {
+                    str(p["value_type_name"])
+                    for p in iface.effective_properties
+                    if p.get("value_type_name")
+                }
+            )
+            return {
+                "kind": "interface",
+                "name": iface.name,
+                "display_name": iface.display_name,
+                "description": iface.description,
+                "extends": list(iface.extends),
+                "all_extends": list(iface.all_extends),
+                "child_interfaces": list(iface.child_interfaces),
+                "direct_implementing_object_types": list(iface.direct_implementing_object_types),
+                "implementing_object_types": list(iface.implementing_object_types),
+                "identifier_slots": list(iface.identifier_slots),
+                "own_properties": list(iface.own_properties),
+                "inherited_properties": list(iface.inherited_properties),
+                "effective_properties": list(iface.effective_properties),
+                "own_property_count": len(iface.own_properties),
+                "effective_property_count": len(iface.effective_properties),
+                "own_link_types": own_lt,
+                "inherited_link_types": inh_lt,
+                "effective_link_types": [*own_lt, *inh_lt],
+                "effective_rules": eff_r,
+                "effective_constraints": eff_c,
+                "referenced_value_types": ref_vts,
+                "domains": list(iface.domains),
+                "source_doc_ids": list(iface.source_doc_ids),
             }
 
         roots = sorted(
-            cname for cname, tcls in scoped.items() if not tcls.is_a or tcls.is_a not in scoped
+            name
+            for name, ot in scoped_ots.items()
+            if not ot.parent_type or ot.parent_type not in scoped_ots
         )
-        abstract_roots = [r for r in roots if scoped[r].abstract]
+        interface_roots = sorted(
+            name
+            for name, iface in scoped_ifaces.items()
+            if not any(ext in scoped_ifaces for ext in iface.extends)
+        )
+        interface_bindings = {
+            name: list(iface.implementing_object_types)
+            for name, iface in sorted(scoped_ifaces.items())
+        }
 
-        def _build_tree_node(cname: str, seen: set[str]) -> dict[str, Any]:
-            tcls = scoped[cname]
-            children_nodes: list[dict[str, Any]] = []
-            for ch in tcls.direct_children:
-                if ch in scoped and ch not in seen:
-                    children_nodes.append(_build_tree_node(ch, seen | {ch}))
+        def _build_ot_tree(name: str, seen: set[str]) -> dict[str, Any]:
+            ot = scoped_ots[name]
+            children = [
+                _build_ot_tree(ch, seen | {ch})
+                for ch in ot.child_object_types
+                if ch in scoped_ots and ch not in seen
+            ]
             return {
-                "name": tcls.name,
-                "display_name": tcls.display_name,
-                "abstract": tcls.abstract,
-                "tree_root": tcls.tree_root,
-                "is_a": tcls.is_a,
-                "mixins": list(tcls.mixins),
-                "instance_count": tcls.instance_count,
-                "own_property_count": len(tcls.own_properties),
-                "effective_property_count": len(tcls.effective_properties),
-                "children": children_nodes,
+                "name": ot.name,
+                "display_name": ot.display_name,
+                "parent_type": ot.parent_type,
+                "implements": list(ot.implements),
+                "object_count": ot.object_count,
+                "own_property_count": len(ot.own_properties),
+                "effective_property_count": len(ot.effective_properties),
+                "children": children,
             }
 
-        tree = [_build_tree_node(r, {r}) for r in roots]
+        def _build_iface_tree(name: str, seen: set[str]) -> dict[str, Any]:
+            iface = scoped_ifaces[name]
+            children = [
+                _build_iface_tree(ch, seen | {ch})
+                for ch in iface.child_interfaces
+                if ch in scoped_ifaces and ch not in seen
+            ]
+            return {
+                "name": iface.name,
+                "display_name": iface.display_name,
+                "extends": list(iface.extends),
+                "implementing_object_types": list(iface.implementing_object_types),
+                "own_property_count": len(iface.own_properties),
+                "effective_property_count": len(iface.effective_properties),
+                "children": children,
+            }
 
-        if focus_cls:
-            detail = _type_detail(idx.classes[focus_cls])
+        tree = [_build_ot_tree(r, {r}) for r in roots]
+        interface_tree = [_build_iface_tree(r, {r}) for r in interface_roots]
+
+        if focus_kind == "object_type" and focus_name:
+            detail = _ot_detail(idx.object_types[focus_name])
             return {
                 "ontology_revision": idx.revision,
                 "found": True,
-                "object_type": focus_cls,
+                "object_type": focus_name,
+                "interface": None,
                 "focus_type": detail,
                 "roots": roots,
-                "abstract_roots": abstract_roots,
+                "interface_roots": interface_roots,
+                "interface_bindings": interface_bindings,
                 "tree": tree,
-                "types": [detail],
+                "interface_tree": interface_tree,
+                "object_types": [detail],
+                "interfaces": [
+                    _iface_detail(idx.interfaces[i])
+                    for i in idx.object_types[focus_name].effective_interfaces
+                    if i in idx.interfaces
+                ],
             }
 
-        all_details = [_type_detail(scoped[cname]) for cname in sorted(scoped)]
+        if focus_kind == "interface" and focus_name:
+            detail = _iface_detail(idx.interfaces[focus_name])
+            return {
+                "ontology_revision": idx.revision,
+                "found": True,
+                "object_type": None,
+                "interface": focus_name,
+                "focus_type": detail,
+                "roots": roots,
+                "interface_roots": interface_roots,
+                "interface_bindings": interface_bindings,
+                "tree": tree,
+                "interface_tree": interface_tree,
+                "object_types": [
+                    _ot_detail(idx.object_types[o])
+                    for o in idx.interfaces[focus_name].implementing_object_types
+                    if o in idx.object_types
+                ],
+                "interfaces": [detail],
+            }
+
+        all_ot_details = [_ot_detail(scoped_ots[n]) for n in sorted(scoped_ots)]
+        all_iface_details = [_iface_detail(scoped_ifaces[n]) for n in sorted(scoped_ifaces)]
         return {
             "ontology_revision": idx.revision,
             "found": True,
             "object_type": None,
+            "interface": None,
             "focus_type": None,
-            "total_types": len(all_details),
+            "total_object_types": len(all_ot_details),
+            "total_interfaces": len(all_iface_details),
             "roots": roots,
-            "abstract_roots": abstract_roots,
+            "interface_roots": interface_roots,
+            "interface_bindings": interface_bindings,
             "tree": tree,
-            "types": all_details,
+            "interface_tree": interface_tree,
+            "object_types": all_ot_details,
+            "interfaces": all_iface_details,
         }
 
     # -----------------------------------------------------------------------
-    # 4. Impact & Blast-Radius Analysis
+    # 4. Impact & Blast-Radius Analysis (Palantir Ontology Semantics)
     # -----------------------------------------------------------------------
 
     def analyze_impact(
@@ -2211,7 +3119,7 @@ class OntologySchemaReasoner:
         domain: str | None = None,
         max_depth: int = 3,
     ) -> dict[str, Any]:
-        """Compute schema, rule, constraint & ABox blast-radius for a TBox element."""
+        """Compute schema, rule, constraint, and Object blast-radius for an Ontology element."""
         idx = self._get_index()
         raw_target = (target or "").strip()
         req_kind = (target_kind or "auto").strip().lower()
@@ -2224,65 +3132,45 @@ class OntologySchemaReasoner:
                 "error": "Target identifier is required.",
             }
 
-        resolved_kind = ""
-        resolved_name = ""
-
-        def _try_object_type() -> str | None:
-            return self._resolve_class_name(idx, raw_target)
-
-        def _try_link_type() -> str | None:
-            up = _normalize_relation_type(raw_target)
-            if up in idx.link_types:
-                return up
-            low = raw_target.lower()
-            for api, lt in idx.link_types.items():
-                if api.lower() == low or lt["slot_name"].lower() == low:
-                    return api
-            return None
-
-        def _try_enum() -> str | None:
-            if raw_target in idx.enums:
-                return raw_target
-            low = raw_target.lower()
-            for en in idx.enums:
-                if en.lower() == low:
-                    return en
-            return None
-
-        def _try_slot() -> str | None:
-            if raw_target in idx.slots:
+        def _try_property() -> str | None:
+            if raw_target in idx.properties:
                 return raw_target
             low = raw_target.lower()
             norm = normalize_property_key(raw_target)
-            for sn in idx.slots:
-                if sn.lower() == low or normalize_property_key(sn) == norm:
-                    return sn
+            for pn in idx.properties:
+                if pn.lower() == low or normalize_property_key(pn) == norm:
+                    return pn
             return None
 
         resolvers = {
-            "object_type": _try_object_type,
-            "class": _try_object_type,
-            "link_type": _try_link_type,
-            "enum": _try_enum,
-            "slot": _try_slot,
-            "property": _try_slot,
+            "object_type": lambda: self._resolve_object_type_name(idx, raw_target),
+            "class": lambda: self._resolve_object_type_name(idx, raw_target),
+            "interface": lambda: self._resolve_interface_name(idx, raw_target),
+            "link_type": lambda: self._resolve_link_type_name(idx, raw_target),
+            "value_type": lambda: self._resolve_value_type_name(idx, raw_target),
+            "enum": lambda: self._resolve_value_type_name(idx, raw_target),
+            "property": _try_property,
+            "slot": _try_property,
+        }
+        canonical_map = {
+            "class": "object_type",
+            "enum": "value_type",
+            "slot": "property",
         }
 
+        resolved_kind = ""
+        resolved_name = ""
         if req_kind == "auto":
-            for cand_kind in ("object_type", "link_type", "enum", "slot"):
+            for cand_kind in ("object_type", "interface", "link_type", "value_type", "property"):
                 hit = resolvers[cand_kind]()
                 if hit is not None:
                     resolved_kind = cand_kind
                     resolved_name = hit
                     break
         elif req_kind in resolvers:
-            canonical_kind = {
-                "class": "object_type",
-                "property": "slot",
-            }.get(req_kind, req_kind)
             hit = resolvers[req_kind]()
             if hit is not None:
-                resolved_kind = canonical_kind
+                resolved_kind = canonical_map.get(req_kind, req_kind)
                 resolved_name = hit
         else:
             return {
@@ -2292,7 +3180,7 @@ class OntologySchemaReasoner:
                 "target_kind": req_kind,
                 "error": (
                     f"Unsupported target_kind '{target_kind}'. "
-                    "Use auto, object_type, link_type, slot, or enum."
+                    "Use auto, object_type, interface, link_type, value_type, or property."
                 ),
             }
 
@@ -2302,7 +3190,7 @@ class OntologySchemaReasoner:
                 "found": False,
                 "target": raw_target,
                 "target_kind": req_kind,
-                "error": f"Target '{raw_target}' not found in ontology TBox.",
+                "error": f"Target '{raw_target}' not found in the Ontology schema.",
             }
 
         dom_low = (domain or "").strip().lower()
@@ -2338,53 +3226,113 @@ class OntologySchemaReasoner:
                 return True
             return dom_low in [d.lower() for d in idx.doc_to_domains.get(doc_id, [])]
 
-        dependent_classes: list[dict[str, Any]] = []
+        dependent_object_types: list[dict[str, Any]] = []
+        dependent_interfaces: list[dict[str, Any]] = []
         referencing_link_types: list[dict[str, Any]] = []
-        using_slots: list[str] = []
-        used_enums: list[str] = []
+        using_properties: list[str] = []
+        used_value_types: list[str] = []
         governing_rules: list[dict[str, Any]] = []
         governing_constraints: list[dict[str, Any]] = []
         provenance_docs: list[str] = []
-        affected_abox: dict[str, int] = {}
-        direct_subclasses: list[str] = []
-        transitive_subclasses: list[str] = []
-        upstream_ancestors: list[str] = []
+        affected_objects: dict[str, int] = {}
+        implementing_object_types: list[str] = []
+        child_object_types: list[str] = []
+        implemented_interfaces: list[str] = []
+        parent_chain: list[str] = []
 
-        if resolved_kind == "object_type":
-            tcls = idx.classes[resolved_name]
-            direct_subclasses = list(tcls.direct_children)
-            transitive_subclasses = list(tcls.descendants)
-            upstream_ancestors = list(tcls.ancestors)
-            provenance_docs = list(tcls.source_doc_ids)
-            using_slots = [p["name"] for p in tcls.effective_properties]
-            used_enums = sorted(
-                {p["enum_name"] for p in tcls.effective_properties if p.get("enum_name")}
-            )
+        if resolved_kind in {"object_type", "interface"}:
+            if resolved_kind == "object_type":
+                ot = idx.object_types[resolved_name]
+                child_object_types = list(ot.child_object_types)
+                implementing_object_types = list(ot.descendant_object_types)
+                implemented_interfaces = list(ot.effective_interfaces)
+                parent_chain = list(ot.parent_chain)
+                provenance_docs = list(ot.source_doc_ids)
+                using_properties = [p["name"] for p in ot.effective_properties]
+                used_value_types = sorted(
+                    {
+                        str(p["value_type_name"])
+                        for p in ot.effective_properties
+                        if p.get("value_type_name")
+                    }
+                )
+                seed_down = {resolved_name, *ot.descendant_object_types}
+                scope_names = {
+                    resolved_name,
+                    *ot.parent_chain,
+                    *ot.effective_interfaces,
+                    *ot.descendant_object_types,
+                }
+            else:
+                iface = idx.interfaces[resolved_name]
+                implementing_object_types = list(iface.implementing_object_types)
+                implemented_interfaces = list(iface.all_extends)
+                provenance_docs = list(iface.source_doc_ids)
+                using_properties = [p["name"] for p in iface.effective_properties]
+                used_value_types = sorted(
+                    {
+                        str(p["value_type_name"])
+                        for p in iface.effective_properties
+                        if p.get("value_type_name")
+                    }
+                )
+                seed_down = {
+                    resolved_name,
+                    *iface.child_interfaces,
+                    *iface.implementing_object_types,
+                }
+                scope_names = {
+                    resolved_name,
+                    *iface.all_extends,
+                    *iface.child_interfaces,
+                    *iface.implementing_object_types,
+                }
+                for ch_i in iface.child_interfaces:
+                    dependent_interfaces.append(
+                        {"interface": ch_i, "distance": 1, "reason": f"extends:{resolved_name}"}
+                    )
 
-            # BFS downstream blast radius across subclasses & referencing LinkTypes up to max_depth
+            # BFS downstream blast radius across implementing ObjectTypes, child types & LinkTypes
             visited_dist: dict[str, tuple[int, str]] = {resolved_name: (0, "target")}
             q: deque[tuple[str, int]] = deque([(resolved_name, 0)])
             while q:
                 curr, dist = q.popleft()
                 if dist >= max_depth:
                     continue
-                curr_cls = idx.classes.get(curr)
-                if curr_cls:
-                    for ch in curr_cls.direct_children:
-                        if ch not in visited_dist:
-                            visited_dist[ch] = (dist + 1, f"subclass_of:{curr}")
-                            q.append((ch, dist + 1))
+                if curr in idx.interfaces:
+                    for impl_ot in idx.interfaces[curr].implementing_object_types:
+                        if impl_ot not in visited_dist:
+                            visited_dist[impl_ot] = (dist + 1, f"implements:{curr}")
+                            q.append((impl_ot, dist + 1))
+                    for ch_i in idx.interfaces[curr].child_interfaces:
+                        if ch_i not in visited_dist:
+                            visited_dist[ch_i] = (dist + 1, f"extends:{curr}")
+                            q.append((ch_i, dist + 1))
+                elif curr in idx.object_types:
+                    for ch_ot in idx.object_types[curr].child_object_types:
+                        if ch_ot not in visited_dist:
+                            visited_dist[ch_ot] = (dist + 1, f"parent_type:{curr}")
+                            q.append((ch_ot, dist + 1))
+
                 for lt in idx.link_types.values():
                     if dom_low and dom_low not in [d.lower() for d in lt["domains"]]:
                         continue
                     if curr in lt["source_object_types"]:
-                        for tgt in lt["target_object_types"]:
-                            if tgt not in visited_dist and tgt in idx.classes:
+                        for tgt in _merge_unique(
+                            lt["target_object_types"], lt["resolved_target_object_types"]
+                        ):
+                            if tgt not in visited_dist and (
+                                tgt in idx.object_types or tgt in idx.interfaces
+                            ):
                                 visited_dist[tgt] = (dist + 1, f"outgoing_link:{lt['api_name']}")
                                 q.append((tgt, dist + 1))
                     if curr in lt["target_object_types"]:
-                        for src in lt["source_object_types"]:
-                            if src not in visited_dist and src in idx.classes:
+                        for src in _merge_unique(
+                            lt["source_object_types"], lt["resolved_source_object_types"]
+                        ):
+                            if src not in visited_dist and (
+                                src in idx.object_types or src in idx.interfaces
+                            ):
                                 visited_dist[src] = (dist + 1, f"incoming_link:{lt['api_name']}")
                                 q.append((src, dist + 1))
 
@@ -2393,28 +3341,42 @@ class OntologySchemaReasoner:
             ):
                 if cname == resolved_name:
                     continue
-                dependent_classes.append(
-                    {
-                        "object_type": cname,
-                        "distance": dist,
-                        "reason": reason,
-                        "instance_count": idx.classes[cname].instance_count,
-                    }
-                )
+                if cname in idx.object_types:
+                    dependent_object_types.append(
+                        {
+                            "object_type": cname,
+                            "distance": dist,
+                            "reason": reason,
+                            "object_count": idx.object_types[cname].object_count,
+                        }
+                    )
+                elif cname in idx.interfaces and not any(
+                    d["interface"] == cname for d in dependent_interfaces
+                ):
+                    dependent_interfaces.append(
+                        {"interface": cname, "distance": dist, "reason": reason}
+                    )
 
-            closure_for_links = {resolved_name, *transitive_subclasses}
             for lt in idx.link_types.values():
                 if dom_low and dom_low not in [d.lower() for d in lt["domains"]]:
                     continue
-                as_src = bool(set(lt["source_object_types"]) & closure_for_links)
-                as_tgt = bool(set(lt["target_object_types"]) & closure_for_links)
+                as_src = bool(
+                    (set(lt["source_object_types"]) | set(lt["resolved_source_object_types"]))
+                    & seed_down
+                )
+                as_tgt = bool(
+                    (set(lt["target_object_types"]) | set(lt["resolved_target_object_types"]))
+                    & seed_down
+                )
                 if as_src or as_tgt:
                     referencing_link_types.append(
                         {
                             "api_name": lt["api_name"],
-                            "role": "both"
-                            if (as_src and as_tgt)
-                            else ("source" if as_src else "target"),
+                            "role": (
+                                "both"
+                                if (as_src and as_tgt)
+                                else ("source" if as_src else "target")
+                            ),
                             "source_object_types": lt["source_object_types"],
                             "target_object_types": lt["target_object_types"],
                             "cardinality": lt["cardinality"],
@@ -2422,10 +3384,7 @@ class OntologySchemaReasoner:
                         }
                     )
 
-            scope_norms = {
-                normalize_entity_name(n)
-                for n in (resolved_name, *upstream_ancestors, *transitive_subclasses)
-            }
+            scope_norms = {normalize_entity_name(n) for n in scope_names}
             for r in idx.rules:
                 if not _domain_ok(r.document_id):
                     continue
@@ -2457,13 +3416,13 @@ class OntologySchemaReasoner:
                     )
 
             direct_ents = [e for e in idx.entities if e.entity_type == resolved_name]
-            desc_ents = [e for e in idx.entities if e.entity_type in transitive_subclasses]
-            all_ent_ids = {e.id for e in (*direct_ents, *desc_ents)}
-            out_lk_cnt = sum(1 for lk in idx.abox_links if lk.source_entity_id in all_ent_ids)
-            in_lk_cnt = sum(1 for lk in idx.abox_links if lk.target_entity_id in all_ent_ids)
-            affected_abox = {
-                "entity_count": len(direct_ents),
-                "descendant_entity_count": len(desc_ents),
+            impl_ents = [e for e in idx.entities if e.entity_type in implementing_object_types]
+            all_ent_ids = {e.id for e in (*direct_ents, *impl_ents)}
+            out_lk_cnt = sum(1 for lk in idx.instance_links if lk.source_entity_id in all_ent_ids)
+            in_lk_cnt = sum(1 for lk in idx.instance_links if lk.target_entity_id in all_ent_ids)
+            affected_objects = {
+                "object_count": len(direct_ents),
+                "implementing_object_count": len(impl_ents),
                 "outgoing_link_count": out_lk_cnt,
                 "incoming_link_count": in_lk_cnt,
             }
@@ -2481,44 +3440,62 @@ class OntologySchemaReasoner:
                     "link_count": lt["link_count"],
                 }
             ]
-            if lt["slot_name"]:
-                using_slots = [lt["slot_name"]]
+            if lt["property_name"]:
+                using_properties = [lt["property_name"]]
 
-            seen_dep: set[str] = set()
+            seen_dep_ot: set[str] = set()
+            seen_dep_if: set[str] = set()
             for role_lbl, endpoint_list in (
-                ("source_object_type", lt["source_object_types"]),
-                ("target_object_type", lt["target_object_types"]),
+                ("source_contract", lt["source_object_types"]),
+                ("target_contract", lt["target_object_types"]),
             ):
                 for ep in endpoint_list:
-                    if ep in idx.classes and ep not in seen_dep:
-                        seen_dep.add(ep)
-                        dependent_classes.append(
+                    if ep in idx.interfaces:
+                        if ep not in seen_dep_if:
+                            seen_dep_if.add(ep)
+                            dependent_interfaces.append(
+                                {"interface": ep, "distance": 1, "reason": role_lbl}
+                            )
+                        for impl_ot in idx.interfaces[ep].implementing_object_types:
+                            if impl_ot not in seen_dep_ot and impl_ot in idx.object_types:
+                                seen_dep_ot.add(impl_ot)
+                                dependent_object_types.append(
+                                    {
+                                        "object_type": impl_ot,
+                                        "distance": 2,
+                                        "reason": f"implements:{ep}",
+                                        "object_count": idx.object_types[impl_ot].object_count,
+                                    }
+                                )
+                    elif ep in idx.object_types and ep not in seen_dep_ot:
+                        seen_dep_ot.add(ep)
+                        dependent_object_types.append(
                             {
                                 "object_type": ep,
                                 "distance": 1,
                                 "reason": role_lbl,
-                                "instance_count": idx.classes[ep].instance_count,
+                                "object_count": idx.object_types[ep].object_count,
                             }
                         )
-                        for sub in idx.classes[ep].descendants:
-                            if sub not in seen_dep:
-                                seen_dep.add(sub)
-                                dependent_classes.append(
+                        for sub in idx.object_types[ep].descendant_object_types:
+                            if sub not in seen_dep_ot and sub in idx.object_types:
+                                seen_dep_ot.add(sub)
+                                dependent_object_types.append(
                                     {
                                         "object_type": sub,
                                         "distance": 2,
-                                        "reason": f"subclass_of:{ep}",
-                                        "instance_count": idx.classes[sub].instance_count,
+                                        "reason": f"parent_type:{ep}",
+                                        "object_count": idx.object_types[sub].object_count,
                                     }
                                 )
 
             lt_low = resolved_name.lower()
-            slot_low = (lt["slot_name"] or "").lower()
+            prop_low = (lt["property_name"] or "").lower()
             for r in idx.rules:
                 if not _domain_ok(r.document_id):
                     continue
                 blob = f"{r.name} {r.condition} {r.action} {' '.join(r.subject_entities)}".lower()
-                if lt_low in blob or (slot_low and slot_low in blob):
+                if lt_low in blob or (prop_low and prop_low in blob):
                     governing_rules.append(
                         {
                             "id": r.id,
@@ -2532,7 +3509,7 @@ class OntologySchemaReasoner:
                 if not _domain_ok(c.document_id):
                     continue
                 blob = f"{c.name} {c.target_property} {c.expression}".lower()
-                if lt_low in blob or (slot_low and slot_low in blob):
+                if lt_low in blob or (prop_low and prop_low in blob):
                     governing_constraints.append(
                         {
                             "id": c.id,
@@ -2546,7 +3523,7 @@ class OntologySchemaReasoner:
                     )
 
             matching_links = [
-                lk for lk in idx.abox_links if lk.relation_type.upper() == resolved_name
+                lk for lk in idx.instance_links if lk.relation_type.upper() == resolved_name
             ]
             touched_ents = {
                 eid
@@ -2554,50 +3531,54 @@ class OntologySchemaReasoner:
                 for eid in (lk.source_entity_id, lk.target_entity_id)
                 if eid in ent_by_id
             }
-            affected_abox = {
+            affected_objects = {
                 "link_count": len(matching_links),
-                "affected_entity_count": len(touched_ents),
+                "affected_object_count": len(touched_ents),
             }
 
-        elif resolved_kind == "slot":
-            s_def = idx.slots[resolved_name]
-            provenance_docs = list(s_def["source_doc_ids"])
-            using_slots = [resolved_name]
-            if s_def["enum_name"]:
-                used_enums = [s_def["enum_name"]]
+        elif resolved_kind == "property":
+            p_def = idx.properties[resolved_name]
+            provenance_docs = list(p_def["source_doc_ids"])
+            using_properties = [resolved_name]
+            if p_def.get("value_type_name"):
+                used_value_types = [str(p_def["value_type_name"])]
 
-            seen_dep = set()
-            for cls_name in s_def["used_by_classes"]:
-                if cls_name in idx.classes and cls_name not in seen_dep:
-                    seen_dep.add(cls_name)
-                    dependent_classes.append(
-                        {
-                            "object_type": cls_name,
-                            "distance": 1,
-                            "reason": "declares_slot",
-                            "instance_count": idx.classes[cls_name].instance_count,
-                        }
-                    )
-                    for sub in idx.classes[cls_name].descendants:
-                        if sub not in seen_dep:
-                            seen_dep.add(sub)
-                            dependent_classes.append(
+            seen_dep_ot = set()
+            for iname in p_def["used_by_interfaces"]:
+                dependent_interfaces.append(
+                    {"interface": iname, "distance": 1, "reason": "declares_property"}
+                )
+                if iname in idx.interfaces:
+                    for impl_ot in idx.interfaces[iname].implementing_object_types:
+                        if impl_ot not in seen_dep_ot and impl_ot in idx.object_types:
+                            seen_dep_ot.add(impl_ot)
+                            dependent_object_types.append(
                                 {
-                                    "object_type": sub,
+                                    "object_type": impl_ot,
                                     "distance": 2,
-                                    "reason": f"inherits_slot_from:{cls_name}",
-                                    "instance_count": idx.classes[sub].instance_count,
+                                    "reason": f"inherits_property_from_interface:{iname}",
+                                    "object_count": idx.object_types[impl_ot].object_count,
                                 }
                             )
+            for ot_name in p_def["used_by_object_types"]:
+                if ot_name in idx.object_types and ot_name not in seen_dep_ot:
+                    seen_dep_ot.add(ot_name)
+                    dependent_object_types.append(
+                        {
+                            "object_type": ot_name,
+                            "distance": 1,
+                            "reason": "declares_property",
+                            "object_count": idx.object_types[ot_name].object_count,
+                        }
+                    )
 
+            norm_rel = _normalize_relation_type(resolved_name)
             for lt in idx.link_types.values():
-                if lt["slot_name"] == resolved_name or lt["api_name"] == _normalize_relation_type(
-                    resolved_name
-                ):
+                if lt["property_name"] == resolved_name or lt["api_name"] == norm_rel:
                     referencing_link_types.append(
                         {
                             "api_name": lt["api_name"],
-                            "role": "backed_by_slot",
+                            "role": "backed_by_property",
                             "source_object_types": lt["source_object_types"],
                             "target_object_types": lt["target_object_types"],
                             "cardinality": lt["cardinality"],
@@ -2605,7 +3586,7 @@ class OntologySchemaReasoner:
                         }
                     )
 
-            slot_norm = normalize_property_key(resolved_name)
+            prop_norm = normalize_property_key(resolved_name)
             for r in idx.rules:
                 if not _domain_ok(r.document_id):
                     continue
@@ -2623,7 +3604,7 @@ class OntologySchemaReasoner:
                 if not _domain_ok(c.document_id):
                     continue
                 if (
-                    normalize_property_key(c.target_property) == slot_norm
+                    normalize_property_key(c.target_property) == prop_norm
                     or resolved_name.lower() in (c.expression or "").lower()
                 ):
                     governing_constraints.append(
@@ -2638,56 +3619,61 @@ class OntologySchemaReasoner:
                         }
                     )
 
-            ent_with_prop = sum(
+            obj_with_prop = sum(
                 1
                 for e in idx.entities
-                if any(normalize_property_key(str(k)) == slot_norm for k in (e.properties or {}))
+                if any(normalize_property_key(str(k)) == prop_norm for k in (e.properties or {}))
             )
             fact_cnt = sum(
-                1 for f in self.graph_store.list_property_facts() if f.normalized_key == slot_norm
+                1 for f in self.graph_store.list_property_facts() if f.normalized_key == prop_norm
             )
-            affected_abox = {
-                "entity_count_with_property": ent_with_prop,
+            affected_objects = {
+                "object_count_with_property": obj_with_prop,
                 "property_fact_count": fact_cnt,
             }
 
-        elif resolved_kind == "enum":
-            en = idx.enums[resolved_name]
-            provenance_docs = list(en["source_doc_ids"])
-            used_enums = [resolved_name]
-            using_slots = list(en["used_by_slots"])
+        elif resolved_kind == "value_type":
+            vt = idx.value_types[resolved_name]
+            provenance_docs = list(vt["source_doc_ids"])
+            used_value_types = [resolved_name]
+            using_properties = list(vt["used_by_properties"])
 
-            seen_dep = set()
-            for cls_name in en["used_by_classes"]:
-                if cls_name in idx.classes and cls_name not in seen_dep:
-                    seen_dep.add(cls_name)
-                    dependent_classes.append(
-                        {
-                            "object_type": cls_name,
-                            "distance": 1,
-                            "reason": "uses_enum_slot",
-                            "instance_count": idx.classes[cls_name].instance_count,
-                        }
-                    )
-                    for sub in idx.classes[cls_name].descendants:
-                        if sub not in seen_dep:
-                            seen_dep.add(sub)
-                            dependent_classes.append(
+            seen_dep_ot = set()
+            for iname in vt["used_by_interfaces"]:
+                dependent_interfaces.append(
+                    {"interface": iname, "distance": 1, "reason": "uses_value_type"}
+                )
+                if iname in idx.interfaces:
+                    for impl_ot in idx.interfaces[iname].implementing_object_types:
+                        if impl_ot not in seen_dep_ot and impl_ot in idx.object_types:
+                            seen_dep_ot.add(impl_ot)
+                            dependent_object_types.append(
                                 {
-                                    "object_type": sub,
+                                    "object_type": impl_ot,
                                     "distance": 2,
-                                    "reason": f"inherits_enum_slot_from:{cls_name}",
-                                    "instance_count": idx.classes[sub].instance_count,
+                                    "reason": f"inherits_value_type_from_interface:{iname}",
+                                    "object_count": idx.object_types[impl_ot].object_count,
                                 }
                             )
+            for ot_name in vt["used_by_object_types"]:
+                if ot_name in idx.object_types and ot_name not in seen_dep_ot:
+                    seen_dep_ot.add(ot_name)
+                    dependent_object_types.append(
+                        {
+                            "object_type": ot_name,
+                            "distance": 1,
+                            "reason": "uses_value_type",
+                            "object_count": idx.object_types[ot_name].object_count,
+                        }
+                    )
 
-            slot_norms = {normalize_property_key(s) for s in using_slots}
+            prop_norms = {normalize_property_key(p) for p in using_properties}
             for c in idx.constraints:
                 if not _domain_ok(c.document_id):
                     continue
                 if (
                     resolved_name.lower() in c.name.lower()
-                    or normalize_property_key(c.target_property) in slot_norms
+                    or normalize_property_key(c.target_property) in prop_norms
                 ):
                     governing_constraints.append(
                         {
@@ -2704,7 +3690,9 @@ class OntologySchemaReasoner:
                 if not _domain_ok(r.document_id):
                     continue
                 blob = f"{r.name} {r.condition} {r.action}".lower()
-                if resolved_name.lower() in blob or any(s.lower() in blob for s in using_slots):
+                if resolved_name.lower() in blob or any(
+                    p.lower() in blob for p in using_properties
+                ):
                     governing_rules.append(
                         {
                             "id": r.id,
@@ -2715,22 +3703,23 @@ class OntologySchemaReasoner:
                         }
                     )
 
-            ent_using = sum(
+            obj_using = sum(
                 1
                 for e in idx.entities
-                if any(normalize_property_key(str(k)) in slot_norms for k in (e.properties or {}))
+                if any(normalize_property_key(str(k)) in prop_norms for k in (e.properties or {}))
             )
-            affected_abox = {
-                "entity_count_referencing_enum_slots": ent_using,
-                "permissible_value_count": en["value_count"],
+            affected_objects = {
+                "object_count_referencing_value_type": obj_using,
+                "permissible_value_count": vt["value_count"],
             }
 
         blast_score = (
-            len(dependent_classes) * 2
+            len(dependent_object_types) * 2
+            + len(dependent_interfaces) * 2
             + len(referencing_link_types) * 2
             + len(governing_rules)
             + len(governing_constraints)
-            + sum(affected_abox.values())
+            + sum(affected_objects.values())
         )
         risk_level = "high" if blast_score >= 10 else ("medium" if blast_score >= 4 else "low")
         provenance_packages = _packages_for_docs(provenance_docs)
@@ -2741,876 +3730,57 @@ class OntologySchemaReasoner:
             "target": resolved_name,
             "target_kind": resolved_kind,
             "risk_level": risk_level,
-            "direct_subclasses": direct_subclasses,
-            "transitive_subclasses": transitive_subclasses,
-            "upstream_ancestors": upstream_ancestors,
-            "dependent_object_types": dependent_classes,
+            "implementing_object_types": implementing_object_types,
+            "child_object_types": child_object_types,
+            "implemented_interfaces": implemented_interfaces,
+            "parent_chain": parent_chain,
+            "dependent_object_types": dependent_object_types,
+            "dependent_interfaces": dependent_interfaces,
             "referencing_link_types": referencing_link_types,
-            "using_slots": using_slots,
-            "used_enums": used_enums,
+            "using_properties": using_properties,
+            "used_value_types": used_value_types,
             "governing_rules": governing_rules,
             "governing_constraints": governing_constraints,
             "provenance_packages": provenance_packages,
-            "affected_abox": affected_abox,
+            "affected_objects": affected_objects,
             "blast_radius_summary": {
-                "dependent_object_type_count": len(dependent_classes),
-                "subclass_count": len(transitive_subclasses),
+                "dependent_object_type_count": len(dependent_object_types),
+                "dependent_interface_count": len(dependent_interfaces),
+                "implementing_object_type_count": len(implementing_object_types),
                 "referencing_link_type_count": len(referencing_link_types),
-                "slot_count": len(using_slots),
+                "property_count": len(using_properties),
                 "governing_rule_count": len(governing_rules),
                 "governing_constraint_count": len(governing_constraints),
                 "provenance_package_count": len(provenance_packages),
             },
             "summary": (
                 f"Impact analysis for {resolved_kind} '{resolved_name}' ({risk_level} risk): "
-                f"{len(dependent_classes)} dependent ObjectType(s), "
+                f"{len(dependent_object_types)} dependent ObjectType(s), "
                 f"{len(referencing_link_types)} referencing LinkType(s), "
                 f"{len(governing_rules)} rule(s), {len(governing_constraints)} constraint(s)."
             ),
         }
 
     # -----------------------------------------------------------------------
-    # 5. Zero-ABox Candidate Validation & Rule/Constraint Reasoning
-    # -----------------------------------------------------------------------
-
-    def reason_validate_candidate(
-        self,
-        *,
-        object_type: str,
-        properties: dict[str, Any] | None = None,
-        links: list[dict[str, Any]] | None = None,
-        domain: str | None = None,
-        include_inherited: bool = True,
-    ) -> dict[str, Any]:
-        """Validate a candidate object against TBox slots, LinkTypes, Constraints, and Rules."""
-        idx = self._get_index()
-        candidate_props = dict(properties or {})
-        candidate_links = list(links or [])
-
-        resolved_cls = self._resolve_class_name(idx, object_type)
-        if resolved_cls is None:
-            active_names = sorted(self._active_classes(idx, domain=domain).keys())
-            return {
-                "ontology_revision": idx.revision,
-                "object_type": object_type,
-                "verdict": "invalid",
-                "valid": False,
-                "inferred_superclasses": [],
-                "missing_required_slots": [],
-                "violations": [
-                    {
-                        "code": "unknown_object_type",
-                        "severity": "hard",
-                        "slot": None,
-                        "message": (
-                            f"ObjectType '{object_type}' is not declared in the imported ontology."
-                        ),
-                    }
-                ],
-                "warnings": [],
-                "triggered_rules": [],
-                "applicable_rules": [],
-                "constraint_checks": [],
-                "applicable_link_types": [],
-                "suggested_types": active_names[:20],
-                "summary": f"INVALID candidate: unknown ObjectType '{object_type}'.",
-            }
-
-        tcls = idx.classes[resolved_cls]
-        inferred_superclasses = list(tcls.ancestors) if include_inherited else []
-        type_closure = {resolved_cls, *inferred_superclasses}
-        eff_props = tcls.effective_properties if include_inherited else tcls.own_properties
-
-        violations: list[dict[str, Any]] = []
-        warnings: list[dict[str, Any]] = []
-        missing_required_slots: list[str] = []
-
-        if tcls.abstract:
-            concrete_subs = [
-                d for d in tcls.descendants if d in idx.classes and not idx.classes[d].abstract
-            ]
-            warnings.append(
-                {
-                    "code": "abstract_class_instantiation",
-                    "severity": "warning",
-                    "slot": None,
-                    "concrete_subclasses": concrete_subs,
-                    "message": (
-                        f"Class '{resolved_cls}' is declared abstract in LinkML schema; "
-                        "prefer instantiating a concrete subclass."
-                    ),
-                }
-            )
-
-        # Build slot lookup maps
-        spec_by_name: dict[str, dict[str, Any]] = {p["name"]: p for p in eff_props}
-        spec_by_norm: dict[str, dict[str, Any]] = {
-            normalize_property_key(p["name"]): p for p in eff_props
-        }
-
-        # Map incoming properties to declared slots
-        matched_slot_values: dict[str, Any] = {}
-        relation_slot_names = {
-            lt["slot_name"]
-            for lt in idx.link_types.values()
-            if lt.get("slot_name") and (set(lt["source_object_types"]) & type_closure)
-        }
-
-        for raw_k, raw_v in candidate_props.items():
-            key_str = str(raw_k).strip()
-            spec = spec_by_name.get(key_str) or spec_by_norm.get(normalize_property_key(key_str))
-            if spec is not None:
-                matched_slot_values[spec["name"]] = raw_v
-            elif key_str in _ENTITY_META_SLOTS or key_str in relation_slot_names:
-                continue
-            else:
-                warnings.append(
-                    {
-                        "code": "undeclared_property",
-                        "severity": "warning",
-                        "slot": key_str,
-                        "actual": raw_v,
-                        "message": (
-                            f"Property '{key_str}' is not declared on '{resolved_cls}'"
-                            + (" or its superclasses." if include_inherited else ".")
-                        ),
-                    }
-                )
-
-        # 1. Validate required slots + typed slot specs
-        checked_slot_violation_keys: set[tuple[str, str]] = set()
-        for spec in eff_props:
-            sname = spec["name"]
-            has_val = (
-                sname in matched_slot_values
-                and matched_slot_values[sname] is not None
-                and (
-                    not isinstance(matched_slot_values[sname], str)
-                    or bool(matched_slot_values[sname].strip())
-                )
-                and (
-                    not isinstance(matched_slot_values[sname], list)
-                    or len(matched_slot_values[sname]) > 0
-                )
-            )
-            if spec["required"] and not has_val:
-                missing_required_slots.append(sname)
-                checked_slot_violation_keys.add((normalize_property_key(sname), "required"))
-                violations.append(
-                    {
-                        "code": "missing_required_slot",
-                        "severity": "hard",
-                        "slot": sname,
-                        "inherited_from": spec.get("inherited_from"),
-                        "message": f"Required slot '{sname}' is missing on '{resolved_cls}'.",
-                    }
-                )
-                continue
-            if not has_val:
-                continue
-
-            raw_val = matched_slot_values[sname]
-            if isinstance(raw_val, list):
-                if not spec.get("multivalued", False):
-                    violations.append(
-                        {
-                            "code": "unexpected_multivalued",
-                            "severity": "hard",
-                            "slot": sname,
-                            "actual": raw_val,
-                            "message": f"Slot '{sname}' is single-valued but received a list.",
-                        }
-                    )
-                    continue
-                items_to_check = raw_val
-            else:
-                items_to_check = [raw_val]
-
-            for item_val in items_to_check:
-                self._validate_single_slot_value(
-                    spec=spec,
-                    val=item_val,
-                    violations=violations,
-                    checked_keys=checked_slot_violation_keys,
-                )
-
-        # 2. Validate proposed links against applicable LinkTypes (is_a polymorphism + cardinality)
-        applicable_link_types: list[dict[str, Any]] = []
-        applicable_lt_by_api: dict[str, dict[str, Any]] = {}
-        for lt in idx.link_types.values():
-            out_ok = not lt["source_object_types"] or bool(
-                set(lt["source_object_types"]) & type_closure
-            )
-            in_ok = not lt["target_object_types"] or bool(
-                set(lt["target_object_types"]) & type_closure
-            )
-            if out_ok or in_ok:
-                applicable_lt_by_api[lt["api_name"]] = lt
-                applicable_link_types.append(
-                    {
-                        "api_name": lt["api_name"],
-                        "slot_name": lt["slot_name"],
-                        "direction": "both"
-                        if (out_ok and in_ok)
-                        else ("outgoing" if out_ok else "incoming"),
-                        "source_object_types": lt["source_object_types"],
-                        "target_object_types": lt["target_object_types"],
-                        "cardinality": lt["cardinality"],
-                        "allowed_statuses": lt["allowed_statuses"],
-                        "required": lt["required"],
-                    }
-                )
-        applicable_link_types.sort(key=lambda x: x["api_name"])
-
-        outgoing_counts: Counter[str] = Counter()
-        supplied_rel_apis: set[str] = set()
-        for prop_k, prop_v in candidate_props.items():
-            if prop_k in relation_slot_names and prop_v not in (None, "", []):
-                rel_from_slot = _normalize_relation_type(prop_k)
-                supplied_rel_apis.add(rel_from_slot)
-                if isinstance(prop_v, list):
-                    outgoing_counts[rel_from_slot] += len(prop_v)
-                else:
-                    outgoing_counts[rel_from_slot] += 1
-
-        for lk_idx, raw_lk in enumerate(candidate_links):
-            if not isinstance(raw_lk, dict):
-                warnings.append(
-                    {
-                        "code": "malformed_link_entry",
-                        "severity": "warning",
-                        "slot": f"links[{lk_idx}]",
-                        "message": f"links[{lk_idx}] must be an object mapping.",
-                    }
-                )
-                continue
-            raw_rel = str(
-                raw_lk.get("relation_type") or raw_lk.get("link_type") or raw_lk.get("slot") or ""
-            ).strip()
-            if not raw_rel:
-                violations.append(
-                    {
-                        "code": "missing_link_relation_type",
-                        "severity": "hard",
-                        "slot": f"links[{lk_idx}]",
-                        "message": f"links[{lk_idx}] is missing 'relation_type' / 'link_type'.",
-                    }
-                )
-                continue
-            rel_api = _normalize_relation_type(raw_rel)
-            direction = str(raw_lk.get("direction") or "outgoing").strip().lower()
-            lk_status = str(raw_lk.get("status") or LinkStatus.ACTIVE.value).strip().lower()
-            raw_peer_type = str(
-                raw_lk.get("target_type")
-                or raw_lk.get("target_object_type")
-                or (raw_lk.get("source_type") if direction == "incoming" else "")
-                or ""
-            ).strip()
-
-            lt = idx.link_types.get(rel_api)
-            if lt is None:
-                # Try matching by slot_name
-                lt = next(
-                    (
-                        item
-                        for item in idx.link_types.values()
-                        if item["slot_name"] and item["slot_name"].lower() == raw_rel.lower()
-                    ),
-                    None,
-                )
-            if lt is None:
-                warnings.append(
-                    {
-                        "code": "unknown_link_type",
-                        "severity": "warning",
-                        "slot": raw_rel,
-                        "message": (
-                            f"LinkType '{rel_api}' is not declared in the imported ontology."
-                        ),
-                    }
-                )
-                continue
-
-            supplied_rel_apis.add(lt["api_name"])
-            if direction == "outgoing":
-                outgoing_counts[lt["api_name"]] += 1
-                if lt["source_object_types"] and not (
-                    set(lt["source_object_types"]) & type_closure
-                ):
-                    violations.append(
-                        {
-                            "code": "invalid_link_source_type",
-                            "severity": "hard",
-                            "slot": lt["api_name"],
-                            "allowed_source_types": lt["source_object_types"],
-                            "message": (
-                                f"ObjectType '{resolved_cls}' (superclasses: "
-                                f"{inferred_superclasses}) is not an allowed source for "
-                                f"LinkType '{lt['api_name']}' "
-                                f"(allowed: {lt['source_object_types']})."
-                            ),
-                        }
-                    )
-                if raw_peer_type and lt["target_object_types"]:
-                    peer_cls = self._resolve_class_name(idx, raw_peer_type)
-                    peer_closure = (
-                        {peer_cls, *idx.classes[peer_cls].ancestors}
-                        if peer_cls is not None
-                        else {raw_peer_type}
-                    )
-                    if not (set(lt["target_object_types"]) & peer_closure):
-                        violations.append(
-                            {
-                                "code": "invalid_link_target_type",
-                                "severity": "hard",
-                                "slot": lt["api_name"],
-                                "target_type": raw_peer_type,
-                                "allowed_target_types": lt["target_object_types"],
-                                "message": (
-                                    f"Target ObjectType '{raw_peer_type}' is not valid for "
-                                    f"LinkType '{lt['api_name']}' "
-                                    f"(allowed: {lt['target_object_types']})."
-                                ),
-                            }
-                        )
-            else:
-                if lt["target_object_types"] and not (
-                    set(lt["target_object_types"]) & type_closure
-                ):
-                    violations.append(
-                        {
-                            "code": "invalid_link_target_type",
-                            "severity": "hard",
-                            "slot": lt["api_name"],
-                            "allowed_target_types": lt["target_object_types"],
-                            "message": (
-                                f"ObjectType '{resolved_cls}' is not an allowed target for "
-                                f"incoming LinkType '{lt['api_name']}' "
-                                f"(allowed: {lt['target_object_types']})."
-                            ),
-                        }
-                    )
-                if raw_peer_type and lt["source_object_types"]:
-                    peer_cls = self._resolve_class_name(idx, raw_peer_type)
-                    peer_closure = (
-                        {peer_cls, *idx.classes[peer_cls].ancestors}
-                        if peer_cls is not None
-                        else {raw_peer_type}
-                    )
-                    if not (set(lt["source_object_types"]) & peer_closure):
-                        violations.append(
-                            {
-                                "code": "invalid_link_source_type",
-                                "severity": "hard",
-                                "slot": lt["api_name"],
-                                "source_type": raw_peer_type,
-                                "allowed_source_types": lt["source_object_types"],
-                                "message": (
-                                    f"Source ObjectType '{raw_peer_type}' is not valid for "
-                                    f"LinkType '{lt['api_name']}' "
-                                    f"(allowed: {lt['source_object_types']})."
-                                ),
-                            }
-                        )
-
-            if lk_status == LinkStatus.PROHIBITED.value:
-                violations.append(
-                    {
-                        "code": "prohibited_link_status",
-                        "severity": "hard",
-                        "slot": lt["api_name"],
-                        "message": f"Proposed link '{lt['api_name']}' carries prohibited status.",
-                    }
-                )
-            elif lt["allowed_statuses"] and lk_status not in [
-                s.lower() for s in lt["allowed_statuses"]
-            ]:
-                warnings.append(
-                    {
-                        "code": "disallowed_link_status",
-                        "severity": "warning",
-                        "slot": lt["api_name"],
-                        "allowed_statuses": lt["allowed_statuses"],
-                        "message": (
-                            f"Link status '{lk_status}' is not in declared allowed_statuses "
-                            f"{lt['allowed_statuses']} for '{lt['api_name']}'."
-                        ),
-                    }
-                )
-
-        # Cardinality checks on outgoing links
-        for rel_api, cnt in outgoing_counts.items():
-            lt = idx.link_types.get(rel_api)
-            if lt and lt["cardinality"] in {"ONE_TO_ONE", "MANY_TO_ONE"} and cnt > 1:
-                violations.append(
-                    {
-                        "code": "cardinality_violation",
-                        "severity": "hard",
-                        "slot": rel_api,
-                        "cardinality": lt["cardinality"],
-                        "count": cnt,
-                        "message": (
-                            f"LinkType '{rel_api}' has cardinality {lt['cardinality']} "
-                            f"(at most 1 target), but {cnt} outgoing links were provided."
-                        ),
-                    }
-                )
-
-        # Required relation slots check
-        req_rels = (
-            tcls.required_relation_slots
-            if include_inherited
-            else [
-                rr
-                for rr in tcls.required_relation_slots
-                if rr["relation_type"] in tcls.own_relations
-            ]
-        )
-        for rr in req_rels:
-            if rr["relation_type"] not in supplied_rel_apis:
-                missing_required_slots.append(rr["slot_name"])
-                violations.append(
-                    {
-                        "code": "missing_required_link",
-                        "severity": "hard",
-                        "slot": rr["slot_name"],
-                        "relation_type": rr["relation_type"],
-                        "target_type": rr["target_type"],
-                        "message": (
-                            f"Required relation slot '{rr['slot_name']}' "
-                            f"(LinkType '{rr['relation_type']}' -> '{rr['target_type']}') "
-                            "is missing."
-                        ),
-                    }
-                )
-
-        # 3. Evaluate inherited OntologyConstraints via ConstraintEvaluator
-        dom_low = (domain or "").strip().lower()
-        closure_norms = {normalize_entity_name(n) for n in type_closure}
-        applicable_constraints = [
-            c
-            for c in idx.constraints
-            if (normalize_entity_name(c.target_entity) in closure_norms)
-            and (
-                not dom_low
-                or dom_low in [d.lower() for d in idx.doc_to_domains.get(c.document_id, [])]
-            )
-        ]
-        synthetic_ent = EntityInstance(
-            id="candidate:0",
-            name=str(candidate_props.get("name") or f"Candidate {resolved_cls}"),
-            entity_type=resolved_cls,
-            properties=candidate_props,
-        )
-        eval_report = self.evaluator.evaluate(
-            scope=f"candidate:{resolved_cls}",
-            title=f"Candidate {resolved_cls}",
-            entities=[synthetic_ent],
-            constraints=applicable_constraints,
-            type_ancestors=idx.type_ancestors_map if include_inherited else {},
-        )
-        for chk in eval_report.checks:
-            prop_norm = normalize_property_key(chk.target_property)
-            op_key = chk.operator or chk.constraint_type
-            if chk.status == EvaluationStatus.BREACH.value:
-                if (prop_norm, op_key) not in checked_slot_violation_keys:
-                    checked_slot_violation_keys.add((prop_norm, op_key))
-                    target_bucket = (
-                        warnings if chk.severity.lower() in {"soft", "warning"} else violations
-                    )
-                    target_bucket.append(
-                        {
-                            "code": "constraint_breach",
-                            "severity": chk.severity,
-                            "constraint_id": chk.constraint_id,
-                            "constraint_name": chk.constraint_name,
-                            "slot": chk.matched_property or chk.target_property,
-                            "actual": chk.actual_value,
-                            "expected": f"{chk.operator} {chk.expected_value}".strip(),
-                            "margin": chk.margin_display,
-                            "message": chk.explanation,
-                        }
-                    )
-            elif chk.status == EvaluationStatus.WARNING.value:
-                warnings.append(
-                    {
-                        "code": "constraint_low_headroom",
-                        "severity": "warning",
-                        "constraint_id": chk.constraint_id,
-                        "constraint_name": chk.constraint_name,
-                        "slot": chk.matched_property or chk.target_property,
-                        "actual": chk.actual_value,
-                        "margin": chk.margin_display,
-                        "message": chk.explanation,
-                    }
-                )
-
-        # 4. Evaluate matching OntologyRules & LinkML schema invariants
-        applicable_rules_objs = [
-            r
-            for r in idx.rules
-            if (
-                not r.subject_entities
-                or any(normalize_entity_name(s) in closure_norms for s in r.subject_entities)
-            )
-            and (
-                not dom_low
-                or dom_low in [d.lower() for d in idx.doc_to_domains.get(r.document_id, [])]
-            )
-        ]
-        from doc_tor.ontology.kinetic import _evaluate_conditional_rules
-
-        triggered_rules = _evaluate_conditional_rules(
-            applicable_rules_objs,
-            target_ent=synthetic_ent,
-            set_properties=candidate_props,
-            all_entities=[synthetic_ent],
-            type_ancestors=idx.type_ancestors_map if include_inherited else {},
-        )
-        triggered_ids = {tr["rule_id"] for tr in triggered_rules}
-
-        # Check simple expression conditions on rules + LinkML schema invariants
-        for tr in triggered_rules:
-            if str(tr.get("modality", "")).lower() == "must_not":
-                violations.append(
-                    {
-                        "code": "prohibited_rule_triggered",
-                        "severity": "hard",
-                        "rule_id": tr["rule_id"],
-                        "slot": tr.get("matched_property"),
-                        "message": (
-                            f"Prohibited rule '{tr['name']}' triggered: "
-                            f"IF {tr['condition']} -> {tr['action']}"
-                        ),
-                    }
-                )
-
-        for sr in idx.schema_rules:
-            sr_cls = str(sr.get("class_name") or "").strip()
-            if sr_cls and normalize_entity_name(sr_cls) not in closure_norms:
-                continue
-            if dom_low and sr.get("domains") and dom_low not in [d.lower() for d in sr["domains"]]:
-                continue
-            expr = str(sr.get("expression") or "").strip()
-            if expr:
-                ok_expr, matched_slot, act_val = _eval_simple_expression(expr, candidate_props)
-                if ok_expr is False:
-                    violations.append(
-                        {
-                            "code": "invariant_violated",
-                            "severity": "hard",
-                            "slot": matched_slot,
-                            "expression": expr,
-                            "actual": act_val,
-                            "message": (
-                                f"Schema invariant '{sr['title']}' violated: "
-                                f"expected `{expr}`, got `{matched_slot}={act_val}`."
-                            ),
-                        }
-                    )
-            pre = str(sr.get("preconditions") or "").strip()
-            if pre:
-                pre_ok, matched_slot, act_val = _eval_simple_expression(pre, candidate_props)
-                if pre_ok is True and sr["title"] not in {t["name"] for t in triggered_rules}:
-                    entry = {
-                        "rule_id": f"schema:{sr['schema_name']}:{sr['title']}",
-                        "name": sr["title"],
-                        "rule_type": sr.get("rule_type") or "business_rule",
-                        "modality": sr.get("modality") or "must",
-                        "condition": pre,
-                        "action": sr.get("postconditions") or sr.get("description") or "",
-                        "matched_property": matched_slot,
-                        "simulated_value": act_val,
-                    }
-                    triggered_rules.append(entry)
-                    if str(entry["modality"]).lower() == "must_not":
-                        violations.append(
-                            {
-                                "code": "prohibited_rule_triggered",
-                                "severity": "hard",
-                                "slot": matched_slot,
-                                "message": (
-                                    f"Schema rule '{entry['name']}' triggered: "
-                                    f"{entry['action']}"
-                                ),
-                            }
-                        )
-
-        applicable_rules_out = [
-            {
-                "id": r.id,
-                "name": r.name,
-                "rule_type": r.rule_type,
-                "modality": r.modality,
-                "status": r.status,
-                "condition": r.condition,
-                "action": r.action,
-                "subject_entities": r.subject_entities,
-                "triggered": r.id in triggered_ids,
-            }
-            for r in applicable_rules_objs
-        ]
-
-        if violations:
-            verdict = "invalid"
-        elif warnings or triggered_rules:
-            verdict = "warn"
-        else:
-            verdict = "valid"
-
-        summary = (
-            f"Candidate '{resolved_cls}' verdict={verdict.upper()}: "
-            f"{len(violations)} violation(s), {len(warnings)} warning(s), "
-            f"{len(triggered_rules)} triggered rule(s), "
-            f"{len(missing_required_slots)} missing required slot(s)."
-        )
-        return {
-            "ontology_revision": idx.revision,
-            "object_type": resolved_cls,
-            "verdict": verdict,
-            "valid": verdict != "invalid",
-            "inferred_superclasses": inferred_superclasses,
-            "missing_required_slots": missing_required_slots,
-            "violations": violations,
-            "warnings": warnings,
-            "triggered_rules": triggered_rules,
-            "applicable_rules": applicable_rules_out,
-            "constraint_checks": [chk.model_dump(mode="json") for chk in eval_report.checks],
-            "applicable_link_types": applicable_link_types,
-            "summary": summary,
-        }
-
-    @staticmethod
-    def _validate_single_slot_value(
-        *,
-        spec: dict[str, Any],
-        val: Any,
-        violations: list[dict[str, Any]],
-        checked_keys: set[tuple[str, str]],
-    ) -> None:
-        sname = spec["name"]
-        prop_norm = normalize_property_key(sname)
-        vtype = str(spec.get("value_type") or "string").lower()
-        val_str = unicodedata.normalize("NFKC", str(val)).strip()
-
-        # Value type check
-        numeric_val: float | None = None
-        if vtype == "integer":
-            if isinstance(val, bool):
-                violations.append(
-                    {
-                        "code": "type_mismatch",
-                        "severity": "hard",
-                        "slot": sname,
-                        "expected_type": "integer",
-                        "actual": val,
-                        "message": f"Slot '{sname}' expects integer, got boolean {val!r}.",
-                    }
-                )
-                return
-            if isinstance(val, int):
-                numeric_val = float(val)
-            elif isinstance(val, float) and val.is_integer():
-                numeric_val = val
-            elif _INT_STR_RE.match(val_str):
-                numeric_val = float(int(val_str))
-            else:
-                q = parse_quantity(val_str)
-                if q is not None and abs(q.raw_value - round(q.raw_value)) < 1e-9:
-                    numeric_val = q.raw_value
-                else:
-                    violations.append(
-                        {
-                            "code": "type_mismatch",
-                            "severity": "hard",
-                            "slot": sname,
-                            "expected_type": "integer",
-                            "actual": val,
-                            "message": f"Slot '{sname}' expects integer, got {val!r}.",
-                        }
-                    )
-                    return
-        elif vtype in {"float", "double", "decimal"}:
-            if isinstance(val, bool):
-                violations.append(
-                    {
-                        "code": "type_mismatch",
-                        "severity": "hard",
-                        "slot": sname,
-                        "expected_type": "float",
-                        "actual": val,
-                        "message": f"Slot '{sname}' expects float, got boolean {val!r}.",
-                    }
-                )
-                return
-            q = parse_quantity(val)
-            if q is None:
-                violations.append(
-                    {
-                        "code": "type_mismatch",
-                        "severity": "hard",
-                        "slot": sname,
-                        "expected_type": "float",
-                        "actual": val,
-                        "message": f"Slot '{sname}' expects numeric value, got {val!r}.",
-                    }
-                )
-                return
-            numeric_val = q.raw_value
-        elif vtype == "boolean":
-            if not isinstance(val, bool) and val_str.lower() not in (_BOOL_TRUE | _BOOL_FALSE):
-                violations.append(
-                    {
-                        "code": "type_mismatch",
-                        "severity": "hard",
-                        "slot": sname,
-                        "expected_type": "boolean",
-                        "actual": val,
-                        "message": f"Slot '{sname}' expects boolean, got {val!r}.",
-                    }
-                )
-                return
-        elif vtype == "date":
-            if not _ISO_DATE_RE.match(val_str):
-                violations.append(
-                    {
-                        "code": "type_mismatch",
-                        "severity": "hard",
-                        "slot": sname,
-                        "expected_type": "date",
-                        "actual": val,
-                        "message": f"Slot '{sname}' expects ISO date (YYYY-MM-DD), got {val!r}.",
-                    }
-                )
-                return
-        elif vtype == "datetime" and not (
-            _ISO_DATETIME_RE.match(val_str) or _ISO_DATE_RE.match(val_str)
-        ):
-            violations.append(
-                {
-                    "code": "type_mismatch",
-                    "severity": "hard",
-                    "slot": sname,
-                    "expected_type": "datetime",
-                    "actual": val,
-                    "message": f"Slot '{sname}' expects ISO datetime, got {val!r}.",
-                }
-            )
-            return
-
-        # Numeric bounds check (also runs if numeric bounds declared on a string-typed slot)
-        min_v = spec.get("min_value")
-        max_v = spec.get("max_value")
-        if (min_v is not None or max_v is not None) and numeric_val is None:
-            q = parse_quantity(val)
-            if q is not None:
-                numeric_val = q.raw_value
-        if numeric_val is not None:
-            if min_v is not None and numeric_val < float(min_v) - 1e-9:
-                checked_keys.add((prop_norm, ">="))
-                violations.append(
-                    {
-                        "code": "below_minimum",
-                        "severity": "hard",
-                        "slot": sname,
-                        "actual": val,
-                        "min_value": min_v,
-                        "message": (
-                            f"Slot '{sname}'={numeric_val:g} is below minimum_value {min_v:g}."
-                        ),
-                    }
-                )
-            if max_v is not None and numeric_val > float(max_v) + 1e-9:
-                checked_keys.add((prop_norm, "<="))
-                violations.append(
-                    {
-                        "code": "above_maximum",
-                        "severity": "hard",
-                        "slot": sname,
-                        "actual": val,
-                        "max_value": max_v,
-                        "message": (
-                            f"Slot '{sname}'={numeric_val:g} exceeds maximum_value {max_v:g}."
-                        ),
-                    }
-                )
-
-        # Enum membership check
-        enum_vals = spec.get("enum_values") or []
-        if enum_vals:
-            allowed_exact = {str(v).strip().lower() for v in enum_vals}
-            allowed_norm = {normalize_entity_name(str(v)) for v in enum_vals}
-            if (
-                val_str.lower() not in allowed_exact
-                and normalize_entity_name(val_str) not in allowed_norm
-            ):
-                checked_keys.add((prop_norm, "in"))
-                violations.append(
-                    {
-                        "code": "invalid_enum_value",
-                        "severity": "hard",
-                        "slot": sname,
-                        "enum_name": spec.get("enum_name") or "",
-                        "actual": val,
-                        "allowed_values": list(enum_vals),
-                        "message": (
-                            f"Slot '{sname}' value {val!r} is not in allowed enum values "
-                            f"{list(enum_vals)}."
-                        ),
-                    }
-                )
-
-        # Pattern check
-        pat = str(spec.get("pattern") or "").strip()
-        if pat:
-            matched, err_msg = _safe_regex_search(pat, val_str)
-            if matched is False:
-                checked_keys.add((prop_norm, "pattern"))
-                violations.append(
-                    {
-                        "code": "pattern_mismatch",
-                        "severity": "hard",
-                        "slot": sname,
-                        "pattern": pat,
-                        "actual": val,
-                        "message": f"Slot '{sname}' value {val!r} does not match pattern /{pat}/.",
-                    }
-                )
-            elif matched is None and err_msg:
-                violations.append(
-                    {
-                        "code": "invalid_pattern_definition",
-                        "severity": "warning",
-                        "slot": sname,
-                        "pattern": pat,
-                        "message": err_msg,
-                    }
-                )
-
-    # -----------------------------------------------------------------------
-    # 6. Ontology Schema Diagnostics & Coverage Health
+    # 5. Palantir Ontology Manager Diagnostics & Health
     # -----------------------------------------------------------------------
 
     def diagnose_ontology(self, *, domain: str | None = None) -> dict[str, Any]:
-        """Return schema health, TBox vs ABox counts, orphans, unused enums, and conflicts."""
+        """Return Palantir Ontology Manager health, coverage, links, ValueTypes, and conflicts."""
         idx = self._get_index()
         dom_low = (domain or "").strip().lower()
 
-        scoped_classes = self._active_classes(idx, domain=domain, include_seed_defaults=False)
+        scoped_ots = self._active_object_types(idx, domain=domain, include_seed_defaults=False)
+        scoped_ifaces = self._active_interfaces(idx, domain=domain)
         scoped_link_types = {
             api: lt
             for api, lt in idx.link_types.items()
             if not dom_low or dom_low in [d.lower() for d in lt["domains"]]
         }
-        scoped_enums = {
-            en_name: en
-            for en_name, en in idx.enums.items()
-            if not dom_low or dom_low in [d.lower() for d in en["domains"]]
-        }
-        scoped_slots = {
-            sn: s
-            for sn, s in idx.slots.items()
-            if not dom_low or dom_low in [d.lower() for d in s["domains"]]
+        scoped_value_types = {
+            vt_name: vt
+            for vt_name, vt in idx.value_types.items()
+            if not dom_low or dom_low in [d.lower() for d in vt["domains"]]
         }
         scoped_pkgs = [
             p for p in idx.packages if not dom_low or dom_low in [d.lower() for d in p["domains"]]
@@ -3625,11 +3795,6 @@ class OntologySchemaReasoner:
             for r in idx.rules
             if not dom_low
             or dom_low in [d.lower() for d in idx.doc_to_domains.get(r.document_id, [])]
-        ]
-        scoped_schema_rules = [
-            sr
-            for sr in idx.schema_rules
-            if not dom_low or dom_low in [d.lower() for d in sr.get("domains", [])]
         ]
         scoped_constraints = [
             c
@@ -3648,64 +3813,64 @@ class OntologySchemaReasoner:
             )
         ]
         scoped_ent_ids = {e.id for e in scoped_entities}
-        scoped_abox_links = [
+        scoped_instance_links = [
             lk
-            for lk in idx.abox_links
+            for lk in idx.instance_links
             if not dom_low
             or lk.source_entity_id in scoped_ent_ids
             or lk.target_entity_id in scoped_ent_ids
         ]
 
-        # Connected classes via LinkTypes (including inherited endpoints)
+        # ObjectTypes participating in LinkTypes (directly or via Interface / parent_type)
         connected_via_links: set[str] = set()
         for lt in scoped_link_types.values():
-            for ep in (*lt["source_object_types"], *lt["target_object_types"]):
-                connected_via_links.add(ep)
-                if ep in idx.classes:
-                    connected_via_links.update(idx.classes[ep].descendants)
+            connected_via_links.update(lt["source_object_types"])
+            connected_via_links.update(lt["target_object_types"])
+            connected_via_links.update(lt["resolved_source_object_types"])
+            connected_via_links.update(lt["resolved_target_object_types"])
 
-        orphan_classes: list[str] = []
-        uninstantiated_classes: list[str] = []
-        missing_desc_classes: list[str] = []
-        abstract_count = 0
-        concrete_count = 0
+        unlinked_object_types: list[str] = []
+        unpopulated_object_types: list[str] = []
+        missing_desc_ots: list[str] = []
+        for ot_name, ot in sorted(scoped_ots.items()):
+            if ot.object_count == 0:
+                unpopulated_object_types.append(ot_name)
+            has_contract = bool(
+                ot.implements or ot.parent_type or ot.child_object_types
+            )
+            if not has_contract and ot_name not in connected_via_links:
+                unlinked_object_types.append(ot_name)
+            if not ot.description.strip():
+                missing_desc_ots.append(ot_name)
 
-        for cname, tcls in sorted(scoped_classes.items()):
-            if tcls.abstract:
-                abstract_count += 1
-            else:
-                concrete_count += 1
-                if tcls.instance_count == 0:
-                    uninstantiated_classes.append(cname)
-                has_hierarchy = bool(tcls.is_a or tcls.mixins or tcls.direct_children)
-                if not has_hierarchy and cname not in connected_via_links:
-                    orphan_classes.append(cname)
-            if not tcls.description.strip():
-                missing_desc_classes.append(cname)
-
-        undeclared_entity_types = sorted(
+        unregistered_object_types = sorted(
             {
                 e.entity_type
                 for e in scoped_entities
-                if e.entity_type not in idx.classes or idx.classes[e.entity_type].is_default_seed
+                if e.entity_type not in idx.object_types
+                or idx.object_types[e.entity_type].is_default_seed
             }
-            - set(scoped_classes.keys())
+            - set(scoped_ots.keys())
         )
 
-        unused_enums = sorted(
-            ename for ename, en in scoped_enums.items() if not en["used_by_slots"]
+        unused_value_types = sorted(
+            vt_name
+            for vt_name, vt in scoped_value_types.items()
+            if not vt["used_by_properties"]
+        )
+        missing_desc_ifaces = sorted(
+            iname for iname, iface in scoped_ifaces.items() if not iface.description.strip()
         )
         missing_desc_ltypes = sorted(
             api for api, lt in scoped_link_types.items() if not (lt["description"] or "").strip()
         )
-        missing_desc_enums = sorted(
-            ename for ename, en in scoped_enums.items() if not (en["description"] or "").strip()
-        )
-        missing_desc_slots = sorted(
-            sn for sn, s in scoped_slots.items() if not (s["description"] or "").strip()
+        missing_desc_vts = sorted(
+            vt_name
+            for vt_name, vt in scoped_value_types.items()
+            if not (vt["description"] or "").strip()
         )
 
-        # Domain coverage breakdown
+        # Domain coverage breakdown (unified flat counts)
         domain_coverage: list[dict[str, Any]] = []
         target_domains = [
             d for d in idx.domains.values() if not dom_low or d.api_name.lower() == dom_low
@@ -3715,16 +3880,21 @@ class OntologySchemaReasoner:
             d_low = d_api.lower()
             d_docs = idx.domain_to_docs.get(d_api, set())
             d_pkgs = [p for p in idx.packages if d_low in [x.lower() for x in p["domains"]]]
-            d_otypes = [
-                c
-                for c in idx.classes.values()
-                if not c.is_default_seed and d_low in [x.lower() for x in c.domains]
+            d_ots = [
+                ot
+                for ot in idx.object_types.values()
+                if not ot.is_default_seed and d_low in [x.lower() for x in ot.domains]
+            ]
+            d_ifaces = [
+                iface
+                for iface in idx.interfaces.values()
+                if d_low in [x.lower() for x in iface.domains]
             ]
             d_ltypes = [
                 lt for lt in idx.link_types.values() if d_low in [x.lower() for x in lt["domains"]]
             ]
-            d_enums = [
-                en for en in idx.enums.values() if d_low in [x.lower() for x in en["domains"]]
+            d_vts = [
+                vt for vt in idx.value_types.values() if d_low in [x.lower() for x in vt["domains"]]
             ]
             d_rules = [r for r in idx.rules if r.document_id in d_docs]
             d_cons = [c for c in idx.constraints if c.document_id in d_docs]
@@ -3732,7 +3902,7 @@ class OntologySchemaReasoner:
             d_ent_ids = {e.id for e in d_ents}
             d_links = [
                 lk
-                for lk in idx.abox_links
+                for lk in idx.instance_links
                 if lk.source_entity_id in d_ent_ids or lk.target_entity_id in d_ent_ids
             ]
             domain_coverage.append(
@@ -3740,41 +3910,41 @@ class OntologySchemaReasoner:
                     "api_name": d_api,
                     "display_name": dom.display_name,
                     "document_count": len(d_docs),
-                    "package_count": len(d_pkgs),
-                    "object_type_count": len(d_otypes),
+                    "linkml_package_count": len(d_pkgs),
+                    "object_type_count": len(d_ots),
+                    "interface_count": len(d_ifaces),
                     "link_type_count": len(d_ltypes),
-                    "enum_count": len(d_enums),
+                    "value_type_count": len(d_vts),
                     "rule_count": len(d_rules),
                     "constraint_count": len(d_cons),
-                    "entity_count": len(d_ents),
+                    "object_count": len(d_ents),
                     "link_count": len(d_links),
-                    "has_tbox": bool(d_pkgs or d_otypes or d_ltypes),
-                    "has_abox": bool(d_ents or d_links),
                 }
             )
 
+        scoped_type_names = set(scoped_ots.keys()) | set(scoped_ifaces.keys())
         scoped_conflicts = [
             cf
             for cf in idx.conflicts
             if not dom_low
             or any(
-                cf["target"].startswith(cname) or cf["target"] == cname for cname in scoped_classes
+                cf["target"].startswith(tn) or cf["target"] == tn for tn in scoped_type_names
             )
-            or cf["target"] in scoped_enums
+            or cf["target"] in scoped_value_types
         ]
         scoped_dangling = [
             dr
             for dr in idx.dangling_references
-            if not dom_low or dr["source"] in scoped_classes or dr["source"] in scoped_slots
+            if not dom_low or dr["source"] in scoped_type_names
         ]
 
-        # Deterministic health score (0-100)
+        # Deterministic Ontology Manager health score (0-100)
         penalty = (
             len(scoped_conflicts) * 15.0
             + len(scoped_dangling) * 12.0
-            + min(len(orphan_classes), 5) * 3.0
-            + min(len(unused_enums), 5) * 2.0
-            + min(len(missing_desc_classes), 10) * 1.0
+            + min(len(unlinked_object_types), 5) * 3.0
+            + min(len(unused_value_types), 5) * 2.0
+            + min(len(missing_desc_ots), 10) * 1.0
         )
         health_score = round(max(0.0, 100.0 - penalty), 1)
         if health_score >= 90:
@@ -3792,27 +3962,68 @@ class OntologySchemaReasoner:
         if scoped_conflicts:
             recommendations.append(
                 f"Resolve {len(scoped_conflicts)} cross-package schema conflict(s) "
-                "(e.g. slot range/bound or enum divergence)."
+                "(e.g. property range, numeric bound, or ValueType divergence)."
             )
         if scoped_dangling:
             recommendations.append(
-                f"Fix {len(scoped_dangling)} dangling TBox reference(s) to undefined "
-                "classes/ranges."
+                f"Fix {len(scoped_dangling)} dangling reference(s) to undefined "
+                "Interfaces, parent ObjectTypes, or ValueTypes."
             )
-        if orphan_classes:
+        if unlinked_object_types:
             recommendations.append(
-                f"Connect {len(orphan_classes)} orphan class(es) via LinkTypes or is_a hierarchy: "
-                f"{', '.join(orphan_classes[:5])}."
+                f"Consider connecting {len(unlinked_object_types)} unlinked ObjectType(s) "
+                f"via LinkTypes or shared Interfaces: {', '.join(unlinked_object_types[:5])}."
             )
-        if unused_enums:
+        if unused_value_types:
             recommendations.append(
-                f"Review {len(unused_enums)} unused enum(s) not bound to any slot: "
-                f"{', '.join(unused_enums[:5])}."
+                f"Review {len(unused_value_types)} unused ValueType(s) not bound to any "
+                f"property: {', '.join(unused_value_types[:5])}."
             )
-        if uninstantiated_classes and len(scoped_entities) == 0:
+        if unregistered_object_types:
             recommendations.append(
-                f"Ontology is currently TBox-only ({len(uninstantiated_classes)} schema class(es), "
-                "0 ABox entities); use TBox reasoning/validation tools or ingest data YAML."
+                f"Register {len(unregistered_object_types)} ObjectType(s) observed on stored "
+                f"Objects: {', '.join(unregistered_object_types[:5])}."
+            )
+        if len(scoped_ots) > 0 and len(scoped_entities) == 0:
+            recommendations.append(
+                "Ontology schema is ready for OSDK schema queries, LinkType path reasoning, "
+                "impact analysis, and Kinetic What-If simulation; populate Objects by ingesting "
+                "documents or LinkML data payloads when ready."
+            )
+
+        counts = {
+            "object_types": len(scoped_ots),
+            "link_types": len(scoped_link_types),
+            "interfaces": len(scoped_ifaces),
+            "value_types": len(scoped_value_types),
+            "rules": len(scoped_rules),
+            "constraints": len(scoped_constraints),
+            "objects": len(scoped_entities),
+            "links": len(scoped_instance_links),
+            "domains": len(domain_coverage),
+            "linkml_packages": len(scoped_pkgs),
+            "documents": len(scoped_doc_ids),
+        }
+
+        if len(scoped_ots) == 0 and len(scoped_ifaces) == 0:
+            summary = (
+                "Ontology Manager initialized with 0 registered ObjectTypes; "
+                "ingest documents or import a LinkML schema to define ObjectTypes and LinkTypes."
+            )
+        elif len(scoped_entities) == 0:
+            summary = (
+                f"Ontology Manager grade {health_grade} ({health_score}/100): "
+                f"{counts['object_types']} ObjectType(s), {counts['interfaces']} Interface(s), "
+                f"{counts['link_types']} LinkType(s), and {counts['value_types']} ValueType(s) "
+                "are active and ready for OSDK queries and Kinetic What-If simulation "
+                "(0 Objects populated yet)."
+            )
+        else:
+            summary = (
+                f"Ontology Manager grade {health_grade} ({health_score}/100): "
+                f"{counts['object_types']} ObjectType(s), {counts['interfaces']} Interface(s), "
+                f"{counts['link_types']} LinkType(s), {counts['value_types']} ValueType(s), "
+                f"{counts['objects']} Object(s), and {counts['links']} Link(s)."
             )
 
         return {
@@ -3820,35 +4031,19 @@ class OntologySchemaReasoner:
             "domain": domain,
             "health_score": health_score,
             "health_grade": health_grade,
-            "tbox_counts": {
-                "object_types": len(scoped_classes),
-                "abstract_classes": abstract_count,
-                "concrete_classes": concrete_count,
-                "link_types": len(scoped_link_types),
-                "slots": len(scoped_slots),
-                "enums": len(scoped_enums),
-                "rules": len(scoped_rules),
-                "schema_rules": len(scoped_schema_rules),
-                "constraints": len(scoped_constraints),
-                "packages": len(scoped_pkgs),
-                "domains": len(domain_coverage),
-            },
-            "abox_counts": {
-                "documents": len(scoped_doc_ids),
-                "entities": len(scoped_entities),
-                "links": len(scoped_abox_links),
-            },
-            "packages": scoped_pkgs,
+            "summary": summary,
+            "counts": counts,
+            "linkml_packages": scoped_pkgs,
             "domain_coverage": domain_coverage,
-            "orphan_classes": orphan_classes,
-            "uninstantiated_classes": uninstantiated_classes,
-            "undeclared_entity_types": undeclared_entity_types,
-            "unused_enums": unused_enums,
+            "unpopulated_object_types": unpopulated_object_types,
+            "unlinked_object_types": unlinked_object_types,
+            "unregistered_object_types": unregistered_object_types,
+            "unused_value_types": unused_value_types,
             "missing_descriptions": {
-                "classes": missing_desc_classes,
+                "object_types": missing_desc_ots,
+                "interfaces": missing_desc_ifaces,
                 "link_types": missing_desc_ltypes,
-                "enums": missing_desc_enums,
-                "slots": missing_desc_slots,
+                "value_types": missing_desc_vts,
             },
             "dangling_references": scoped_dangling,
             "conflicts": scoped_conflicts,
@@ -3856,7 +4051,7 @@ class OntologySchemaReasoner:
         }
 
     # -----------------------------------------------------------------------
-    # 7. Zero-ABox / Merged TBox LinkML Export
+    # 6. Merged LinkML Interchange Export
     # -----------------------------------------------------------------------
 
     def export_merged_linkml(
@@ -3866,23 +4061,24 @@ class OntologySchemaReasoner:
         title: str | None = None,
         source_id: str = "knowledge_base",
     ) -> LinkMLBuildResult:
-        """Export a standards-compliant merged LinkML schema from TBox packages/types/links."""
+        """Export a merged LinkML YAML schema from materialized Ontology Store & packages."""
         idx = self._get_index()
         dom_low = (domain or "").strip().lower()
 
         scoped_pkgs = [
             p for p in idx.packages if not dom_low or dom_low in [d.lower() for d in p["domains"]]
         ]
-        scoped_classes = self._active_classes(idx, domain=domain, include_seed_defaults=False)
+        scoped_ots = self._active_object_types(idx, domain=domain, include_seed_defaults=False)
+        scoped_ifaces = self._active_interfaces(idx, domain=domain)
         scoped_ltypes = {
             api: lt
             for api, lt in idx.link_types.items()
             if not dom_low or dom_low in [d.lower() for d in lt["domains"]]
         }
-        scoped_enums = {
-            en_name: en
-            for en_name, en in idx.enums.items()
-            if not dom_low or dom_low in [d.lower() for d in en["domains"]]
+        scoped_vts = {
+            vt_name: vt
+            for vt_name, vt in idx.value_types.items()
+            if not dom_low or dom_low in [d.lower() for d in vt["domains"]]
         }
         scoped_rules = [
             r
@@ -3900,7 +4096,7 @@ class OntologySchemaReasoner:
         resolved_title = (title or "").strip() or (
             scoped_pkgs[0]["title"] or scoped_pkgs[0]["schema_name"]
             if len(scoped_pkgs) == 1
-            else (f"doc-tor Domain Ontology: {domain}" if domain else "doc-tor Merged LinkML TBox")
+            else (f"doc-tor Domain: {domain}" if domain else "doc-tor Merged LinkML Schema")
         )
         schema_name = (
             scoped_pkgs[0]["schema_name"]
@@ -3913,7 +4109,6 @@ class OntologySchemaReasoner:
             else f"https://doc-tor.local/schemas/{schema_name}"
         )
 
-        # Merge prefixes
         prefixes: dict[str, str] = {
             "linkml": "https://w3id.org/linkml/",
             "doc_tor": "https://doc-tor.local/ontology/",
@@ -3928,26 +4123,27 @@ class OntologySchemaReasoner:
                     if str(pk).strip() and str(pv or "").strip():
                         prefixes[str(pk).strip()] = str(pv).strip()
 
-        # Merge enums
+        # Emit ValueTypes as LinkML enums
         enums_dict: dict[str, dict[str, Any]] = {}
-        for ename, en in sorted(scoped_enums.items()):
+        for vt_name, vt in sorted(scoped_vts.items()):
             safe_ename = (
-                ename if _NCNAME_RE.match(ename) else _to_pascal_case(ename, fallback="Enum")
+                vt_name
+                if _NCNAME_RE.match(vt_name)
+                else _to_pascal_case(vt_name, fallback="ValueType")
             )
             pv_map: dict[str, dict[str, Any]] = {}
-            for v in en["values"]:
+            for v in vt["permissible_values"]:
                 entry: dict[str, Any] = {}
                 if v.get("description"):
                     entry["description"] = v["description"]
                 if v.get("meaning"):
                     entry["meaning"] = v["meaning"]
-                pv_map[v["text"]] = entry
+                pv_map[v["value"]] = entry
             en_obj: dict[str, Any] = {"permissible_values": pv_map}
-            if en.get("description"):
-                en_obj["description"] = en["description"]
+            if vt.get("description"):
+                en_obj["description"] = vt["description"]
             enums_dict[safe_ename] = en_obj
 
-        # Merge classes & slots from raw LinkML packages first (highest fidelity!)
         classes_dict: dict[str, dict[str, Any]] = {
             "DocumentOntologyModel": {
                 "tree_root": True,
@@ -3957,7 +4153,7 @@ class OntologySchemaReasoner:
             },
             "OntologyEntity": {
                 "abstract": True,
-                "description": "Base class for modeled ontology entities.",
+                "description": "Base contract for modeled ontology objects.",
                 "slots": ["id", "type", "name", "aliases", "summary", "source_document_id"],
             },
             "StatefulRelation": {
@@ -4054,63 +4250,81 @@ class OntologySchemaReasoner:
                             seen_top_rule_titles.add(rtitle)
                             top_rules.append(_sanitize_yaml_value(rr))
 
-        # Add any OntologyTypes not already present from raw LinkML packages
-        for cname, tcls in sorted(scoped_classes.items()):
-            safe_cname = cname if _NCNAME_RE.match(cname) else _to_pascal_case(cname)
+        def _ensure_prop_slot(prop: dict[str, Any]) -> str:
+            pname = str(prop["name"])
+            s_key = (
+                pname
+                if _NCNAME_RE.match(pname) and pname not in _RESERVED_BASE_SLOTS
+                else _to_snake_case(pname, prefix="prop")
+            )
+            if s_key in _RESERVED_BASE_SLOTS:
+                s_key = f"attr_{s_key}"
+            if s_key not in slots_dict:
+                s_rng = str(prop.get("value_type_name") or prop.get("value_type") or "string")
+                if s_rng not in _LINKML_BUILTIN_TYPES and s_rng not in enums_dict:
+                    if prop.get("permissible_values"):
+                        en_n = f"{_to_pascal_case(s_key, fallback='Allowed')}Enum"
+                        pvals_map = {str(v): {} for v in prop["permissible_values"]}
+                        enums_dict.setdefault(en_n, {"permissible_values": pvals_map})
+                        s_rng = en_n
+                    else:
+                        s_rng = "string"
+                s_obj: dict[str, Any] = {"range": s_rng}
+                if prop.get("description"):
+                    s_obj["description"] = prop["description"]
+                if prop.get("required"):
+                    s_obj["required"] = True
+                if prop.get("multivalued"):
+                    s_obj["multivalued"] = True
+                if prop.get("min_value") is not None:
+                    s_obj["minimum_value"] = prop["min_value"]
+                if prop.get("max_value") is not None:
+                    s_obj["maximum_value"] = prop["max_value"]
+                if prop.get("pattern"):
+                    s_obj["pattern"] = prop["pattern"]
+                slots_dict[s_key] = s_obj
+            return s_key
+
+        # Emit materialized Interfaces not already present from raw packages
+        for iname, iface in sorted(scoped_ifaces.items()):
+            safe_iname = iname if _NCNAME_RE.match(iname) else _to_pascal_case(iname)
+            if safe_iname in classes_dict:
+                continue
+            cls_slots = _merge_unique([], [_ensure_prop_slot(p) for p in iface.own_properties])
+            i_obj: dict[str, Any] = {
+                "abstract": True,
+                "mixin": True,
+                "description": iface.description or f"Ontology Interface {safe_iname}.",
+            }
+            if iface.extends:
+                i_obj["mixins"] = list(iface.extends)
+            if cls_slots:
+                i_obj["slots"] = cls_slots
+            classes_dict[safe_iname] = i_obj
+
+        # Emit materialized ObjectTypes not already present from raw packages
+        for ot_name, ot in sorted(scoped_ots.items()):
+            safe_cname = ot_name if _NCNAME_RE.match(ot_name) else _to_pascal_case(ot_name)
             if safe_cname in classes_dict:
                 continue
-            cls_slots: list[str] = []
-            for prop in tcls.own_properties:
-                s_key = (
-                    prop["name"]
-                    if _NCNAME_RE.match(prop["name"]) and prop["name"] not in _RESERVED_BASE_SLOTS
-                    else _to_snake_case(prop["name"], prefix="prop")
-                )
-                if s_key in _RESERVED_BASE_SLOTS:
-                    s_key = f"attr_{s_key}"
-                if s_key not in slots_dict:
-                    s_rng = prop.get("enum_name") or prop.get("value_type") or "string"
-                    if s_rng == "enum" and prop.get("enum_values"):
-                        en_n = f"{_to_pascal_case(s_key, fallback='Allowed')}Enum"
-                        enums_dict.setdefault(
-                            en_n,
-                            {"permissible_values": {str(v): {} for v in prop["enum_values"]}},
-                        )
-                        s_rng = en_n
-                    elif s_rng not in _LINKML_BUILTIN_TYPES and s_rng not in enums_dict:
-                        s_rng = "string"
-                    s_obj: dict[str, Any] = {"range": s_rng}
-                    if prop.get("description"):
-                        s_obj["description"] = prop["description"]
-                    if prop.get("required"):
-                        s_obj["required"] = True
-                    if prop.get("multivalued"):
-                        s_obj["multivalued"] = True
-                    if prop.get("min_value") is not None:
-                        s_obj["minimum_value"] = prop["min_value"]
-                    if prop.get("max_value") is not None:
-                        s_obj["maximum_value"] = prop["max_value"]
-                    if prop.get("pattern"):
-                        s_obj["pattern"] = prop["pattern"]
-                    slots_dict[s_key] = s_obj
-                if s_key not in cls_slots:
-                    cls_slots.append(s_key)
-
+            cls_slots = _merge_unique([], [_ensure_prop_slot(p) for p in ot.own_properties])
             c_obj: dict[str, Any] = {
                 "is_a": (
-                    tcls.is_a if tcls.is_a and tcls.is_a in classes_dict else "OntologyEntity"
+                    ot.parent_type
+                    if ot.parent_type and ot.parent_type in classes_dict
+                    else "OntologyEntity"
                 ),
-                "description": tcls.description or f"Modeled {safe_cname} class.",
+                "description": ot.description or f"Modeled {safe_cname} ObjectType.",
             }
-            if tcls.abstract:
-                c_obj["abstract"] = True
+            if ot.implements:
+                c_obj["mixins"] = [m for m in ot.implements if m in classes_dict]
             if cls_slots:
                 c_obj["slots"] = cls_slots
             classes_dict[safe_cname] = c_obj
 
-        # Ensure LinkTypes not already present as relation slots are represented on source classes
+        # Represent LinkTypes as relation slots on source types
         for lt_api, lt in sorted(scoped_ltypes.items()):
-            s_key = lt.get("slot_name") or _to_snake_case(lt_api, prefix="rel")
+            s_key = lt.get("property_name") or _to_snake_case(lt_api, prefix="rel")
             if not _NCNAME_RE.match(s_key):
                 s_key = _to_snake_case(lt_api, prefix="rel")
             if s_key in _RESERVED_BASE_SLOTS:
@@ -4133,7 +4347,6 @@ class OntologySchemaReasoner:
                         c_slots.append(s_key)
                         classes_dict[src]["slots"] = c_slots
 
-        # Sanitize all references so validate_linkml_schema passes cleanly
         valid_ranges = _LINKML_BUILTIN_TYPES | set(classes_dict.keys()) | set(enums_dict.keys())
         for s_key, s_def in slots_dict.items():
             if not isinstance(s_def, dict):
@@ -4149,6 +4362,10 @@ class OntologySchemaReasoner:
             parent = c_def.get("is_a")
             if parent and parent not in classes_dict:
                 c_def["is_a"] = "OntologyEntity"
+            if isinstance(c_def.get("mixins"), list):
+                c_def["mixins"] = [m for m in c_def["mixins"] if m in classes_dict]
+                if not c_def["mixins"]:
+                    c_def.pop("mixins", None)
             if isinstance(c_def.get("slots"), list):
                 cleaned_slots = []
                 for s_ref in c_def["slots"]:
@@ -4178,9 +4395,10 @@ class OntologySchemaReasoner:
             "name": schema_name,
             "title": resolved_title,
             "description": (
-                f"Merged LinkML TBox ontology schema for '{resolved_title}' "
-                f"({len(domain_classes)} concrete domain classes, {len(slots_dict)} slots, "
-                f"{len(enums_dict)} enums, {len(scoped_ltypes)} link types)."
+                f"Merged LinkML Ontology schema for '{resolved_title}' "
+                f"({len(domain_classes)} ObjectTypes, {len(scoped_ifaces)} Interfaces, "
+                f"{len(slots_dict)} slots, {len(enums_dict)} ValueTypes, "
+                f"{len(scoped_ltypes)} LinkTypes)."
             ),
             "version": "1.0.0",
             "prefixes": prefixes,
@@ -4207,8 +4425,10 @@ class OntologySchemaReasoner:
         stats = {
             "classes": len(classes_dict),
             "domain_classes": len(domain_classes),
+            "interfaces": len(scoped_ifaces),
             "slots": len(slots_dict),
             "enums": len(enums_dict),
+            "value_types": len(enums_dict),
             "link_types": len(scoped_ltypes),
             "rules": max(len(scoped_rules), len(top_rules) + class_rule_count),
             "constraints": len(scoped_constraints),
@@ -4229,5 +4449,16 @@ class OntologySchemaReasoner:
             stats=stats,
             valid=not any(i.severity == "error" for i in issues),
             validation_issues=issues,
-            schema_source="imported" if scoped_pkgs else "merged_tbox",
+            schema_source="imported" if scoped_pkgs else "merged_schema",
         )
+
+
+def _dedup_required_relations(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for item in items:
+        rel = str(item.get("relation_type") or "")
+        if rel and rel not in seen:
+            seen.add(rel)
+            out.append(item)
+    return out

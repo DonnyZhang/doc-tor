@@ -93,7 +93,7 @@ def _create_legacy_db(db_path: Path, version: int) -> None:
         conn.close()
 
 
-@pytest.mark.parametrize("legacy_version", [0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+@pytest.mark.parametrize("legacy_version", [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
 def test_legacy_db_migrates_to_v8_and_preserves_data(tmp_path: Path, legacy_version: int) -> None:
     db_path = tmp_path / f"legacy_v{legacy_version}.db"
     _create_legacy_db(db_path, version=legacy_version)
@@ -102,7 +102,7 @@ def test_legacy_db_migrates_to_v8_and_preserves_data(tmp_path: Path, legacy_vers
     try:
         assert db.schema_version() == legacy_version
         db.initialize()
-        assert SCHEMA_VERSION == 11
+        assert SCHEMA_VERSION == 12
         assert db.schema_version() == SCHEMA_VERSION
 
         # Existing data is preserved intact.
@@ -129,6 +129,86 @@ def test_legacy_db_migrates_to_v8_and_preserves_data(tmp_path: Path, legacy_vers
         assert db.get_meta("migrated_from") == str(legacy_version)
     finally:
         db.close()
+
+
+def test_migrate_v11_to_v12_adds_palantir_interface_and_value_type_tables(tmp_path: Path) -> None:
+    """Verify v11 -> v12 migration adds implements_json, parent_type, interfaces & value_types."""
+    v11_path = tmp_path / "legacy_v11.db"
+    fresh_path = tmp_path / "fresh_v12.db"
+    now = datetime.now(UTC).isoformat()
+
+    conn = sqlite3.connect(str(v11_path))
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE ontology_types (
+                name TEXT PRIMARY KEY,
+                api_name TEXT NOT NULL DEFAULT '',
+                display_name TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                primary_key TEXT NOT NULL DEFAULT 'id',
+                title_property TEXT NOT NULL DEFAULT 'name',
+                properties_json TEXT NOT NULL DEFAULT '[]',
+                allowed_relations_json TEXT NOT NULL DEFAULT '[]',
+                domain_api_names_json TEXT NOT NULL DEFAULT '[]',
+                source_doc_ids_json TEXT NOT NULL DEFAULT '[]',
+                version INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            PRAGMA user_version = 11;
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO ontology_types (
+                name, api_name, display_name, description, created_at, updated_at
+            ) VALUES ('Loan', 'Loan', 'Loan', 'Pre-v12 Loan type', ?, ?)
+            """,
+            (now, now),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    migrated = Database(v11_path)
+    fresh = Database(fresh_path)
+    try:
+        assert migrated.schema_version() == 11
+        migrated.initialize()
+        fresh.initialize()
+        assert migrated.schema_version() == fresh.schema_version() == SCHEMA_VERSION == 12
+
+        mig_ot_cols = {
+            str(r["name"])
+            for r in migrated.conn.execute("PRAGMA table_info(ontology_types)").fetchall()
+        }
+        assert {"implements_json", "parent_type"} <= mig_ot_cols
+
+        for tbl in ("ontology_interfaces", "ontology_value_types"):
+            mig_cols = [
+                (r["name"], r["type"], r["notnull"], r["dflt_value"], r["pk"])
+                for r in migrated.conn.execute(f"PRAGMA table_info({tbl})").fetchall()
+            ]
+            fresh_cols = [
+                (r["name"], r["type"], r["notnull"], r["dflt_value"], r["pk"])
+                for r in fresh.conn.execute(f"PRAGMA table_info({tbl})").fetchall()
+            ]
+            assert mig_cols == fresh_cols, f"Schema mismatch on {tbl}"
+
+        store = OntologyGraphStore(migrated)
+        loan = store.get_type("Loan")
+        assert loan is not None
+        assert loan.description == "Pre-v12 Loan type"
+        assert loan.implements == []
+        assert loan.parent_type is None
+
+        # Idempotent re-initialize
+        migrated.initialize()
+        assert migrated.schema_version() == 12
+    finally:
+        migrated.close()
+        fresh.close()
 
 
 def test_initialize_does_not_downgrade_future_schema_version(tmp_path: Path) -> None:

@@ -1918,6 +1918,16 @@ class OntologyQueryService:
         constraints = self.graph_store.list_constraints()
         otypes = self.graph_store.list_types()
         ltypes = self.graph_store.list_link_types()
+        ifaces = (
+            self.graph_store.list_interfaces()
+            if hasattr(self.graph_store, "list_interfaces")
+            else []
+        )
+        vtypes = (
+            self.graph_store.list_value_types()
+            if hasattr(self.graph_store, "list_value_types")
+            else []
+        )
         docs = self.db.list_documents()
         return {
             "ontology_revision": self.graph_store.get_ontology_revision(),
@@ -1925,6 +1935,8 @@ class OntologyQueryService:
                 "documents": len(docs),
                 "domains": domains_resp["total_count"],
                 "object_types": len(otypes),
+                "interfaces": len(ifaces),
+                "value_types": len(vtypes),
                 "link_types": len(ltypes),
                 "objects": len(entities),
                 "links": len(links),
@@ -3002,7 +3014,7 @@ class OntologyQueryService:
             for e in self.graph_store.list_entities()
             if domain_api_name in self._entity_domains(e, doc_to_domains)
         ]
-        if not entities and self.reasoner.has_tbox_schema(domain=domain_api_name):
+        if not entities and self.reasoner.has_ontology_schema(domain=domain_api_name):
             return self.reasoner.export_merged_linkml(
                 domain=domain_api_name,
                 title=f"{dom.display_name} ({dom.api_name})",
@@ -3016,6 +3028,17 @@ class OntologyQueryService:
         ]
         rules = [r for r in self.graph_store.list_rules() if r.document_id in doc_ids]
         constraints = [c for c in self.graph_store.list_constraints() if c.document_id in doc_ids]
+        domain_otypes = self.graph_store.list_types(domain=domain_api_name)
+        domain_ifaces = (
+            self.graph_store.list_interfaces(domain=domain_api_name)
+            if hasattr(self.graph_store, "list_interfaces")
+            else []
+        )
+        domain_vtypes = (
+            self.graph_store.list_value_types(domain=domain_api_name)
+            if hasattr(self.graph_store, "list_value_types")
+            else []
+        )
         return self.linkml_builder.build(
             title=f"{dom.display_name} ({dom.api_name})",
             source_id=f"domain:{dom.api_name}",
@@ -3025,6 +3048,9 @@ class OntologyQueryService:
                 rules=rules,
                 constraints=constraints,
             ),
+            object_types=domain_otypes or None,
+            interfaces=domain_ifaces or None,
+            value_types=domain_vtypes or None,
         )
 
     # -- 9. Phase 3 Chained ObjectSet Algebraic Pipeline & Kinetic What-If Simulation --
@@ -3040,12 +3066,12 @@ class OntologyQueryService:
     def simulate_change(
         self, req: SimulateChangeRequest | dict[str, Any]
     ) -> dict[str, Any]:
-        """Run an in-memory Kinetic What-If guardrail simulation without mutating SQLite."""
+        """Run unified Kinetic What-If simulation (existing_object mutation & new_object checks)."""
         from doc_tor.ontology.kinetic import execute_simulate_change
 
         return execute_simulate_change(self, req)
 
-    # -- 10. LinkML TBox Schema Querying, Reasoning, Validation & Diagnostics --
+    # -- 10. Unified Palantir Ontology Schema Inspection, Reasoning & Diagnostics --
 
     def query_schema(
         self,
@@ -3053,33 +3079,67 @@ class OntologyQueryService:
         domain: str | None = None,
         document_id: str | None = None,
         object_type: str | None = None,
+        interface: str | None = None,
+        value_type: str | None = None,
+        link_type: str | None = None,
+        search: str | None = None,
         query: str | None = None,
         kind: str = "all",
         include_inherited: bool = True,
+        include_rules: bool = False,
+        include_constraints: bool = False,
     ) -> dict[str, Any]:
-        """Query the merged LinkML TBox (classes, link types, enums, slots, packages)."""
+        """Inspect the unified Ontology schema (ObjectTypes, Interfaces, ValueTypes, LinkTypes)."""
         return self.reasoner.query_schema(
             domain=domain,
             document_id=document_id,
             object_type=object_type,
+            interface=interface,
+            value_type=value_type,
+            link_type=link_type,
+            search=search,
             query=query,
             kind=kind,
             include_inherited=include_inherited,
+            include_rules=include_rules,
+            include_constraints=include_constraints,
         )
 
-    def list_enums(
+    get_schema = query_schema
+
+    def list_interfaces(
         self,
         *,
         domain: str | None = None,
         document_id: str | None = None,
+        search: str | None = None,
         query: str | None = None,
     ) -> dict[str, Any]:
-        """List LinkML enum definitions with permissible value descriptions and meanings."""
-        return self.reasoner.list_enums(
+        """List materialized Ontology Interfaces with extensions and implementing ObjectTypes."""
+        return self.reasoner.list_interfaces(
             domain=domain,
             document_id=document_id,
+            search=search,
             query=query,
         )
+
+    def list_value_types(
+        self,
+        *,
+        domain: str | None = None,
+        document_id: str | None = None,
+        search: str | None = None,
+        query: str | None = None,
+    ) -> dict[str, Any]:
+        """List materialized Ontology ValueTypes with permissible values and bindings."""
+        return self.reasoner.list_value_types(
+            domain=domain,
+            document_id=document_id,
+            search=search,
+            query=query,
+        )
+
+    list_enums = list_value_types
 
     def list_packages(
         self,
@@ -3087,24 +3147,28 @@ class OntologyQueryService:
         document_id: str | None = None,
         domain: str | None = None,
     ) -> dict[str, Any]:
-        """List persisted imported LinkML packages with TBox counts and provenance."""
+        """List persisted imported LinkML interchange packages with counts and provenance."""
         return self.reasoner.list_packages(document_id=document_id, domain=domain)
 
-    def reason_schema_paths(
+    def reason_paths(
         self,
         *,
         source_type: str,
         target_type: str,
-        include_inheritance: bool = True,
+        polymorphic: bool = True,
+        include_interface_bindings: bool = True,
+        include_inheritance: bool | None = None,
         directed: bool = False,
         max_depth: int = 5,
         max_paths: int = 10,
         domain: str | None = None,
     ) -> dict[str, Any]:
-        """Reason over multi-hop TBox paths between ObjectTypes via LinkTypes and is_a edges."""
-        return self.reasoner.reason_schema_paths(
+        """Reason multi-hop business LinkType paths with polymorphic Interface endpoint matching."""
+        return self.reasoner.reason_paths(
             source_type=source_type,
             target_type=target_type,
+            polymorphic=polymorphic,
+            include_interface_bindings=include_interface_bindings,
             include_inheritance=include_inheritance,
             directed=directed,
             max_depth=max_depth,
@@ -3112,14 +3176,21 @@ class OntologyQueryService:
             domain=domain,
         )
 
+    reason_schema_paths = reason_paths
+
     def analyze_type_hierarchy(
         self,
         *,
         object_type: str | None = None,
+        interface: str | None = None,
         domain: str | None = None,
     ) -> dict[str, Any]:
-        """Analyze class taxonomy, ancestors/descendants, and effective inherited schemas."""
-        return self.reasoner.analyze_type_hierarchy(object_type=object_type, domain=domain)
+        """Analyze ObjectType & Interface contract hierarchy, bindings, and effective schemas."""
+        return self.reasoner.analyze_type_hierarchy(
+            object_type=object_type,
+            interface=interface,
+            domain=domain,
+        )
 
     def analyze_impact(
         self,
@@ -3129,7 +3200,7 @@ class OntologyQueryService:
         domain: str | None = None,
         max_depth: int = 3,
     ) -> dict[str, Any]:
-        """Compute schema, rule, constraint, and ABox blast-radius for a TBox target."""
+        """Compute schema, rule, constraint, and Object blast-radius for an Ontology element."""
         return self.reasoner.analyze_impact(
             target=target,
             target_kind=target_kind,
@@ -3146,17 +3217,21 @@ class OntologyQueryService:
         domain: str | None = None,
         include_inherited: bool = True,
     ) -> dict[str, Any]:
-        """Validate a candidate object & proposed links against LinkML TBox, constraints & rules."""
-        return self.reasoner.reason_validate_candidate(
-            object_type=object_type,
-            properties=properties,
-            links=links,
-            domain=domain,
-            include_inherited=include_inherited,
+        """Pre-validate a hypothetical new Object via the unified Kinetic simulation engine."""
+        from doc_tor.ontology.kinetic import SimulateChangeRequest
+
+        return self.simulate_change(
+            SimulateChangeRequest(
+                object_type=object_type,
+                properties=dict(properties or {}),
+                links=list(links or []),
+                domain=domain,
+                include_inherited=include_inherited,
+            )
         )
 
     def diagnose_ontology(self, *, domain: str | None = None) -> dict[str, Any]:
-        """Run deterministic ontology health, coverage, orphan, enum, and conflict diagnostics."""
+        """Run deterministic Palantir Ontology Manager health, coverage, & conflict diagnostics."""
         return self.reasoner.diagnose_ontology(domain=domain)
 
 

@@ -188,7 +188,7 @@ def test_migrate_v7_to_v8_backfills_link_source_doc_and_matches_fresh_schema(
         migrated_db.initialize()
         fresh_db.initialize()
 
-        assert SCHEMA_VERSION == 11
+        assert SCHEMA_VERSION == 12
         assert migrated_db.schema_version() == SCHEMA_VERSION
         assert fresh_db.schema_version() == SCHEMA_VERSION
 
@@ -488,6 +488,10 @@ def test_orphan_entity_and_link_garbage_collection_on_document_delete(tmp_path: 
             "deleted_links": 1,
             "deleted_entities": 1,
             "updated_entities": 1,
+            "deleted_interfaces": 0,
+            "updated_interfaces": 0,
+            "deleted_value_types": 0,
+            "updated_value_types": 0,
         }
 
         assert store.get_entity(orphan.id) is None
