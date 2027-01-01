@@ -6,13 +6,11 @@ import json
 from pathlib import Path
 from typing import Any
 
-import yaml
 from fastapi.testclient import TestClient
 
 from doc_tor.api.app import create_app
 from doc_tor.config import Settings
-from doc_tor.models.ontology import EntityInstance, ExtractionResult, RelationLink
-from doc_tor.ontology.linkml import LinkMLSchemaBuilder, validate_linkml_schema
+from doc_tor.models.ontology import EntityInstance, RelationLink
 from doc_tor.ontology.linkml_importer import LinkMLImporter
 from doc_tor.storage.database import SCHEMA_VERSION, Database
 from doc_tor.storage.graph import OntologyGraphStore
@@ -319,29 +317,6 @@ def test_linkml_materialization_idempotency_retraction_and_export_roundtrip(
         assert res2.event_ids == []
         assert res2.ontology_revision == res1.ontology_revision == rev_before
         assert store.get_ontology_revision() == rev_before
-
-        # LinkML export round-trip directly from stored SQLite v12 Ontology records
-        built = LinkMLSchemaBuilder().build(
-            title="Palantir Lending Round-Trip",
-            source_id="palantir-roundtrip",
-            extraction=ExtractionResult(
-                rules=store.list_rules(document_id="doc-main"),
-                constraints=store.list_constraints(document_id="doc-main"),
-            ),
-            object_types=[
-                t for t in store.list_types() if "doc-main" in (t.source_doc_ids or [])
-            ],
-            interfaces=store.list_interfaces(document_id="doc-main"),
-            value_types=store.list_value_types(document_id="doc-main"),
-        )
-        assert built.valid, built.validation_issues
-        assert validate_linkml_schema(built.schema_dict) == []
-        exported = yaml.safe_load(built.yaml_text)
-        assert "ApprovalStatusVT" in exported["enums"]
-        assert "PledgeableAsset" in exported["classes"]
-        assert exported["classes"]["PledgeableAsset"].get("abstract") is True
-        assert exported["classes"]["SyndicatedLoan"].get("is_a") == "CreditFacility"
-        assert "RegulatedRecord" in (exported["classes"]["CreditFacility"].get("mixins") or [])
 
         # Import a second doc sharing RegulatedRecord & ApprovalStatusVT + exclusive ones
         res_overlay = importer.import_package(

@@ -71,19 +71,6 @@ export function isInsideLinkMLDir(pathOrName: string): boolean {
   return dirSegments.some((seg) => LINKML_OUTPUT_DIR_NAMES.has(seg));
 }
 
-/**
- * 从 LinkML 文件名推断文档 ID，支持剥离复合后缀与纯 .yaml/.yml 后缀。
- */
-export function inferDocIdFromFilename(filename: string): string {
-  return filename
-    .trim()
-    .replace(SCHEMA_LINKML_EXT_RE, "")
-    .replace(LINKML_EXT_RE, "")
-    .replace(DATA_EXT_RE, "")
-    .replace(YAML_EXT_RE, "")
-    .trim();
-}
-
 function collectTopLevelKeys(sampleText: string): Set<string> {
   const keys = new Set<string>();
   const cleaned = sampleText.replace(/^\uFEFF/, "");

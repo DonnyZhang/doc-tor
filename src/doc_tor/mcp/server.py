@@ -209,8 +209,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "description": (
                 "Inspect the unified Palantir Ontology schema (ObjectTypes with implemented "
                 "Interfaces and parent_type, Interfaces, ValueTypes, LinkTypes, properties, "
-                "LinkML packages, and optional rules/constraints) or export a standard LinkML "
-                "YAML schema (format='linkml') for a domain or the whole KB."
+                "LinkML packages, and optional rules/constraints)."
             ),
             "inputSchema": {
                 "type": "object",
@@ -243,11 +242,6 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "include_inherited": {"type": "boolean", "default": True},
                     "include_rules": {"type": "boolean", "default": False},
                     "include_constraints": {"type": "boolean", "default": False},
-                    "format": {
-                        "type": "string",
-                        "enum": ["catalog", "linkml"],
-                        "default": "catalog",
-                    },
                 },
             },
         },
@@ -557,49 +551,6 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 },
             },
         },
-        {
-            "name": "import_linkml_package",
-            "description": (
-                "Validate and idempotently import a LinkML schema YAML (schema-only, single-file "
-                "bundle, or paired with optional data YAML) into doc-tor's dynamic ontology."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "required": ["schema_yaml"],
-                "properties": {
-                    "schema_yaml": {
-                        "type": "string",
-                        "description": "LinkML schema or bundle YAML string.",
-                    },
-                    "data_yaml": {
-                        "type": "string",
-                        "description": (
-                            "Optional paired LinkML data YAML string; omit for schema-only "
-                            "or embedded bundle YAMLs."
-                        ),
-                    },
-                    "document_id": {
-                        "type": "string",
-                        "description": "Optional target document ID.",
-                    },
-                    "document_title": {
-                        "type": "string",
-                        "description": "Optional human-readable document title.",
-                    },
-                    "source_url": {
-                        "type": "string",
-                        "description": "Optional original source URL.",
-                    },
-                    "source_markdown": {
-                        "type": "string",
-                        "description": (
-                            "Optional full source Markdown to restore the document if missing "
-                            "from local storage."
-                        ),
-                    },
-                },
-            },
-        },
     ]
 
 
@@ -619,12 +570,6 @@ def _resource_definitions() -> list[dict[str, Any]]:
             "name": "Business Domains Catalog",
             "description": "All dynamically discovered BusinessDomains with embedded schemas.",
             "mimeType": "application/json",
-        },
-        {
-            "uri": "ontology://linkml",
-            "name": "Knowledge Base LinkML Schema",
-            "description": "Standards-compliant LinkML YAML compiled from the dynamic ontology.",
-            "mimeType": "application/yaml",
         },
         {
             "uri": "ontology://schema",
@@ -776,16 +721,6 @@ class OntologyMCPServer:
         if name == "ontology_get_schema":
             domain = args.get("domain")
             document_id = str(args.get("document_id") or "").strip() or None
-            fmt = str(args.get("format") or "catalog").lower()
-            if fmt == "linkml":
-                built = (
-                    q.export_domain_linkml(str(domain))
-                    if domain
-                    else self.kb.export_kb_linkml()
-                )
-                if built is None:
-                    raise ValueError(f"Domain '{domain}' not found")
-                return built.model_dump(mode="json")
             return q.get_schema(
                 domain=domain,
                 document_id=document_id,
@@ -989,22 +924,6 @@ class OntologyMCPServer:
                 include_subfolders=include_subfolders,
                 force_reimport=bool(args.get("force_reimport", False)),
             )
-        if name == "import_linkml_package":
-            schema_yaml = str(args.get("schema_yaml") or "")
-            data_yaml = str(args.get("data_yaml") or "")
-            if not schema_yaml.strip():
-                raise ValueError("'schema_yaml' is required.")
-            doc_id_arg = args.get("document_id")
-            source_md_arg = args.get("source_markdown")
-            return self.kb.import_linkml_package(
-                schema_yaml=schema_yaml,
-                data_yaml=data_yaml,
-                document_id=str(doc_id_arg).strip() if doc_id_arg is not None else None,
-                document_title=str(args.get("document_title") or ""),
-                source_url=str(args.get("source_url") or ""),
-                source_markdown=str(source_md_arg) if source_md_arg is not None else None,
-                trigger="mcp_linkml_import",
-            )
         raise ValueError(f"Unknown MCP tool: {name}")
 
     def _read_resource(
@@ -1022,13 +941,6 @@ class OntologyMCPServer:
             )
             text = json.dumps(res, ensure_ascii=False, indent=2)
             return {"contents": [{"uri": uri, "mimeType": "application/json", "text": text}]}
-        if uri == "ontology://linkml":
-            built = self.kb.export_kb_linkml()
-            return {
-                "contents": [
-                    {"uri": uri, "mimeType": "application/yaml", "text": built.yaml_text}
-                ]
-            }
         if uri == "ontology://schema":
             schema = self.kb.ontology_query.get_schema(kind="all", include_inherited=True)
             hierarchy = self.kb.ontology_query.analyze_type_hierarchy()

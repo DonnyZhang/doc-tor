@@ -97,14 +97,10 @@ async function copyCurrent() {
             {{ model.valid ? pick("LinkML 校验通过", "Valid LinkML") : pick("校验告警", "Validation Issues") }}
           </FluentBadge>
           <FluentBadge
-            v-if="model.schema_source === 'imported' || model.schema_source === 'generated'"
-            :tone="model.schema_source === 'imported' ? 'info' : 'neutral'"
+            v-if="model.schema_source === 'imported'"
+            tone="info"
           >
-            {{
-              model.schema_source === "imported"
-                ? pick("已导入原始 Schema", "Imported Schema")
-                : pick("系统生成", "Generated")
-            }}
+            {{ pick("已从 Google Drive 导入", "Imported from Google Drive") }}
           </FluentBadge>
           <code>{{ model.schema_name }}.linkml.yaml</code>
         </div>

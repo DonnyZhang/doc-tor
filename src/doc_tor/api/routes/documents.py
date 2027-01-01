@@ -22,8 +22,7 @@ from doc_tor.drive.staging import sanitize_utf8_filename
 from doc_tor.ingestion.markdown_normalizer import build_document_markdown_export
 from doc_tor.ingestion.url_loader import UrlFetchError
 from doc_tor.models.document import Document, DocumentFormat
-from doc_tor.ontology.linkml_importer import LinkMLImportError
-from doc_tor.pipeline import KnowledgeBase, LinkMLDriveOnlyError
+from doc_tor.pipeline import KnowledgeBase
 from doc_tor.storage.gdrive import DriveSyncError
 
 router = APIRouter(prefix="/documents", tags=["documents"])
@@ -74,16 +73,6 @@ class UrlIngestRequest(BaseModel):
     drive_folder_id: str | None = None
     drive_folder_name: str | None = None
     defer_ontology: bool = False
-
-
-class ImportLinkMLRequest(BaseModel):
-    schema_yaml: str
-    data_yaml: str = ""
-    document_id: str | None = None
-    document_title: str = ""
-    source_url: str = ""
-    source_markdown: str | None = None
-    compile_wiki: bool = True
 
 
 def _normalize_tags(tags: list[str]) -> list[str]:
@@ -471,38 +460,6 @@ async def upload_document(
     return res
 
 
-@router.post("/import-linkml")
-async def import_linkml_package(
-    payload: ImportLinkMLRequest,
-    request: Request,
-) -> dict[str, Any]:
-    """Validate and idempotently import a paired, schema-only, or bundle LinkML YAML package."""
-    kb = _kb(request)
-    try:
-        res = await run_in_threadpool(
-            kb.import_linkml_package,
-            schema_yaml=payload.schema_yaml,
-            data_yaml=payload.data_yaml,
-            document_id=payload.document_id,
-            document_title=payload.document_title,
-            source_url=payload.source_url,
-            source_markdown=payload.source_markdown,
-            compile_wiki=payload.compile_wiki,
-        )
-    except LinkMLImportError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    resolved_doc_id = str(res.get("document_id") or payload.document_id or "").strip()
-    if resolved_doc_id:
-        await run_in_threadpool(
-            kb.drive.mark_linkml_imported_item,
-            document_id=resolved_doc_id,
-            completion_source="manual_import",
-            import_result=res,
-        )
-    return res
-
-
-
 @router.get("", response_model=list[Document])
 def list_documents(request: Request, tag: str | None = None) -> list[Document]:
     docs = _kb(request).db.list_documents()
@@ -671,31 +628,6 @@ def evaluate_document_compliance(
     return report.model_dump(mode="json")
 
 
-@router.post("/linkml")
-def model_text_to_linkml(
-    payload: TextIngestRequest,
-    request: Request,
-    use_llm: bool = Query(default=False, description="Enable optional LLM enrichment"),
-) -> dict[str, Any]:
-    """Ingest arbitrary text and output a LinkML YAML schema + conforming data instances."""
-    merged_metadata = _merge_ingest_metadata(payload.metadata, payload.tags)
-    try:
-        built = _kb(request).export_text_linkml(
-            content=payload.content,
-            title=payload.title,
-            fmt=payload.format,
-            metadata=merged_metadata,
-            compile_wiki=payload.compile_wiki,
-            use_llm=use_llm or None,
-        )
-    except LinkMLDriveOnlyError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail={"code": "linkml_drive_only_mode", "message": str(exc)},
-        ) from exc
-    return built.model_dump(mode="json")
-
-
 @router.get("/{doc_id}/linkml")
 def get_document_linkml(
     doc_id: str,
@@ -704,18 +636,20 @@ def get_document_linkml(
         default=None,
         description="Set 'schema' or 'data' to download raw YAML directly.",
     ),
-    use_llm: bool = Query(default=False, description="Re-run with optional LLM enrichment"),
 ) -> Any:
-    """Export a document's modeled ontology as a LinkML schema + conforming data instances."""
-    try:
-        built = _kb(request).export_document_linkml(doc_id, use_llm=use_llm or None)
-    except LinkMLDriveOnlyError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail={"code": "linkml_drive_only_mode", "message": str(exc)},
-        ) from exc
-    if built is None:
+    """读取已从 Google Drive 同步并导入本地数据库的文档 LinkML 模型包。"""
+    kb = _kb(request)
+    if kb.db.get_document(doc_id) is None:
         raise HTTPException(status_code=404, detail="Document not found")
+    built = kb.get_document_linkml(doc_id)
+    if built is None:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "code": "linkml_not_imported",
+                "message": "该文档尚未从 Google Drive 同步并导入合法的 LinkML 模型定义文件。",
+            },
+        )
     if download == "schema":
         return Response(
             content=built.yaml_text,

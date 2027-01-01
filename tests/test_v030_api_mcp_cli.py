@@ -339,7 +339,7 @@ def test_mcp_streamable_http_2025_sessions_batches_sse_and_13_tools(
         assert notif.status_code == 204
         assert notif.headers.get("mcp-session-id") == session_id
 
-        # 2. Verify tools/list exposes all 21 MCP tools (16 ontology + 4 drive + 1 linkml import)
+        # 2. Verify tools/list exposes all 20 MCP tools (16 ontology + 4 drive)
         tools_resp = client.post(
             "/mcp",
             headers={"Mcp-Session-Id": session_id},
@@ -348,7 +348,7 @@ def test_mcp_streamable_http_2025_sessions_batches_sse_and_13_tools(
         assert tools_resp.status_code == 200
         assert tools_resp.headers.get("mcp-session-id") == session_id
         tools = tools_resp.json()["result"]["tools"]
-        assert len(tools) == 21
+        assert len(tools) == 20
         tools_by_name = {t["name"]: t for t in tools}
         assert set(tools_by_name) == {
             "ontology_query_domains",
@@ -371,7 +371,6 @@ def test_mcp_streamable_http_2025_sessions_batches_sse_and_13_tools(
             "drive_scan_pending",
             "drive_process_pending",
             "drive_sync_linkml",
-            "import_linkml_package",
         }
         obj_props = tools_by_name["ontology_query_objects"]["inputSchema"]["properties"]
         for key in ("semantic", "period", "page_token", "strict_revision", "include"):

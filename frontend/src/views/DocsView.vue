@@ -96,7 +96,7 @@ const cliRows = computed(() => [
   { id: "1", cmd: "doc-tor ingest report.pdf", desc: pick("收录文档并自动更新动态本体与业务域", "Ingest document & evolve dynamic ontology") },
   { id: "2", cmd: "doc-tor query objects --where 'cet1_ratio >= 15'", desc: pick("按业务域、对象类与单位感知属性条件查询实体", "Query objects with domain & unit-aware filters") },
   { id: "3", cmd: "doc-tor dissect report.pdf", desc: pick("剖析实体属性、Link 状态、规则与合规安全垫", "Dissect entities, links, rules & constraints") },
-  { id: "4", cmd: "doc-tor linkml --out-dir ./schema", desc: pick("导出标准 LinkML Schema 与强类型数据实例 YAML", "Export LinkML schema & typed data YAML") },
+  { id: "4", cmd: "doc-tor drive scan", desc: pick("扫描 Google Drive 同步目录并校验导入合法 LinkML YAML 模型", "Scan Google Drive folder & import valid LinkML YAML") },
   { id: "5", cmd: "doc-tor mcp --data-dir ./.doc-tor", desc: pick("启动标准 MCP stdio 服务供外部 Agent 调用", "Start MCP stdio server for external agents") },
   { id: "6", cmd: "doc-tor wiki lint --strict", desc: pick("校验笔记出处溯源与源码版本一致性", "Strict governance lint on notes") },
 ]);

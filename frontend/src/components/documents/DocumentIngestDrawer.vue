@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, useId, watch } from "vue";
+import { useRouter } from "vue-router";
 import { ApiError } from "@/api/client";
 import { documentsApi } from "@/api/modules/documents";
 import FluentBadge from "@/components/ui/FluentBadge.vue";
@@ -20,8 +21,9 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: "update:open", val: boolean): void;
   (e: "ingested"): void;
-  (e: "openLinkmlImport"): void;
 }>();
+
+const router = useRouter();
 
 const { pick } = useI18n();
 const toast = useToast();
@@ -99,9 +101,9 @@ async function onFileChange(e: Event) {
   }
 }
 
-function goToLinkMLImport() {
+function goToDriveSync() {
   emit("update:open", false);
-  emit("openLinkmlImport");
+  void router.push({ name: "documents", query: { tab: "drive" } });
 }
 
 watch(
@@ -328,8 +330,8 @@ const submitAction = useAsyncAction(async () => {
               <strong>
                 {{
                   pick(
-                    "检测到 LinkML YAML 格式文件（处理后的文件），不能作为待处理原文档上传或处理",
-                    "Detected LinkML YAML artifact (processed file); cannot be uploaded as a source document.",
+                    "检测到 LinkML YAML 模型文件，请将该文件上传至 Google Drive 同步目录，并在「文档源 → Drive 同步」中执行「同步 LinkML」导入本地数据库",
+                    "Detected LinkML YAML model file. Upload it to your Google Drive sync folder and run Sync LinkML to validate and import it.",
                   )
                 }}
               </strong>
@@ -339,9 +341,9 @@ const submitAction = useAsyncAction(async () => {
               type="button"
               size="sm"
               appearance="primary"
-              @click="goToLinkMLImport"
+              @click="goToDriveSync"
             >
-              {{ pick("前往 LinkML 导入", "Go to LinkML Import") }}
+              {{ pick("前往 Drive 同步", "Go to Drive Sync") }}
             </FluentButton>
           </div>
         </template>

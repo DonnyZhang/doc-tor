@@ -882,7 +882,14 @@ def test_scan_stage3_auto_imports_standalone_linkml_and_process_restores_watch(
         assert r_proc.json()["watch_id"] == watches[0].id
 
 
-def test_import_linkml_endpoint_accepts_optional_data_yaml(tmp_path: Path) -> None:
+def test_drive_sync_linkml_accepts_optional_data_yaml(tmp_path: Path) -> None:
+    drive_dir = tmp_path / "imp_drive"
+    linkml_dir = drive_dir / "LinkML"
+    linkml_dir.mkdir(parents=True)
+    (linkml_dir / "schema_only_api.linkml.yaml").write_text(
+        _schema_yaml("schema_only_api", "Schema Only API", "LedgerEntry"),
+        encoding="utf-8",
+    )
     app = create_app(
         Settings(
             data_dir=tmp_path / "imp_data",
@@ -896,16 +903,24 @@ def test_import_linkml_endpoint_accepts_optional_data_yaml(tmp_path: Path) -> No
     with TestClient(app) as client:
         kb = app.state.kb
         kb.llm = _SpyFailLLM()
-        r = client.post(
-            "/api/v1/documents/import-linkml",
+        watch = client.post(
+            "/api/v1/drive/watches",
             json={
-                "schema_yaml": _schema_yaml("schema_only_api", "Schema Only API", "LedgerEntry"),
+                "name": "Schema Only Mirror",
+                "folder_ref": str(drive_dir),
+                "provider": "local_mirror",
                 "compile_wiki": False,
             },
         )
+        assert watch.status_code == 200, watch.text
+        watch_id = watch.json()["id"]
+        r = client.post(
+            "/api/v1/drive/linkml/sync",
+            json={"watch_id": watch_id, "include_subfolders": True},
+        )
         assert r.status_code == 200, r.text
         body = r.json()
-        assert body["document_id"]
-        assert body["object_types_upserted"] >= 1
+        assert body["imported_count"] == 1
+        assert body["failed_count"] == 0
         assert "LedgerEntry" in {t.name for t in kb.graph_store.list_types()}
 

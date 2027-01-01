@@ -327,24 +327,6 @@ def test_optional_data_yaml_preservation_and_schema_only_linkml_export(tmp_path:
         assert "Loan" in dom.object_types
         assert "SECURED_BY" in dom.link_types
 
-        # 5. Zero-instance export_kb_linkml() & export_domain_linkml() emit real merged schema
-        kb_export = kb.export_kb_linkml()
-        assert kb_export.valid is True
-        assert kb_export.schema_source == "imported"
-        assert "MortgageLoan" in kb_export.yaml_text
-        assert "BaseFinancialRecord" in kb_export.yaml_text
-        assert "RiskGradeEnum" in kb_export.yaml_text
-        assert "SECURED_BY" in kb_export.yaml_text or "secured_by" in kb_export.yaml_text
-        assert kb_export.stats["domain_classes"] >= 4
-        assert kb_export.stats["enums"] >= 2
-
-        dom_export = client.get("/api/v2/ontologies/domains/credit_risk/linkml")
-        assert dom_export.status_code == 200
-        dom_body = dom_export.json()
-        assert dom_body["valid"] is True
-        assert "MortgageLoan" in dom_body["yaml_text"]
-        assert "RiskGradeEnum" in dom_body["yaml_text"]
-
         # Verify parse_yaml_pair standalone behavior on schema-only & bundle
         importer = LinkMLImporter(kb.graph_store)
         s_dict, d_dict = importer.parse_yaml_pair(_CREDIT_SCHEMA_YAML)
@@ -783,10 +765,10 @@ def test_mcp_new_tools_resources_and_drive_header_context_propagation(tmp_path: 
     with TestClient(app) as client:
         kb = app.state.kb
 
-        # 1. Verify tools/list (21 converged tools) and resources/list (6 resources)
+        # 1. Verify tools/list (20 converged tools) and resources/list (5 resources)
         tools_res = _mcp_call(client, "tools/list")
         tools = {t["name"]: t for t in tools_res["tools"]}
-        assert len(tools) == 21
+        assert len(tools) == 20
         assert "ontology_query_schema" not in tools
         assert "ontology_reason_validate" not in tools
         for expected_tool in (
@@ -799,15 +781,11 @@ def test_mcp_new_tools_resources_and_drive_header_context_propagation(tmp_path: 
         ):
             assert expected_tool in tools
 
-        # import_linkml_package requires ONLY schema_yaml (data_yaml is optional!)
-        assert tools["import_linkml_package"]["inputSchema"]["required"] == ["schema_yaml"]
-
         resources_res = _mcp_call(client, "resources/list")
         res_uris = {r["uri"] for r in resources_res["resources"]}
         assert res_uris == {
             "ontology://summary",
             "ontology://domains",
-            "ontology://linkml",
             "ontology://schema",
             "ontology://diagnostics",
             "drive://inbox",
@@ -1012,7 +990,7 @@ def test_mcp_new_tools_resources_and_drive_header_context_propagation(tmp_path: 
         assert len(by_id["t-schema"]["interfaces"]) >= 3
         assert len(by_id["t-schema"]["linkml_packages"]) == 1
 
-        # 5. Read unified MCP resources + schema-only ontology://linkml
+        # 5. Read unified MCP resources
         schema_res = _mcp_call(client, "resources/read", {"uri": "ontology://schema"}, req_id=10)
         schema_json = json.loads(schema_res["contents"][0]["text"])
         assert "BaseFinancialRecord" in schema_json["interface_roots"]
@@ -1026,28 +1004,7 @@ def test_mcp_new_tools_resources_and_drive_header_context_propagation(tmp_path: 
         assert "OrphanAuditNote" in diag_json["unlinked_object_types"]
         assert "schema_counts" not in diag_json
 
-        linkml_res = _mcp_call(client, "resources/read", {"uri": "ontology://linkml"}, req_id=12)
-        linkml_yaml = linkml_res["contents"][0]["text"]
-        assert "MortgageLoan" in linkml_yaml
-        assert "RiskGradeEnum" in linkml_yaml
-
-        # 6. Verify MCP import_linkml_package works with ONLY schema_yaml (no data_yaml!)
-        mcp_imp = _mcp_call(
-            client,
-            "tools/call",
-            {
-                "name": "import_linkml_package",
-                "arguments": {
-                    "schema_yaml": _EMBEDDED_BUNDLE_YAML,
-                    "document_id": "mcp-bundle-doc",
-                },
-            },
-            req_id=13,
-        )["structuredContent"]
-        assert mcp_imp["document_id"] == "mcp-bundle-doc"
-        assert mcp_imp["entities_upserted"] == 1
-
-        # 7. Verify MCP drive_scan_pending honors HTTP Drive headers & calls scan with token
+        # 6. Verify MCP drive_scan_pending honors HTTP Drive headers & calls scan with token
         scan_res = _mcp_call(
             client,
             "tools/call",

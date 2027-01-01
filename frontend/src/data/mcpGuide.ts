@@ -65,9 +65,9 @@ export const MCP_TOOLS_CATALOG: McpToolDoc[] = [
   },
   {
     name: "ontology_get_schema",
-    params: "domain, document_id, object_type, interface, value_type, link_type, search, kind, include_inherited, include_rules, include_constraints, format (catalog | linkml)",
-    descZh: "统一查询 Palantir 本体元模型（ObjectType、Interface、ValueType、LinkType、属性、LinkML 包及可选规则/约束），或导出标准 LinkML YAML",
-    descEn: "Inspect unified Palantir Ontology schema (ObjectTypes, Interfaces, ValueTypes, LinkTypes, properties, LinkML packages, optional rules/constraints) or export LinkML YAML",
+    params: "domain, document_id, object_type, interface, value_type, link_type, search, kind, include_inherited, include_rules, include_constraints",
+    descZh: "统一查询 Palantir 本体元模型（ObjectType、Interface、ValueType、LinkType、属性、LinkML 包及可选规则/约束）",
+    descEn: "Inspect unified Palantir Ontology schema (ObjectTypes, Interfaces, ValueTypes, LinkTypes, properties, LinkML packages, optional rules/constraints)",
   },
   {
     name: "ontology_reason_paths",
@@ -141,12 +141,6 @@ export const MCP_TOOLS_CATALOG: McpToolDoc[] = [
     descZh: "对 Drive 待处理新文档/更新文档启动自动入库、向量化与动态本体剖析",
     descEn: "Automatically ingest and dissect pending new/updated Google Drive documents",
   },
-  {
-    name: "import_linkml_package",
-    params: "schema_yaml, data_yaml (optional), document_id, document_title, source_url, source_markdown",
-    descZh: "导入 LinkML 模型包（支持 schema+data 成对 YAML、单文件复合包或纯 schema-only YAML）并幂等合并入本体库",
-    descEn: "Import a LinkML package (paired schema+data, single-file bundle, or schema-only YAML) idempotently into the ontology",
-  },
 ];
 
 export const MCP_RESOURCES_CATALOG: McpResourceDoc[] = [
@@ -173,12 +167,6 @@ export const MCP_RESOURCES_CATALOG: McpResourceDoc[] = [
     mimeType: "application/json",
     descZh: "Ontology Manager 健康评分、扁平统计、域覆盖率、未实例化/无连接/未注册 ObjectType、未使用 ValueType 与跨包冲突报告",
     descEn: "Ontology Manager health score, flat counts, domain coverage, unpopulated/unlinked/unregistered ObjectTypes, unused ValueTypes, and cross-package conflict diagnostics",
-  },
-  {
-    uri: "ontology://linkml",
-    mimeType: "application/yaml",
-    descZh: "从当前动态本体实时编译的标准 LinkML YAML 模型文件",
-    descEn: "Live standards-compliant LinkML YAML compiled from the ontology",
   },
   {
     uri: "drive://inbox",

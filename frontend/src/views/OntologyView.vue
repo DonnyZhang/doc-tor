@@ -2,7 +2,6 @@
 import { computed, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ontologyApi } from "@/api/modules/ontology";
-import LinkMLModelPanel from "@/components/ontology/LinkMLModelPanel.vue";
 import OntologyDetailDrawer from "@/components/ontology/OntologyDetailDrawer.vue";
 import OntologyDomainsPanel from "@/components/ontology/OntologyDomainsPanel.vue";
 import OntologyEntityDrawer from "@/components/ontology/OntologyEntityDrawer.vue";
@@ -15,14 +14,12 @@ import OntologyObjectQueryPanel from "@/components/ontology/OntologyObjectQueryP
 import OntologySchemaPanel from "@/components/ontology/OntologySchemaPanel.vue";
 import FluentBadge from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
-import FluentDrawer from "@/components/ui/FluentDrawer.vue";
-import FluentEmptyState from "@/components/ui/FluentEmptyState.vue";
 import FluentPivot, { type PivotTab } from "@/components/ui/FluentPivot.vue";
 import { useAsyncAction } from "@/composables/useAsyncAction";
 import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
 import { useOntologyStore } from "@/stores/ontology";
-import type { BusinessDomainRecord, EntityInstance, EntityNeighborsResponse, LinkMLBuildResult, OntologyObjectRecord } from "@/types/api";
+import type { EntityInstance, EntityNeighborsResponse, OntologyObjectRecord } from "@/types/api";
 
 const route = useRoute();
 const router = useRouter();
@@ -38,11 +35,6 @@ const aroundSeed = ref("");
 const formDrawerOpen = ref(false);
 const formDrawerMode = ref<"create-entity" | "edit-entity" | "create-link">("create-entity");
 const evolutionOpen = ref(false);
-const linkmlDrawerOpen = ref(false);
-const linkmlDomainScope = ref("");
-const activeLinkml = ref<LinkMLBuildResult | null>(null);
-const linkmlError = ref<string | null>(null);
-let linkmlSeq = 0;
 let neighborsSeq = 0;
 
 const tabs = computed<PivotTab[]>(() => [
@@ -60,18 +52,6 @@ const entityMap = computed(() => {
   for (const e of ontologyStore.entities) map.set(e.id, e);
   for (const n of neighbors.value?.neighbors ?? []) map.set(n.id, n);
   return map;
-});
-
-const loadLinkmlAction = useAsyncAction(async (domainName: string) => {
-  const seq = ++linkmlSeq;
-  linkmlError.value = null;
-  try {
-    const res = domainName ? await ontologyApi.exportDomainLinkML(domainName) : await ontologyApi.exportLinkML();
-    if (seq === linkmlSeq) activeLinkml.value = res;
-  } catch (err) {
-    if (seq === linkmlSeq) linkmlError.value = err instanceof Error ? err.message : String(err);
-    throw err;
-  }
 });
 
 const loadNeighborsAction = useAsyncAction(async (entityId: string) => {
@@ -160,14 +140,6 @@ function openForm(mode: "create-entity" | "edit-entity" | "create-link") {
   formDrawerOpen.value = true;
 }
 
-function openLinkmlDrawer(domain?: BusinessDomainRecord) {
-  linkmlDomainScope.value = domain?.api_name ?? "";
-  activeLinkml.value = null;
-  linkmlError.value = null;
-  linkmlDrawerOpen.value = true;
-  loadLinkmlAction.run(linkmlDomainScope.value);
-}
-
 function selectDomainScope(apiName: string) {
   ontologyStore.activeDomain = apiName;
   if (apiName && activeTab.value === "domains") activeTab.value = "objects";
@@ -226,7 +198,6 @@ onMounted(async () => { await ontologyStore.fetchAll(); await applyRouteQuery();
       </div>
       <div class="f-page-actions">
         <FluentButton type="button" @click="evolutionOpen = true">{{ pick("演进日志", "Evolution") }}</FluentButton>
-        <FluentButton type="button" @click="openLinkmlDrawer()">{{ pick("导出 LinkML", "Export LinkML") }}</FluentButton>
         <FluentButton v-if="ontologyStore.entities.length >= 2" type="button" @click="openForm('create-link')">
           + {{ pick("关系", "Link") }}
         </FluentButton>
@@ -246,7 +217,7 @@ onMounted(async () => { await ontologyStore.fetchAll(); await applyRouteQuery();
     <FluentPivot v-model="activeTab" :tabs="tabs" :aria-label="pick('动态本体查询视图', 'Ontology views')" />
 
     <section v-if="activeTab === 'domains'" class="f-ont-section">
-      <OntologyDomainsPanel :domains="ontologyStore.domains" :active-domain="ontologyStore.activeDomain" @select-domain="selectDomainScope" @export-domain-linkml="openLinkmlDrawer" @refresh="handleSaved" />
+      <OntologyDomainsPanel :domains="ontologyStore.domains" :active-domain="ontologyStore.activeDomain" @select-domain="selectDomainScope" @refresh="handleSaved" />
     </section>
     <section v-else-if="activeTab === 'objects'" class="f-ont-section">
       <OntologyObjectQueryPanel :domains="ontologyStore.domains" :object-types="ontologyStore.objectTypesV2" :active-domain="ontologyStore.activeDomain" :refresh-key="ontologyStore.mutationSeq" @inspect-object="inspectObjectRecord" @search-around="launchSearchAround" @update:active-domain="ontologyStore.activeDomain = $event" />
@@ -270,16 +241,6 @@ onMounted(async () => { await ontologyStore.fetchAll(); await applyRouteQuery();
     <OntologyDetailDrawer v-model:open="detailOpen" :entity="selectedEntity" :neighbors="neighbors" :loading-neighbors="loadNeighborsAction.loading.value" :entity-map="entityMap" :refresh-key="ontologyStore.mutationSeq" @edit="openForm('edit-entity')" @delete="deleteEntityAction.run" @delete-link="deleteLinkAction.run" @select-entity="inspectEntityById" />
     <OntologyEntityDrawer v-model:open="formDrawerOpen" :mode="formDrawerMode" :entity="selectedEntity" :entities="ontologyStore.entities" :types="ontologyStore.types" @saved="handleSaved" />
     <OntologyEvolutionDrawer v-model:open="evolutionOpen" :active-domain="ontologyStore.activeDomain" @rebuilt="handleSaved" />
-
-    <FluentDrawer v-model:open="linkmlDrawerOpen" size="lg" :title="linkmlDomainScope ? `LinkML · ${linkmlDomainScope}` : pick('全库 LinkML', 'LinkML Schema')">
-      <LinkMLModelPanel v-if="activeLinkml" :model="activeLinkml" :schema-download-url="linkmlDomainScope ? ontologyApi.downloadDomainLinkMLUrl(linkmlDomainScope, 'schema') : ontologyApi.downloadLinkMLUrl('schema')" :data-download-url="linkmlDomainScope ? ontologyApi.downloadDomainLinkMLUrl(linkmlDomainScope, 'data') : ontologyApi.downloadLinkMLUrl('data')" />
-      <FluentEmptyState v-else-if="linkmlError" :title="pick('LinkML 导出失败', 'Failed to export LinkML')" :description="linkmlError">
-        <template #action>
-          <FluentButton type="button" appearance="primary" @click="loadLinkmlAction.run(linkmlDomainScope)">{{ pick("重试", "Retry") }}</FluentButton>
-        </template>
-      </FluentEmptyState>
-      <FluentEmptyState v-else :title="pick('正在编译 LinkML 本体定义...', 'Compiling LinkML schema...')" />
-    </FluentDrawer>
   </div>
 </template>
 

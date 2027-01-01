@@ -1,7 +1,7 @@
 """LinkML paired-package importer (`schema.linkml.yaml` + `data.yaml`).
 
-Validates and idempotently merges external offline Agent LinkML outputs — as well as
-doc-tor's own ``LinkMLSchemaBuilder`` exports — into ``OntologyGraphStore``.
+Validates and idempotently merges external LinkML YAML definitions synced from Google Drive
+into ``OntologyGraphStore``.
 """
 
 from __future__ import annotations
@@ -2489,7 +2489,7 @@ class LinkMLImporter:
             if isinstance(ann_doc_id, str) and ann_doc_id.strip():
                 return ann_doc_id.strip()
 
-        # Round-trip support for doc-tor's LinkMLSchemaBuilder root class annotation
+        # 兼容外部 LinkML 包的 DocumentOntologyModel 根类来源注解
         classes = schema_dict.get("classes")
         if isinstance(classes, dict):
             root_cls = classes.get("DocumentOntologyModel")

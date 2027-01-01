@@ -2,31 +2,19 @@
 title: Architecture
 type: concept
 created_at: '2026-12-24T16:38:35.132902+00:00'
-updated_at: '2027-01-01T09:39:39.158894+00:00'
-revision: 28
-body_hash: 1badf12cd6009355
+updated_at: '2027-01-01T11:50:52.747137+00:00'
+revision: 30
+body_hash: 0c7fd1f96f9675b0
 updated_by: manual
 origin: manual
 sources:
 - path: pyproject.toml
-  content_hash: 6db1f828836a9c6dc83dcabe798ce9b3f7b0b871d5e2be3201f538f1e408ce84
+  content_hash: 08e0f2455498cb1acc91f50a90324a252f8924bb70f74ff228abd949da210c3c
 - path: src/doc_tor/pipeline.py
-  content_hash: e14f52f9abe4b23d32718389a39ebb01f4044aabaeaccb5ca162ff4a23a24c53
+  content_hash: c61d8d6a542a77e4ff15f83b0296793e84d52d951d7e0083bdc600de777bcd2a
 - path: src/doc_tor/wiki/linter.py
   content_hash: edff75dd4305f3cdfd4a39b9cc7699699965372b2b53072bf9af7ea1a6592cba
 changelog:
-- rev: 9
-  at: '2026-12-28T16:30:26.424586+00:00'
-  by: manual
-  note: Add GitHub public code fallback, AST local/factory call resolution, USES_TYPE
-    closure, standalone import rewriting, and 4-step CodeOntologyVerifier
-  body_hash: 7289b0fe68d10251
-- rev: 10
-  at: '2026-12-28T16:51:04.606492+00:00'
-  by: manual
-  note: 'Add DocumentOntologyDissector (schema v6: entity properties, link states,
-    rules, constraints) and doc-tor dissect CLI/API'
-  body_hash: 7289b0fe68d10251
 - rev: 11
   at: '2026-12-28T16:57:17.962732+00:00'
   by: manual
@@ -129,6 +117,16 @@ changelog:
   by: manual
   note: sync
   body_hash: 1badf12cd6009355
+- rev: 29
+  at: '2027-01-01T11:12:11.905738+00:00'
+  by: manual
+  note: 清理本地自动生成 LinkML YAML 逻辑，仅保留 Google Drive 同步校验导入
+  body_hash: 0c7fd1f96f9675b0
+- rev: 30
+  at: '2027-01-01T11:50:52.747137+00:00'
+  by: manual
+  note: 移除 pipeline.py 未使用导入后同步哈希印记
+  body_hash: 0c7fd1f96f9675b0
 ---
 
 # Architecture
@@ -200,7 +198,7 @@ flowchart TD
   - `schema.py` & `dissector.py`: 12 fine-grained Palantir `OntologyType`s (`Organization`, `Regulation`, `Service`, `DataStore`, `FinancialReport`, `Product`, etc.), primary business subject & reporting period (`effective_period`/`as_of`) grounding, strict slot hygiene, 6-state links, business rules, and constraints.
   - `resolution.py`: 4-tier cross-document entity resolution (1,983-char CJK Traditional-to-Simplified folding, PDF whitespace normalization, corporate suffix stemming, n-gram & vector cosine matching with numeric/period non-collision guards) and duplicate merge governance.
   - `evolution.py`: Dynamic `BusinessDomain`, `ObjectType`, and `LinkType` evolution, dead-slot/empty-domain pruning on document update/delete, and unsupervised semantic domain clustering (`auto_cluster`).
-  - `query.py`, `kinetic.py`, & `linkml.py`: Unified Palantir OSDK v2-style Query Engine with SQL index pushdown, 4-channel Hybrid RRF entity search, multi-period timelines, `ontology_revision` snapshot cursor pagination (`page_token`), chained `ObjectSet` algebraic pipelines, in-memory Kinetic What-If guardrail simulation (`simulate_change`), LinkML schema/instance export, and MCP 2025-03-26 Streamable HTTP / stdio server exposing 16 standard tools (13 ontology + 3 Google Drive sync tools) and 4 resources (`drive://inbox`).
+  - `query.py`, `kinetic.py`, & `linkml.py`: Unified Palantir OSDK v2-style Query Engine with SQL index pushdown, 4-channel Hybrid RRF entity search, multi-period timelines, `ontology_revision` snapshot cursor pagination (`page_token`), chained `ObjectSet` algebraic pipelines, in-memory Kinetic What-If guardrail simulation (`simulate_change`), LinkML schema structural validation and Google Drive sync-import persistence (no local LinkML YAML generation), and MCP 2025-03-26 Streamable HTTP / stdio server exposing 20 standard tools (16 ontology + 4 Google Drive sync tools) and 5 resources (including `drive://inbox`).
 - **`doc_tor.retrieval`**:
   - `HybridRetriever` fuses `fulltext`, `vector`, and `graph` channels via Reciprocal Rank Fusion (`k = 60`) while preserving code provenance (`location`).
   - `RAGEngine` synthesizes cited responses with ontology entity context.

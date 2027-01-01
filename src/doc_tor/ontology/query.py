@@ -30,7 +30,6 @@ from pydantic import BaseModel, ConfigDict, Field
 from doc_tor.models.ontology import (
     ConstraintCheckResult,
     EntityInstance,
-    ExtractionResult,
     LinkTypeDefinition,
     OntologyConstraint,
     OntologyRule,
@@ -48,8 +47,6 @@ from doc_tor.ontology.evaluator import (
 from doc_tor.ontology.linkml import (
     _CANONICAL_SLOT_MAP,
     _ZH_SLOT_GLOSSARY,
-    LinkMLBuildResult,
-    LinkMLSchemaBuilder,
     _to_snake_case,
 )
 from doc_tor.ontology.resolution import (
@@ -946,7 +943,6 @@ class OntologyQueryService:
         self.graph_store = graph_store
         self.embedder = embedder
         self.evaluator = ConstraintEvaluator()
-        self.linkml_builder = LinkMLSchemaBuilder()
         self.fts_index = SQLiteFTSIndex(db)
         self.reasoner = OntologySchemaReasoner(db, graph_store, evaluator=self.evaluator)
 
@@ -2999,59 +2995,6 @@ class OntologyQueryService:
         if snapshot_warning is not None:
             resp["snapshot_warning"] = snapshot_warning
         return resp
-
-    # -- 8. Domain-scoped LinkML Export --
-
-    def export_domain_linkml(self, domain_api_name: str) -> LinkMLBuildResult | None:
-        """Compile a single BusinessDomain's dynamic ontology into a LinkML schema + data list."""
-        dom = self.graph_store.get_domain(domain_api_name)
-        if dom is None:
-            return None
-        doc_to_domains, domain_to_docs, _ = self._build_domain_maps()
-        doc_ids = domain_to_docs.get(domain_api_name, set())
-        entities = [
-            e
-            for e in self.graph_store.list_entities()
-            if domain_api_name in self._entity_domains(e, doc_to_domains)
-        ]
-        if not entities and self.reasoner.has_ontology_schema(domain=domain_api_name):
-            return self.reasoner.export_merged_linkml(
-                domain=domain_api_name,
-                title=f"{dom.display_name} ({dom.api_name})",
-                source_id=f"domain:{dom.api_name}",
-            )
-        ent_ids = {e.id for e in entities}
-        links = [
-            lk
-            for lk in self.graph_store.list_links()
-            if lk.source_entity_id in ent_ids and lk.target_entity_id in ent_ids
-        ]
-        rules = [r for r in self.graph_store.list_rules() if r.document_id in doc_ids]
-        constraints = [c for c in self.graph_store.list_constraints() if c.document_id in doc_ids]
-        domain_otypes = self.graph_store.list_types(domain=domain_api_name)
-        domain_ifaces = (
-            self.graph_store.list_interfaces(domain=domain_api_name)
-            if hasattr(self.graph_store, "list_interfaces")
-            else []
-        )
-        domain_vtypes = (
-            self.graph_store.list_value_types(domain=domain_api_name)
-            if hasattr(self.graph_store, "list_value_types")
-            else []
-        )
-        return self.linkml_builder.build(
-            title=f"{dom.display_name} ({dom.api_name})",
-            source_id=f"domain:{dom.api_name}",
-            extraction=ExtractionResult(
-                entities=entities,
-                links=links,
-                rules=rules,
-                constraints=constraints,
-            ),
-            object_types=domain_otypes or None,
-            interfaces=domain_ifaces or None,
-            value_types=domain_vtypes or None,
-        )
 
     # -- 9. Phase 3 Chained ObjectSet Algebraic Pipeline & Kinetic What-If Simulation --
 

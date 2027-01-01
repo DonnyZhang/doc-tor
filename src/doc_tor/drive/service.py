@@ -537,7 +537,7 @@ def _assemble_linkml_payload(
     if datas:
         raise LinkMLImportError(
             "仅检测到 LinkML 数据文件（data YAML），缺少对应的 schema 定义文件，"
-            "暂无法自动导入本体；请补充 schema YAML 或手动使用 LinkML 导入。"
+            "暂无法自动导入本体；请将对应的 schema YAML 放入 Google Drive 同步目录后重新同步。"
         )
 
     # Plain YAML inside LinkML/ dir: pass through importer validation for an exact error message.

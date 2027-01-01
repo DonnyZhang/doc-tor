@@ -27,7 +27,6 @@ from doc_tor.models.ontology import (
     ComplianceReport,
     DocumentDissection,
     EntityInstance,
-    ExtractionResult,
     OntologyDiffReport,
 )
 from doc_tor.models.retrieval import RAGResponse, RetrievalHit, RetrievalQuery, SearchMode
@@ -38,7 +37,6 @@ from doc_tor.ontology.evolution import DynamicOntologyEngine
 from doc_tor.ontology.extractor import OntologyExtractor
 from doc_tor.ontology.linkml import (
     LinkMLBuildResult,
-    LinkMLSchemaBuilder,
     validate_linkml_schema,
 )
 from doc_tor.ontology.linkml_importer import (
@@ -62,17 +60,6 @@ from doc_tor.storage.graph import OntologyGraphStore
 from doc_tor.storage.vector import LanceDBVectorStore, SQLiteVectorStore, VectorStore
 from doc_tor.wiki.compiler import WikiCompiler
 from doc_tor.wiki.store import WikiStore
-
-
-class LinkMLDriveOnlyError(RuntimeError):
-    """启用纯外部 LinkML 模式时，禁止在本地自动生成 LinkML 模型定义 YAML。"""
-
-    def __init__(self, message: str | None = None) -> None:
-        super().__init__(
-            message
-            or "当前系统已启用纯外部模型模式：本地不生产 Ontology 的 LinkML YAML 定义，"
-            "请从 Google Drive 获取该文件并导入到本地数据库。"
-        )
 
 
 class KnowledgeBase:
@@ -1651,243 +1638,126 @@ class KnowledgeBase:
             target_result=target_res,
         )
 
-    def export_document_linkml(
-        self,
-        document_id: str,
-        *,
-        use_llm: bool | None = None,
-    ) -> LinkMLBuildResult | None:
-        """Model a single stored document into a LinkML YAML schema + data instances list."""
+    def get_document_linkml(self, document_id: str) -> LinkMLBuildResult | None:
+        """从本地数据库读取已由 Google Drive 同步导入的文档 LinkML 模型包（不执行本地生成）。"""
         doc = self.db.get_document(document_id)
         if doc is None:
             return None
 
-        if use_llm and not self.settings.drive_only_linkml:
-            chunks = self.db.get_chunks_by_document(doc.id)
-            dissector = DocumentOntologyDissector(
-                llm=self.llm,
-                enable_llm_enrichment=True,
-            )
-            extraction = dissector.dissect(doc, chunks, [], [], use_llm=True)
-            return LinkMLSchemaBuilder().build(
-                title=doc.title,
-                source_id=doc.id,
-                extraction=extraction,
-            )
-
         raw_pkg = self.db.get_document_linkml_package(document_id)
-        if raw_pkg and raw_pkg["schema_yaml"].strip():
-            try:
-                parsed_schema = yaml.safe_load(raw_pkg["schema_yaml"])
-            except yaml.YAMLError:
-                parsed_schema = None
-            if isinstance(parsed_schema, dict) and parsed_schema:
-                parsed_data: dict[str, Any] = {}
-                if raw_pkg["data_yaml"].strip():
-                    try:
-                        raw_d = yaml.safe_load(raw_pkg["data_yaml"])
-                        if isinstance(raw_d, dict):
-                            parsed_data = raw_d
-                    except yaml.YAMLError:
-                        parsed_data = {}
-
-                clean_schema = _sanitize_yaml_value(parsed_schema)
-                clean_data = _sanitize_yaml_value(parsed_data)
-                issues = validate_linkml_schema(parsed_schema)
-
-                classes_dict = (
-                    parsed_schema.get("classes")
-                    if isinstance(parsed_schema.get("classes"), dict)
-                    else {}
-                )
-                slots_dict = (
-                    parsed_schema.get("slots")
-                    if isinstance(parsed_schema.get("slots"), dict)
-                    else {}
-                )
-                enums_dict = (
-                    parsed_schema.get("enums")
-                    if isinstance(parsed_schema.get("enums"), dict)
-                    else {}
-                )
-                all_slot_names: set[str] = {str(k) for k in slots_dict}
-                domain_classes: list[str] = []
-                for cls_name, cls_def in classes_dict.items():
-                    cls_key = str(cls_name).strip()
-                    cdef = cls_def if isinstance(cls_def, dict) else {}
-                    if (
-                        cls_key
-                        and cls_key not in _HELPER_CLASS_NAMES
-                        and not bool(cdef.get("tree_root"))
-                        and not bool(cdef.get("abstract"))
-                    ):
-                        domain_classes.append(cls_key)
-                    attrs = cdef.get("attributes")
-                    if isinstance(attrs, dict):
-                        all_slot_names.update(str(k) for k in attrs)
-
-                raw_entities = clean_data.get("entities")
-                data_instances = (
-                    [e for e in raw_entities if isinstance(e, dict)]
-                    if isinstance(raw_entities, list)
-                    else []
-                )
-                raw_links = clean_data.get("stateful_links")
-                if not isinstance(raw_links, list) or (
-                    not raw_links and isinstance(clean_data.get("links"), list)
-                ):
-                    raw_links = clean_data.get("links")
-                data_links = (
-                    [lk for lk in raw_links if isinstance(lk, dict)]
-                    if isinstance(raw_links, list)
-                    else []
-                )
-
-                doc_rules = self.graph_store.list_rules(document_id=document_id)
-                doc_constraints = self.graph_store.list_constraints(document_id=document_id)
-                schema_rules = extract_schema_rules(parsed_schema)
-                data_rules = clean_data.get("rules")
-                data_rules_count = len(data_rules) if isinstance(data_rules, list) else 0
-                data_constraints = clean_data.get("constraints")
-                data_cons_count = (
-                    len(data_constraints) if isinstance(data_constraints, list) else 0
-                )
-
-                schema_id = str(
-                    raw_pkg["schema_id"] or parsed_schema.get("id") or f"urn:doc-tor:{doc.id}"
-                ).strip()
-                schema_name = str(
-                    raw_pkg["schema_name"] or parsed_schema.get("name") or doc.id
-                ).strip()
-                title = str(
-                    parsed_schema.get("title") or doc.title or schema_name or doc.id
-                ).strip()
-
-                return LinkMLBuildResult(
-                    schema_id=schema_id,
-                    schema_name=schema_name,
-                    title=title,
-                    yaml_text=raw_pkg["schema_yaml"],
-                    schema_dict=clean_schema,
-                    data_instances=data_instances,
-                    data_model=clean_data,
-                    data_yaml_text=raw_pkg["data_yaml"],
-                    stats={
-                        "classes": len(classes_dict),
-                        "domain_classes": len(domain_classes),
-                        "slots": len(all_slot_names),
-                        "enums": len(enums_dict),
-                        "rules": max(len(doc_rules), len(schema_rules), data_rules_count),
-                        "constraints": max(len(doc_constraints), data_cons_count),
-                        "entities_modeled": len(data_instances),
-                        "links_modeled": len(data_links),
-                        "data_instances": len(data_instances),
-                    },
-                    valid=not any(i.severity == "error" for i in issues),
-                    validation_issues=issues,
-                    schema_source="imported",
-                )
-
-        if self.settings.drive_only_linkml:
-            raise LinkMLDriveOnlyError(
-                f"文档「{doc.title}」尚未从 Google Drive 导入对应的 LinkML 模型定义 YAML。"
-                "本地不生产 LinkML 模型定义，请先从 Google Drive 获取并导入到本地数据库。"
-            )
-
-        dissection = self.get_document_dissection(document_id)
-        if dissection is None:
+        if not raw_pkg or not raw_pkg["schema_yaml"].strip():
             return None
-        doc_otypes = [
-            ot for ot in self.graph_store.list_types() if document_id in ot.source_doc_ids
-        ]
-        doc_ifaces = self.graph_store.list_interfaces(document_id=document_id)
-        doc_vtypes = self.graph_store.list_value_types(document_id=document_id)
-        return LinkMLSchemaBuilder().build_from_dissection(
-            dissection,
-            object_types=doc_otypes or None,
-            interfaces=doc_ifaces or None,
-            value_types=doc_vtypes or None,
+        try:
+            parsed_schema = yaml.safe_load(raw_pkg["schema_yaml"])
+        except yaml.YAMLError:
+            return None
+        if not isinstance(parsed_schema, dict) or not parsed_schema:
+            return None
+
+        parsed_data: dict[str, Any] = {}
+        if raw_pkg["data_yaml"].strip():
+            try:
+                raw_d = yaml.safe_load(raw_pkg["data_yaml"])
+                if isinstance(raw_d, dict):
+                    parsed_data = raw_d
+            except yaml.YAMLError:
+                parsed_data = {}
+
+        clean_schema = _sanitize_yaml_value(parsed_schema)
+        clean_data = _sanitize_yaml_value(parsed_data)
+        issues = validate_linkml_schema(parsed_schema)
+
+        classes_dict = (
+            parsed_schema.get("classes")
+            if isinstance(parsed_schema.get("classes"), dict)
+            else {}
+        )
+        slots_dict = (
+            parsed_schema.get("slots")
+            if isinstance(parsed_schema.get("slots"), dict)
+            else {}
+        )
+        enums_dict = (
+            parsed_schema.get("enums")
+            if isinstance(parsed_schema.get("enums"), dict)
+            else {}
+        )
+        all_slot_names: set[str] = {str(k) for k in slots_dict}
+        domain_classes: list[str] = []
+        for cls_name, cls_def in classes_dict.items():
+            cls_key = str(cls_name).strip()
+            cdef = cls_def if isinstance(cls_def, dict) else {}
+            if (
+                cls_key
+                and cls_key not in _HELPER_CLASS_NAMES
+                and not bool(cdef.get("tree_root"))
+                and not bool(cdef.get("abstract"))
+            ):
+                domain_classes.append(cls_key)
+            attrs = cdef.get("attributes")
+            if isinstance(attrs, dict):
+                all_slot_names.update(str(k) for k in attrs)
+
+        raw_entities = clean_data.get("entities")
+        data_instances = (
+            [e for e in raw_entities if isinstance(e, dict)]
+            if isinstance(raw_entities, list)
+            else []
+        )
+        raw_links = clean_data.get("stateful_links")
+        if not isinstance(raw_links, list) or (
+            not raw_links and isinstance(clean_data.get("links"), list)
+        ):
+            raw_links = clean_data.get("links")
+        data_links = (
+            [lk for lk in raw_links if isinstance(lk, dict)]
+            if isinstance(raw_links, list)
+            else []
         )
 
-    def export_text_linkml(
-        self,
-        content: str,
-        *,
-        title: str = "Untitled",
-        fmt: DocumentFormat = DocumentFormat.TEXT,
-        metadata: dict[str, Any] | None = None,
-        compile_wiki: bool = False,
-        use_llm: bool | None = None,
-    ) -> LinkMLBuildResult:
-        """Ingest arbitrary document text and emit its LinkML schema + data instances list."""
-        if self.settings.drive_only_linkml:
-            raise LinkMLDriveOnlyError(
-                "当前系统已启用纯外部模型模式：不支持从文本在本地生成 LinkML YAML。"
-                "请从 Google Drive 获取 LinkML 模型定义文件并导入到本地数据库。"
-            )
-        res = self.ingest_text(
-            content=content,
-            title=title,
-            fmt=fmt,
-            metadata=metadata,
-            compile_wiki=compile_wiki,
+        doc_rules = self.graph_store.list_rules(document_id=document_id)
+        doc_constraints = self.graph_store.list_constraints(document_id=document_id)
+        schema_rules = extract_schema_rules(parsed_schema)
+        data_rules = clean_data.get("rules")
+        data_rules_count = len(data_rules) if isinstance(data_rules, list) else 0
+        data_constraints = clean_data.get("constraints")
+        data_cons_count = (
+            len(data_constraints) if isinstance(data_constraints, list) else 0
         )
-        built = self.export_document_linkml(res["document_id"], use_llm=use_llm)
-        assert built is not None
-        return built
 
-    def export_kb_linkml(self) -> LinkMLBuildResult:
-        """Compile the entire knowledge base into a unified LinkML schema + data instances."""
-        docs = self.db.list_documents()
-        title = (
-            docs[0].title
-            if len(docs) == 1
-            else f"doc-tor Knowledge Base ({len(docs)} documents)"
-        )
-        entities = self.graph_store.list_entities()
-        if self.settings.drive_only_linkml:
-            if self.ontology_query.reasoner.has_ontology_schema():
-                return self.ontology_query.reasoner.export_merged_linkml(
-                    domain=None,
-                    title=title,
-                    source_id="knowledge_base",
-                )
-            raise LinkMLDriveOnlyError(
-                "本地数据库尚未包含从 Google Drive 导入的 LinkML Ontology 模型定义。"
-                "本地不生产 LinkML 模型定义 YAML，请先执行 Google Drive LinkML 同步导入。"
-            )
-        if not entities and self.ontology_query.reasoner.has_ontology_schema():
-            return self.ontology_query.reasoner.export_merged_linkml(
-                domain=None,
-                title=title,
-                source_id="knowledge_base",
-            )
-        entity_type_names = {e.entity_type for e in entities}
-        kb_otypes = [
-            ot
-            for ot in self.graph_store.list_types()
-            if ot.source_doc_ids
-            or ot.implements
-            or ot.parent_type
-            or ot.properties
-            or ot.name in entity_type_names
-            or ot.api_name in entity_type_names
-        ]
-        kb_ifaces = self.graph_store.list_interfaces()
-        kb_vtypes = self.graph_store.list_value_types()
-        extraction = ExtractionResult(
-            entities=entities,
-            links=self.graph_store.list_links(),
-            rules=self.graph_store.list_rules(),
-            constraints=self.graph_store.list_constraints(),
-        )
-        return LinkMLSchemaBuilder().build(
+        schema_id = str(
+            raw_pkg["schema_id"] or parsed_schema.get("id") or f"urn:doc-tor:{doc.id}"
+        ).strip()
+        schema_name = str(
+            raw_pkg["schema_name"] or parsed_schema.get("name") or doc.id
+        ).strip()
+        title = str(
+            parsed_schema.get("title") or doc.title or schema_name or doc.id
+        ).strip()
+
+        return LinkMLBuildResult(
+            schema_id=schema_id,
+            schema_name=schema_name,
             title=title,
-            source_id="knowledge_base",
-            extraction=extraction,
-            object_types=kb_otypes or None,
-            interfaces=kb_ifaces or None,
-            value_types=kb_vtypes or None,
+            yaml_text=raw_pkg["schema_yaml"],
+            schema_dict=clean_schema,
+            data_instances=data_instances,
+            data_model=clean_data,
+            data_yaml_text=raw_pkg["data_yaml"],
+            stats={
+                "classes": len(classes_dict),
+                "domain_classes": len(domain_classes),
+                "slots": len(all_slot_names),
+                "enums": len(enums_dict),
+                "rules": max(len(doc_rules), len(schema_rules), data_rules_count),
+                "constraints": max(len(doc_constraints), data_cons_count),
+                "entities_modeled": len(data_instances),
+                "links_modeled": len(data_links),
+                "data_instances": len(data_instances),
+            },
+            valid=not any(i.severity == "error" for i in issues),
+            validation_issues=issues,
+            schema_source="imported",
         )
 
     def import_linkml_package(

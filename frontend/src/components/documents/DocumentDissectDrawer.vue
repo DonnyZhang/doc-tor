@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
+import { ApiError } from "@/api/client";
 import { documentsApi } from "@/api/modules/documents";
 import ComplianceScorecard from "@/components/documents/ComplianceScorecard.vue";
 import LinkMLModelPanel from "@/components/ontology/LinkMLModelPanel.vue";
@@ -130,6 +131,7 @@ const docDetail = ref<DocumentItem | null>(null);
 const dissection = ref<DocumentDissection | null>(null);
 const compliance = ref<ComplianceReport | null>(null);
 const linkmlModel = ref<LinkMLBuildResult | null>(null);
+const linkmlNotImported = ref(false);
 const dissectionLoading = ref(false);
 const dissectionError = ref<string | null>(null);
 const docError = ref<string | null>(null);
@@ -181,9 +183,20 @@ const loadAction = useAsyncAction(async (docId: string) => {
 
 const loadLinkmlAction = useAsyncAction(
   async (docId: string) => {
-    const res = await documentsApi.getLinkML(docId);
-    if (props.documentId !== docId) return;
-    linkmlModel.value = res;
+    linkmlNotImported.value = false;
+    try {
+      const res = await documentsApi.getLinkML(docId);
+      if (props.documentId !== docId) return;
+      linkmlModel.value = res;
+    } catch (err) {
+      if (props.documentId !== docId) return;
+      if (err instanceof ApiError && err.status === 404 && err.code === "linkml_not_imported") {
+        linkmlModel.value = null;
+        linkmlNotImported.value = true;
+        return;
+      }
+      throw err;
+    }
   },
   { silentError: true },
 );
@@ -210,6 +223,7 @@ watch(
       dissection.value = null;
       compliance.value = null;
       linkmlModel.value = null;
+      linkmlNotImported.value = false;
       dissectionLoading.value = false;
       dissectionError.value = null;
       docError.value = null;
@@ -1240,6 +1254,11 @@ async function copyJson() {
         <FluentEmptyState
           v-else-if="loadLinkmlAction.loading.value"
           :title="pick('正在加载 LinkML 本体定义...', 'Loading LinkML schema & data instances...')"
+        />
+        <FluentEmptyState
+          v-else-if="linkmlNotImported"
+          :title="pick('尚未从 Google Drive 同步导入 LinkML 模型', 'LinkML model not imported from Google Drive')"
+          :description="pick('本地不自动生成 LinkML 模型定义文件，请前往「文档源 → Drive 同步」执行「同步 LinkML」后查看。', 'doc-tor does not generate LinkML YAML locally. Sync a valid LinkML file from Google Drive to inspect it here.')"
         />
         <FluentEmptyState
           v-else-if="loadLinkmlAction.error.value"

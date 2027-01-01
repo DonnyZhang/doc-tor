@@ -6,7 +6,7 @@ Provides standardized queries over the dynamically evolved document ontology:
 - Unified Object / ObjectSet Query (`where` filter AST, unit-aware comparisons, aggregations)
 - Unified Stateful Link Query, Multi-hop `searchAround`, Shortest Path & Kinetic Simulation
 - Unified Business Rules, Live-Evaluated Constraints & Polymorphic Path/Hierarchy/Impact Analysis
-- Domain-scoped LinkML Schema + Typed Data Instances Export
+- Imported Google Drive LinkML Package Inspection
 """
 
 from __future__ import annotations
@@ -14,7 +14,6 @@ from __future__ import annotations
 from typing import Any, NoReturn
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from doc_tor.ontology.kinetic import (
@@ -487,38 +486,6 @@ def query_domain_links(
         return _kb(request).ontology_query.query_links(scoped)
     except ValueError as exc:
         _raise_query_http_error(exc)
-
-
-@router.get("/domains/{domain_api_name}/linkml")
-def export_domain_linkml(
-    domain_api_name: str,
-    request: Request,
-    download: str | None = Query(
-        default=None,
-        description="Set 'schema' or 'data' to download raw YAML directly.",
-    ),
-) -> Any:
-    """Export a single BusinessDomain's ontology as LinkML YAML schema + typed data instances."""
-    built = _kb(request).ontology_query.export_domain_linkml(domain_api_name)
-    if built is None:
-        raise HTTPException(status_code=404, detail=f"Domain '{domain_api_name}' not found")
-    if download == "schema":
-        return Response(
-            content=built.yaml_text,
-            media_type="application/yaml; charset=utf-8",
-            headers={
-                "Content-Disposition": f'attachment; filename="{domain_api_name}.linkml.yaml"'
-            },
-        )
-    if download == "data":
-        return Response(
-            content=built.data_yaml_text,
-            media_type="application/yaml; charset=utf-8",
-            headers={
-                "Content-Disposition": f'attachment; filename="{domain_api_name}.data.yaml"'
-            },
-        )
-    return built.model_dump(mode="json")
 
 
 # ---------------------------------------------------------------------------

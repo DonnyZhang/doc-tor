@@ -12,9 +12,7 @@ from doc_tor.ontology.evolution import DynamicOntologyEngine, normalize_domain_a
 from doc_tor.ontology.extractor import OntologyExtractor
 from doc_tor.ontology.linkml import (
     LinkMLBuildResult,
-    LinkMLSchemaBuilder,
     LinkMLValidationIssue,
-    render_linkml_yaml,
     validate_linkml_schema,
 )
 from doc_tor.ontology.linkml_importer import (
@@ -55,7 +53,6 @@ __all__ = [
     "LinkMLImportError",
     "LinkMLImportResult",
     "LinkMLImporter",
-    "LinkMLSchemaBuilder",
     "LinkMLValidationIssue",
     "LinkQueryRequest",
     "ObjectQueryRequest",
@@ -76,6 +73,5 @@ __all__ = [
     "normalize_domain_api_name",
     "parse_quantity",
     "parse_where_expression",
-    "render_linkml_yaml",
     "validate_linkml_schema",
 ]

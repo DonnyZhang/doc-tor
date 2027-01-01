@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from doc_tor.models.ontology import EntityInstance, LinkStatus, OntologyType, RelationLink
-from doc_tor.pipeline import KnowledgeBase, LinkMLDriveOnlyError
+from doc_tor.pipeline import KnowledgeBase
 
 router = APIRouter(prefix="/ontology", tags=["ontology"])
 
@@ -210,40 +210,3 @@ def diff_ontology_documents(
     if report is None:
         raise HTTPException(status_code=404, detail="One or both documents not found")
     return report.model_dump(mode="json")
-
-
-@router.get("/linkml")
-def export_ontology_linkml(
-    request: Request,
-    download: str | None = Query(
-        default=None,
-        description="Set 'schema' or 'data' to download raw YAML directly.",
-    ),
-) -> Any:
-    """Export the entire knowledge base ontology as a LinkML schema + data instances list."""
-    from fastapi.responses import Response
-
-    try:
-        built = _kb(request).export_kb_linkml()
-    except LinkMLDriveOnlyError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail={"code": "linkml_drive_only_mode", "message": str(exc)},
-        ) from exc
-    if download == "schema":
-        return Response(
-            content=built.yaml_text,
-            media_type="application/yaml; charset=utf-8",
-            headers={
-                "Content-Disposition": f'attachment; filename="{built.schema_name}.linkml.yaml"'
-            },
-        )
-    if download == "data":
-        return Response(
-            content=built.data_yaml_text,
-            media_type="application/yaml; charset=utf-8",
-            headers={
-                "Content-Disposition": f'attachment; filename="{built.schema_name}.data.yaml"'
-            },
-        )
-    return built.model_dump(mode="json")

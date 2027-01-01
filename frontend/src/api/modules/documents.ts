@@ -7,7 +7,6 @@ import type {
   DocumentTagCount,
   IngestDocumentResult,
   LinkMLBuildResult,
-  LinkMLImportResult,
   ProcessingRunSummary,
 } from "@/types/api";
 
@@ -30,14 +29,6 @@ export interface IngestUrlPayload {
   tags?: string[];
   saveToDrive?: boolean;
   deferOntology?: boolean;
-}
-
-export interface ImportLinkMLPayload {
-  schema_yaml: string;
-  data_yaml?: string;
-  document_id?: string;
-  document_title?: string;
-  source_url?: string;
 }
 
 export const documentsApi = {
@@ -127,19 +118,6 @@ export const documentsApi = {
       body,
     });
   },
-  importLinkML(payload: ImportLinkMLPayload): Promise<LinkMLImportResult> {
-    const body: Record<string, unknown> = {
-      schema_yaml: payload.schema_yaml,
-      data_yaml: payload.data_yaml ?? "",
-      ...(payload.document_id?.trim() ? { document_id: payload.document_id.trim() } : {}),
-      ...(payload.document_title?.trim() ? { document_title: payload.document_title.trim() } : {}),
-      ...(payload.source_url?.trim() ? { source_url: payload.source_url.trim() } : {}),
-    };
-    return apiRequest<LinkMLImportResult>("/api/v1/documents/import-linkml", {
-      method: "POST",
-      body,
-    });
-  },
   getLogs(docId: string, runId?: string | null): Promise<DocumentLogsResponse> {
     return apiRequest<DocumentLogsResponse>(
       `/api/v1/documents/${encodeURIComponent(docId)}/logs`,
@@ -164,10 +142,9 @@ export const documentsApi = {
       `/api/v1/documents/${encodeURIComponent(docId)}/evaluate`,
     );
   },
-  getLinkML(docId: string, useLlm = false): Promise<LinkMLBuildResult> {
+  getLinkML(docId: string): Promise<LinkMLBuildResult> {
     return apiRequest<LinkMLBuildResult>(
       `/api/v1/documents/${encodeURIComponent(docId)}/linkml`,
-      { params: useLlm ? { use_llm: true } : undefined },
     );
   },
   downloadLinkMLUrl(docId: string, kind: "schema" | "data" = "schema"): string {

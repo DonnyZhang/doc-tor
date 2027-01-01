@@ -8,12 +8,7 @@ import pytest
 
 from doc_tor.models.document import Document, DocumentFormat
 from doc_tor.models.ontology import (
-    EntityInstance,
-    ExtractionResult,
     LinkStatus,
-    OntologyConstraint,
-    OntologyRule,
-    RelationLink,
 )
 from doc_tor.ontology import (
     FORBIDDEN_DOMAIN_NAMES,
@@ -21,7 +16,6 @@ from doc_tor.ontology import (
     LinkMLImporter,
     LinkMLImportError,
     LinkMLImportResult,
-    LinkMLSchemaBuilder,
     ObjectQueryRequest,
     OntologyQueryService,
     WhereFilter,
@@ -664,161 +658,6 @@ slots:
 """
         with pytest.raises(LinkMLImportError, match="validation failed"):
             importer.import_package(schema_yaml=bad_schema, data_yaml="entities: []\n")
-    finally:
-        db.close()
-
-
-def test_round_trip_linkml_schema_builder_to_importer(tmp_path: Path) -> None:
-    """Full round-trip: LinkMLSchemaBuilder().build(...) -> LinkMLImporter.import_package(...)."""
-    order_svc = EntityInstance(
-        id="e-order",
-        name="OrderService",
-        entity_type="Service",
-        summary="Core order lifecycle processor",
-        properties={
-            "支付延迟": "145ms",
-            "可用性": "99.95%",
-            "订单状态": "paid",
-            "单笔金额": "50000元",
-        },
-    )
-    risk_engine = EntityInstance(
-        id="e-risk",
-        name="RiskEngine",
-        entity_type="Service",
-        summary="Real-time fraud review service",
-        properties={"可用性": "99.99%"},
-    )
-    legacy_db = EntityInstance(
-        id="e-db",
-        name="LegacyBillingDB",
-        entity_type="Component",
-        properties={"版本": "12"},
-    )
-    extraction = ExtractionResult(
-        entities=[order_svc, risk_engine, legacy_db],
-        links=[
-            RelationLink(
-                id="lk-1",
-                source_entity_id="e-order",
-                target_entity_id="e-risk",
-                relation_type="APPROVED_BY",
-                status="conditional",
-                condition="单笔金额大于 50000 元",
-                evidence_excerpt=(
-                    "当单笔金额大于 50000 元时，OrderService 必须经由 RiskEngine 审批。"
-                ),
-            ),
-            RelationLink(
-                id="lk-2",
-                source_entity_id="e-order",
-                target_entity_id="e-db",
-                relation_type="ACCESSES",
-                status="prohibited",
-                evidence_excerpt="严禁 OrderService 直接访问 LegacyBillingDB。",
-            ),
-        ],
-        rules=[
-            OntologyRule(
-                id="r-1",
-                document_id="doc-order-rt",
-                name="高额订单风控审批",
-                rule_type="obligation",
-                modality="MUST",
-                condition="单笔金额 > 50000 元",
-                action="必须经由 RiskEngine 实时审批",
-                subject_entities=["OrderService"],
-            )
-        ],
-        constraints=[
-            OntologyConstraint(
-                id="c-1",
-                document_id="doc-order-rt",
-                name="支付延迟上限",
-                constraint_type="threshold",
-                target_entity="OrderService",
-                target_property="支付延迟",
-                operator="<=",
-                value="200ms",
-                severity="hard",
-            ),
-            OntologyConstraint(
-                id="c-2",
-                document_id="doc-order-rt",
-                name="订单状态枚举",
-                constraint_type="enum",
-                target_entity="OrderService",
-                target_property="订单状态",
-                operator="in",
-                value="pending, paid, shipped, cancelled",
-                severity="hard",
-            ),
-        ],
-    )
-
-    built = LinkMLSchemaBuilder().build(
-        title="Order & Payment Governance Spec",
-        source_id="doc-order-rt",
-        extraction=extraction,
-    )
-    assert built.valid, built.validation_issues
-
-    db, store = _make_store(tmp_path)
-    try:
-        importer = LinkMLImporter(store)
-        res = importer.import_package(
-            schema_yaml=built.yaml_text,
-            data_yaml=built.data_yaml_text,
-        )
-
-        assert res.document_id == "doc-order-rt"
-        assert res.entities_upserted == 3
-        assert res.links_upserted == 2
-        assert res.rules_upserted == 1
-        assert res.validation_warnings == []
-
-        # Helper wrapper classes from LinkMLSchemaBuilder must be skipped
-        type_names = {t.name for t in store.list_types()}
-        assert type_names == {"Component", "Service"}
-
-        svc_type = store.get_type("Service")
-        assert svc_type is not None
-        svc_props = {p.name: p for p in svc_type.properties}
-        assert svc_props["payment_latency"].max_value == 200.0
-        assert svc_props["payment_latency"].unit == "ms"
-        assert svc_props["order_status"].enum_values == ["pending", "paid", "shipped", "cancelled"]
-        assert "APPROVED_BY" in svc_type.allowed_relations
-        assert "ACCESSES" in svc_type.allowed_relations
-
-        # Flattened entity properties imported cleanly without leaking relation slots
-        imported_order = store.get_entity_by_name("OrderService")
-        assert imported_order is not None
-        assert imported_order.properties["payment_latency"] == 145.0
-        assert imported_order.properties["availability"] == 99.95
-        assert imported_order.properties["order_status"] == "paid"
-        assert "approved_by" not in imported_order.properties
-        assert "accesses" not in imported_order.properties
-
-        # Stateful links & statuses preserved
-        imported_links = {lk.relation_type: lk for lk in store.list_links()}
-        assert imported_links["APPROVED_BY"].status == "conditional"
-        assert imported_links["ACCESSES"].status == "prohibited"
-
-        # Class-level rule recovered
-        imported_rules = store.list_rules(document_id="doc-order-rt")
-        assert len(imported_rules) == 1
-        assert imported_rules[0].name == "高额订单风控审批"
-        assert imported_rules[0].modality == "must"
-
-        # Re-importing the exact same round-trip output is idempotent
-        res2 = importer.import_package(
-            schema_yaml=built.yaml_text,
-            data_yaml=built.data_yaml_text,
-        )
-        assert res2.entities_merged == 3
-        assert len(store.list_entities()) == 3
-        assert len(store.list_links()) == 2
-        assert len(store.list_rules(document_id="doc-order-rt")) == 1
     finally:
         db.close()
 

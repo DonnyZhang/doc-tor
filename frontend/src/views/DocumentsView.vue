@@ -8,7 +8,6 @@ import DocumentIngestDrawer from "@/components/documents/DocumentIngestDrawer.vu
 import DocumentLogsDrawer from "@/components/documents/DocumentLogsDrawer.vue";
 import DocumentRunsList from "@/components/documents/DocumentRunsList.vue";
 import DriveSyncPanel from "@/components/documents/DriveSyncPanel.vue";
-import LinkMLImportDrawer from "@/components/documents/LinkMLImportDrawer.vue";
 import OntologyDiffPanel from "@/components/documents/OntologyDiffPanel.vue";
 import ShareCaptureBanner from "@/components/documents/ShareCaptureBanner.vue";
 import FluentBadge from "@/components/ui/FluentBadge.vue";
@@ -51,10 +50,6 @@ const editOpen = ref(false);
 const editTarget = ref<DocumentItem | null>(null);
 const logsOpen = ref(false);
 const logsTarget = ref<{ docId?: string; runId?: string; title: string }>({ title: "" });
-const linkmlDrawerOpen = ref(false);
-const linkmlDocId = ref("");
-const linkmlDocTitle = ref("");
-const linkmlWatchId = ref("");
 const deletingDocId = ref<string | null>(null);
 
 const visibleSourceDocs = computed(() =>
@@ -139,17 +134,6 @@ async function handleShareIngested() {
     ontologyStore.fetchAll(),
     wikiStore.fetchAll(),
   ]);
-}
-
-function openLinkMLImport(target?: {
-  docId?: string;
-  title?: string;
-  watchId?: string;
-}) {
-  linkmlDocId.value = target?.docId ?? "";
-  linkmlDocTitle.value = target?.title ?? "";
-  linkmlWatchId.value = target?.watchId ?? driveStore.activeWatchId ?? "";
-  linkmlDrawerOpen.value = true;
 }
 
 function openDissect(doc: { id: string; title: string }) { dissectTarget.value = { id: doc.id, title: doc.title }; dissectOpen.value = true; }
@@ -322,7 +306,6 @@ onMounted(() => {
       <DriveSyncPanel
         @dissect="openDissect"
         @logs="openDriveLogs"
-        @open-linkml-import="openLinkMLImport"
       />
     </section>
 
@@ -337,14 +320,6 @@ onMounted(() => {
     <DocumentIngestDrawer
       v-model:open="ingestOpen"
       @ingested="refreshAll"
-      @open-linkml-import="openLinkMLImport()"
-    />
-    <LinkMLImportDrawer
-      v-model:open="linkmlDrawerOpen"
-      :initial-document-id="linkmlDocId"
-      :initial-document-title="linkmlDocTitle"
-      :watch-id="linkmlWatchId"
-      @imported="refreshAll"
     />
     <DocumentDissectDrawer v-model:open="dissectOpen" :document-id="dissectTarget?.id ?? null" :document-title="dissectTarget?.title ?? ''" />
     <DocumentEditDrawer v-model:open="editOpen" :document="editTarget" @saved="refreshAll" />

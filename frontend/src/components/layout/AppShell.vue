@@ -5,7 +5,6 @@ import AccountMenuTrigger from "@/components/auth/AccountMenuTrigger.vue";
 import AccountStorageDrawer from "@/components/auth/AccountStorageDrawer.vue";
 import DriveOnboardingDrawer from "@/components/auth/DriveOnboardingDrawer.vue";
 import DocumentIngestDrawer from "@/components/documents/DocumentIngestDrawer.vue";
-import LinkMLImportDrawer from "@/components/documents/LinkMLImportDrawer.vue";
 import GlobalSearchDrawer from "@/components/layout/GlobalSearchDrawer.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
 import FluentToastHost from "@/components/ui/FluentToastHost.vue";
@@ -32,7 +31,6 @@ const convStore = useConversationsStore();
 
 const searchOpen = ref(false);
 const ingestOpen = ref(false);
-const linkmlDrawerOpen = ref(false);
 const moreSheetOpen = ref(false);
 const isMobileViewport = ref(false);
 const mainRef = ref<HTMLElement | null>(null);
@@ -565,11 +563,6 @@ onBeforeUnmount(() => {
     <DocumentIngestDrawer
       v-model:open="ingestOpen"
       @ingested="refreshWorkspace"
-      @open-linkml-import="linkmlDrawerOpen = true"
-    />
-    <LinkMLImportDrawer
-      v-model:open="linkmlDrawerOpen"
-      @imported="refreshWorkspace"
     />
     <GlobalSearchDrawer v-model:open="searchOpen" />
     <DriveOnboardingDrawer @configured="refreshWorkspace" />

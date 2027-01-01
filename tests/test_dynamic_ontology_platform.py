@@ -249,12 +249,7 @@ def test_palantir_v2_rest_api_and_mcp_http_and_stdio(tmp_path: Path) -> None:
         assert cons_body["total_count"] >= 1
         assert "evaluation_counts" in cons_body
 
-        # 7. Domain-scoped LinkML YAML export
-        linkml_resp = client.get("/api/v2/ontologies/domains/service_architecture/linkml")
-        assert linkml_resp.status_code == 200
-        assert linkml_resp.json()["valid"] is True
-
-        # 8. Standard MCP JSON-RPC 2.0 over HTTP (`POST /mcp`)
+        # 7. Standard MCP JSON-RPC 2.0 over HTTP (`POST /mcp`)
         mcp_init = client.post(
             "/mcp",
             json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
@@ -294,18 +289,6 @@ def test_palantir_v2_rest_api_and_mcp_http_and_stdio(tmp_path: Path) -> None:
         assert mcp_call.status_code == 200
         structured = mcp_call.json()["result"]["structuredContent"]
         assert structured["total_count"] >= 1
-
-        mcp_res = client.post(
-            "/mcp",
-            json={
-                "jsonrpc": "2.0",
-                "id": 4,
-                "method": "resources/read",
-                "params": {"uri": "ontology://linkml"},
-            },
-        )
-        assert mcp_res.status_code == 200
-        assert "DocumentOntologyModel" in mcp_res.json()["result"]["contents"][0]["text"]
 
     # 9. Verify stdio MCP transport (`run_stdio_mcp_server`)
     kb = KnowledgeBase(settings)

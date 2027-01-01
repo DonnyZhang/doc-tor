@@ -70,8 +70,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "Document-driven Dynamic Ontology Engine (Palantir OSDK v2-inspired): "
             "automatically extracts and evolves BusinessDomains, ObjectTypes, LinkTypes, "
             "Rules, and Constraints from knowledge base documents, exposing unified standard "
-            "REST Query DSL (/api/v2/ontologies), MCP Streamable HTTP (/mcp), LinkML export, "
-            "and RAG/Wiki."
+            "REST Query DSL (/api/v2/ontologies), MCP Streamable HTTP (/mcp), "
+            "Google Drive LinkML sync & import, and RAG/Wiki."
         ),
         lifespan=lifespan,
     )

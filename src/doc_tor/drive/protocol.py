@@ -11,8 +11,9 @@ import yaml
 TASK_LIST_FILENAME = "task-list.json"
 TASK_LIST_FILENAMES: tuple[str, ...] = ("task-list.json", "task_list.json")
 LINKML_ARTIFACT_REJECT_MESSAGE = (
-    "检测到 LinkML YAML 格式文件，该文件属于处理后的结果文件，"
-    "不能作为待处理原文档上传或处理，请使用 LinkML 导入功能。"
+    "检测到 LinkML YAML 格式文件，该文件属于本体模型定义文件，"
+    "不能作为待处理原文档上传或处理；请将其放入 Google Drive 同步目录"
+    "并执行「同步 LinkML」导入本地数据库。"
 )
 
 YamlArtifactKind = Literal[

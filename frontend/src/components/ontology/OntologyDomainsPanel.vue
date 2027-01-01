@@ -20,7 +20,6 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: "select-domain", apiName: string): void;
-  (e: "export-domain-linkml", domain: BusinessDomainRecord): void;
   (e: "refresh"): void;
 }>();
 
@@ -337,14 +336,6 @@ const columns = computed<DataListColumn[]>(() => [
             @click="toggleLockAction.run(item)"
           >
             {{ item.locked ? pick("解锁", "Unlock") : pick("锁定", "Lock") }}
-          </FluentButton>
-          <FluentButton
-            type="button"
-            size="sm"
-            appearance="subtle"
-            @click="emit('export-domain-linkml', item)"
-          >
-            LinkML
           </FluentButton>
         </div>
       </template>

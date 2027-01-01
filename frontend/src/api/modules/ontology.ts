@@ -8,7 +8,6 @@ import type {
   EntityInstance,
   EntityNeighborsResponse,
   EntityTimelineResponse,
-  LinkMLBuildResult,
   LinkTypeView,
   ObjectSetPipelineResponse,
   ObjectSetStep,
@@ -166,12 +165,6 @@ export const ontologyApi = {
       params: { base_doc_id: baseDocId, target_doc_id: targetDocId },
     });
   },
-  exportLinkML(): Promise<LinkMLBuildResult> {
-    return apiRequest<LinkMLBuildResult>("/api/v1/ontology/linkml");
-  },
-  downloadLinkMLUrl(kind: "schema" | "data" = "schema"): string {
-    return `/api/v1/ontology/linkml?download=${kind}`;
-  },
 
   /* ---------- Palantir OSDK v2 Unified Dynamic Ontology APIs ---------- */
 
@@ -298,13 +291,5 @@ export const ontologyApi = {
       method: "POST",
       body: { use_llm: useLlm, reextract },
     });
-  },
-  exportDomainLinkML(domainApiName: string): Promise<LinkMLBuildResult> {
-    return apiRequest<LinkMLBuildResult>(
-      `/api/v2/ontologies/domains/${encodeURIComponent(domainApiName)}/linkml`,
-    );
-  },
-  downloadDomainLinkMLUrl(domainApiName: string, kind: "schema" | "data" = "schema"): string {
-    return `/api/v2/ontologies/domains/${encodeURIComponent(domainApiName)}/linkml?download=${kind}`;
   },
 };

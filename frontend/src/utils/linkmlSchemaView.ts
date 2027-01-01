@@ -111,7 +111,7 @@ export interface SchemaRuleItem {
 }
 
 export interface LinkMLSchemaView {
-  schemaSource: "imported" | "generated" | "unknown";
+  schemaSource: "imported" | "extracted" | "unknown";
   hasImportedLinkml: boolean;
   classes: SchemaClassItem[];
   domainClasses: SchemaClassItem[];
@@ -1015,14 +1015,14 @@ export function buildLinkMLSchemaView(
 ): LinkMLSchemaView {
   const schemaDict = asRecord(linkmlModel?.schema_dict);
 
-  const schemaSource: "imported" | "generated" | "unknown" =
+  const schemaSource: "imported" | "extracted" | "unknown" =
     linkmlModel?.schema_source === "imported" ||
     dissection?.schema_source === "imported_linkml" ||
     dissection?.has_imported_linkml === true ||
     Boolean(dissection?.summary?.has_imported_linkml)
       ? "imported"
-      : linkmlModel?.schema_source === "generated" || dissection?.schema_source === "extracted"
-        ? "generated"
+      : dissection?.schema_source === "extracted"
+        ? "extracted"
         : "unknown";
 
   const enums = mergeEnums(

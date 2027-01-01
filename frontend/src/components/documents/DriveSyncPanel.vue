@@ -17,7 +17,6 @@ import { isInsideLinkMLDir, isTaskListFile } from "@/utils/linkmlDetect";
 const emit = defineEmits<{
   (e: "dissect", target: { id: string; title: string }): void;
   (e: "logs", target: { docId?: string; runId?: string; title: string }): void;
-  (e: "openLinkmlImport", target?: { docId?: string; title?: string; watchId?: string }): void;
 }>();
 
 type StatusTone = "success" | "brand" | "info" | "warning" | "danger" | "neutral";
@@ -845,15 +844,6 @@ onBeforeUnmount(() => {
           @click="syncLinkMLAction.run()"
         >
           {{ pick("同步 LinkML", "Sync LinkML") }}
-        </FluentButton>
-        <FluentButton
-          id="btn-drive-import-linkml"
-          type="button"
-          appearance="subtle"
-          size="sm"
-          @click="emit('openLinkmlImport', { watchId: driveStore.activeWatchId || undefined })"
-        >
-          {{ pick("手动导入", "Manual Import") }}
         </FluentButton>
         <FluentButton
           id="btn-drive-scan"

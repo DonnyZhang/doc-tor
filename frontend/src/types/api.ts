@@ -658,7 +658,7 @@ export interface LinkMLBuildResult {
   stats: Record<string, number>;
   valid: boolean;
   validation_issues: LinkMLValidationIssue[];
-  schema_source?: "imported" | "generated" | string;
+  schema_source?: "imported" | string;
 }
 
 /* ---------- Palantir OSDK v2 Dynamic Ontology Query Types ---------- */
