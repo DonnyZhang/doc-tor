@@ -639,6 +639,16 @@ class DriveSyncService:
                     return job_obj, entry.get("thread")
         return None, None
 
+    def _reload_persisted_drive_oauth(self) -> None:
+        """动态热加载持久化 .doc-tor/drive_oauth.json，使长运行 MCP/CLI 会话免重启感知新授权。"""
+        settings = getattr(self.kb, "settings", None)
+        data_dir = getattr(settings, "data_dir", None)
+        if settings is None or data_dir is None:
+            return
+        from doc_tor.drive.oauth import DriveOAuthManager
+
+        DriveOAuthManager(Path(data_dir)).apply_to_settings(settings)
+
     def _provider_for(
         self,
         provider: str,
@@ -648,6 +658,7 @@ class DriveSyncService:
     ) -> DriveFolderProvider:
         from doc_tor.storage.drive_providers import resolve_drive_provider
 
+        self._reload_persisted_drive_oauth()
         token = (access_token or "").strip() or None
         if self._resolve_provider is None or self._resolve_provider is resolve_drive_provider:
             return resolve_drive_provider(
@@ -4860,6 +4871,7 @@ class DriveSyncService:
     # ------------------------------------------------------------------
 
     def _has_configured_drive_credentials(self) -> bool:
+        self._reload_persisted_drive_oauth()
         settings = self.kb.settings
         return any(
             bool(getattr(settings, attr, None))

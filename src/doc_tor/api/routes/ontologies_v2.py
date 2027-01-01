@@ -265,13 +265,17 @@ def assign_document_to_domain(
 def list_object_types(
     request: Request,
     domain: str | None = Query(default=None),
+    include_subdomains: bool = Query(default=True),
     q: str | None = Query(default=None),
     document_id: str | None = Query(default=None),
 ) -> dict[str, Any]:
     """List dynamically evolved Palantir-style ObjectTypes with live instance counts."""
     kb = _kb(request)
     items = kb.ontology_query.list_object_types(
-        domain=domain, query=q, document_id=document_id
+        domain=domain,
+        include_subdomains=include_subdomains,
+        query=q,
+        document_id=document_id,
     )
     return {
         "ontology_revision": kb.graph_store.get_ontology_revision(),
@@ -312,6 +316,7 @@ def update_object_type(
 def list_link_types(
     request: Request,
     domain: str | None = Query(default=None),
+    include_subdomains: bool = Query(default=True),
     source_type: str | None = Query(default=None),
     target_type: str | None = Query(default=None),
     status: str | None = Query(default=None),
@@ -321,6 +326,7 @@ def list_link_types(
     kb = _kb(request)
     items = kb.ontology_query.list_link_types(
         domain=domain,
+        include_subdomains=include_subdomains,
         source_type=source_type,
         target_type=target_type,
         status=status,
@@ -741,11 +747,13 @@ def query_relational_table_rows(
 def list_action_types(
     request: Request,
     domain: str | None = Query(default=None),
+    include_subdomains: bool = Query(default=True),
     document_id: str | None = Query(default=None),
 ) -> dict[str, Any]:
     """列出 Palantir 动力学层的动作类型（ActionTypes）定义。"""
     return _kb(request).ontology_query.list_action_types(
         domain=domain,
+        include_subdomains=include_subdomains,
         document_id=document_id,
     )
 
@@ -754,11 +762,13 @@ def list_action_types(
 def list_functions(
     request: Request,
     domain: str | None = Query(default=None),
+    include_subdomains: bool = Query(default=True),
     document_id: str | None = Query(default=None),
 ) -> dict[str, Any]:
     """列出 Palantir 动力学层的计算函数（Functions）定义。"""
     return _kb(request).ontology_query.list_functions(
         domain=domain,
+        include_subdomains=include_subdomains,
         document_id=document_id,
     )
 

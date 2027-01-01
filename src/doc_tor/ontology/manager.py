@@ -460,6 +460,11 @@ class OntologyManager:
             }
         )
         self.graph_store.upsert_entity(updated_target)
+        if merged_type != target.entity_type:
+            with self.graph_store.db.lock, self.graph_store.db.conn:
+                self.graph_store.relational.refresh_links_for_entity_unlocked(
+                    self.graph_store.db.conn, target.id
+                )
 
         rewired_links = 0
         for lk in source_links:

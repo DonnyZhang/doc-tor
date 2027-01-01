@@ -29,6 +29,7 @@ from doc_tor.models.document import Document
 from doc_tor.models.ontology import (
     BusinessDomain,
     DocumentDomainLink,
+    DomainLink,
     EntityInstance,
     ExtractionResult,
     LinkStatus,
@@ -2830,6 +2831,146 @@ class DynamicOntologyEngine:
                         update={"domain_api_names": rewritten, "version": lt.version + 1}
                     )
                 )
+
+        # 重写 Interface、ValueType、ActionType、Function 的业务域归属
+        for iface in self.graph_store.list_interfaces():
+            if source_api_name in iface.domain_api_names or iface.domain == source_api_name:
+                rewritten = sorted(
+                    _merge_unique(
+                        [d for d in iface.domain_api_names if d != source_api_name],
+                        [target_api_name],
+                    )
+                )
+                self.graph_store.upsert_interface(
+                    iface.model_copy(
+                        update={
+                            "domain": (
+                                target_api_name
+                                if iface.domain == source_api_name
+                                else iface.domain
+                            ),
+                            "domain_api_names": rewritten,
+                            "version": iface.version + 1,
+                        }
+                    )
+                )
+        for vt in self.graph_store.list_value_types():
+            if source_api_name in vt.domain_api_names or vt.domain == source_api_name:
+                rewritten = sorted(
+                    _merge_unique(
+                        [d for d in vt.domain_api_names if d != source_api_name],
+                        [target_api_name],
+                    )
+                )
+                self.graph_store.upsert_value_type(
+                    vt.model_copy(
+                        update={
+                            "domain": (
+                                target_api_name if vt.domain == source_api_name else vt.domain
+                            ),
+                            "domain_api_names": rewritten,
+                            "version": vt.version + 1,
+                        }
+                    )
+                )
+        for act in self.graph_store.list_action_types():
+            if source_api_name in act.domain_api_names:
+                rewritten = sorted(
+                    _merge_unique(
+                        [d for d in act.domain_api_names if d != source_api_name],
+                        [target_api_name],
+                    )
+                )
+                self.graph_store.upsert_action_type(
+                    act.model_copy(
+                        update={"domain_api_names": rewritten, "version": act.version + 1}
+                    )
+                )
+        for fn in self.graph_store.list_functions():
+            if source_api_name in fn.domain_api_names:
+                rewritten = sorted(
+                    _merge_unique(
+                        [d for d in fn.domain_api_names if d != source_api_name],
+                        [target_api_name],
+                    )
+                )
+                self.graph_store.upsert_function(
+                    fn.model_copy(
+                        update={"domain_api_names": rewritten, "version": fn.version + 1}
+                    )
+                )
+
+        # 重挂源业务域的上下级与横向域关系（在删除源域触发级联删除前迁移）
+        tgt_ancestors = set(
+            self.graph_store.get_domain_ancestors(target_api_name, include_self=True)
+        )
+        tgt_descendants = self.graph_store.get_domain_descendants(
+            target_api_name, include_self=True
+        )
+        for dl in self.graph_store.list_domain_links(domain_api_name=source_api_name):
+            new_src = (
+                target_api_name
+                if dl.source_domain_api_name == source_api_name
+                else dl.source_domain_api_name
+            )
+            new_tgt = (
+                target_api_name
+                if dl.target_domain_api_name == source_api_name
+                else dl.target_domain_api_name
+            )
+            if not new_src or not new_tgt or new_src == new_tgt:
+                continue
+            # 防止重挂 SUB_DOMAIN_OF 引入环
+            if dl.relation_type == "SUB_DOMAIN_OF":
+                if new_src == target_api_name and new_tgt in tgt_descendants:
+                    continue
+                if new_tgt == target_api_name and new_src in tgt_ancestors:
+                    continue
+            self.graph_store.upsert_domain_link(
+                DomainLink(
+                    source_domain_api_name=new_src,
+                    relation_type=dl.relation_type,
+                    target_domain_api_name=new_tgt,
+                    description=dl.description,
+                    source_doc_ids=list(dl.source_doc_ids),
+                )
+            )
+
+        # 重挂原属于源域的子域与层级路径
+        all_doms = self.graph_store.list_domains()
+        dom_display_by_api = {d.api_name: d.display_name for d in all_doms}
+        dom_display_by_api[target_api_name] = merged.display_name
+        tgt_path_prefix = list(merged.path_api_names or [target_api_name])
+        for dom in all_doms:
+            if dom.api_name in {source_api_name, target_api_name}:
+                continue
+            parent_changed = dom.parent_api_name == source_api_name
+            path_changed = source_api_name in dom.path_api_names
+            if not parent_changed and not path_changed:
+                continue
+            new_parent = target_api_name if parent_changed else dom.parent_api_name
+            if new_parent == dom.api_name or new_parent in self.graph_store.get_domain_descendants(
+                dom.api_name, include_self=True
+            ):
+                new_parent = ""
+            if path_changed:
+                idx = dom.path_api_names.index(source_api_name)
+                tail = [p for p in dom.path_api_names[idx + 1 :] if p != target_api_name]
+                new_path = _merge_unique(tgt_path_prefix, tail)
+            else:
+                new_path = _merge_unique(tgt_path_prefix, [dom.api_name])
+            new_hpath = "-".join(dom_display_by_api.get(p, p) for p in new_path)
+            self.graph_store.upsert_domain(
+                dom.model_copy(
+                    update={
+                        "parent_api_name": new_parent,
+                        "path_api_names": new_path,
+                        "hierarchy_path": new_hpath,
+                        "level": max(0, len(new_path) - 1),
+                        "version": dom.version + 1,
+                    }
+                )
+            )
 
         self.graph_store.delete_domain(source_api_name)
         rev = self.graph_store.bump_ontology_revision()

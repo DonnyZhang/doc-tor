@@ -632,6 +632,9 @@ class OntologyGraphStore:
                 ),
             )
             self.relational.ensure_object_table_unlocked(self.db.conn, normalized)
+            self.relational.sync_descendant_object_tables_unlocked(
+                self.db.conn, parent_type_name=normalized.name
+            )
             self._invalidate_cache()
         return normalized
 
@@ -655,7 +658,10 @@ class OntologyGraphStore:
 
     def upsert_interface(self, interface: OntologyInterface) -> OntologyInterface:
         persisted = self.db.upsert_interface(interface)
-        with self.db.lock:
+        with self.db.lock, self.db.conn:
+            self.relational.sync_descendant_object_tables_unlocked(
+                self.db.conn, interface_name=persisted.name
+            )
             self._invalidate_cache()
         return persisted
 
@@ -780,6 +786,42 @@ class OntologyGraphStore:
 
     def delete_domain(self, api_name: str) -> bool:
         with self.db.lock, self.db.conn:
+            parent_row = self.db.conn.execute(
+                "SELECT parent_api_name FROM ontology_domains WHERE api_name = ?",
+                (api_name,),
+            ).fetchone()
+            grandparent = (
+                str(parent_row["parent_api_name"])
+                if parent_row is not None and parent_row["parent_api_name"]
+                else ""
+            )
+            if grandparent == api_name:
+                grandparent = ""
+            # 清理直接子域指向已删除域的悬挂 parent_api_name，并同步修正 path_api_names/level
+            child_rows = self.db.conn.execute(
+                "SELECT api_name, path_api_names_json, hierarchy_path "
+                "FROM ontology_domains WHERE parent_api_name = ?",
+                (api_name,),
+            ).fetchall()
+            now_iso = utc_now().isoformat()
+            for crow in child_rows:
+                old_path = list(json.loads(crow["path_api_names_json"] or "[]"))
+                new_path = [p for p in old_path if p != api_name] or [str(crow["api_name"])]
+                new_level = max(0, len(new_path) - 1)
+                self.db.conn.execute(
+                    """
+                    UPDATE ontology_domains
+                    SET parent_api_name = ?, path_api_names_json = ?, level = ?, updated_at = ?
+                    WHERE api_name = ?
+                    """,
+                    (
+                        grandparent,
+                        json.dumps(new_path, ensure_ascii=False),
+                        new_level,
+                        now_iso,
+                        str(crow["api_name"]),
+                    ),
+                )
             cur = self.db.conn.execute(
                 "DELETE FROM ontology_domains WHERE api_name = ?", (api_name,)
             )
@@ -967,6 +1009,9 @@ class OntologyGraphStore:
                         now.isoformat(),
                     ),
                 )
+            self.relational.refresh_object_domains_for_documents_unlocked(
+                self.db.conn, [document_id]
+            )
             self._invalidate_cache()
         return self.get_document_domains(document_id)
 
@@ -1036,6 +1081,11 @@ class OntologyGraphStore:
                 "DELETE FROM document_domains WHERE domain_api_name = ?",
                 (source_domain,),
             )
+            moved_doc_ids = [str(r["document_id"]) for r in rows]
+            if moved_doc_ids:
+                self.relational.refresh_object_domains_for_documents_unlocked(
+                    self.db.conn, moved_doc_ids
+                )
             self._invalidate_cache()
         return len(rows)
 
@@ -1125,7 +1175,10 @@ class OntologyGraphStore:
             cur = self.db.conn.execute(
                 "DELETE FROM ontology_link_types WHERE api_name = ?", (api_name,)
             )
-            return cur.rowcount > 0
+            deleted = cur.rowcount > 0
+            if deleted:
+                self._invalidate_cache()
+            return deleted
 
     # -- Dynamic Ontology Evolution Log & Revision Counter --
 
@@ -1585,6 +1638,8 @@ class OntologyGraphStore:
                     self.db.conn, entity_id, entity_type=existing.entity_type
                 )
             self.relational.upsert_object_row_unlocked(self.db.conn, updated_entity)
+            if new_type != existing.entity_type:
+                self.relational.refresh_links_for_entity_unlocked(self.db.conn, entity_id)
             self._invalidate_cache()
             return updated_entity
 
@@ -2545,6 +2600,7 @@ class OntologyGraphStore:
             vt_cleanup = self.db._cleanup_value_types_for_document_unlocked(doc_id)
             act_cleanup = self.db._cleanup_action_types_for_document_unlocked(doc_id)
             fn_cleanup = self.db._cleanup_functions_for_document_unlocked(doc_id)
+            dl_cleanup = self.db._cleanup_domain_links_for_document_unlocked(doc_id)
 
             if deleted_links or deleted_entities or updated_entities:
                 self.relational.refresh_all_row_counts_unlocked(self.db.conn)
@@ -2562,6 +2618,8 @@ class OntologyGraphStore:
                 or act_cleanup["updated"]
                 or fn_cleanup["deleted"]
                 or fn_cleanup["updated"]
+                or dl_cleanup["deleted"]
+                or dl_cleanup["updated"]
             ):
                 self._invalidate_cache()
 

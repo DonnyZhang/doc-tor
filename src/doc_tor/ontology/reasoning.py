@@ -2392,6 +2392,26 @@ class OntologySchemaReasoner:
                 t.model_dump(mode="json")
                 for t in self.graph_store.relational.list_link_tables()
             ]
+            # 当指定 domain 或 document_id 过滤时，按域（含后代子域）与文档范围过滤物理表清单
+            if dom_set or doc_clean:
+                scoped_ot_names = set(
+                    self._active_object_types(
+                        idx,
+                        domain=domain,
+                        document_id=doc_clean or None,
+                        include_seed_defaults=True,
+                    ).keys()
+                )
+                scoped_lt_names = {
+                    api
+                    for api, lt in idx.link_types.items()
+                    if (not dom_set or bool(dom_set & {d.lower() for d in lt["domains"]}))
+                    and (not doc_clean or doc_clean in lt["source_doc_ids"])
+                }
+                obj_tbls = [t for t in obj_tbls if t["ontology_name"] in scoped_ot_names]
+                lnk_tbls = [
+                    t for t in lnk_tbls if t["ontology_name"].upper() in scoped_lt_names
+                ]
             if focus_ot_name:
                 obj_tbls = [t for t in obj_tbls if t["ontology_name"] == focus_ot_name]
             if focus_lt_name:
@@ -3858,45 +3878,52 @@ class OntologySchemaReasoner:
         """Return Palantir Ontology Manager health, coverage, links, ValueTypes, and conflicts."""
         idx = self._get_index()
         dom_low = (domain or "").strip().lower()
+        dom_set = self._domain_filter_set(domain)
 
         scoped_ots = self._active_object_types(idx, domain=domain, include_seed_defaults=False)
         scoped_ifaces = self._active_interfaces(idx, domain=domain)
         scoped_link_types = {
             api: lt
             for api, lt in idx.link_types.items()
-            if not dom_low or dom_low in [d.lower() for d in lt["domains"]]
+            if not dom_set or bool(dom_set & {d.lower() for d in lt["domains"]})
         }
         scoped_value_types = {
             vt_name: vt
             for vt_name, vt in idx.value_types.items()
-            if not dom_low or dom_low in [d.lower() for d in vt["domains"]]
+            if not dom_set or bool(dom_set & {d.lower() for d in vt["domains"]})
         }
         scoped_pkgs = [
-            p for p in idx.packages if not dom_low or dom_low in [d.lower() for d in p["domains"]]
+            p
+            for p in idx.packages
+            if not dom_set or bool(dom_set & {d.lower() for d in p["domains"]})
         ]
-        scoped_doc_ids = (
-            set(idx.domain_to_docs.get(domain.strip(), set()))
-            if domain and domain.strip()
-            else set(idx.doc_titles.keys())
-        )
+        if dom_set:
+            scoped_doc_ids = {
+                did
+                for d_api, dids in idx.domain_to_docs.items()
+                if d_api.lower() in dom_set
+                for did in dids
+            }
+        else:
+            scoped_doc_ids = set(idx.doc_titles.keys())
         scoped_rules = [
             r
             for r in idx.rules
-            if not dom_low
-            or dom_low in [d.lower() for d in idx.doc_to_domains.get(r.document_id, [])]
+            if not dom_set
+            or bool(dom_set & {d.lower() for d in idx.doc_to_domains.get(r.document_id, [])})
         ]
         scoped_constraints = [
             c
             for c in idx.constraints
-            if not dom_low
-            or dom_low in [d.lower() for d in idx.doc_to_domains.get(c.document_id, [])]
+            if not dom_set
+            or bool(dom_set & {d.lower() for d in idx.doc_to_domains.get(c.document_id, [])})
         ]
         scoped_entities = [
             e
             for e in idx.entities
-            if not dom_low
+            if not dom_set
             or any(
-                dom_low == d.lower()
+                d.lower() in dom_set
                 for did in e.source_doc_ids
                 for d in idx.doc_to_domains.get(did, [])
             )
@@ -3905,7 +3932,7 @@ class OntologySchemaReasoner:
         scoped_instance_links = [
             lk
             for lk in idx.instance_links
-            if not dom_low
+            if not dom_set
             or lk.source_entity_id in scoped_ent_ids
             or lk.target_entity_id in scoped_ent_ids
         ]
@@ -3959,10 +3986,10 @@ class OntologySchemaReasoner:
             if not (vt["description"] or "").strip()
         )
 
-        # Domain coverage breakdown (unified flat counts)
+        # Domain coverage breakdown (unified flat counts; expands descendants when scoped)
         domain_coverage: list[dict[str, Any]] = []
         target_domains = [
-            d for d in idx.domains.values() if not dom_low or d.api_name.lower() == dom_low
+            d for d in idx.domains.values() if not dom_set or d.api_name.lower() in dom_set
         ]
         for dom in sorted(target_domains, key=lambda d: d.api_name):
             d_api = dom.api_name

@@ -15,13 +15,20 @@ from doc_tor.drive.oauth import OAUTH_FILENAME
 from doc_tor.mcp.server import OntologyMCPServer
 from doc_tor.models.document import Document
 from doc_tor.models.ontology import (
+    BusinessDomain,
+    DomainLink,
     EntityInstance,
     LinkTypeDefinition,
+    OntologyActionType,
+    OntologyInterface,
     OntologyType,
     PropertySpec,
     RelationLink,
 )
-from doc_tor.ontology.linkml_importer import LinkMLImporter
+from doc_tor.ontology.linkml_importer import (
+    LinkMLImporter,
+    _split_domain_hierarchy_segments,
+)
 from doc_tor.ontology.query import (
     ConstraintQueryRequest,
     DomainQueryRequest,
@@ -745,5 +752,475 @@ def test_cli_open_kb_autoloads_persisted_drive_oauth(tmp_path: Path, monkeypatch
         assert kb.settings.drive_refresh_token == "persisted-refresh-token"
         assert kb.settings.drive_client_id == "persisted-client-id"
         assert kb.settings.drive_client_secret == "persisted-client-secret"
+    finally:
+        kb.close()
+
+    # 验证长运行进程（如 stdio MCP）在启动后才落盘 drive_oauth.json 时可动态热加载
+    late_dir = tmp_path / ".doc-tor-late"
+    kb_late = _open_kb(data_dir=late_dir, wiki_dir=wiki_dir)
+    try:
+        assert kb_late.drive._has_configured_drive_credentials() is False
+        (late_dir / OAUTH_FILENAME).write_text(
+            json.dumps(
+                {
+                    "client_id": "late-client-id",
+                    "client_secret": "late-client-secret",
+                    "refresh_token": "late-refresh-token",
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        assert kb_late.drive._has_configured_drive_credentials() is True
+        assert kb_late.settings.drive_refresh_token == "late-refresh-token"
+    finally:
+        kb_late.close()
+
+
+def test_action_params_pk_identity_partial_evolution_and_locked_warning(tmp_path: Path) -> None:
+    """回归校验：动作参数持久化、主键/MCP ID 归并、部分演进保真、状态变更递增版本与锁定告警。"""
+    db = Database(tmp_path / "evo_regression.db")
+    db.initialize()
+    try:
+        store = OntologyGraphStore(db)
+        importer = LinkMLImporter(store)
+
+        d1 = _make_doc("doc-e1", "数据库架构 v1")
+        d2 = _make_doc("doc-e2", "数据库架构 v2")
+        db.upsert_document(d1)
+        db.upsert_document(d2)
+
+        schema_v1 = """
+id: https://example.org/db/v1
+name: db_v1
+prefixes:
+  linkml: https://w3id.org/linkml/
+imports:
+  - linkml:types
+annotations:
+  business_domains:
+    - "IT技术-DevOps-CI/CD-流水线"
+  ontology_actions:
+    - name: EnableGraphExtension
+      display_name: "启用图扩展"
+      target_object_types: ["DatabaseServer"]
+      effect: "启用扩展"
+      parameters:
+        - name: graph_name
+          type: string
+          required: true
+          description: "目标图名称"
+        - name: timeout_ms
+          value_type: integer
+classes:
+  DatabaseServer:
+    description: "核心关系型数据库"
+    annotations:
+      primary_key: server_id
+      title_property: hostname
+    attributes:
+      server_id:
+        range: string
+        required: true
+      hostname:
+        range: string
+      port:
+        range: integer
+        unit: "tcp_port"
+        pattern: "^[0-9]+$"
+"""
+        data_v1 = """
+objects:
+  - id: "local-pg-ref"
+    object_type: DatabaseServer
+    title: "PG Primary"
+    primary_key_value: "pg-prod-01"
+    properties:
+      hostname: "PG Primary"
+      port: 5432
+"""
+        res1 = importer.import_package(document_id=d1.id, schema_yaml=schema_v1, data_yaml=data_v1)
+        assert res1.action_types_upserted == 1
+        act = store.get_action_type("EnableGraphExtension")
+        assert act is not None
+        params_by_name = {p.name: p for p in act.parameters}
+        assert params_by_name["graph_name"].value_type == "string"
+        assert params_by_name["graph_name"].required is True
+        assert params_by_name["timeout_ms"].value_type == "integer"
+
+        # 顶层 primary_key_value 应自动填充至 server_id 与 obj_* 主键列
+        rows = store.relational.query_table_rows("DatabaseServer")["rows"]
+        assert len(rows) == 1
+        assert rows[0]["primary_key_value"] == "pg-prod-01"
+        assert rows[0]["server_id"] == "pg-prod-01"
+        orig_entity_id = rows[0]["object_id"]
+
+        # 1. 通过既有 MCP entity_id 改名重导，应归并而非新建重复实体
+        data_by_id = f"""
+objects:
+  - id: "{orig_entity_id}"
+    object_type: DatabaseServer
+    name: "PG Primary Renamed"
+    properties:
+      port: 5433
+"""
+        res_id = importer.import_package(
+            document_id=d2.id, schema_yaml=schema_v1, data_yaml=data_by_id
+        )
+        assert res_id.entities_merged == 1
+        rows_after_id = store.relational.query_table_rows("DatabaseServer")["rows"]
+        assert len(rows_after_id) == 1
+        assert rows_after_id[0]["port"] == 5433
+
+        # 2. 仅通过 Palantir (ObjectType, primary_key_value) 归并（无既有 UUID 且新名称）
+        data_by_pk = """
+objects:
+  - id: "other-local-ref"
+    object_type: DatabaseServer
+    name: "PG Primary Alias Via PK"
+    primary_key_value: "pg-prod-01"
+    properties:
+      port: 5434
+"""
+        res_pk = importer.import_package(
+            document_id=d2.id, schema_yaml=schema_v1, data_yaml=data_by_pk
+        )
+        assert res_pk.entities_merged == 1
+        rows_after_pk = store.relational.query_table_rows("DatabaseServer")["rows"]
+        assert len(rows_after_pk) == 1
+        assert rows_after_pk[0]["port"] == 5434
+
+        # 3. 部分 evolution_action: modify 仅修订 description 时，
+        # 不得清空既有 range/unit/pattern/required
+        schema_partial = """
+id: https://example.org/db/v2
+name: db_v2
+prefixes:
+  linkml: https://w3id.org/linkml/
+imports:
+  - linkml:types
+classes:
+  DatabaseServer:
+    annotations:
+      evolution_action: modify
+      status: deprecated
+    attributes:
+      server_id:
+        description: "修订后的服务器主键说明"
+      port:
+        description: "修订后的端口说明"
+"""
+        importer.import_package(document_id=d2.id, schema_yaml=schema_partial)
+        ot_mod = store.get_type("DatabaseServer")
+        assert ot_mod is not None and ot_mod.status == "deprecated"
+        p_sid = next(p for p in ot_mod.properties if p.name == "server_id")
+        p_port = next(p for p in ot_mod.properties if p.name == "port")
+        assert p_sid.required is True
+        assert p_port.value_type == "integer"
+        assert p_port.unit == "tcp_port"
+        assert p_port.pattern == "^[0-9]+$"
+        assert p_port.description == "修订后的端口说明"
+
+        # 4. 仅变更 status 元数据时必须递增全局 ontology_revision 并记录演化事件
+        schema_status_only = """
+id: https://example.org/db/v2
+name: db_v2
+prefixes:
+  linkml: https://w3id.org/linkml/
+imports:
+  - linkml:types
+classes:
+  DatabaseServer:
+    annotations:
+      evolution_action: modify
+      status: active
+"""
+        rev_before = store.get_ontology_revision()
+        res_st = importer.import_package(document_id=d2.id, schema_yaml=schema_status_only)
+        assert store.get_type("DatabaseServer").status == "active"
+        assert res_st.ontology_revision == rev_before + 1
+        assert len(res_st.event_ids) == 1
+
+        # 5. 已锁定 ObjectType 拒绝修改并输出告警
+        store.upsert_type(store.get_type("DatabaseServer").model_copy(update={"locked": True}))
+        res_locked = importer.import_package(document_id=d2.id, schema_yaml=schema_partial)
+        assert any("locked" in w.lower() for w in res_locked.validation_warnings)
+        assert store.get_type("DatabaseServer").status == "active"
+    finally:
+        db.close()
+
+
+def test_relational_consistency_cascade_domain_cycles_and_subdomain_queries(
+    tmp_path: Path,
+) -> None:
+    """回归校验：关联表类型指针联动、接口列级联演进、主键/域刷新、域合并/环路防护与子域穿透。"""
+    settings = Settings(data_dir=tmp_path / ".doc-tor", wiki_dir=tmp_path / "docs")
+    kb = KnowledgeBase(settings)
+    kb.initialize()
+    try:
+        store = kb.graph_store
+        importer = LinkMLImporter(store)
+        query_svc = kb.ontology_query
+
+        # 1. 段内斜杠与单英文词双语域拆分不失真
+        assert [
+            seg[0] for seg in _split_domain_hierarchy_segments("IT技术-DevOps-CI/CD-流水线")
+        ] == ["IT技术", "DevOps", "CI/CD", "流水线"]
+        assert _split_domain_hierarchy_segments("Database / 数据库") == [
+            ("Database", "Database / 数据库")
+        ]
+
+        # 2. domain_links 外部关联域不污染文档归属，且 SUB_DOMAIN_OF 环路被阻断并告警
+        d1 = _make_doc("doc-dom-1", "图扩展治理")
+        kb.db.upsert_document(d1)
+        dom_yaml = """
+id: https://example.org/dom/graph
+name: dom_graph
+prefixes:
+  linkml: https://w3id.org/linkml/
+imports:
+  - linkml:types
+annotations:
+  business_domains:
+    - "IT技术-大数据-PG 数据库-Apache AGE"
+    - api_name: alpha_dom
+      display_name: AlphaDom
+    - api_name: beta_dom
+      display_name: BetaDom
+  domain_links:
+    - source: "Apache AGE"
+      target: "金融合规"
+      relation_type: RELATED_DOMAIN
+    - source: beta_dom
+      target: alpha_dom
+      relation_type: SUB_DOMAIN_OF
+    - source: alpha_dom
+      target: beta_dom
+      relation_type: SUB_DOMAIN_OF
+  ontology_actions:
+    - name: ReindexGraph
+      target_object_types: ["GraphNode"]
+      effect: "重建图索引"
+classes:
+  GraphNode:
+    description: "图节点"
+    annotations:
+      primary_key: node_code
+      title_property: label
+    attributes:
+      node_code:
+        range: string
+      label:
+        range: string
+"""
+        dom_data = """
+entities:
+  - id: gn-1
+    name: "NodeA"
+    entity_type: GraphNode
+    properties:
+      node_code: "GN-01"
+      label: "Primary Node"
+"""
+        res = importer.import_package(document_id=d1.id, schema_yaml=dom_yaml, data_yaml=dom_data)
+        assert "apache_age" in res.domains
+        assert "finance_compliance" not in res.domains
+        assert any("Cyclic SUB_DOMAIN_OF" in w for w in res.validation_warnings)
+        assert store.get_domain("beta_dom").parent_api_name == "alpha_dom"
+        assert store.get_domain("beta_dom").level == 1
+
+        # 3. 父域穿透覆盖 list_object_types / list_action_types / get_schema(tables) / diagnose
+        assert len(query_svc.list_object_types(domain="it_technology")) >= 1
+        assert query_svc.list_action_types(domain="it_technology")["total_count"] == 1
+        assert (
+            query_svc.get_schema(domain="nonexistent_domain", kind="tables")["counts"][
+                "object_tables"
+            ]
+            == 0
+        )
+        assert (
+            query_svc.get_schema(domain="it_technology", kind="tables")["counts"]["object_tables"]
+            >= 1
+        )
+        diag = query_svc.diagnose_ontology(domain="it_technology")
+        assert diag["counts"]["object_types"] >= 1
+        assert diag["counts"]["objects"] >= 1
+        assert diag["counts"]["documents"] >= 1
+        dom_rec = query_svc.query_domains(DomainQueryRequest(domains=["it_technology"]))["data"][0]
+        assert dom_rec["subtree_object_count"] >= 1
+        assert dom_rec["subtree_document_count"] >= 1
+
+        # 4. 底层存在环路时 get_domain_hierarchy() 仍保全所有节点并报告 cycles
+        store.upsert_domain(BusinessDomain(api_name="cyc_x", display_name="CycX"))
+        store.upsert_domain(BusinessDomain(api_name="cyc_y", display_name="CycY"))
+        store.upsert_domain_link(
+            DomainLink(
+                source_domain_api_name="cyc_x",
+                relation_type="SUB_DOMAIN_OF",
+                target_domain_api_name="cyc_y",
+            )
+        )
+        store.upsert_domain_link(
+            DomainLink(
+                source_domain_api_name="cyc_y",
+                relation_type="SUB_DOMAIN_OF",
+                target_domain_api_name="cyc_x",
+            )
+        )
+        hierarchy = query_svc.get_domain_hierarchy()
+
+        def _walk_names(nodes: list[dict]) -> set[str]:
+            seen: set[str] = set()
+            for node in nodes:
+                seen.add(node["api_name"])
+                seen |= _walk_names(node.get("children") or [])
+            return seen
+
+        tree_names = _walk_names(hierarchy["tree"])
+        assert "cyc_x" in tree_names and "cyc_y" in tree_names
+        assert len(hierarchy["cycles"]) >= 1
+
+        # 5. Interface 演进新增属性级联演进实现类 obj_* 物理表；
+        #    update_entity 变更类型同步更新 lnk_* 关联表指针；
+        #    primary_key/title_property 变更与 assign_document_domain 同步回填 obj_* 行
+        store.upsert_interface(
+            OntologyInterface(
+                id="Trackable",
+                name="Trackable",
+                properties=[PropertySpec(name="track_id", value_type="string")],
+            )
+        )
+        store.upsert_type(
+            OntologyType(
+                name="EdgeRouter",
+                implements=["Trackable"],
+                primary_key="id",
+                title_property="name",
+                properties=[
+                    PropertySpec(name="router_code", value_type="string"),
+                    PropertySpec(name="router_title", value_type="string"),
+                ],
+            )
+        )
+        store.upsert_type(OntologyType(name="CoreRouter", display_name="CoreRouter"))
+        e1 = store.upsert_entity(
+            EntityInstance(
+                id="r-1",
+                name="RawR1",
+                entity_type="EdgeRouter",
+                properties={"router_code": "RT-01", "router_title": "Edge Router 01"},
+                source_doc_ids=[d1.id],
+            )
+        )
+        e2 = store.upsert_entity(
+            EntityInstance(
+                id="r-2",
+                name="RawR2",
+                entity_type="EdgeRouter",
+                properties={"router_code": "RT-02", "router_title": "Edge Router 02"},
+                source_doc_ids=[d1.id],
+            )
+        )
+        store.add_link(
+            RelationLink(
+                id="lk-r1-r2",
+                source_entity_id=e1.id,
+                relation_type="PEERS_WITH",
+                target_entity_id=e2.id,
+                source_doc_id=d1.id,
+            )
+        )
+        store.upsert_interface(
+            OntologyInterface(
+                id="Trackable",
+                name="Trackable",
+                properties=[
+                    PropertySpec(name="track_id", value_type="string"),
+                    PropertySpec(name="audit_tag", value_type="string"),
+                ],
+            )
+        )
+        assert "audit_tag" in {
+            c.column_name for c in store.relational.get_object_table("EdgeRouter").columns
+        }
+        store.upsert_type(
+            OntologyType(
+                name="EdgeRouter",
+                implements=["Trackable"],
+                primary_key="router_code",
+                title_property="router_title",
+                properties=[
+                    PropertySpec(name="router_code", value_type="string"),
+                    PropertySpec(name="router_title", value_type="string"),
+                ],
+                version=2,
+            )
+        )
+        r1_row = next(
+            r
+            for r in store.relational.query_table_rows("EdgeRouter")["rows"]
+            if r["object_id"] == "r-1"
+        )
+        assert r1_row["primary_key_value"] == "RT-01"
+        assert r1_row["title"] == "Edge Router 01"
+
+        store.update_entity(e1.id, entity_type="CoreRouter")
+        peer_row = store.relational.query_table_rows("PEERS_WITH")["rows"][0]
+        assert peer_row["source_object_type"] == "CoreRouter"
+        assert peer_row["source_table_name"] == "obj_core_router"
+
+        # 6. merge_domains 正确重挂子域、domain_links 与 ActionType 域归属，
+        # 并同步刷新 obj_*.domains_json
+        store.upsert_domain(BusinessDomain(api_name="m_root", display_name="MRoot"))
+        store.upsert_domain(
+            BusinessDomain(
+                api_name="m_old",
+                display_name="MOld",
+                parent_api_name="m_root",
+                hierarchy_path="MRoot-MOld",
+                path_api_names=["m_root", "m_old"],
+                level=1,
+            )
+        )
+        store.upsert_domain(
+            BusinessDomain(
+                api_name="m_new",
+                display_name="MNew",
+                parent_api_name="m_root",
+                hierarchy_path="MRoot-MNew",
+                path_api_names=["m_root", "m_new"],
+                level=1,
+            )
+        )
+        store.upsert_domain(
+            BusinessDomain(
+                api_name="m_leaf",
+                display_name="MLeaf",
+                parent_api_name="m_old",
+                hierarchy_path="MRoot-MOld-MLeaf",
+                path_api_names=["m_root", "m_old", "m_leaf"],
+                level=2,
+            )
+        )
+        store.upsert_domain_link(
+            DomainLink(
+                source_domain_api_name="m_leaf",
+                relation_type="SUB_DOMAIN_OF",
+                target_domain_api_name="m_old",
+            )
+        )
+        store.upsert_action_type(OntologyActionType(name="MergeAct", domain_api_names=["m_old"]))
+        kb.ontology_evolution.assign_document_domain(d1, "m_old")
+        kb.ontology_evolution.merge_domains("m_old", "m_new")
+        assert store.get_domain("m_leaf").parent_api_name == "m_new"
+        assert any(
+            lk.source_domain_api_name == "m_leaf"
+            and lk.relation_type == "SUB_DOMAIN_OF"
+            and lk.target_domain_api_name == "m_new"
+            for lk in store.list_domain_links(domain_api_name="m_leaf")
+        )
+        assert store.get_action_type("MergeAct").domain_api_names == ["m_new"]
+        core_row = store.relational.query_table_rows("CoreRouter")["rows"][0]
+        assert core_row["domains"] == ["m_new"]
     finally:
         kb.close()

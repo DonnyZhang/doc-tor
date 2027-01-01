@@ -2170,6 +2170,7 @@ class Database:
             self._cleanup_value_types_for_document_unlocked(doc_id)
             self._cleanup_action_types_for_document_unlocked(doc_id)
             self._cleanup_functions_for_document_unlocked(doc_id)
+            self._cleanup_domain_links_for_document_unlocked(doc_id)
             cur = self.conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
         return cur.rowcount > 0
 
@@ -2796,6 +2797,33 @@ class Database:
                 "DELETE FROM ontology_domain_links WHERE id = ?", (link_id,)
             )
         return cur.rowcount > 0
+
+    def _cleanup_domain_links_for_document_unlocked(self, doc_id: str) -> dict[str, int]:
+        """在文档撤回或删除时清理仅归属于该文档的业务域关联记录。"""
+        rows = self.conn.execute(
+            "SELECT id, source_doc_ids_json FROM ontology_domain_links"
+        ).fetchall()
+        now = datetime.now(UTC).isoformat()
+        deleted = 0
+        updated = 0
+        for row in rows:
+            doc_ids: list[str] = list(json.loads(row["source_doc_ids_json"] or "[]"))
+            if doc_id not in doc_ids:
+                continue
+            remaining = [d for d in doc_ids if d != doc_id]
+            if not remaining:
+                self.conn.execute(
+                    "DELETE FROM ontology_domain_links WHERE id = ?", (row["id"],)
+                )
+                deleted += 1
+            else:
+                self.conn.execute(
+                    "UPDATE ontology_domain_links SET source_doc_ids_json = ?, updated_at = ? "
+                    "WHERE id = ?",
+                    (json.dumps(remaining, ensure_ascii=False), now, row["id"]),
+                )
+                updated += 1
+        return {"deleted": deleted, "updated": updated}
 
     # -- Palantir 动力学层：动作类型（ActionTypes）与函数（Functions） --
 

@@ -298,16 +298,27 @@ class OntologyRelationalStore:
 
         slug = _sanitize_slug(object_type_name, prefix="type")
         base_name = f"obj_{slug}"[:56]
+
+        def _is_taken(tbl: str) -> bool:
+            existing_owner = conn.execute(
+                "SELECT object_type_name FROM ontology_object_tables WHERE table_name = ?",
+                (tbl,),
+            ).fetchone()
+            if existing_owner is not None:
+                return str(existing_owner["object_type_name"]) != object_type_name
+            in_link_cat = conn.execute(
+                "SELECT 1 FROM ontology_link_tables WHERE table_name = ?",
+                (tbl,),
+            ).fetchone()
+            return in_link_cat is not None
+
         candidate = base_name
-        existing_owner = conn.execute(
-            "SELECT object_type_name FROM ontology_object_tables WHERE table_name = ?",
-            (candidate,),
-        ).fetchone()
-        if (
-            existing_owner is not None
-            and str(existing_owner["object_type_name"]) != object_type_name
-        ):
+        if _is_taken(candidate):
             candidate = f"{base_name[:49]}_{_short_hash(object_type_name)}"
+        idx = 2
+        while _is_taken(candidate):
+            candidate = f"{base_name[:45]}_{_short_hash(object_type_name)}_{idx}"
+            idx += 1
         return _validate_ident(candidate)
 
     def _resolve_link_table_name_unlocked(
@@ -323,13 +334,27 @@ class OntologyRelationalStore:
 
         slug = _sanitize_slug(rel_api.lower(), prefix="rel")
         base_name = f"lnk_{slug}"[:56]
+
+        def _is_taken(tbl: str) -> bool:
+            existing_owner = conn.execute(
+                "SELECT link_type_api_name FROM ontology_link_tables WHERE table_name = ?",
+                (tbl,),
+            ).fetchone()
+            if existing_owner is not None:
+                return str(existing_owner["link_type_api_name"]) != rel_api
+            in_obj_cat = conn.execute(
+                "SELECT 1 FROM ontology_object_tables WHERE table_name = ?",
+                (tbl,),
+            ).fetchone()
+            return in_obj_cat is not None
+
         candidate = base_name
-        existing_owner = conn.execute(
-            "SELECT link_type_api_name FROM ontology_link_tables WHERE table_name = ?",
-            (candidate,),
-        ).fetchone()
-        if existing_owner is not None and str(existing_owner["link_type_api_name"]) != rel_api:
+        if _is_taken(candidate):
             candidate = f"{base_name[:49]}_{_short_hash(rel_api)}"
+        idx = 2
+        while _is_taken(candidate):
+            candidate = f"{base_name[:45]}_{_short_hash(rel_api)}_{idx}"
+            idx += 1
         return _validate_ident(candidate)
 
     def _collect_effective_property_specs_unlocked(
@@ -458,11 +483,14 @@ class OntologyRelationalStore:
         table_name = self._resolve_object_table_name_unlocked(conn, ot.name)
         q_tbl = _quote_ident(table_name)
 
-        # 读取已有列映射以保持历史列名稳定
+        # 读取已有列映射与主键/标题映射以保持历史列名稳定，并检测元数据变更
         prev_cat = conn.execute(
-            "SELECT columns_json FROM ontology_object_tables WHERE object_type_name = ?",
+            "SELECT primary_key_column, title_column, columns_json "
+            "FROM ontology_object_tables WHERE object_type_name = ?",
             (ot.name,),
         ).fetchone()
+        prev_pk_col = str(prev_cat["primary_key_column"]) if prev_cat is not None else ""
+        prev_title_col = str(prev_cat["title_column"]) if prev_cat is not None else ""
         existing_col_by_prop: dict[str, RelationalTableColumn] = {}
         used_col_names: set[str] = set(_OBJECT_SYSTEM_COLUMNS)
         if prev_cat is not None:
@@ -603,9 +631,13 @@ class OntologyRelationalStore:
             updated_at=datetime.fromisoformat(now_iso),
         )
 
-        # 若为既有实体表新增了强类型属性列，立即回填历史实例行，
-        # 确保新列与 extra_properties_json 一致
-        if _backfill_on_alter and added_cols > 0 and row_count > 0:
+        # 若为既有实体表新增了强类型属性列，或主键列/标题列映射发生变更，立即回填历史实例行，
+        # 确保强类型列、primary_key_value、title 与 extra_properties_json 一致
+        key_mapping_changed = bool(
+            prev_cat is not None
+            and (pk_col_name != prev_pk_col or title_col_name != prev_title_col)
+        )
+        if _backfill_on_alter and (added_cols > 0 or key_mapping_changed) and row_count > 0:
             ent_rows = conn.execute(
                 "SELECT * FROM entities WHERE entity_type = ?",
                 (ot.name,),
@@ -622,6 +654,8 @@ class OntologyRelationalStore:
                     summary=str(er["summary"] or ""),
                     source_doc_ids=list(json.loads(er["source_doc_ids_json"] or "[]")),
                     source_chunk_ids=list(json.loads(er["source_chunk_ids_json"] or "[]")),
+                    created_at=datetime.fromisoformat(str(er["created_at"])),
+                    updated_at=datetime.fromisoformat(str(er["updated_at"])),
                 )
                 self.upsert_object_row_unlocked(conn, ent_obj, _ensure_spec=spec_out)
 
@@ -930,6 +964,13 @@ class OntologyRelationalStore:
             tgt_tbl = str(tt_row["table_name"]) if tt_row is not None else ""
 
         q_tbl = _quote_ident(spec.table_name)
+        # 若同一对 (source_object_id, target_object_id) 曾存在不同 link_id 的历史残余行，
+        # 先予以清理，避免唯一索引冲突
+        conn.execute(
+            f'DELETE FROM {q_tbl} '
+            'WHERE "source_object_id" = ? AND "target_object_id" = ? AND "link_id" != ?',
+            (link.source_entity_id, link.target_entity_id, link.id),
+        )
         conn.execute(
             f"""
             INSERT INTO {q_tbl} (
@@ -939,8 +980,10 @@ class OntologyRelationalStore:
                 "properties_json", "source_doc_id", "created_at"
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT("link_id") DO UPDATE SET
+                "source_object_id"=excluded."source_object_id",
                 "source_object_type"=excluded."source_object_type",
                 "source_table_name"=excluded."source_table_name",
+                "target_object_id"=excluded."target_object_id",
                 "target_object_type"=excluded."target_object_type",
                 "target_table_name"=excluded."target_table_name",
                 "status"=excluded."status",
@@ -1010,6 +1053,212 @@ class OntologyRelationalStore:
                     key_val=str(row["link_type_api_name"]),
                     tbl=tbl,
                 )
+
+    def find_entity_id_by_primary_key_unlocked(
+        self,
+        conn: sqlite3.Connection,
+        object_type_name: str,
+        primary_key_value: str,
+    ) -> str | None:
+        """按 Palantir 范式的 `(ObjectType, primary_key_value)` 在实体表中唯一定位对象 ID。"""
+        clean_type = (object_type_name or "").strip()
+        clean_pk = (primary_key_value or "").strip()
+        if not clean_type or not clean_pk or not self._has_catalog_tables(conn):
+            return None
+        row = conn.execute(
+            "SELECT table_name FROM ontology_object_tables WHERE object_type_name = ?",
+            (clean_type,),
+        ).fetchone()
+        if row is None:
+            return None
+        tbl = _validate_ident(str(row["table_name"]))
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
+        ).fetchone()
+        if exists is None:
+            return None
+        hit = conn.execute(
+            f'SELECT "object_id" FROM {_quote_ident(tbl)} WHERE "primary_key_value" = ? LIMIT 1',
+            (clean_pk,),
+        ).fetchone()
+        return str(hit["object_id"]) if hit is not None else None
+
+    def find_entity_id_by_primary_key(
+        self,
+        object_type_name: str,
+        primary_key_value: str,
+    ) -> str | None:
+        """加锁按 `(ObjectType, primary_key_value)` 定位对象 ID。"""
+        with self.db.lock:
+            return self.find_entity_id_by_primary_key_unlocked(
+                self.db.conn, object_type_name, primary_key_value
+            )
+
+    def refresh_links_for_entity_unlocked(
+        self,
+        conn: sqlite3.Connection,
+        entity_id: str,
+    ) -> int:
+        """当实体的对象类型发生变更时，同步刷新所有关联表中的源/目标类型与表名引用。"""
+        if not entity_id or not self._has_catalog_tables(conn):
+            return 0
+        ent_row = conn.execute(
+            "SELECT entity_type FROM entities WHERE id = ?", (entity_id,)
+        ).fetchone()
+        if ent_row is None:
+            return 0
+        ent_type = str(ent_row["entity_type"])
+        tbl_row = conn.execute(
+            "SELECT table_name FROM ontology_object_tables WHERE object_type_name = ?",
+            (ent_type,),
+        ).fetchone()
+        ent_tbl = str(tbl_row["table_name"]) if tbl_row is not None else ""
+
+        updated = 0
+        for row in conn.execute("SELECT table_name FROM ontology_link_tables").fetchall():
+            lnk_tbl = _validate_ident(str(row["table_name"]))
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (lnk_tbl,)
+            ).fetchone()
+            if exists is None:
+                continue
+            q_tbl = _quote_ident(lnk_tbl)
+            cur_src = conn.execute(
+                f'UPDATE {q_tbl} SET "source_object_type" = ?, "source_table_name" = ? '
+                'WHERE "source_object_id" = ?',
+                (ent_type, ent_tbl, entity_id),
+            )
+            cur_tgt = conn.execute(
+                f'UPDATE {q_tbl} SET "target_object_type" = ?, "target_table_name" = ? '
+                'WHERE "target_object_id" = ?',
+                (ent_type, ent_tbl, entity_id),
+            )
+            updated += max(0, cur_src.rowcount) + max(0, cur_tgt.rowcount)
+        return updated
+
+    def sync_descendant_object_tables_unlocked(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        interface_name: str | None = None,
+        parent_type_name: str | None = None,
+    ) -> int:
+        """当 Interface 或父 ObjectType 演化新增属性时，级联演进所有下属实体表并回填历史行。"""
+        if not self._has_catalog_tables(conn):
+            return 0
+        target_ifaces: set[str] = set()
+        if interface_name and interface_name.strip():
+            root_iface = interface_name.strip()
+            target_ifaces.add(root_iface)
+            iface_exists = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ontology_interfaces'"
+                ).fetchone()
+                is not None
+            )
+            if iface_exists:
+                iface_rows = conn.execute(
+                    "SELECT name, extends_json FROM ontology_interfaces"
+                ).fetchall()
+                children_by_iface: dict[str, set[str]] = {}
+                for r in iface_rows:
+                    iname = str(r["name"])
+                    for ext in json.loads(r["extends_json"] or "[]"):
+                        if ext:
+                            children_by_iface.setdefault(str(ext), set()).add(iname)
+                queue = [root_iface]
+                while queue:
+                    curr = queue.pop(0)
+                    for ch in children_by_iface.get(curr, set()):
+                        if ch not in target_ifaces:
+                            target_ifaces.add(ch)
+                            queue.append(ch)
+
+        ot_rows = conn.execute(
+            "SELECT name, implements_json, parent_type FROM ontology_types"
+        ).fetchall()
+        children_by_type: dict[str, set[str]] = {}
+        affected_types: set[str] = set()
+        for r in ot_rows:
+            ot_name = str(r["name"])
+            parent = str(r["parent_type"]) if r["parent_type"] else ""
+            if parent:
+                children_by_type.setdefault(parent, set()).add(ot_name)
+            impls = {str(x) for x in json.loads(r["implements_json"] or "[]") if x}
+            if target_ifaces and (impls & target_ifaces):
+                affected_types.add(ot_name)
+
+        seed_parents: list[str] = list(affected_types)
+        if parent_type_name and parent_type_name.strip():
+            seed_parents.append(parent_type_name.strip())
+        visited_parents: set[str] = set(seed_parents)
+        while seed_parents:
+            curr = seed_parents.pop(0)
+            for child_ot in children_by_type.get(curr, set()):
+                affected_types.add(child_ot)
+                if child_ot not in visited_parents:
+                    visited_parents.add(child_ot)
+                    seed_parents.append(child_ot)
+
+        synced = 0
+        for ot_name in sorted(affected_types):
+            spec_res = self.ensure_object_table_unlocked(
+                conn, ot_name, _backfill_on_alter=True
+            )
+            if spec_res is not None:
+                synced += 1
+        return synced
+
+    def refresh_object_domains_for_documents_unlocked(
+        self,
+        conn: sqlite3.Connection,
+        doc_ids: list[str] | set[str],
+    ) -> int:
+        """当文档业务域归属发生变更时，同步刷新受影响实体在对应 `obj_*` 表中的 `domains_json`。"""
+        clean_docs = {str(d).strip() for d in doc_ids if str(d or "").strip()}
+        if not clean_docs or not self._has_catalog_tables(conn):
+            return 0
+        tbl_by_type = {
+            str(r["object_type_name"]): _validate_ident(str(r["table_name"]))
+            for r in conn.execute(
+                "SELECT object_type_name, table_name FROM ontology_object_tables"
+            ).fetchall()
+        }
+        if not tbl_by_type:
+            return 0
+        ent_rows = conn.execute(
+            "SELECT id, entity_type, source_doc_ids_json FROM entities"
+        ).fetchall()
+        updated = 0
+        for er in ent_rows:
+            src_docs = list(json.loads(er["source_doc_ids_json"] or "[]"))
+            if not (clean_docs & set(src_docs)):
+                continue
+            tbl = tbl_by_type.get(str(er["entity_type"]))
+            if not tbl:
+                continue
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
+            ).fetchone()
+            if exists is None:
+                continue
+            if src_docs:
+                placeholders = ",".join("?" for _ in src_docs)
+                drows = conn.execute(
+                    f"SELECT DISTINCT domain_api_name FROM document_domains "
+                    f"WHERE document_id IN ({placeholders}) ORDER BY domain_api_name ASC",
+                    tuple(src_docs),
+                ).fetchall()
+                resolved_domains = [str(r["domain_api_name"]) for r in drows]
+            else:
+                resolved_domains = []
+            cur = conn.execute(
+                f'UPDATE {_quote_ident(tbl)} SET "domains_json" = ? WHERE "object_id" = ?',
+                (json.dumps(resolved_domains, ensure_ascii=False), str(er["id"])),
+            )
+            if cur.rowcount > 0:
+                updated += 1
+        return updated
 
     def refresh_all_row_counts_unlocked(self, conn: sqlite3.Connection) -> None:
         """重新统计所有已物化实体表与关联表的实时行数（级联删除后调用）。"""
