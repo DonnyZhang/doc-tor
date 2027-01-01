@@ -346,10 +346,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(conversations.router, prefix="/api/v1")
 
     _share_zero_width_re = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
+    _share_leading_punct = "\"'“‘([<{（【《〈「『"
     _share_trailing_punct = ".,;:!?)]}>）】》。，、！？；：\"'”’》〉」』"
+    _generic_share_titles = frozenset(
+        {
+            "微信",
+            "wechat",
+            "weixin",
+            "微信公众平台",
+            "weixin official accounts platform",
+            "x",
+            "twitter",
+        }
+    )
 
     def _clean_shared_url(raw: str) -> str:
         cleaned = _share_zero_width_re.sub("", raw or "").strip()
+        while cleaned and cleaned[0] in _share_leading_punct:
+            cleaned = cleaned[1:].strip()
         while cleaned:
             last = cleaned[-1]
             if last in ")]}":
@@ -362,7 +376,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 cleaned = cleaned[:-1]
                 continue
             break
-        return cleaned
+        return cleaned.replace("&amp;", "&")
 
     @application.get("/share", include_in_schema=False)
     def web_share_target(
@@ -378,13 +392,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if raw_url:
             params["share_url"] = raw_url
         elif raw_text:
-            m = re.search(r"https?://[^\s\"'<>）】》。，、！？；：]+", raw_text)
+            m = re.search(r"https?://[^\s\"'<>）】》。，、！？；：”’》〉」』]+", raw_text)
             extracted = _clean_shared_url(m.group(0)) if m else ""
             if extracted:
                 params["share_url"] = extracted
             else:
                 params["share_text"] = raw_text[:1500]
-        if raw_title:
+        if raw_title and raw_title.lower() not in _generic_share_titles:
             params["share_title"] = raw_title[:200]
         qs = urlencode(params)
         target = f"/#/documents?{qs}" if qs else "/#/documents"

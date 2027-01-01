@@ -13,6 +13,7 @@ import { useToast } from "@/composables/useToast";
 import { useAuthStore } from "@/stores/auth";
 import { parseTagsCsv } from "@/utils/format";
 import { inspectFileForLinkML } from "@/utils/linkmlDetect";
+import { extractCleanUrl } from "@/utils/shareUrl";
 
 const props = defineProps<{
   open: boolean;
@@ -179,12 +180,13 @@ const submitAction = useAsyncAction(async () => {
       storedInDrive = Boolean(res.drive_sync?.uploaded ?? res.drive_file);
       if (res.drive_sync?.folder_name) uploadedFolderName = res.drive_sync.folder_name;
     } else if (mode.value === "url") {
-      if (!url.value.trim()) {
+      const cleanedUrl = extractCleanUrl(url.value);
+      if (!cleanedUrl) {
         toast.warning(pick("请输入有效的网页地址", "Please enter a valid URL."));
         return;
       }
       const res = await documentsApi.ingestUrl({
-        url: url.value.trim(),
+        url: cleanedUrl,
         title: title.value.trim() || undefined,
         tags,
         saveToDrive: useDrive,
@@ -354,11 +356,11 @@ const submitAction = useAsyncAction(async () => {
             <input
               v-model="url"
               name="url"
-              type="url"
+              type="text"
               inputmode="url"
               enterkeyhint="go"
               class="f-input"
-              placeholder="https://example.com/report.pdf"
+              placeholder="https://mp.weixin.qq.com/s/... 或 https://x.com/..."
               required
             />
           </label>

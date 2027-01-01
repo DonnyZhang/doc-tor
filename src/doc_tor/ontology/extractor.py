@@ -70,6 +70,10 @@ _NON_ONTOLOGY_TAGS = frozenset(
         "auto",
         "x-post",
         "x-article",
+        "wechat",
+        "wechat-article",
+        "wechat_article",
+        "weixin",
         "shared",
     }
 )

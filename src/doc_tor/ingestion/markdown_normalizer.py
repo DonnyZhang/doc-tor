@@ -16,8 +16,10 @@ _EXISTING_AUTHOR_RE = re.compile(r"(?im)^(?:[-*]\s*)?author\s*:")
 _EXISTING_SOURCE_RE = re.compile(r"(?im)^(?:[-*]\s*)?source\s*:")
 _EXISTING_PUBLISHED_RE = re.compile(r"(?im)^(?:[-*]\s*)?published(?:\s+time)?\s*:")
 
-_SHARED_SOURCE_TYPES = frozenset({"x_post", "x_article", "x_thread", "url", "shared"})
-_SHARED_TAGS = frozenset({"x-post", "x-article", "shared"})
+_SHARED_SOURCE_TYPES = frozenset(
+    {"x_post", "x_article", "x_thread", "wechat_article", "url", "shared"}
+)
+_SHARED_TAGS = frozenset({"x-post", "x-article", "wechat-article", "shared"})
 
 
 def strip_invisible_and_normalize_newlines(text: str) -> str:
@@ -166,7 +168,7 @@ def should_ensure_heading(fmt: str, metadata: dict[str, Any] | None) -> bool:
     if source_type in _SHARED_SOURCE_TYPES:
         return True
     content_kind = str(metadata.get("content_kind") or "").strip().lower()
-    if content_kind.startswith("x_"):
+    if content_kind.startswith(("x_", "wechat_")):
         return True
     raw_tags = metadata.get("tags")
     if isinstance(raw_tags, list):

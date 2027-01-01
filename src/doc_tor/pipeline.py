@@ -813,12 +813,15 @@ class KnowledgeBase:
         t0 = time.monotonic()
         try:
             fetched_title, markdown, fetch_meta = self.url_loader.fetch(url)
+            resolved_source_url = str(fetch_meta.get("source_url") or "").strip() or url
+            merged_meta = {**fetch_meta, **(metadata or {})}
+            merged_meta["source_url"] = resolved_source_url
             parsed = self.parser.parse_text(
                 content=markdown,
                 title=title or fetched_title,
                 fmt=DocumentFormat.MARKDOWN,
-                source_path=url,
-                metadata={**fetch_meta, **(metadata or {})},
+                source_path=resolved_source_url,
+                metadata=merged_meta,
             )
         except Exception as exc:
             collector.log(

@@ -4,9 +4,14 @@ import { documentsApi } from "@/api/modules/documents";
 import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
 import { useAuthStore } from "@/stores/auth";
+import {
+  cleanSharedUrl,
+  extractCleanUrl,
+  isGenericShareTitle,
+  isWeChatUrl,
+  isXUrl,
+} from "@/utils/shareUrl";
 
-const URL_EXTRACT_RE = /https?:\/\/[^\s"'<>]+/i;
-const X_HOST_RE = /(?:^|\.)(?:x|twitter|fxtwitter|fixupx|vxtwitter|twittpr)\.com$/i;
 const PENDING_SHARE_STORAGE_KEY = "doc-tor-pending-share";
 const PENDING_SHARE_TTL_MS = 10 * 60 * 1000;
 const AUTH_READY_TIMEOUT_MS = 4000;
@@ -39,14 +44,6 @@ interface PendingSharePayload {
   shareText: string;
   shareTitle: string;
   savedAt: number;
-}
-
-function isXUrl(raw: string): boolean {
-  try {
-    return X_HOST_RE.test(new URL(raw).hostname);
-  } catch {
-    return false;
-  }
 }
 
 function buildShareKey(shareUrl: string, shareText: string, shareTitle: string): string {
@@ -141,14 +138,16 @@ export function useShareIngest(
   let wasCapturingWhileHidden = false;
 
   async function executeCapture(payload: PendingSharePayload, key: string): Promise<boolean> {
-    const matchedUrl = payload.shareUrl || payload.shareText.match(URL_EXTRACT_RE)?.[0] || "";
+    const matchedUrl = cleanSharedUrl(payload.shareUrl) || extractCleanUrl(payload.shareText);
     const fromX = matchedUrl ? isXUrl(matchedUrl) : false;
+    const fromWeChat = matchedUrl ? isWeChatUrl(matchedUrl) : false;
+    const effectiveTitle = isGenericShareTitle(payload.shareTitle) ? "" : payload.shareTitle.trim();
 
     lastPayload = payload;
     shareState.status = "capturing";
     shareState.url = matchedUrl;
     shareState.text = payload.shareText;
-    shareState.title = payload.shareTitle;
+    shareState.title = effectiveTitle;
     shareState.docId = "";
     shareState.error = null;
     shareState.driveUploaded = false;
@@ -157,7 +156,9 @@ export function useShareIngest(
     shareState.stage = matchedUrl
       ? fromX
         ? pick("正在免登录抓取分享全文...", "Fetching shared X post without login...")
-        : pick("正在免登录抓取分享全文...", "Fetching shared link content...")
+        : fromWeChat
+          ? pick("正在免登录抓取微信公众号文章...", "Fetching WeChat Official Account article...")
+          : pick("正在免登录抓取分享全文...", "Fetching shared link content...")
       : pick("正在保存分享文本...", "Saving shared text...");
 
     try {
@@ -167,14 +168,18 @@ export function useShareIngest(
       const res = matchedUrl
         ? await documentsApi.ingestUrl({
             url: matchedUrl,
-            title: payload.shareTitle || undefined,
-            tags: fromX ? ["x-post", "shared"] : ["shared"],
+            title: effectiveTitle || undefined,
+            tags: fromX
+              ? ["x-post", "shared"]
+              : fromWeChat
+                ? ["wechat-article", "shared"]
+                : ["shared"],
             saveToDrive,
             deferOntology: true,
           })
         : await documentsApi.ingestText({
             title:
-              payload.shareTitle ||
+              effectiveTitle ||
               payload.shareText.split(/\r?\n/)[0]?.slice(0, 48).trim() ||
               "Shared Note",
             content: payload.shareText,
@@ -273,17 +278,21 @@ export function useShareIngest(
       // Persist BEFORE stripping URL query params so a reload or WebAPK restart never loses the share
       writePendingShare(payload);
 
-      const matchedUrl = shareUrl || shareText.match(URL_EXTRACT_RE)?.[0] || "";
+      const matchedUrl = cleanSharedUrl(shareUrl) || extractCleanUrl(shareText);
+      const effectiveTitle = isGenericShareTitle(shareTitle) ? "" : shareTitle;
+      const fromWeChat = matchedUrl ? isWeChatUrl(matchedUrl) : false;
       shareState.status = "capturing";
       shareState.url = matchedUrl;
       shareState.text = shareText;
-      shareState.title = shareTitle;
+      shareState.title = effectiveTitle;
       shareState.docId = "";
       shareState.error = null;
       shareState.driveUploaded = false;
       shareState.driveFolderName = "";
       shareState.driveReason = null;
-      shareState.stage = pick("正在免登录抓取分享全文...", "Fetching shared content...");
+      shareState.stage = fromWeChat
+        ? pick("正在免登录抓取微信公众号文章...", "Fetching WeChat Official Account article...")
+        : pick("正在免登录抓取分享全文...", "Fetching shared content...");
 
       const nextQuery = { ...route.query };
       delete nextQuery.share_url;

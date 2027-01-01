@@ -1,14 +1,16 @@
-"""URL ingestion loader backed by Jina Reader and no-login X/Twitter fallbacks."""
+"""URL ingestion loader backed by Jina Reader, no-login X/Twitter, and WeChat MP support."""
 
 from __future__ import annotations
 
 import html
 import ipaddress
 import re
+from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import parse_qsl, quote, urlencode, urlparse
 
 import httpx
+from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
 from doc_tor.ingestion.markdown_normalizer import (
     normalize_to_markdown,
@@ -46,8 +48,86 @@ _X_STATUS_RE = re.compile(
     r"^/(?:i/web|[A-Za-z0-9_]{1,32})/status/(\d+)(?:/|$)", re.IGNORECASE
 )
 _X_ARTICLE_RE = re.compile(r"^/i/article/(\d+)(?:/|$)", re.IGNORECASE)
+_WECHAT_HOSTS = frozenset({"mp.weixin.qq.com"})
+_WECHAT_SHORT_PATH_RE = re.compile(r"^/s/([A-Za-z0-9_-]+)(?:/|$)")
+_WECHAT_FETCH_MAX_TIMEOUT = 20.0
+_WECHAT_HTML_MAX_BYTES = 16 * 1024 * 1024
+_WECHAT_TRACKING_QUERY_KEYS = frozenset(
+    {
+        "mpshare",
+        "scene",
+        "srcid",
+        "sharer_shareinfo",
+        "sharer_shareinfo_first",
+        "poc_token",
+        "exportkey",
+        "pass_ticket",
+        "wx_header",
+        "subscene",
+        "clicktime",
+        "enterid",
+        "ascene",
+        "devicetype",
+        "version",
+        "lang",
+        "nettype",
+        "fontscale",
+        "abtest_cookie",
+        "from",
+        "isappinstalled",
+    }
+)
+_WECHAT_CORE_QUERY_KEYS = ("__biz", "mid", "idx", "sn")
+_WECHAT_VERIFY_URL_MARKERS = ("wappoc_appmsgcaptcha", "secitptpage", "appmsgcaptcha")
+_WECHAT_VERIFY_TEXT_MARKERS = ("环境异常", "当前环境异常", "完成验证后即可继续访问", "去验证")
+_WECHAT_DELETED_TEXT_MARKERS = (
+    "该内容已被发布者删除",
+    "此内容因违规无法查看",
+    "此内容已被投诉",
+    "该公众号已被封禁",
+    "该内容暂时无法查看",
+)
+_WECHAT_GENERIC_TITLES = frozenset(
+    {"微信公众平台", "weixin official accounts platform", "微信", "wechat"}
+)
+_WECHAT_SKIP_TAGS = frozenset(
+    {"script", "style", "noscript", "svg", "template", "mpvoice", "qqmusic", "iframe"}
+)
+_WECHAT_BLOCK_TAGS = frozenset(
+    {
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "p",
+        "ul",
+        "ol",
+        "pre",
+        "table",
+        "blockquote",
+        "hr",
+        "section",
+        "div",
+        "figure",
+        "article",
+        "main",
+        "figcaption",
+        "center",
+        "header",
+        "footer",
+    }
+)
+_WECHAT_BOLD_WEIGHT_RE = re.compile(r"font-weight\s*:\s*(bold|bolder|[6-9]00)\b", re.IGNORECASE)
+_WECHAT_DISPLAY_NONE_RE = re.compile(r"display\s*:\s*none\b", re.IGNORECASE)
+_WECHAT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
+_LEADING_URL_PUNCT = "\"'“‘([<{（【《〈「『"
 _TRAILING_URL_PUNCT = ".,;:!?)]}>）】》。，、！？；：\"'”’》〉」』"
 _X_MIRROR_MAX_TIMEOUT = 15.0
 
@@ -57,8 +137,10 @@ class UrlFetchError(RuntimeError):
 
 
 def _clean_url(url: str) -> str:
-    """Remove invisible zero-width characters and trailing share punctuation from a URL."""
+    """Remove invisible zero-width chars, wrapper quotes/brackets, and trailing punctuation."""
     cleaned = _ZERO_WIDTH_RE.sub("", url or "").strip()
+    while cleaned and cleaned[0] in _LEADING_URL_PUNCT:
+        cleaned = cleaned[1:].strip()
     while cleaned:
         last = cleaned[-1]
         if last in ")]}":
@@ -71,7 +153,7 @@ def _clean_url(url: str) -> str:
             cleaned = cleaned[:-1]
             continue
         break
-    return cleaned
+    return cleaned.replace("&amp;", "&")
 
 
 def _is_disallowed_ip(hostname: str) -> bool:
@@ -138,6 +220,526 @@ def _is_x_article_url(url: str) -> bool:
     parsed = urlparse(url)
     host = (parsed.hostname or "").strip().lower().rstrip(".")
     return host in _X_HOSTS and bool(_X_ARTICLE_RE.match(parsed.path or ""))
+
+
+def _parse_wechat_article_url(url: str) -> tuple[str, str] | None:
+    """Return (fetch_url, canonical_url) for mp.weixin.qq.com article links."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if host not in _WECHAT_HOSTS:
+        return None
+    path = parsed.path or ""
+    short_match = _WECHAT_SHORT_PATH_RE.match(path)
+    if short_match:
+        short_url = f"https://mp.weixin.qq.com/s/{short_match.group(1)}"
+        return short_url, short_url
+    if path in {"/s", "/s/"} or path.startswith("/mp/appmsg/show"):
+        raw_pairs = parse_qsl(parsed.query, keep_blank_values=False)
+        fetch_pairs = [
+            (k, v) for k, v in raw_pairs if k.lower() not in _WECHAT_TRACKING_QUERY_KEYS
+        ]
+        norm_path = "/s" if path == "/s/" else path
+        fetch_url = f"https://mp.weixin.qq.com{norm_path}"
+        if fetch_pairs:
+            fetch_url = f"{fetch_url}?{urlencode(fetch_pairs)}"
+        core_map = {k: v for k, v in fetch_pairs if k in _WECHAT_CORE_QUERY_KEYS}
+        if "__biz" in core_map and "mid" in core_map:
+            core_pairs = [(k, core_map[k]) for k in _WECHAT_CORE_QUERY_KEYS if k in core_map]
+            canonical_url = f"https://mp.weixin.qq.com/s?{urlencode(core_pairs)}"
+        else:
+            canonical_url = fetch_url
+        return fetch_url, canonical_url
+    return None
+
+
+def _decode_wechat_js_str(raw: str) -> str:
+    """Decode common JS-escaped HTML sequences found in WeChat article script blocks."""
+    decoded = (
+        (raw or "")
+        .replace(r"\x26", "&")
+        .replace(r"\x3c", "<")
+        .replace(r"\x3e", ">")
+        .replace(r"\x22", '"')
+        .replace(r"\x27", "'")
+        .replace(r"\/", "/")
+        .replace(r'\"', '"')
+        .replace(r"\'", "'")
+    )
+    decoded = html.unescape(decoded)
+    return strip_invisible_and_normalize_newlines(decoded).strip()
+
+
+def _normalize_wechat_img_url(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    cleaned = _ZERO_WIDTH_RE.sub("", raw).strip()
+    if not cleaned or cleaned.lower().startswith("data:"):
+        return ""
+    if cleaned.startswith("//"):
+        cleaned = f"https:{cleaned}"
+    return safe_http_url(cleaned)
+
+
+def _extract_wechat_img_src(tag: Tag) -> str:
+    for attr in ("data-src", "data-original", "data-actualsrc", "src"):
+        resolved = _normalize_wechat_img_url(tag.get(attr))
+        if resolved:
+            return resolved
+    return ""
+
+
+def _clean_wechat_inline_ws(raw: str) -> str:
+    lines = [re.sub(r"[ \t]{2,}", " ", line).strip() for line in raw.split("\n")]
+    return "\n".join(line for line in lines if line != "").strip()
+
+
+def _escape_wechat_md_url(url: str) -> str:
+    return url.replace("(", "%28").replace(")", "%29")
+
+
+def _clean_wechat_md_alt(raw: Any) -> str:
+    text = re.sub(r"\s+", " ", str(raw or "")).strip()
+    return text.replace("[", "").replace("]", "") or "image"
+
+
+def _is_wechat_display_none(tag: Tag) -> bool:
+    style = str(tag.get("style") or "")
+    return bool(style and _WECHAT_DISPLAY_NONE_RE.search(style))
+
+
+def _is_wechat_bold_span(tag: Tag) -> bool:
+    style = str(tag.get("style") or "")
+    return bool(style and _WECHAT_BOLD_WEIGHT_RE.search(style))
+
+
+def _is_wechat_code_snippet(tag: Tag) -> bool:
+    classes = tag.get("class")
+    if isinstance(classes, list):
+        return any(c in {"code-snippet__fix", "code-snippet"} for c in classes)
+    return False
+
+
+def _render_wechat_inline_node(node: Any) -> str:
+    if isinstance(node, Comment):
+        return ""
+    if isinstance(node, NavigableString):
+        text = strip_invisible_and_normalize_newlines(str(node)).replace("\xa0", " ")
+        return re.sub(r"[ \t\n]+", " ", text)
+    if not isinstance(node, Tag):
+        return ""
+    name = node.name.lower()
+    if name in _WECHAT_SKIP_TAGS or _is_wechat_display_none(node):
+        return ""
+    if name == "br":
+        return "\n"
+    if name == "a":
+        label = _clean_wechat_inline_ws(
+            "".join(_render_wechat_inline_node(c) for c in node.children)
+        )
+        href = safe_http_url(node.get("href"))
+        if href:
+            return f"[{label or href}]({_escape_wechat_md_url(href)})"
+        return label
+    if name == "img":
+        src = _extract_wechat_img_src(node)
+        if not src:
+            return ""
+        alt = _clean_wechat_md_alt(node.get("alt"))
+        return f"![{alt}]({_escape_wechat_md_url(src)})"
+    if name == "code":
+        code_text = re.sub(r"\s+", " ", node.get_text("")).strip()
+        if not code_text:
+            return ""
+        return f"`` {code_text} ``" if "`" in code_text else f"`{code_text}`"
+    if name in {"strong", "b"} or (name == "span" and _is_wechat_bold_span(node)):
+        inner = _clean_wechat_inline_ws(
+            "".join(_render_wechat_inline_node(c) for c in node.children)
+        )
+        if not inner:
+            return ""
+        if inner.startswith("**") and inner.endswith("**"):
+            return inner
+        if inner.startswith("![") and inner.endswith(")"):
+            return inner
+        return f"**{inner}**"
+    if name in {"em", "i"}:
+        inner = _clean_wechat_inline_ws(
+            "".join(_render_wechat_inline_node(c) for c in node.children)
+        )
+        return f"*{inner}*" if inner else ""
+    if name in {"del", "s"}:
+        inner = _clean_wechat_inline_ws(
+            "".join(_render_wechat_inline_node(c) for c in node.children)
+        )
+        return f"~~{inner}~~" if inner else ""
+    return "".join(_render_wechat_inline_node(c) for c in node.children)
+
+
+def _render_wechat_inline_html(tag: Tag) -> str:
+    return _clean_wechat_inline_ws("".join(_render_wechat_inline_node(c) for c in tag.children))
+
+
+def _render_wechat_table(table: Tag) -> str:
+    rows: list[list[str]] = []
+    for tr in table.find_all("tr"):
+        cells = [
+            _render_wechat_inline_html(cell).replace("\n", " ").replace("|", "\\|")
+            for cell in tr.find_all(["th", "td"])
+        ]
+        if cells:
+            rows.append(cells)
+    if not rows:
+        return ""
+    width = max(len(r) for r in rows)
+    normalized = [r + [""] * (width - len(r)) for r in rows]
+    header = "| " + " | ".join(normalized[0]) + " |"
+    sep = "| " + " | ".join(["---"] * width) + " |"
+    body = ["| " + " | ".join(r) + " |" for r in normalized[1:]]
+    return "\n".join([header, sep, *body])
+
+
+def _render_wechat_code_block(elem: Tag) -> str:
+    lang = ""
+    pre_tag = elem if elem.name.lower() == "pre" else elem.find("pre")
+    for candidate in (elem, pre_tag):
+        if not isinstance(candidate, Tag):
+            continue
+        data_lang = str(candidate.get("data-lang") or "").strip()
+        if data_lang and not lang:
+            lang = re.sub(r"[^A-Za-z0-9_+#.-]", "", data_lang)
+        classes = candidate.get("class")
+        if isinstance(classes, list) and not lang:
+            for cls in classes:
+                if cls.startswith("language-"):
+                    lang = re.sub(r"[^A-Za-z0-9_+#.-]", "", cls.removeprefix("language-"))
+                    break
+    target = pre_tag if isinstance(pre_tag, Tag) else elem
+    code_tags = target.find_all("code")
+    if len(code_tags) > 1:
+        code_lines: list[str] = []
+        for code_tag in code_tags:
+            if code_tag.find_parent(class_="code-snippet__line-index"):
+                continue
+            code_lines.append(code_tag.get_text("").replace("\xa0", " "))
+        raw_code = "\n".join(code_lines)
+    elif len(code_tags) == 1:
+        if not lang:
+            c_classes = code_tags[0].get("class")
+            if isinstance(c_classes, list):
+                for cls in c_classes:
+                    if cls.startswith("language-"):
+                        lang = re.sub(r"[^A-Za-z0-9_+#.-]", "", cls.removeprefix("language-"))
+                        break
+        raw_code = code_tags[0].get_text("\n").replace("\xa0", " ")
+    else:
+        raw_code = target.get_text("\n").replace("\xa0", " ")
+    body = strip_invisible_and_normalize_newlines(raw_code).strip("\n")
+    if not body.strip():
+        return ""
+    runs = re.findall(r"`+", body)
+    fence_len = max((len(r) for r in runs), default=2) + 1
+    fence = "`" * max(3, fence_len)
+    return f"{fence}{lang}\n{body}\n{fence}"
+
+
+def _has_wechat_block_descendant(tag: Tag) -> bool:
+    for desc in tag.descendants:
+        if isinstance(desc, Tag):
+            dname = desc.name.lower()
+            if dname in _WECHAT_BLOCK_TAGS or _is_wechat_code_snippet(desc):
+                return True
+    return False
+
+
+def _render_wechat_blocks(container: Tag, heading_offset: int = 0) -> list[str]:
+    blocks: list[str] = []
+    inline_buf: list[str] = []
+
+    def _flush_inline() -> None:
+        if not inline_buf:
+            return
+        text = _clean_wechat_inline_ws("".join(inline_buf))
+        inline_buf.clear()
+        if text:
+            blocks.append(text)
+
+    for child in container.children:
+        if isinstance(child, Comment):
+            continue
+        if isinstance(child, NavigableString):
+            inline_buf.append(_render_wechat_inline_node(child))
+            continue
+        if not isinstance(child, Tag):
+            continue
+        name = child.name.lower()
+        if name in _WECHAT_SKIP_TAGS or _is_wechat_display_none(child):
+            continue
+        classes = child.get("class")
+        if isinstance(classes, list) and "code-snippet__line-index" in classes:
+            continue
+
+        if _is_wechat_code_snippet(child) or name == "pre":
+            _flush_inline()
+            code_md = _render_wechat_code_block(child)
+            if code_md:
+                blocks.append(code_md)
+            continue
+        if name in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            _flush_inline()
+            text = _render_wechat_inline_html(child).replace("\n", " ").strip()
+            if text:
+                level = min(6, int(name[1]) + heading_offset)
+                blocks.append(f"{'#' * level} {text}")
+            continue
+        if name == "hr":
+            _flush_inline()
+            blocks.append("---")
+            continue
+        if name == "blockquote":
+            _flush_inline()
+            inner_blocks = _render_wechat_blocks(child, heading_offset=heading_offset)
+            raw_quote = "\n\n".join(inner_blocks).strip() or _render_wechat_inline_html(child)
+            if raw_quote:
+                quoted = "\n".join(
+                    f"> {line}" if line.strip() else ">" for line in raw_quote.splitlines()
+                )
+                blocks.append(quoted)
+            continue
+        if name in {"ul", "ol"}:
+            _flush_inline()
+            items: list[str] = []
+            for idx, li in enumerate(child.find_all("li", recursive=False), start=1):
+                item_text = _render_wechat_inline_html(li).replace("\n", " ").strip()
+                if not item_text:
+                    continue
+                prefix = f"{idx}." if name == "ol" else "-"
+                items.append(f"{prefix} {item_text}")
+            if items:
+                blocks.append("\n".join(items))
+            continue
+        if name == "table":
+            _flush_inline()
+            table_md = _render_wechat_table(child)
+            if table_md:
+                blocks.append(table_md)
+            continue
+        if name == "p":
+            _flush_inline()
+            text = _render_wechat_inline_html(child)
+            if text:
+                blocks.append(text)
+            continue
+        if name == "img":
+            _flush_inline()
+            src = _extract_wechat_img_src(child)
+            if src:
+                alt = _clean_wechat_md_alt(child.get("alt"))
+                blocks.append(f"![{alt}]({_escape_wechat_md_url(src)})")
+            continue
+        if name in _WECHAT_BLOCK_TAGS or (name == "span" and _has_wechat_block_descendant(child)):
+            _flush_inline()
+            if _has_wechat_block_descendant(child):
+                blocks.extend(_render_wechat_blocks(child, heading_offset=heading_offset))
+            else:
+                text = _render_wechat_inline_html(child)
+                if text:
+                    blocks.append(text)
+            continue
+        inline_buf.append(_render_wechat_inline_node(child))
+
+    _flush_inline()
+    return blocks
+
+
+def _is_wechat_blocked_response(text: str) -> bool:
+    """Return True if a Jina Reader response for a WeChat URL is a captcha/verification page."""
+    raw = text or ""
+    lowered = raw.lower()
+    if any(marker in lowered for marker in _WECHAT_VERIFY_URL_MARKERS):
+        return True
+    if any(marker in raw for marker in _WECHAT_VERIFY_TEXT_MARKERS):
+        return True
+    envelope, body = _parse_jina_envelope(raw)
+    title_l = str(envelope.get("title") or "").strip().lower()
+    return title_l in _WECHAT_GENERIC_TITLES and len(body.strip()) < 300
+
+
+def _extract_wechat_article_from_html(
+    html_text: str,
+    *,
+    final_url: str,
+    canonical_url: str,
+) -> tuple[str, str, dict[str, Any]] | None:
+    """Parse a WeChat Official Account HTML page into (title, canonical_md, metadata)."""
+    soup = BeautifulSoup(html_text, "html.parser")
+    content_el = soup.select_one("#js_content")
+    image_desc_el = soup.select_one("#js_image_desc")
+
+    has_js_content = bool(
+        content_el is not None
+        and (
+            content_el.get_text("", strip=True)
+            or content_el.find("img") is not None
+        )
+    )
+    has_image_desc = bool(image_desc_el is not None and image_desc_el.get_text("", strip=True))
+
+    if not has_js_content and not has_image_desc:
+        body_text = (
+            soup.body.get_text(" ", strip=True) if soup.body else soup.get_text(" ", strip=True)
+        )
+        for marker in _WECHAT_DELETED_TEXT_MARKERS:
+            if marker in body_text:
+                raise UrlFetchError(f"该微信公众号文章无法读取：{marker}。")
+        lowered_final = (final_url or "").lower()
+        if any(marker in lowered_final for marker in _WECHAT_VERIFY_URL_MARKERS):
+            return None
+        if any(marker in body_text for marker in _WECHAT_VERIFY_TEXT_MARKERS):
+            return None
+        return None
+
+    title = ""
+    act_el = soup.select_one("#activity-name")
+    if act_el is not None:
+        title = strip_invisible_and_normalize_newlines(act_el.get_text(" ", strip=True)).strip()
+    if not title or title.lower() in _WECHAT_GENERIC_TITLES:
+        og_title = soup.select_one('meta[property="og:title"]')
+        if og_title is not None and og_title.get("content"):
+            cand = strip_invisible_and_normalize_newlines(str(og_title["content"])).strip()
+            if cand and cand.lower() not in _WECHAT_GENERIC_TITLES:
+                title = cand
+    if not title or title.lower() in _WECHAT_GENERIC_TITLES:
+        m_title = re.search(r"var\s+msg_title\s*=\s*['\"]([^'\"]+)['\"]", html_text)
+        if m_title:
+            cand = _decode_wechat_js_str(m_title.group(1))
+            if cand and cand.lower() not in _WECHAT_GENERIC_TITLES:
+                title = cand
+    if (not title or title.lower() in _WECHAT_GENERIC_TITLES) and soup.title and soup.title.string:
+        cand = strip_invisible_and_normalize_newlines(soup.title.string).strip()
+        if cand and cand.lower() not in _WECHAT_GENERIC_TITLES:
+            title = cand
+
+    account = ""
+    js_name_el = soup.select_one("#js_name")
+    if js_name_el is not None:
+        account = strip_invisible_and_normalize_newlines(
+            js_name_el.get_text(" ", strip=True)
+        ).strip()
+    if not account:
+        m_nick = re.search(r"var\s+nickname\s*=\s*htmlDecode\(['\"]([^'\"]+)['\"]\)", html_text)
+        if m_nick:
+            account = _decode_wechat_js_str(m_nick.group(1))
+    if not account:
+        meta_author = soup.select_one('meta[name="author"]')
+        if meta_author is not None and meta_author.get("content"):
+            account = strip_invisible_and_normalize_newlines(str(meta_author["content"])).strip()
+
+    indiv_author = ""
+    m_author = re.search(r"var\s+author\s*=\s*['\"]([^'\"]+)['\"]", html_text)
+    if m_author:
+        indiv_author = _decode_wechat_js_str(m_author.group(1))
+    if not indiv_author:
+        for meta_span in soup.select("#meta_content .rich_media_meta_text"):
+            span_id = str(meta_span.get("id") or "")
+            if span_id in {"publish_time", "js_ip_wording", "js_a11y_comma"}:
+                continue
+            cand = strip_invisible_and_normalize_newlines(
+                meta_span.get_text(" ", strip=True)
+            ).strip()
+            if not cand or cand == "原创" or cand == account:
+                continue
+            if re.match(r"^\d{4}[-年/]\d{1,2}[-月/]\d{1,2}", cand):
+                continue
+            indiv_author = cand
+            break
+
+    if indiv_author and account and indiv_author != account:
+        author_label = f"{indiv_author}（{account}）"
+    else:
+        author_label = account or indiv_author
+
+    published_time = ""
+    pub_el = soup.select_one("#publish_time")
+    if pub_el is not None:
+        published_time = strip_invisible_and_normalize_newlines(
+            pub_el.get_text(" ", strip=True)
+        ).strip()
+    if not published_time:
+        m_ct = re.search(r"var\s+ct\s*=\s*['\"]?(\d{9,12})['\"]?", html_text)
+        if not m_ct:
+            m_ct = re.search(r"create_time\s*:\s*JsDecode\(['\"](\d{9,12})['\"]\)", html_text)
+        if m_ct:
+            ts = int(m_ct.group(1))
+            published_time = datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    description = ""
+    meta_desc = soup.select_one('meta[name="description"]')
+    if meta_desc is not None and meta_desc.get("content"):
+        description = strip_invisible_and_normalize_newlines(str(meta_desc["content"])).strip()
+
+    resolved_canonical_url = canonical_url
+    for cand_url in (
+        str((soup.select_one('meta[property="og:url"]') or {}).get("content") or ""),
+        (
+            _decode_wechat_js_str(m_link.group(1))
+            if (m_link := re.search(r"var\s+msg_link\s*=\s*['\"]([^'\"]+)['\"]", html_text))
+            else ""
+        ),
+    ):
+        cand_clean = _clean_url(cand_url)
+        if not cand_clean:
+            continue
+        parsed_cand = urlparse(cand_clean)
+        short_match = _WECHAT_SHORT_PATH_RE.match(parsed_cand.path or "")
+        if (parsed_cand.hostname or "").lower() in _WECHAT_HOSTS and short_match:
+            resolved_canonical_url = f"https://mp.weixin.qq.com/s/{short_match.group(1)}"
+            break
+
+    blocks: list[str] = []
+    if content_el is not None:
+        heading_offset = 1 if content_el.find("h1") is not None else 0
+        blocks = _render_wechat_blocks(content_el, heading_offset=heading_offset)
+
+    if not blocks:
+        if image_desc_el is not None:
+            desc_blocks = _render_wechat_blocks(image_desc_el, heading_offset=0)
+            blocks.extend(desc_blocks)
+        if not blocks and description:
+            blocks.append(description)
+        og_image = soup.select_one('meta[property="og:image"]')
+        if og_image is not None and og_image.get("content"):
+            img_url = _normalize_wechat_img_url(str(og_image["content"]))
+            if img_url:
+                blocks.append(f"![cover]({_escape_wechat_md_url(img_url)})")
+
+    body_md = "\n\n".join(blocks).strip()
+    if not body_md:
+        return None
+
+    resolved_title = title or author_label or "微信公众号文章"
+    merged_meta: dict[str, Any] = {
+        "source_url": resolved_canonical_url,
+        "fetcher": "wechat-html",
+        "content_kind": "wechat_article",
+        "tags": ["wechat-article"],
+    }
+    if author_label:
+        merged_meta["author"] = author_label
+    if account:
+        merged_meta["wechat_account"] = account
+    if published_time:
+        merged_meta["published_time"] = published_time
+    if description:
+        merged_meta["description"] = description
+
+    md = normalize_to_markdown(
+        body_md,
+        title=resolved_title,
+        fmt="markdown",
+        metadata=merged_meta,
+        ensure_heading=True,
+    )
+    return resolved_title, md, merged_meta
 
 
 def _normalize_entity_map(raw_map: Any) -> dict[str, dict[str, Any]]:
@@ -651,6 +1253,58 @@ class JinaReaderClient:
 
         return None
 
+    def _fetch_wechat_article(
+        self, fetch_url: str, canonical_url: str
+    ) -> tuple[str, str, dict[str, Any]] | None:
+        """Fetch and extract a WeChat Official Account article directly as clean Markdown."""
+        bounded_timeout = min(float(self.timeout), _WECHAT_FETCH_MAX_TIMEOUT)
+        wechat_max_bytes = (
+            max(self.max_bytes, _WECHAT_HTML_MAX_BYTES)
+            if self.max_bytes >= _DEFAULT_MAX_BYTES
+            else self.max_bytes
+        )
+        headers = {
+            "User-Agent": _WECHAT_USER_AGENT,
+            "Accept": (
+                "text/html,application/xhtml+xml,application/xml;q=0.9,"
+                "image/avif,image/webp,*/*;q=0.8"
+            ),
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        }
+        try:
+            with (
+                httpx.Client(
+                    timeout=httpx.Timeout(bounded_timeout, connect=min(bounded_timeout, 10.0)),
+                    transport=self.transport,
+                    follow_redirects=True,
+                    headers=headers,
+                ) as client,
+                client.stream("GET", fetch_url) as response,
+            ):
+                if response.status_code != 200:
+                    return None
+                raw = bytearray()
+                for chunk in response.iter_bytes():
+                    raw.extend(chunk)
+                    if len(raw) > wechat_max_bytes:
+                        raise UrlFetchError(
+                            f"WeChat article HTML for {canonical_url} exceeds max_bytes "
+                            f"({wechat_max_bytes})."
+                        )
+                encoding = response.encoding or "utf-8"
+                html_text = raw.decode(encoding, errors="replace")
+                final_url = str(response.url)
+        except UrlFetchError:
+            raise
+        except httpx.RequestError:
+            return None
+
+        return _extract_wechat_article_from_html(
+            html_text,
+            final_url=final_url,
+            canonical_url=canonical_url,
+        )
+
     def fetch(self, url: str) -> tuple[str, str, dict[str, Any]]:
         """Fetch a URL and return (title, markdown, metadata)."""
         cleaned_url, fallback_title = _validate_url(url, allow_private=self.allow_private)
@@ -660,6 +1314,12 @@ class JinaReaderClient:
             x_result = self._fetch_x_status(*x_info)
             if x_result is not None:
                 return x_result
+
+        wx_info = _parse_wechat_article_url(cleaned_url)
+        if wx_info is not None:
+            wx_result = self._fetch_wechat_article(*wx_info)
+            if wx_result is not None:
+                return wx_result
 
         target_url = f"{self.base_url.rstrip('/')}/{cleaned_url}"
 
@@ -705,6 +1365,12 @@ class JinaReaderClient:
                     "无法免登录读取该 X 链接（可能是受限推文或 X Articles 长文）。"
                     "请在 X App 中全选复制正文后，直接分享或粘贴文本收录到 doc-tor。"
                 ) from exc
+            if wx_info is not None:
+                raise UrlFetchError(
+                    "无法免登录读取该微信公众号文章（微信触发了访问验证或网络受限）。"
+                    "请在微信中打开文章后复制正文，点击「手动粘贴全文」或通过「文本内容」"
+                    "收录并同步至 Google Drive。"
+                ) from exc
             if status == 429:
                 raise UrlFetchError(
                     f"Jina Reader rate limit exceeded (HTTP 429) for {cleaned_url}. "
@@ -719,11 +1385,45 @@ class JinaReaderClient:
                     f"无法免登录读取该 X 链接（{exc}）。"
                     "请在 X App 中复制正文后直接粘贴或分享文本收录到 doc-tor。"
                 ) from exc
+            if wx_info is not None:
+                raise UrlFetchError(
+                    "无法免登录读取该微信公众号文章（微信触发了访问验证或网络受限）。"
+                    "请在微信中打开文章后复制正文，点击「手动粘贴全文」或通过「文本内容」"
+                    "收录并同步至 Google Drive。"
+                ) from exc
             raise UrlFetchError(
                 f"Failed to fetch {cleaned_url} via Jina Reader: {exc}"
             ) from exc
 
+        if wx_info is not None and _is_wechat_blocked_response(response_text):
+            raise UrlFetchError(
+                "无法免登录读取该微信公众号文章（微信触发了访问验证或网络受限）。"
+                "请在微信中打开文章后复制正文，点击「手动粘贴全文」或通过「文本内容」"
+                "收录并同步至 Google Drive。"
+            )
+
         envelope, raw_markdown = _parse_jina_envelope(response_text)
+        if wx_info is not None:
+            wx_title = envelope.get("title") or _derive_title(raw_markdown, fallback_title)
+            wx_meta: dict[str, Any] = {
+                "source_url": wx_info[1],
+                "fetcher": "jina-reader",
+                "content_kind": "wechat_article",
+                "tags": ["wechat-article"],
+            }
+            if "jina_url_source" in envelope:
+                wx_meta["jina_url_source"] = envelope["jina_url_source"]
+            if "published_time" in envelope:
+                wx_meta["published_time"] = envelope["published_time"]
+            wx_md = normalize_to_markdown(
+                raw_markdown,
+                title=wx_title,
+                fmt="markdown",
+                metadata=wx_meta,
+                ensure_heading=True,
+            )
+            return wx_title, wx_md, wx_meta
+
         markdown = normalize_to_markdown(raw_markdown, fmt="markdown", ensure_heading=False)
         title = envelope.get("title") or _derive_title(markdown, fallback_title)
 

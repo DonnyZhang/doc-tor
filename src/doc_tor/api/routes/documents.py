@@ -252,7 +252,8 @@ async def ingest_url(payload: UrlIngestRequest, request: Request) -> dict[str, A
         all_tags = _normalize_tags([*fetch_tags, *user_tags])
         if all_tags:
             combined_meta["tags"] = all_tags
-        combined_meta["source_url"] = payload.url
+        canonical_source_url = str(fetch_meta.get("source_url") or "").strip() or payload.url
+        combined_meta["source_url"] = canonical_source_url
 
         canonical_md = build_document_markdown_export(
             title=resolved_title,
@@ -292,7 +293,7 @@ async def ingest_url(payload: UrlIngestRequest, request: Request) -> dict[str, A
             "content": markdown,
             "title": resolved_title,
             "fmt": DocumentFormat.MARKDOWN,
-            "source_path": payload.url,
+            "source_path": canonical_source_url,
             "metadata": combined_meta,
             "compile_wiki": payload.compile_wiki,
         }

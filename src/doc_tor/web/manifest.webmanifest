@@ -2,7 +2,7 @@
   "id": "/",
   "name": "doc-tor · 知识库与本体工作台",
   "short_name": "doc-tor",
-  "description": "文档知识库、动态本体建模、X/网页免登录收录与 Drive 同步工作台",
+  "description": "文档知识库、动态本体建模、微信公众号/X/网页免登录收录与 Drive 同步工作台",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
