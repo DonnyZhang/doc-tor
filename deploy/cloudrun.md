@@ -1,0 +1,202 @@
+# Cloud Run 部署说明与环境变量清单
+
+本文档说明 `doc-tor` 容器镜像的多阶段构建结构、动态端口兼容策略、脱敏版 Cloud Build 编排模板的使用方式及环境变量清单。所有示例均使用占位符，严禁在仓库中填入真实项目标识、域名或密钥。
+
+## 一、镜像构建架构
+
+仓库根目录的 `Dockerfile` 采用双阶段构建，兼顾构建速度与运行镜像精简：
+
+1. **前端构建阶段（`node:22-slim`）**：仅先复制 `frontend/package.json` 与 `frontend/package-lock.json`，执行 `npm ci --ignore-scripts` 复用依赖层缓存；随后复制编译引用的 `firebase-applet-config.json` 与 `frontend/` 源码，运行 `npm run build` 按 `frontend/vite.config.ts` 的默认路径输出至 `../src/doc_tor/web`。
+2. **Python 运行时阶段（`python:3.12-slim`）**：使用 `uv` 锁定依赖同步（`UV_NO_CACHE=1`，不残留构建缓存），清空并写入前端构建产物至 `src/doc_tor/web/` 后再安装项目包，避免静态资源遗漏或被覆盖。最终运行镜像不包含 Node.js、`node_modules` 或前端构建中间文件。
+
+## 二、动态端口与本地默认兼容说明
+
+- 镜像默认环境变量为 `PORT=8000`，同时暴露端口 `8000`；
+- 启动命令采用 `sh -c "exec uvicorn doc_tor.api.app:app --host 0.0.0.0 --port \"${PORT:-8000}\""`，通过 `exec` 让 `uvicorn` 直接成为容器 1 号进程，确保 Cloud Run 发送的 `SIGTERM` 优雅停机信号能够准确转发；
+- 健康检查采用 `os.environ.get('PORT') or '8000'` 访问 `http://127.0.0.1:<PORT>/health`；
+- **本地兼容**：通过 `docker run` 或 `docker compose` 启动且未显式传入 `PORT` 时，自动回退监听 `8000`；
+- **云端兼容**：Cloud Run 运行时会注入 `PORT`（默认通常为 `8080`，或按服务配置自定义），容器无需修改镜像即可直接适配。
+
+## 三、安全与无密钥落库原则
+
+- **严禁硬编码敏感信息**：禁止在代码仓库、`cloudbuild.yaml`、`.dockerignore` 或镜像构建参数中写入任何真实 GCP 项目标识、线上域名、调试签名指纹、接口令牌、OAuth 密钥或私钥内容；
+- **密钥外部托管**：生产环境请通过 Google Secret Manager 创建密钥，并使用 `gcloud run services update --update-secrets` 将密钥挂载为运行时环境变量；
+- **摘要优先**：远程 MCP OAuth 2.1 模式优先配置 `DOC_TOR_MCP_OAUTH_CLIENT_SECRET_SHA256`（客户端密钥的 SHA-256 十六进制摘要），避免在环境变量中明文存放客户端密钥；
+- **端侧直连原则**：在 Google Drive 端侧直连模式下，服务端不托管、不持久化用户的长期刷新令牌，相关 `DOC_TOR_DRIVE_*` 凭据变量均应留空。
+
+## 四、Cloud Build 与 Cloud Run 部署步骤
+
+以下命令行示例全部使用占位符，执行前请替换为目标环境的真实取值。
+
+### 1. 启用所需 API 与创建镜像仓库
+
+```bash
+export PROJECT_ID="YOUR_GCP_PROJECT_ID"
+export REGION="YOUR_REGION"
+export REPO_NAME="doc-tor"
+export SERVICE_NAME="YOUR_SERVICE_NAME"
+
+gcloud config set project "${PROJECT_ID}"
+gcloud services enable cloudbuild.googleapis.com run.googleapis.com artifactregistry.googleapis.com secretmanager.googleapis.com
+
+gcloud artifacts repositories create "${REPO_NAME}" \
+  --repository-format=docker \
+  --location="${REGION}" \
+  --description="doc-tor container images"
+```
+
+### 2. 通过 `cloudbuild.yaml` 构建并部署
+
+```bash
+export IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO_NAME}/doc-tor:$(git rev-parse --short HEAD)"
+
+gcloud builds submit --config cloudbuild.yaml \
+  --substitutions="_SERVICE_NAME=${SERVICE_NAME},_REGION=${REGION},_IMAGE=${IMAGE}"
+```
+
+### 3. 通过 Secret Manager 注入敏感环境变量（按需）
+
+```bash
+gcloud run services update "${SERVICE_NAME}" \
+  --region="${REGION}" \
+  --update-secrets="DOC_TOR_API_TOKEN=YOUR_API_TOKEN_SECRET:latest,DOC_TOR_LLM_API_KEY=YOUR_LLM_KEY_SECRET:latest"
+```
+
+若启用远程 MCP OAuth 2.1，可按需追加以下公开非敏感变量：
+
+```bash
+gcloud run services update "${SERVICE_NAME}" \
+  --region="${REGION}" \
+  --update-env-vars="DOC_TOR_MCP_OAUTH_ENABLED=true,DOC_TOR_MCP_OAUTH_PUBLIC_BASE_URL=https://YOUR_DOMAIN"
+```
+
+### 4. `cloudbuild.yaml` 替换变量说明
+
+| 变量名 | 默认值/占位格式 | 用途说明 |
+| --- | --- | --- |
+| `_SERVICE_NAME` | `doc-tor` | 目标 Cloud Run 服务名称 |
+| `_REGION` | `asia-east1` | Artifact Registry 与 Cloud Run 部署区域 |
+| `_IMAGE` | `asia-east1-docker.pkg.dev/YOUR_GCP_PROJECT_ID/doc-tor/doc-tor:latest` | 完整镜像推送与部署地址占位符 |
+| `_INSTALL_EXTRAS` | （空） | 可选 Python 扩展依赖，逗号分隔（如 `pdf,office`） |
+| `_MEMORY` | `1Gi` | Cloud Run 实例内存上限 |
+| `_CPU` | `1` | Cloud Run 实例 CPU 核数 |
+| `_MIN_INSTANCES` | `0` | 最小常驻实例数（设为 `0` 支持按量缩容至零） |
+| `_MAX_INSTANCES` | `3` | 最大并发扩容实例数 |
+| `_CONCURRENCY` | `80` | 单实例最大并发请求数 |
+| `_TIMEOUT` | `300` | 单次请求超时时间（秒） |
+| `_AUTH_FLAG` | `--allow-unauthenticated` | 访问权限标志；需关闭匿名访问时覆盖为 `--no-allow-unauthenticated` |
+
+## 五、环境变量清单
+
+除 `PORT` 与 `GOOGLE_APPLICATION_CREDENTIALS` 外，其余变量均使用 `DOC_TOR_` 前缀，与 `src/doc_tor/config.py` 及 `.env.example` 保持一致。以下仅列出键名、默认行为/占位状态与用途说明。
+
+### 1. 运行时与存储配置
+
+| 变量名 | 示例值 / 默认状态 | 用途说明 |
+| --- | --- | --- |
+| `PORT` | `8000`（本地默认；Cloud Run 自动注入） | 服务监听端口与健康检查目标端口 |
+| `DOC_TOR_DATA_DIR` | `/tmp/doc-tor`（模板默认） | SQLite 数据库与原始文件副本目录；本地默认为 `.doc-tor` |
+| `DOC_TOR_WIKI_DIR` | `/app/docs`（模板默认） | Markdown LLM Wiki 目录；本地默认为 `docs` |
+| `DOC_TOR_WIKI_STALE_DAYS` | `30` | Wiki 页面过期判定阈值（天） |
+| `DOC_TOR_CHUNK_SIZE` | `800` | 文档切片目标长度 |
+| `DOC_TOR_CHUNK_OVERLAP` | `120` | 相邻切片重叠长度 |
+| `DOC_TOR_VECTOR_BACKEND` | `sqlite` | 向量存储后端，可选 `sqlite` 或 `lancedb` |
+| `DOC_TOR_MAX_UPLOAD_BYTES` | `26214400` | 单文件上传大小上限（字节，默认 25 MiB） |
+
+### 2. 接口鉴权配置
+
+| 变量名 | 示例值 / 默认状态 | 用途说明 |
+| --- | --- | --- |
+| `DOC_TOR_API_TOKEN` | （留空，建议经 Secret Manager 注入） | 通用 Bearer 访问令牌；配置后保护 `/api/v1`、`/api/v2` 与未启用 OAuth 时的 `/mcp` |
+
+### 3. 大语言模型、向量嵌入与重排配置
+
+| 变量名 | 示例值 / 默认状态 | 用途说明 |
+| --- | --- | --- |
+| `DOC_TOR_LLM_PROVIDER` | `auto` | LLM 提供方模式：`auto`、`openai` 或 `local` |
+| `DOC_TOR_LLM_PRESET` | （留空） | 可选预设名称（如 `gemini`、`openrouter`、`groq`、`siliconflow`、`ollama`、`lmstudio`） |
+| `DOC_TOR_LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI 兼容接口地址，显式设置会覆盖预设默认值 |
+| `DOC_TOR_LLM_API_KEY` | （留空，建议经 Secret Manager 注入） | 大语言模型接口密钥 |
+| `DOC_TOR_LLM_MODEL` | `gpt-4o-mini` | 默认推理模型名称 |
+| `DOC_TOR_LLM_TIMEOUT` | `120.0` | LLM 请求超时时间（秒） |
+| `DOC_TOR_LLM_MAX_RETRIES` | `2` | LLM 请求最大重试次数 |
+| `DOC_TOR_EMBEDDING_PROVIDER` | `auto` | 嵌入模型模式：`auto`、`openai` 或 `local` |
+| `DOC_TOR_EMBEDDING_BASE_URL` | （留空） | OpenAI 兼容向量嵌入接口地址 |
+| `DOC_TOR_EMBEDDING_API_KEY` | （留空，建议经 Secret Manager 注入） | 向量嵌入接口密钥 |
+| `DOC_TOR_EMBEDDING_MODEL` | `text-embedding-3-small` | 默认向量嵌入模型名称 |
+| `DOC_TOR_EMBEDDING_DIM` | `256` | 本地哈希回退或向量存储维度 |
+| `DOC_TOR_EMBEDDING_TIMEOUT` | `60.0` | 向量嵌入请求超时时间（秒） |
+| `DOC_TOR_RERANKER_PROVIDER` | `none` | 重排模式：`none`、`auto`、`http` 或 `lexical` |
+| `DOC_TOR_RERANKER_BASE_URL` | （留空） | 重排接口地址 |
+| `DOC_TOR_RERANKER_API_KEY` | （留空，建议经 Secret Manager 注入） | 重排接口密钥 |
+| `DOC_TOR_RERANKER_MODEL` | `jina-reranker-v2-base-multilingual` | 默认重排模型名称 |
+| `DOC_TOR_RERANKER_TIMEOUT` | `30.0` | 重排请求超时时间（秒） |
+
+### 4. 文档转换与网页抓取配置
+
+| 变量名 | 示例值 / 默认状态 | 用途说明 |
+| --- | --- | --- |
+| `DOC_TOR_PREFER_MARKITDOWN` | `false` | 已安装 `markitdown` 扩展时，是否优先用其转换 PDF/Office 文档 |
+| `DOC_TOR_JINA_READER_BASE_URL` | `https://r.jina.ai` | Jina Reader 服务地址 |
+| `DOC_TOR_JINA_API_KEY` | （留空，建议经 Secret Manager 注入） | Jina Reader 访问密钥 |
+| `DOC_TOR_JINA_TIMEOUT` | `30.0` | 网页抓取超时时间（秒） |
+
+### 5. 远程 MCP OAuth 2.1（PKCE S256）配置
+
+| 变量名 | 示例值 / 默认状态 | 用途说明 |
+| --- | --- | --- |
+| `DOC_TOR_MCP_OAUTH_ENABLED` | `false` | 是否启用远程 `/mcp` OAuth 2.1 鉴权 |
+| `DOC_TOR_MCP_OAUTH_PUBLIC_BASE_URL` | `https://YOUR_DOMAIN`（占位符） | 外部可访问的公开服务根地址，用于生成元数据与回调链接 |
+| `DOC_TOR_MCP_OAUTH_CLIENT_ID` | （留空） | 预注册 OAuth 客户端标识 |
+| `DOC_TOR_MCP_OAUTH_CLIENT_SECRET` | （留空，优先使用下方摘要变量） | 预注册客户端密钥（如需配置请经 Secret Manager 注入） |
+| `DOC_TOR_MCP_OAUTH_CLIENT_SECRET_SHA256` | （留空，建议经 Secret Manager 注入） | 客户端密钥的 SHA-256 十六进制摘要 |
+| `DOC_TOR_MCP_OAUTH_SIGNING_KEY` | （留空，建议经 Secret Manager 注入） | 访问令牌签名密钥 |
+| `DOC_TOR_MCP_OAUTH_ADMIN_TOKEN` | （留空，建议经 Secret Manager 注入） | 授权确认页管理员口令（未设置时回退使用 `DOC_TOR_API_TOKEN`） |
+| `DOC_TOR_MCP_OAUTH_ALLOWED_REDIRECT_URIS` | （留空） | 逗号分隔的允许回调地址列表（支持精确匹配或末尾 `*` 前缀） |
+| `DOC_TOR_MCP_OAUTH_ALLOW_DCR` | `true` | 是否允许动态客户端注册（DCR） |
+| `DOC_TOR_MCP_OAUTH_TOKEN_TTL_SECONDS` | `3600` | 访问令牌有效期（秒） |
+| `DOC_TOR_MCP_OAUTH_REFRESH_TTL_SECONDS` | `2592000` | 刷新令牌有效期（秒） |
+
+### 6. Google Drive 同步配置（可选）
+
+端侧直连架构下服务端不托管用户长期刷新令牌，以下变量默认全部留空，仅在企业自托管场景下按需启用。
+
+| 变量名 | 示例值 / 默认状态 | 用途说明 |
+| --- | --- | --- |
+| `DOC_TOR_DRIVE_PROVIDER` | `auto`（可留空） | 数据源提供器：`auto`、`drive_api`、`gdrive_cli` 或 `local_mirror` |
+| `DOC_TOR_DRIVE_FOLDER_REF` | （留空） | 默认监控的 Google Drive 目录引用 |
+| `DOC_TOR_DRIVE_ACCESS_TOKEN` | （留空） | 临时访问令牌，严禁提交真实值 |
+| `DOC_TOR_DRIVE_REFRESH_TOKEN` | （留空） | 刷新令牌，端侧直连与 Cloud Run 模式请留空 |
+| `DOC_TOR_DRIVE_CLIENT_ID` | （留空） | Google OAuth 客户端标识 |
+| `DOC_TOR_DRIVE_CLIENT_SECRET` | （留空，建议经 Secret Manager 注入） | Google OAuth 客户端密钥 |
+| `DOC_TOR_DRIVE_SERVICE_ACCOUNT_FILE` | （留空） | 服务账号 JSON 文件路径（仅企业自托管按需挂载） |
+| `DOC_TOR_DRIVE_API_KEY` | （留空，建议经 Secret Manager 注入） | 公开只读目录访问密钥 |
+| `DOC_TOR_DRIVE_AUTO_POLL_ENABLED` | `true` | 是否启用后台自动轮询 |
+| `DOC_TOR_DRIVE_DEFAULT_POLL_SECONDS` | `300` | 后台自动轮询间隔（秒） |
+| `GOOGLE_APPLICATION_CREDENTIALS` | （留空） | 标准 GCP 凭据文件路径；未设置 `DOC_TOR_DRIVE_SERVICE_ACCOUNT_FILE` 时用作兜底引用 |
+
+## 六、本地构建与双端口自检命令
+
+```bash
+# 1. 构建镜像
+docker build -t doc-tor-local:test .
+
+# 2. 默认端口（8000）启动与探活
+docker run -d --name doc-tor-check-8000 -p 18080:8000 doc-tor-local:test
+curl -fsS http://127.0.0.1:18080/health
+curl -fsS -o /dev/null -w "%{http_code}\n" http://127.0.0.1:18080/
+docker rm -f doc-tor-check-8000
+
+# 3. 自定义端口（模拟 Cloud Run 注入 PORT=9090）启动与探活
+docker run -d --name doc-tor-check-9090 -e PORT=9090 -p 19090:9090 doc-tor-local:test
+curl -fsS http://127.0.0.1:19090/health
+curl -fsS -o /dev/null -w "%{http_code}\n" http://127.0.0.1:19090/
+docker rm -f doc-tor-check-9090
+```
+
+## 七、无状态存储与持久化提示
+
+Cloud Run 实例本地文件系统（包含编排模板中配置的 `/tmp/doc-tor`）属于临时存储，容器缩容或实例重建后本地 SQLite 数据库不会自动保留。生产使用建议：
+
+- 优先采用端侧 Google Drive 持久化与同步架构；
+- 若需在服务端长期保存知识库与索引数据，请评估挂载 Cloud Storage 卷或其他外部持久化方案，并在修改前完成数据一致性与并发写入验证。
