@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from doc_tor.config import is_cloud_run_env
+
 OAUTH_STORE_FILENAME = "mcp_oauth.json"
 DEFAULT_SCOPES: tuple[str, ...] = ("mcp:read", "mcp:write")
 AUTH_CODE_TTL_SECONDS = 300.0
@@ -82,6 +84,13 @@ class MCPOAuthServer:
         self._codes: dict[str, dict[str, Any]] = {}
         self._ephemeral_key = secrets.token_bytes(32)
         self._state = self._load_store()
+        if self.enabled and is_cloud_run_env():
+            explicit_admin = (getattr(self.settings, "mcp_oauth_admin_token", None) or "").strip()
+            if not explicit_admin:
+                raise ValueError(
+                    "Cloud Run environment (K_SERVICE) with mcp_oauth_enabled=true requires "
+                    "an explicit non-empty DOC_TOR_MCP_OAUTH_ADMIN_TOKEN."
+                )
 
     def _default_state(self) -> dict[str, Any]:
         return {
@@ -222,10 +231,22 @@ class MCPOAuthServer:
         return bool(getattr(self.settings, "mcp_oauth_allow_dcr", True))
 
     @property
+    def _api_docs_enabled(self) -> bool:
+        eff = getattr(self.settings, "effective_enable_api_docs", None)
+        if eff is not None:
+            return bool(eff)
+        explicit = getattr(self.settings, "enable_api_docs", None)
+        if explicit is not None:
+            return bool(explicit)
+        return not is_cloud_run_env()
+
+    @property
     def admin_token(self) -> str:
         explicit = (getattr(self.settings, "mcp_oauth_admin_token", None) or "").strip()
         if explicit:
             return explicit
+        if is_cloud_run_env():
+            return ""
         return (getattr(self.settings, "api_token", None) or "").strip()
 
     def _extra_redirect_uris(self) -> list[str]:
@@ -274,13 +295,15 @@ class MCPOAuthServer:
         """构建符合 RFC 9728 的受保护资源元数据文档。"""
         base = _normalize_base_url(base_url)
         clean_path = "/" + resource_path.strip("/") if resource_path.strip("/") else ""
-        return {
+        meta: dict[str, Any] = {
             "resource": f"{base}{clean_path}",
             "authorization_servers": [base],
             "bearer_methods_supported": ["header"],
             "scopes_supported": list(DEFAULT_SCOPES),
-            "resource_documentation": f"{base}/docs",
         }
+        if self._api_docs_enabled:
+            meta["resource_documentation"] = f"{base}/docs"
+        return meta
 
     def authorization_server_metadata(self, base_url: str) -> dict[str, Any]:
         """构建符合 RFC 8414 的授权服务器元数据文档。"""
@@ -300,8 +323,9 @@ class MCPOAuthServer:
                 "none",
             ],
             "scopes_supported": list(DEFAULT_SCOPES),
-            "service_documentation": f"{base}/docs",
         }
+        if self._api_docs_enabled:
+            meta["service_documentation"] = f"{base}/docs"
         if self.allow_dcr:
             meta["registration_endpoint"] = f"{base}/oauth/register"
         return meta
@@ -472,8 +496,14 @@ class MCPOAuthServer:
         resource: str = "",
         provided_admin_token: str = "",
     ) -> str:
-        """校验管理员授权口令（若已配置）并签发一次性授权码。"""
+        """校验管理员授权口令（云端强制必填，禁止免口令签发授权码）。"""
         expected_admin = self.admin_token
+        if is_cloud_run_env() and not expected_admin:
+            raise MCPOAuthError(
+                "access_denied",
+                "云端环境禁止在未配置 DOC_TOR_MCP_OAUTH_ADMIN_TOKEN 时签发授权码。",
+                status_code=403,
+            )
         if expected_admin and not hmac.compare_digest(
             (provided_admin_token or "").strip(),
             expected_admin,

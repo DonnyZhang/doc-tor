@@ -30,6 +30,7 @@ from typing import Any
 
 import httpx
 
+from doc_tor.config import is_cloud_run_env
 from doc_tor.ingestion.converter import EXTENSION_TO_FORMAT
 from doc_tor.models.drive import DriveRemoteFile, parse_drive_folder_ref
 from doc_tor.storage.gdrive import (
@@ -51,6 +52,56 @@ DRIVE_OAUTH_SCOPE = "https://www.googleapis.com/auth/drive"
 
 class DriveAuthError(DriveSyncError):
     """Raised when Google Drive rejects credentials with HTTP 401 or 403."""
+
+
+class LocalMirrorDisabledError(DriveSyncError):
+    """当前环境禁用 local_mirror 本地目录提供器时抛出的异常。"""
+
+
+def is_local_mirror_allowed(settings: Any = None) -> bool:
+    """判定当前配置是否允许使用 local_mirror 本地目录提供器。"""
+    if settings is not None:
+        if isinstance(settings, dict):
+            eff = settings.get("effective_allow_local_mirror")
+            if eff is not None:
+                return bool(eff)
+            explicit = settings.get("allow_local_mirror")
+            if explicit is not None:
+                return bool(explicit)
+        else:
+            eff = getattr(settings, "effective_allow_local_mirror", None)
+            if eff is not None:
+                return bool(eff)
+            explicit = getattr(settings, "allow_local_mirror", None)
+            if explicit is not None:
+                return bool(explicit)
+    return not is_cloud_run_env()
+
+
+def is_local_mirror_target(provider: str | None, folder_ref: str | None = None) -> bool:
+    """判定指定的提供器或目录引用是否会落入 local_mirror 本地目录访问。"""
+    prov = (provider or "auto").strip().lower()
+    if prov == "local_mirror":
+        return True
+    ref = (folder_ref or "").strip()
+    if prov in {"", "auto"} and ref:
+        parsed = parse_drive_folder_ref(ref)
+        return parsed.get("kind") == "local_path" or _safe_local_path_exists(ref)
+    return False
+
+
+def assert_local_mirror_allowed(
+    settings: Any = None,
+    *,
+    provider: str | None = "local_mirror",
+    folder_ref: str | None = None,
+) -> None:
+    """在禁用 local_mirror 的环境中拦截一切本地目录提供器访问或配置。"""
+    if not is_local_mirror_allowed(settings) and is_local_mirror_target(provider, folder_ref):
+        raise LocalMirrorDisabledError(
+            "The local_mirror Drive provider is disabled in this environment "
+            "(DOC_TOR_ALLOW_LOCAL_MIRROR=false)."
+        )
 
 SUPPORTED_DRIVE_EXTENSIONS: frozenset[str] = frozenset(
     {
@@ -2381,6 +2432,7 @@ def resolve_drive_provider(
         kind == "auto"
         and (parsed.get("kind") == "local_path" or _safe_local_path_exists(effective_ref))
     ):
+        assert_local_mirror_allowed(settings, provider=kind, folder_ref=effective_ref)
         return LocalMirrorDriveProvider()
 
     token_override = (access_token_override or "").strip() or None

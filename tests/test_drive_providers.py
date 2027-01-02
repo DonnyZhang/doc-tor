@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import hashlib
 import json
 import subprocess
@@ -490,8 +491,18 @@ def test_google_drive_rest_provider_oauth_refresh_token_and_api_key_modes(
         service_account_file=sa_file,
         transport=sa_transport,
     )
-    with pytest.raises(DriveSyncError, match="cryptography"):
-        sa_provider.check_connection(ROOT_FOLDER_ID, raise_on_error=True)
+    # 核心依赖 PyJWT[crypto] 已包含 cryptography；拦截导入以覆盖缺失提示分支（不受用例顺序影响）。
+    orig_import = builtins.__import__
+
+    def _block_cryptography(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "cryptography" or name.startswith("cryptography."):
+            raise ImportError("No module named 'cryptography'")
+        return orig_import(name, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(builtins, "__import__", _block_cryptography)
+        with pytest.raises(DriveSyncError, match="cryptography"):
+            sa_provider.check_connection(ROOT_FOLDER_ID, raise_on_error=True)
 
     monkeypatch.setattr(
         "doc_tor.storage.drive_providers._sign_rs256",

@@ -104,12 +104,24 @@ gcloud run services update "${SERVICE_NAME}" \
 | `DOC_TOR_CHUNK_OVERLAP` | `120` | 相邻切片重叠长度 |
 | `DOC_TOR_VECTOR_BACKEND` | `sqlite` | 向量存储后端，可选 `sqlite` 或 `lancedb` |
 | `DOC_TOR_MAX_UPLOAD_BYTES` | `26214400` | 单文件上传大小上限（字节，默认 25 MiB） |
+| `DOC_TOR_MAX_PROXY_DOWNLOAD_BYTES` | `26214400` | Google Drive 代理下载单文件大小上限（字节，默认 25 MiB），超限返回 HTTP `413` |
 
 ### 2. 接口鉴权配置
 
+> **Cloud Run（`K_SERVICE`）默认拒绝（Fail-Closed）说明**：
+> - 检测到 `K_SERVICE` 环境变量时，严禁回退至 `open_local` 无鉴权模式；未配置任何有效鉴权凭据或显式设置 `DOC_TOR_AUTH_MODE=open_local` 时，服务将直接拒绝启动。
+> - 当同时配置 `DOC_TOR_FIREBASE_PROJECT_ID`（及邮箱白名单）与 `DOC_TOR_API_TOKEN` 时，REST 网关严格采用 `firebase_id_token` 模式，不接受静态令牌访问 `/api/v1` 与 `/api/v2`；`/mcp` 边界始终独立隔离，绝不接受 Firebase ID 令牌。
+> - Cloud Run 环境下默认关闭 `local_mirror` 本地目录提供器与 OpenAPI 文档接口（`/docs`、`/redoc`、`/openapi.json` 返回 `404`）。
+
 | 变量名 | 示例值 / 默认状态 | 用途说明 |
 | --- | --- | --- |
+| `DOC_TOR_AUTH_MODE` | （留空自动推断） | 网关鉴权模式：`open_local`、`api_token` 或 `firebase_id_token`；Cloud Run（`K_SERVICE`）严禁使用 `open_local` |
 | `DOC_TOR_API_TOKEN` | （留空，建议经 Secret Manager 注入） | 通用 Bearer 访问令牌；配置后保护 `/api/v1`、`/api/v2` 与未启用 OAuth 时的 `/mcp` |
+| `DOC_TOR_FIREBASE_PROJECT_ID` | `<FIREBASE_PROJECT_ID>`（占位符） | Firebase 项目标识（`firebase_id_token` 模式必填，用于校验 JWT `iss` 与 `aud`） |
+| `DOC_TOR_FIREBASE_ALLOWED_EMAILS` | `<OWNER_EMAIL>`（占位符） | 逗号分隔的已验证邮箱白名单（`firebase_id_token` 模式必填，启动时去除首尾空白并转小写） |
+| `DOC_TOR_CORS_ALLOW_ORIGINS` | `<WEB_ORIGIN>,https://tauri.localhost,tauri://localhost` | CORS 允许来源白名单（本地默认 `*`；云端建议显式指定精确来源，协议与主机名自动小写归一化，云端使用 `*` 将输出安全告警日志） |
+| `DOC_TOR_ALLOW_LOCAL_MIRROR` | （留空自动判定：本地 `true`，Cloud Run `false`） | 是否允许启用 `local_mirror` 本地目录提供器；禁用时全链路底层拦截并返回 HTTP `403` |
+| `DOC_TOR_ENABLE_API_DOCS` | （留空自动判定：本地 `true`，Cloud Run `false`） | 是否开放 `/docs`、`/redoc` 与 `/openapi.json`；关闭时相关接口返回 `404`，且 MCP OAuth 元数据省略文档链接 |
 
 ### 3. 大语言模型、向量嵌入与重排配置
 
@@ -153,7 +165,7 @@ gcloud run services update "${SERVICE_NAME}" \
 | `DOC_TOR_MCP_OAUTH_CLIENT_SECRET` | （留空，优先使用下方摘要变量） | 预注册客户端密钥（如需配置请经 Secret Manager 注入） |
 | `DOC_TOR_MCP_OAUTH_CLIENT_SECRET_SHA256` | （留空，建议经 Secret Manager 注入） | 客户端密钥的 SHA-256 十六进制摘要 |
 | `DOC_TOR_MCP_OAUTH_SIGNING_KEY` | （留空，建议经 Secret Manager 注入） | 访问令牌签名密钥 |
-| `DOC_TOR_MCP_OAUTH_ADMIN_TOKEN` | （留空，建议经 Secret Manager 注入） | 授权确认页管理员口令（未设置时回退使用 `DOC_TOR_API_TOKEN`） |
+| `DOC_TOR_MCP_OAUTH_ADMIN_TOKEN` | （留空，建议经 Secret Manager 注入；云端开启时必填 `<MCP_OAUTH_ADMIN_TOKEN>`） | 授权确认页管理员口令（本地未设置时回退使用 `DOC_TOR_API_TOKEN`；Cloud Run 启用 MCP OAuth 时必须显式独立配置） |
 | `DOC_TOR_MCP_OAUTH_ALLOWED_REDIRECT_URIS` | （留空） | 逗号分隔的允许回调地址列表（支持精确匹配或末尾 `*` 前缀） |
 | `DOC_TOR_MCP_OAUTH_ALLOW_DCR` | `true` | 是否允许动态客户端注册（DCR） |
 | `DOC_TOR_MCP_OAUTH_TOKEN_TTL_SECONDS` | `3600` | 访问令牌有效期（秒） |

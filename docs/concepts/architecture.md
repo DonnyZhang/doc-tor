@@ -2,25 +2,19 @@
 title: Architecture
 type: concept
 created_at: '2026-12-24T16:38:35.132902+00:00'
-updated_at: '2027-01-02T03:12:10.239179+00:00'
-revision: 31
+updated_at: '2027-01-02T05:47:38.383986+00:00'
+revision: 32
 body_hash: c03cf3f38c843342
 updated_by: manual
 origin: manual
 sources:
 - path: pyproject.toml
-  content_hash: 08e0f2455498cb1acc91f50a90324a252f8924bb70f74ff228abd949da210c3c
+  content_hash: 597421f6179f3d75ea1d8745df66f1d89637d7b29c3274878bef923eb0ac0aba
 - path: src/doc_tor/pipeline.py
   content_hash: f032b85b255d1d07f435f32e0f4db273cd8f8f73eb102d522a83dfae01b8b316
 - path: src/doc_tor/wiki/linter.py
   content_hash: edff75dd4305f3cdfd4a39b9cc7699699965372b2b53072bf9af7ea1a6592cba
 changelog:
-- rev: 12
-  at: '2026-12-28T17:40:13.239942+00:00'
-  by: manual
-  note: Add ConstraintEvaluator compliance scoring, unit-aware safety margin calculation,
-    red-line alerts, and doc-tor evaluate CLI/API
-  body_hash: b9b2fa5ffc40a1f2
 - rev: 13
   at: '2026-12-28T18:00:36.064760+00:00'
   by: manual
@@ -125,6 +119,11 @@ changelog:
   at: '2027-01-02T03:12:10.239179+00:00'
   by: manual
   note: 同步 pipeline.py 与阶段 1 双源采集架构变更印记
+  body_hash: c03cf3f38c843342
+- rev: 32
+  at: '2027-01-02T05:47:38.383986+00:00'
+  by: manual
+  note: sync
   body_hash: c03cf3f38c843342
 ---
 
