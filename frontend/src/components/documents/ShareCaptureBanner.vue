@@ -7,6 +7,10 @@ import { useI18n } from "@/composables/useI18n";
 import type { ShareCaptureState } from "@/composables/useShareIngest";
 import { useToast } from "@/composables/useToast";
 import { useAuthStore } from "@/stores/auth";
+import {
+  getAuthExpiredMessage,
+  getCaptureProgressMessage,
+} from "@/tauri/messages";
 
 const props = defineProps<{
   state: ShareCaptureState;
@@ -15,8 +19,10 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: "view-doc", target: { id: string; title: string }): void;
   (e: "retry"): void;
+  (e: "cancel"): void;
   (e: "dismiss"): void;
   (e: "manual-paste"): void;
+  (e: "check-service-url"): void;
 }>();
 
 const { pick } = useI18n();
@@ -53,13 +59,24 @@ const driveSuccessLabel = computed(() => {
   return pick("已上传至 Google Drive", "Uploaded to Google Drive");
 });
 
+const cancelLabel = computed(() =>
+  props.state.webviewReason
+    ? pick("取消收录", "Cancel Capture")
+    : pick("取消", "Cancel"),
+);
+
 const reconnectAndSyncAction = useAsyncAction(async () => {
   const ok = await authStore.reconnectDrive("drive");
   if (!ok) {
-    if (authStore.authError) toast.error(authStore.authError);
+    toast.warning(authStore.authError || getAuthExpiredMessage(pick));
     return;
   }
-  toast.success(pick("Google Drive 已重新授权，正在上传至云盘...", "Drive reconnected — uploading to Drive..."));
+  toast.success(
+    pick(
+      "Google Drive 已重新授权，正在继续收录...",
+      "Google Drive reauthorized — continuing capture...",
+    ),
+  );
   if (props.state.url || props.state.text) {
     emit("retry");
   }
@@ -68,7 +85,7 @@ const reconnectAndSyncAction = useAsyncAction(async () => {
 const signInAndSetupAction = useAsyncAction(async () => {
   const ok = await authStore.signInWithGoogle("drive");
   if (!ok && authStore.authError) {
-    toast.error(authStore.authError);
+    toast.warning(authStore.authError);
   }
 });
 </script>
@@ -86,18 +103,23 @@ const signInAndSetupAction = useAsyncAction(async () => {
       <template v-if="mode === 'capturing'">
         <progress
           class="f-share-spinner"
-          :aria-label="pick('正在免登录抓取分享全文', 'Capturing shared content')"
+          :aria-label="state.stage || getCaptureProgressMessage('url', pick)"
         />
         <div class="f-share-copy">
           <div class="f-share-lead">
             <FluentBadge tone="info" shape="rounded">{{ pick("抓取中", "Capturing") }}</FluentBadge>
             <span class="f-share-headline">{{
-              state.stage || pick("正在免登录抓取分享全文...", "Fetching shared content without login...")
+              state.stage || getCaptureProgressMessage("url", pick)
             }}</span>
           </div>
           <p v-if="sourcePreview" class="f-share-sub f-truncate" :title="sourcePreview">
             {{ sourcePreview }}
           </p>
+        </div>
+        <div class="f-share-actions">
+          <FluentButton size="sm" appearance="subtle" @click="emit('cancel')">
+            {{ cancelLabel }}
+          </FluentButton>
         </div>
       </template>
 
@@ -109,16 +131,16 @@ const signInAndSetupAction = useAsyncAction(async () => {
               {{ driveSuccessLabel }}
             </FluentBadge>
             <FluentBadge v-else-if="state.driveReason === 'token_expired'" tone="warning" shape="rounded">
-              {{ pick("Drive 令牌已过期 · 仅本地保存", "Drive token expired · Local only") }}
+              {{ pick("授权已失效 · 仅本地保存", "Authorization expired · Local only") }}
             </FluentBadge>
             <FluentBadge v-else-if="state.driveReason === 'unconfigured'" tone="neutral" shape="rounded">
-              {{ pick("未配置 Drive 目录 · 仅本地保存", "Drive folder not set · Local only") }}
+              {{ pick("未绑定同步目录 · 仅本地保存", "Sync folder unbound · Local only") }}
             </FluentBadge>
-            <span v-else class="f-share-headline">{{
-              state.stage || pick("已收录到文档源", "Ingested to Sources")
-            }}</span>
           </div>
-          <p v-if="state.title" class="f-share-sub f-truncate" :title="state.title">
+          <p v-if="state.stage" class="f-share-headline">
+            {{ state.stage }}
+          </p>
+          <p v-if="state.title && !state.stage.includes(state.title)" class="f-share-sub f-truncate" :title="state.title">
             {{ state.title }}
           </p>
         </div>
@@ -130,7 +152,7 @@ const signInAndSetupAction = useAsyncAction(async () => {
             :loading="reconnectAndSyncAction.loading.value"
             @click="reconnectAndSyncAction.run()"
           >
-            {{ pick("重新授权 Drive", "Reconnect Drive") }}
+            {{ pick("重新登录", "Sign In Again") }}
           </FluentButton>
           <FluentButton
             v-else-if="!state.driveUploaded && state.driveReason === 'unconfigured'"
@@ -138,7 +160,7 @@ const signInAndSetupAction = useAsyncAction(async () => {
             appearance="secondary"
             @click="authStore.openOnboarding()"
           >
-            {{ pick("配置同步目录", "Configure Sync Folder") }}
+            {{ pick("前往绑定目录", "Bind Folder") }}
           </FluentButton>
           <FluentButton
             v-else-if="!state.driveUploaded && state.driveReason === 'unauthenticated'"
@@ -147,7 +169,7 @@ const signInAndSetupAction = useAsyncAction(async () => {
             :loading="signInAndSetupAction.loading.value"
             @click="signInAndSetupAction.run()"
           >
-            {{ pick("登录并同步 Drive", "Sign In for Drive") }}
+            {{ pick("登录并同步", "Sign In to Sync") }}
           </FluentButton>
           <FluentButton
             v-if="state.docId"
@@ -171,7 +193,7 @@ const signInAndSetupAction = useAsyncAction(async () => {
       <template v-else>
         <div class="f-share-copy">
           <div class="f-share-lead">
-            <FluentBadge tone="danger" shape="rounded">{{ pick("抓取失败", "Capture Failed") }}</FluentBadge>
+            <FluentBadge tone="danger" shape="rounded">{{ pick("未能收录", "Capture Failed") }}</FluentBadge>
             <span class="f-share-headline">{{
               state.error || pick("无法自动抓取分享内容", "Unable to capture shared link automatically")
             }}</span>
@@ -181,13 +203,47 @@ const signInAndSetupAction = useAsyncAction(async () => {
           </p>
         </div>
         <div class="f-share-actions">
-          <FluentButton size="sm" appearance="primary" @click="emit('retry')">
-            {{ pick("重试抓取", "Retry Capture") }}
-          </FluentButton>
-          <FluentButton size="sm" appearance="secondary" @click="emit('manual-paste')">
-            {{ pick("手动粘贴全文", "Paste Text Manually") }}
-          </FluentButton>
+          <template v-if="state.actionHint === 'bind_folder'">
+            <FluentButton size="sm" appearance="primary" @click="authStore.openOnboarding()">
+              {{ pick("前往绑定目录", "Bind Folder") }}
+            </FluentButton>
+            <FluentButton size="sm" appearance="secondary" @click="emit('retry')">
+              {{ pick("重试", "Retry") }}
+            </FluentButton>
+          </template>
+          <template v-else-if="state.actionHint === 'relogin'">
+            <FluentButton
+              size="sm"
+              appearance="primary"
+              :loading="reconnectAndSyncAction.loading.value"
+              @click="reconnectAndSyncAction.run()"
+            >
+              {{ pick("重新登录", "Sign In Again") }}
+            </FluentButton>
+          </template>
+          <template v-else-if="state.actionHint === 'acknowledge'">
+            <FluentButton size="sm" appearance="primary" @click="emit('dismiss')">
+              {{ pick("知道了", "Got It") }}
+            </FluentButton>
+          </template>
+          <template v-else-if="state.actionHint === 'network'">
+            <FluentButton size="sm" appearance="primary" @click="emit('retry')">
+              {{ pick("重试", "Retry") }}
+            </FluentButton>
+            <FluentButton size="sm" appearance="secondary" @click="emit('check-service-url')">
+              {{ pick("检查服务地址", "Check Service URL") }}
+            </FluentButton>
+          </template>
+          <template v-else>
+            <FluentButton size="sm" appearance="primary" @click="emit('retry')">
+              {{ pick("重试", "Retry") }}
+            </FluentButton>
+            <FluentButton size="sm" appearance="secondary" @click="emit('manual-paste')">
+              {{ pick("手动粘贴全文", "Paste Text Manually") }}
+            </FluentButton>
+          </template>
           <FluentButton
+            v-if="state.actionHint !== 'acknowledge'"
             size="sm"
             appearance="subtle"
             :aria-label="pick('关闭错误提示', 'Dismiss error')"

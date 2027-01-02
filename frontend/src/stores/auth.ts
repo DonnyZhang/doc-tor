@@ -2,6 +2,7 @@ import {
   GoogleAuthProvider,
   onAuthStateChanged,
   reauthenticateWithPopup,
+  signInWithCredential,
   signInWithPopup,
   signOut,
   type User,
@@ -11,10 +12,12 @@ import { defineStore } from "pinia";
 import { computed, ref } from "vue";
 import { registerDriveContextProvider } from "@/api/client";
 import { driveApi } from "@/api/modules/drive";
+import { useI18n } from "@/composables/useI18n";
 import {
   auth,
   buildGoogleDriveProvider,
   db,
+  DRIVE_SCOPE_URLS,
   type DriveScopeMode,
   FirestoreOperationType,
   getStandaloneBrowserUrl,
@@ -22,6 +25,17 @@ import {
   isEmbeddedIframe,
   redirect127ToLocalhostIfNeeded,
 } from "@/firebase";
+import { isTauriBridgeError, isTauriRuntime, tauriBridge } from "@/tauri/bridge";
+import {
+  getAndroidOAuthClientId,
+  hasConfiguredAndroidOAuthClientId,
+  isValidAndroidOAuthClientId,
+} from "@/tauri/config";
+import {
+  getAndroidOAuthConfigMissingMessage,
+  getAuthExpiredMessage,
+  mapAuthErrorToUserMessage,
+} from "@/tauri/messages";
 import type {
   DriveStorageAboutResponse,
   DriveStorageSetupResponse,
@@ -130,6 +144,10 @@ function parseCachedToken(
 }
 
 function readSessionToken(uid: string): CachedDriveToken | null {
+  // Tauri 原生容器完全禁用浏览器存储中的 Google OAuth 令牌读写，由 Android Keystore 托管。
+  if (isTauriRuntime()) {
+    return null;
+  }
   // Primary: localStorage so Android WebAPK /share intents inherit valid Drive OAuth tokens across contexts
   try {
     const raw = localStorage.getItem(DRIVE_TOKEN_SESSION_KEY);
@@ -173,6 +191,10 @@ function readSessionToken(uid: string): CachedDriveToken | null {
 }
 
 function writeSessionToken(entry: CachedDriveToken | null): void {
+  // Tauri 原生容器完全禁用浏览器存储中的 Google OAuth 令牌读写，避免任何令牌落盘。
+  if (isTauriRuntime()) {
+    return;
+  }
   if (!entry) {
     try {
       localStorage.removeItem(DRIVE_TOKEN_SESSION_KEY);
@@ -206,14 +228,15 @@ function writeSessionToken(entry: CachedDriveToken | null): void {
   }
 }
 
-function toUserSummary(fbUser: User): AuthUserSummary {
-  const displayName = (fbUser.displayName || fbUser.email?.split("@")[0] || "Google User")
+function toUserSummary(fbUser: User, fallbackEmail = ""): AuthUserSummary {
+  const resolvedEmail = fbUser.email || fallbackEmail || "";
+  const displayName = (fbUser.displayName || resolvedEmail.split("@")[0] || "Google User")
     .trim()
     .slice(0, 100);
   return {
     uid: fbUser.uid,
     displayName: displayName || "Google User",
-    email: fbUser.email || "",
+    email: resolvedEmail,
     photoURL: fbUser.photoURL || "",
   };
 }
@@ -263,6 +286,7 @@ function extractFirebaseAuthErrorCode(err: unknown): string {
 }
 
 export const useAuthStore = defineStore("auth", () => {
+  const { pick } = useI18n();
   const user = ref<AuthUserSummary | null>(null);
   const authReady = ref(false);
   const authBusy = ref(false);
@@ -280,11 +304,14 @@ export const useAuthStore = defineStore("auth", () => {
   let initialized = false;
   let unsubscribeAuth: (() => void) | null = null;
   let userDocExistsInFirestore = false;
+  // 仅保存在内存中的单次 401 强制续期重试令牌，消费一次即清空。
+  let pendingRetryNativeToken: string | null = null;
 
   const isSignedIn = computed(() => Boolean(user.value));
   const hasValidDriveToken = computed(
     () => Boolean(driveAccessToken.value && Date.now() < tokenExpiresAt.value),
   );
+  const isTauriOAuthConfigured = computed(() => hasConfiguredAndroidOAuthClientId());
   const isDriveStorageBound = computed(
     () => Boolean(storageProfile.value?.driveStorageConfigured && storageProfile.value?.driveFolderId),
   );
@@ -298,17 +325,34 @@ export const useAuthStore = defineStore("auth", () => {
     () => isDriveStorageActive.value && hasValidDriveToken.value,
   );
 
-  // Register centralized Drive OAuth header provider for all backend API requests
-  // Note: Use X-DocTor-Drive-* (not X-Google-*) because Google Frontend (GFE) on Cloud Run strips X-Google-* headers.
-  registerDriveContextProvider(() => {
-    const headers: Record<string, string> = {};
-    if (driveAccessToken.value) {
-      if (Date.now() < tokenExpiresAt.value) {
-        headers["X-DocTor-Drive-Token"] = driveAccessToken.value;
-      } else {
+  function setDriveToken(
+    uid: string,
+    token: string | null,
+    scopeMode: DriveScopeMode = "drive.file",
+    expiresAtMs?: number,
+  ) {
+    if (!token) {
+      driveAccessToken.value = null;
+      tokenExpiresAt.value = 0;
+      if (!isTauriRuntime()) {
         writeSessionToken(null);
       }
+      return;
     }
+    const expiresAt =
+      typeof expiresAtMs === "number" && expiresAtMs > 0
+        ? expiresAtMs
+        : Date.now() + TOKEN_TTL_MS;
+    driveAccessToken.value = token;
+    tokenExpiresAt.value = expiresAt;
+    driveScopeMode.value = scopeMode;
+    if (!isTauriRuntime()) {
+      writeSessionToken({ uid, token, scopeMode, expiresAt });
+    }
+  }
+
+  function buildDriveFolderHeaders(): Record<string, string> {
+    const headers: Record<string, string> = {};
     if (isDriveStorageActive.value && storageProfile.value?.driveFolderId) {
       headers["X-DocTor-Drive-Folder-Id"] = storageProfile.value.driveFolderId;
       if (storageProfile.value.driveFolderName) {
@@ -318,21 +362,91 @@ export const useAuthStore = defineStore("auth", () => {
       }
     }
     return headers;
-  });
+  }
 
-  function setDriveToken(uid: string, token: string | null, scopeMode: DriveScopeMode = "drive.file") {
-    if (!token) {
-      driveAccessToken.value = null;
-      tokenExpiresAt.value = 0;
-      writeSessionToken(null);
+  function buildWebDriveHeaders(): Record<string, string> {
+    const headers = buildDriveFolderHeaders();
+    if (driveAccessToken.value) {
+      if (Date.now() < tokenExpiresAt.value) {
+        headers["X-DocTor-Drive-Token"] = driveAccessToken.value;
+      } else {
+        driveAccessToken.value = null;
+        tokenExpiresAt.value = 0;
+        writeSessionToken(null);
+      }
+    }
+    return headers;
+  }
+
+  async function getNativeDriveAccessToken(forceRefresh = false): Promise<string | null> {
+    if (!isTauriRuntime()) {
+      return hasValidDriveToken.value ? driveAccessToken.value : null;
+    }
+    try {
+      const res = await tauriBridge.oauthGetValidAccessToken({ forceRefresh });
+      if (!res.accessToken || !res.accessToken.trim()) {
+        driveAccessToken.value = null;
+        tokenExpiresAt.value = 0;
+        return null;
+      }
+      const nextToken = res.accessToken.trim();
+      const nextExpiresAt =
+        typeof res.expiresAtMs === "number" && res.expiresAtMs > 0
+          ? res.expiresAtMs
+          : Date.now() + TOKEN_TTL_MS;
+      driveAccessToken.value = nextToken;
+      tokenExpiresAt.value = nextExpiresAt;
+      return nextToken;
+    } catch (err) {
+      if (isTauriBridgeError(err) && err.code === "unauthorized") {
+        driveAccessToken.value = null;
+        tokenExpiresAt.value = 0;
+        authError.value = getAuthExpiredMessage(pick);
+      }
+      return null;
+    }
+  }
+
+  // 注册集中式 Google Drive 授权请求头提供器。
+  // 说明：使用 X-DocTor-Drive-*（而非 X-Google-*），避免 Cloud Run 前置网关剥离请求头。
+  function registerStoreDriveContextProvider(): void {
+    if (isTauriRuntime()) {
+      registerDriveContextProvider({
+        priority: "native",
+        async getHeaders(): Promise<Record<string, string>> {
+          const headers = buildDriveFolderHeaders();
+          if (pendingRetryNativeToken) {
+            const retryToken = pendingRetryNativeToken;
+            pendingRetryNativeToken = null;
+            headers["X-DocTor-Drive-Token"] = retryToken;
+            return headers;
+          }
+          const token = await getNativeDriveAccessToken(false);
+          if (token) {
+            headers["X-DocTor-Drive-Token"] = token;
+          }
+          return headers;
+        },
+        async forceRefresh(): Promise<boolean> {
+          const token = await getNativeDriveAccessToken(true);
+          if (!token) {
+            pendingRetryNativeToken = null;
+            authError.value = getAuthExpiredMessage(pick);
+            return false;
+          }
+          pendingRetryNativeToken = token;
+          return true;
+        },
+      });
       return;
     }
-    const expiresAt = Date.now() + TOKEN_TTL_MS;
-    driveAccessToken.value = token;
-    tokenExpiresAt.value = expiresAt;
-    driveScopeMode.value = scopeMode;
-    writeSessionToken({ uid, token, scopeMode, expiresAt });
+    registerDriveContextProvider({
+      priority: "web",
+      getHeaders: buildWebDriveHeaders,
+    });
   }
+
+  registerStoreDriveContextProvider();
 
   async function loadUserProfile(summary: AuthUserSummary): Promise<UserDriveStorageProfile> {
     profileLoading.value = true;
@@ -488,12 +602,14 @@ export const useAuthStore = defineStore("auth", () => {
   function init(): void {
     if (initialized) return;
     initialized = true;
+    registerStoreDriveContextProvider();
     unsubscribeAuth = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser) {
         user.value = null;
         storageProfile.value = null;
         driveAbout.value = null;
         userDocExistsInFirestore = false;
+        pendingRetryNativeToken = null;
         setDriveToken("", null);
         onboardingOpen.value = false;
         authReady.value = true;
@@ -503,8 +619,10 @@ export const useAuthStore = defineStore("auth", () => {
       user.value = summary;
       authError.value = null;
 
-      // Restore ephemeral same-tab Drive OAuth token if still valid
-      if (!hasValidDriveToken.value) {
+      // 冷启动恢复访问令牌：Tauri 端仅从 Keystore 原生桥接获取至内存，Web 端沿用浏览器会话缓存。
+      if (isTauriRuntime()) {
+        await getNativeDriveAccessToken(false);
+      } else if (!hasValidDriveToken.value) {
         const cached = readSessionToken(summary.uid);
         if (cached) {
           driveAccessToken.value = cached.token;
@@ -555,6 +673,55 @@ export const useAuthStore = defineStore("auth", () => {
     scopeMode: DriveScopeMode = "drive",
     forceConsent = false,
   ): Promise<boolean> {
+    if (isTauriRuntime()) {
+      authError.value = null;
+      popupFallbackUrl.value = null;
+
+      const clientId = getAndroidOAuthClientId();
+      if (!isValidAndroidOAuthClientId(clientId)) {
+        authError.value = getAndroidOAuthConfigMissingMessage(pick);
+        return false;
+      }
+
+      authBusy.value = true;
+      try {
+        registerStoreDriveContextProvider();
+        const scope = `openid email profile ${DRIVE_SCOPE_URLS[scopeMode]}`;
+        const nativeResult = await tauriBridge.oauthSignInGoogle({ clientId, scope });
+        const credential = GoogleAuthProvider.credential(
+          nativeResult.idToken || null,
+          nativeResult.accessToken || null,
+        );
+        const result = await signInWithCredential(auth, credential);
+        const summary = toUserSummary(result.user, nativeResult.email);
+        user.value = summary;
+        pendingRetryNativeToken = null;
+        if (nativeResult.accessToken) {
+          setDriveToken(
+            summary.uid,
+            nativeResult.accessToken,
+            scopeMode,
+            nativeResult.expiresAtMs,
+          );
+        }
+        const profile = await loadUserProfile(summary);
+        if (nativeResult.accessToken) {
+          await fetchDriveAbout();
+        }
+        if (!profile.driveStorageConfigured && !profile.driveOnboardingSkipped) {
+          onboardingOpen.value = true;
+        } else if (profile.driveScopeMode !== scopeMode && nativeResult.accessToken) {
+          await persistProfilePatch({ driveScopeMode: scopeMode });
+        }
+        return true;
+      } catch (err) {
+        authError.value = mapAuthErrorToUserMessage(err, pick);
+        return false;
+      } finally {
+        authBusy.value = false;
+      }
+    }
+
     if (redirect127ToLocalhostIfNeeded()) {
       return false;
     }
@@ -606,6 +773,24 @@ export const useAuthStore = defineStore("auth", () => {
   async function reconnectDrive(
     scopeMode: DriveScopeMode = "drive",
   ): Promise<boolean> {
+    if (isTauriRuntime()) {
+      authError.value = null;
+      popupFallbackUrl.value = null;
+      if (user.value && scopeMode === driveScopeMode.value) {
+        authBusy.value = true;
+        try {
+          const refreshed = await getNativeDriveAccessToken(true);
+          if (refreshed) {
+            await fetchDriveAbout();
+            return true;
+          }
+        } finally {
+          authBusy.value = false;
+        }
+      }
+      return signInWithGoogle(scopeMode, true);
+    }
+
     if (redirect127ToLocalhostIfNeeded()) {
       return false;
     }
@@ -778,7 +963,19 @@ export const useAuthStore = defineStore("auth", () => {
   }
 
   async function signOutUser(): Promise<void> {
-    await signOut(auth);
+    if (isTauriRuntime()) {
+      try {
+        await tauriBridge.oauthSignOutGoogle();
+      } catch {
+        // 原生退出失败不阻断清理内存会话状态
+      }
+      pendingRetryNativeToken = null;
+    }
+    try {
+      await signOut(auth);
+    } catch {
+      // 离线场景仍保证本地状态清理完毕
+    }
     user.value = null;
     storageProfile.value = null;
     driveAbout.value = null;
@@ -810,11 +1007,13 @@ export const useAuthStore = defineStore("auth", () => {
     authError,
     isSignedIn,
     hasValidDriveToken,
+    isTauriOAuthConfigured,
     isDriveStorageBound,
     isDriveStorageActive,
     isDriveStorageReady,
     init,
     dispose,
+    getNativeDriveAccessToken,
     signInWithGoogle,
     reconnectDrive,
     bindDriveFolderSelection,

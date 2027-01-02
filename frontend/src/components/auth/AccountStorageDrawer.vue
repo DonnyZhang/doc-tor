@@ -15,6 +15,8 @@ import { useAsyncAction } from "@/composables/useAsyncAction";
 import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
 import { useAuthStore } from "@/stores/auth";
+import { hasConfiguredAndroidOAuthClientId } from "@/tauri/config";
+import { getAndroidOAuthConfigMissingMessage } from "@/tauri/messages";
 import { isTauriRuntime } from "@/utils/runtime";
 
 const emit = defineEmits<{
@@ -25,6 +27,9 @@ const { pick } = useI18n();
 const toast = useToast();
 const authStore = useAuthStore();
 const inTauri = isTauriRuntime();
+const nativeOAuthConfigured = computed(() =>
+  inTauri ? hasConfiguredAndroidOAuthClientId() && authStore.isTauriOAuthConfigured : true,
+);
 
 const apiBaseUrlInput = ref(getApiBaseUrl());
 const savedApiBaseUrl = ref(getApiBaseUrl());
@@ -91,7 +96,22 @@ function handleResetApiBaseUrl(): void {
   apiBaseUrlStatus.value = "idle";
   apiBaseUrlMessage.value = pick("已恢复默认服务地址", "Reset to default service URL.");
   toast.info(apiBaseUrlMessage.value);
+  emit("synced");
 }
+
+const nativeSignInAction = useAsyncAction(async () => {
+  const ok = await authStore.signInWithGoogle("drive");
+  if (ok) {
+    toast.success(
+      pick(
+        `已登录：${authStore.user?.displayName || authStore.user?.email || "Google"}`,
+        `Signed in as ${authStore.user?.displayName || authStore.user?.email || "Google"}`,
+      ),
+    );
+  } else if (authStore.authError) {
+    toast.warning(authStore.authError);
+  }
+});
 
 function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return "0 B";
@@ -176,7 +196,9 @@ const signOutAction = useAsyncAction(async () => {
                 ? 'success'
                 : apiBaseUrlStatus === 'error'
                   ? 'danger'
-                  : 'neutral'
+                  : inTauri && !savedApiBaseUrl
+                    ? 'warning'
+                    : 'neutral'
             "
           >
             {{
@@ -186,7 +208,9 @@ const signOutAction = useAsyncAction(async () => {
                   ? pick("连接失败", "Failed")
                   : savedApiBaseUrl
                     ? pick("已自定义", "Custom")
-                    : pick("默认同源", "Same Origin")
+                    : inTauri
+                      ? pick("未配置", "Not Configured")
+                      : pick("默认同源", "Same Origin")
             }}
           </FluentBadge>
         </div>
@@ -374,6 +398,40 @@ const signOutAction = useAsyncAction(async () => {
           </div>
         </section>
       </template>
+
+      <section v-if="inTauri && !authStore.user" class="f-acct-section">
+        <div class="f-acct-sec-head">
+          <h4>{{ pick("Google 账号授权", "Google Account") }}</h4>
+          <FluentBadge :tone="nativeOAuthConfigured ? 'info' : 'warning'">
+            {{ nativeOAuthConfigured ? pick("待登录", "Ready") : pick("待配置", "Setup Needed") }}
+          </FluentBadge>
+        </div>
+        <div class="f-acct-card">
+          <p v-if="!nativeOAuthConfigured" class="f-muted">
+            {{ getAndroidOAuthConfigMissingMessage(pick) }}
+          </p>
+          <template v-else>
+            <p class="f-muted">
+              {{
+                pick(
+                  "登录后即可将分享的微信与 X 文章及图片安全保存至您的 Google Drive 同步目录。",
+                  "Sign in to save shared WeChat and X articles and images directly to your Google Drive folder.",
+                )
+              }}
+            </p>
+            <div class="f-acct-actions">
+              <FluentButton
+                appearance="primary"
+                size="sm"
+                :loading="nativeSignInAction.loading.value"
+                @click="nativeSignInAction.run()"
+              >
+                {{ pick("Google 登录", "Sign in with Google") }}
+              </FluentButton>
+            </div>
+          </template>
+        </div>
+      </section>
 
       <DriveOAuthPanel v-if="!inTauri" />
     </div>
