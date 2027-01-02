@@ -30,6 +30,18 @@ pub enum BridgeError {
     /// 未分类的内部错误。
     #[error("内部错误：{message}")]
     Internal { message: String },
+    /// 当前运行平台不支持该原生能力。
+    #[error("当前平台不支持该操作：{message}")]
+    UnsupportedPlatform { message: String },
+    /// Google OAuth 授权、回调校验或令牌交换失败。
+    #[error("授权流程失败：{message}")]
+    OAuthError { message: String },
+    /// 读取或解析系统分享意图失败。
+    #[error("分享意图读取失败：{message}")]
+    ShareError { message: String },
+    /// 原生受控网页视图采集失败。
+    #[error("受控网页采集失败：{message}")]
+    WebViewError { message: String },
 }
 
 impl BridgeError {
@@ -38,6 +50,34 @@ impl BridgeError {
         Self::NotImplemented {
             command,
             detail: detail.into(),
+        }
+    }
+
+    /// 构造当前平台不支持操作的错误。
+    pub fn unsupported_platform(message: impl Into<String>) -> Self {
+        Self::UnsupportedPlatform {
+            message: message.into(),
+        }
+    }
+
+    /// 构造 OAuth 授权流程错误。
+    pub fn oauth_error(message: impl Into<String>) -> Self {
+        Self::OAuthError {
+            message: message.into(),
+        }
+    }
+
+    /// 构造分享意图处理错误。
+    pub fn share_error(message: impl Into<String>) -> Self {
+        Self::ShareError {
+            message: message.into(),
+        }
+    }
+
+    /// 构造受控网页视图采集错误。
+    pub fn webview_error(message: impl Into<String>) -> Self {
+        Self::WebViewError {
+            message: message.into(),
         }
     }
 
@@ -50,6 +90,10 @@ impl BridgeError {
             Self::Network { .. } => "network",
             Self::NativeBridgeUnavailable { .. } => "native_bridge_unavailable",
             Self::Internal { .. } => "internal",
+            Self::UnsupportedPlatform { .. } => "unsupported_platform",
+            Self::OAuthError { .. } => "oauth_error",
+            Self::ShareError { .. } => "share_error",
+            Self::WebViewError { .. } => "webview_error",
         }
     }
 }
@@ -414,6 +458,41 @@ impl CapturedIngestRequest {
     }
 }
 
+/// 拉起原生受控网页视图兜底采集命令的强类型入参。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OpenCaptureWebviewRequest {
+    /// 需要在受控网页视图中打开的目标文章地址。
+    pub url: String,
+    /// 唤起受控网页视图的业务原因。
+    pub reason: CaptureWebviewReason,
+}
+
+/// 原生受控网页视图兜底采集的结果状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OpenCaptureWebviewStatus {
+    /// 已成功抽取渲染后的页面 HTML 与最终地址。
+    #[serde(rename = "captured")]
+    Captured,
+    /// 用户取消或通过返回键关闭了受控网页视图。
+    #[serde(rename = "canceled")]
+    Canceled,
+}
+
+/// 拉起原生受控网页视图兜底采集命令的强类型返回值。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OpenCaptureWebviewResult {
+    /// 采集流程状态。
+    pub status: OpenCaptureWebviewStatus,
+    /// 抽取得到的完整页面 DOM HTML（仅 `captured` 状态携带）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
+    /// 抽取时刻页面所在的最终地址（仅 `captured` 状态携带）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_url: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,5 +672,93 @@ mod tests {
             "unexpectedKey": 1
         });
         assert!(serde_json::from_value::<CapturedIngestRequest>(unknown_bundle).is_err());
+    }
+
+    #[test]
+    fn open_capture_webview_models_serialize_camel_case_and_reject_unknown_fields() {
+        let wechat_req = OpenCaptureWebviewRequest {
+            url: "https://mp.weixin.qq.com/s/demo".to_string(),
+            reason: CaptureWebviewReason::WechatCaptcha,
+        };
+        assert_eq!(
+            serde_json::to_value(&wechat_req).expect("微信受控网页视图请求序列化失败"),
+            json!({
+                "url": "https://mp.weixin.qq.com/s/demo",
+                "reason": "wechat_captcha"
+            })
+        );
+
+        let x_req_json = json!({
+            "url": "https://x.com/demo/article/123",
+            "reason": "x_login_or_article"
+        });
+        let parsed_x: OpenCaptureWebviewRequest =
+            serde_json::from_value(x_req_json).expect("X 受控网页视图请求反序列化失败");
+        assert_eq!(parsed_x.reason, CaptureWebviewReason::XLoginOrArticle);
+
+        assert!(serde_json::from_value::<OpenCaptureWebviewRequest>(json!({
+            "url": "https://x.com/demo/article/123",
+            "reason": "x_login_or_article",
+            "extra": true
+        }))
+        .is_err());
+
+        assert!(serde_json::from_value::<OpenCaptureWebviewRequest>(json!({
+            "url": "https://x.com/demo/article/123",
+            "reason": "unknown_reason"
+        }))
+        .is_err());
+
+        let captured = OpenCaptureWebviewResult {
+            status: OpenCaptureWebviewStatus::Captured,
+            html: Some("<html><body><div id=\"js_content\">正文</div></body></html>".to_string()),
+            final_url: Some("https://mp.weixin.qq.com/s/final".to_string()),
+        };
+        assert_eq!(
+            serde_json::to_value(&captured).expect("captured 结果序列化失败"),
+            json!({
+                "status": "captured",
+                "html": "<html><body><div id=\"js_content\">正文</div></body></html>",
+                "finalUrl": "https://mp.weixin.qq.com/s/final"
+            })
+        );
+
+        let canceled = OpenCaptureWebviewResult {
+            status: OpenCaptureWebviewStatus::Canceled,
+            html: None,
+            final_url: None,
+        };
+        let canceled_json = serde_json::to_value(&canceled).expect("canceled 结果序列化失败");
+        assert_eq!(canceled_json, json!({ "status": "canceled" }));
+        assert!(canceled_json.get("html").is_none());
+        assert!(canceled_json.get("finalUrl").is_none());
+
+        assert!(serde_json::from_value::<OpenCaptureWebviewResult>(json!({
+            "status": "canceled",
+            "unknownField": "nope"
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn bridge_error_new_variants_serialize_flat() {
+        let cases = [
+            (
+                BridgeError::unsupported_platform("仅支持 Android"),
+                "unsupported_platform",
+            ),
+            (BridgeError::oauth_error("授权校验失败"), "oauth_error"),
+            (BridgeError::share_error("分享意图异常"), "share_error"),
+            (BridgeError::webview_error("受控页面异常"), "webview_error"),
+        ];
+        for (err, expected_code) in cases {
+            let value = serde_json::to_value(&err).expect("错误变体序列化失败");
+            assert_eq!(value["code"], json!(expected_code));
+            assert!(value["message"]
+                .as_str()
+                .map(|msg| !msg.is_empty())
+                .unwrap_or(false));
+            assert!(value.get("command").is_none());
+        }
     }
 }

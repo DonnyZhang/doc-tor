@@ -19,3 +19,15 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# 保留 Tauri Android 插件反射入口与参数反序列化类，防止发布包混淆裁剪
+-keep class com.doctor.app.GoogleOAuthPlugin {
+    public <init>(android.app.Activity);
+}
+-keepclassmembers class com.doctor.app.GoogleOAuthPlugin {
+    @app.tauri.annotation.Command *;
+    @app.tauri.annotation.ActivityCallback *;
+}
+-keep @app.tauri.annotation.InvokeArg class com.doctor.app.** {
+    *;
+}
