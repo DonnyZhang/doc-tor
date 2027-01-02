@@ -7,9 +7,9 @@ import FluentButton from "@/components/ui/FluentButton.vue";
 import FluentDataList, { type DataListColumn } from "@/components/ui/FluentDataList.vue";
 import FluentEmptyState from "@/components/ui/FluentEmptyState.vue";
 import FluentPivot, { type PivotTab } from "@/components/ui/FluentPivot.vue";
+import MarkdownViewer from "@/components/ui/MarkdownViewer.vue";
 import { useI18n } from "@/composables/useI18n";
 import { useAppStore } from "@/stores/app";
-import { renderMarkdown } from "@/utils/format";
 
 const ALLOWED_TABS = new Set(["getting-started", "presets", "schema", "log"]);
 
@@ -29,20 +29,31 @@ const pageTab = computed({
 });
 
 const rawWikiContent = ref("");
+const activeDocTitle = ref("");
 const docLoading = ref(false);
 const docError = ref<string | null>(null);
 const presetsLoading = ref(false);
 let docReqSeq = 0;
+
+const systemDocTitle = computed(
+  () =>
+    activeDocTitle.value ||
+    (pageTab.value === "schema"
+      ? pick("治理规范", "Governance Schema")
+      : pick("变更日志", "Changelog")),
+);
 
 async function loadSystemDoc(slug: string) {
   const seq = ++docReqSeq;
   docLoading.value = true;
   docError.value = null;
   rawWikiContent.value = "";
+  activeDocTitle.value = "";
   try {
     const res = await wikiApi.getPage(slug);
     if (seq !== docReqSeq) return;
     rawWikiContent.value = res.body ?? res.content ?? "";
+    activeDocTitle.value = res.title ?? "";
   } catch (err) {
     if (seq !== docReqSeq) return;
     docError.value = err instanceof Error ? err.message : String(err);
@@ -70,6 +81,8 @@ watch(
       docReqSeq += 1;
       docLoading.value = false;
       docError.value = null;
+      rawWikiContent.value = "";
+      activeDocTitle.value = "";
       if (tab === "presets" && !appStore.presets) ensurePresets();
     }
   },
@@ -198,7 +211,13 @@ const rerankerPresets = computed(() =>
           <FluentButton appearance="primary" @click="loadSystemDoc(pageTab)">{{ pick("重试", "Retry") }}</FluentButton>
         </template>
       </FluentEmptyState>
-      <article v-else-if="rawWikiContent" class="f-prose f-intro-prose" v-html="renderMarkdown(rawWikiContent)" />
+      <MarkdownViewer
+        v-else-if="rawWikiContent"
+        :key="pageTab"
+        class="f-intro-prose"
+        :content="rawWikiContent"
+        :title="systemDocTitle"
+      />
       <FluentEmptyState v-else :title="pick('暂无文档内容', 'No content available')" />
     </div>
   </div>
@@ -210,5 +229,5 @@ const rerankerPresets = computed(() =>
 .f-preset-title { font-weight: var(--font-weight-semibold); margin-bottom: 4px; }
 .f-preset-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .f-muted { color: var(--color-neutral-foreground-3); font-size: var(--font-size-200); }
-.f-intro-prose { max-width: 78ch; }
+.f-ref-stack .f-intro-prose { width: 100%; max-width: min(78ch, 100%); }
 </style>
