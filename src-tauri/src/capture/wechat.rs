@@ -68,6 +68,38 @@ const WECHAT_GENERIC_TITLES: &[&str] = &[
     "weixin official accounts platform",
 ];
 
+const WECHAT_VERIFY_HOSTS: &[&str] = &[
+    "mp.weixin.qq.com",
+    "weixin110.qq.com",
+    "open.weixin.qq.com",
+    "support.weixin.qq.com",
+    "t.captcha.qq.com",
+    "ssl.captcha.qq.com",
+];
+
+/// 判断 URL 是否属于微信安全验证页面（严禁降级为通用 Markdown 正文入库）。
+pub(crate) fn is_wechat_verify_url(raw: &str) -> bool {
+    let cleaned = clean_url(raw);
+    let Ok(parsed) = Url::parse(&cleaned) else {
+        return false;
+    };
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let norm_host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if !WECHAT_VERIFY_HOSTS.contains(&norm_host.as_str()) {
+        return false;
+    }
+    let lowered_url = cleaned.to_ascii_lowercase();
+    WECHAT_VERIFY_URL_MARKERS
+        .iter()
+        .any(|marker| lowered_url.contains(marker))
+}
+
 /// 解析微信公众号文章地址，返回 `(fetch_url, canonical_url)`。
 pub(crate) fn parse_wechat_article_url(raw: &str) -> Option<(String, String)> {
     let cleaned = clean_url(raw);
@@ -205,18 +237,52 @@ enum WechatPageClassification {
     Deleted,
 }
 
-fn classify_wechat_page(doc: &Document, html: &str, final_url: &str) -> WechatPageClassification {
+fn classify_wechat_page(
+    doc: &Document,
+    html: &str,
+    resolved_url: &str,
+    final_url: &str,
+) -> WechatPageClassification {
+    let lowered_resolved = resolved_url.to_ascii_lowercase();
     let lowered_final = final_url.to_ascii_lowercase();
     if WECHAT_VERIFY_URL_MARKERS
         .iter()
-        .any(|marker| lowered_final.contains(marker))
+        .any(|marker| lowered_resolved.contains(marker) || lowered_final.contains(marker))
+    {
+        return WechatPageClassification::Captcha;
+    }
+
+    let lowered_html = html.to_ascii_lowercase();
+    if WECHAT_VERIFY_URL_MARKERS
+        .iter()
+        .any(|marker| lowered_html.contains(marker))
     {
         return WechatPageClassification::Captcha;
     }
 
     let content_sel = doc.select("#js_content");
-    let has_js_content = content_sel.exists()
-        && (!content_sel.text().trim().is_empty() || doc.select("#js_content img").exists());
+    let has_content_img = doc.select("#js_content img").exists();
+    let content_text = if content_sel.exists() {
+        content_sel.text().trim().to_string()
+    } else {
+        String::new()
+    };
+    if !content_text.is_empty() && !has_content_img && content_text.chars().count() < 200 {
+        if WECHAT_VERIFY_TEXT_MARKERS
+            .iter()
+            .any(|marker| content_text.contains(marker))
+        {
+            return WechatPageClassification::Captcha;
+        }
+        if WECHAT_DELETED_TEXT_MARKERS
+            .iter()
+            .any(|marker| content_text.contains(marker))
+        {
+            return WechatPageClassification::Deleted;
+        }
+    }
+
+    let has_js_content = content_sel.exists() && (!content_text.is_empty() || has_content_img);
     let desc_sel = doc.select("#js_image_desc");
     let has_image_desc = desc_sel.exists() && !desc_sel.text().trim().is_empty();
 
@@ -236,13 +302,9 @@ fn classify_wechat_page(doc: &Document, html: &str, final_url: &str) -> WechatPa
         return WechatPageClassification::Deleted;
     }
 
-    let lowered_html = html.to_ascii_lowercase();
-    if WECHAT_VERIFY_URL_MARKERS
+    if WECHAT_VERIFY_TEXT_MARKERS
         .iter()
-        .any(|marker| lowered_html.contains(marker))
-        || WECHAT_VERIFY_TEXT_MARKERS
-            .iter()
-            .any(|marker| body_text.contains(marker))
+        .any(|marker| body_text.contains(marker))
     {
         return WechatPageClassification::Captcha;
     }
@@ -331,7 +393,7 @@ pub(crate) async fn capture_wechat(
 
     let (classification, image_urls) = {
         let doc = Document::from(html.as_str());
-        let cls = classify_wechat_page(&doc, &html, &final_url_str);
+        let cls = classify_wechat_page(&doc, &html, resolved_url, &final_url_str);
         let imgs = match cls {
             WechatPageClassification::Valid => extract_wechat_image_urls(&doc),
             _ => Vec::new(),

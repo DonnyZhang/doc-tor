@@ -94,6 +94,12 @@ export interface TestEnvController {
   ) => void;
   setFirebaseSignOutHandler: (handler: () => Promise<void>) => void;
   setRoute: (path: string, query?: Record<string, string | undefined>) => void;
+  setRouterPushHandler: (
+    handler: (
+      target: { name?: string; path?: string; query?: Record<string, string | undefined> },
+      defaultPush: () => Promise<void>,
+    ) => Promise<void>,
+  ) => void;
   lastCredential: () => MockCredential | null;
   signOutCount: () => number;
   resetCounters: () => void;
@@ -232,6 +238,12 @@ export function installTestEnv(): TestEnvController {
     credential: { accessToken: "web-oauth-token-1" },
   });
   let signOutImpl: () => Promise<void> = async () => undefined;
+  let routerPushImpl: (
+    target: { name?: string; path?: string; query?: Record<string, string | undefined> },
+    defaultPush: () => Promise<void>,
+  ) => Promise<void> = async (_target, defaultPush) => {
+    await defaultPush();
+  };
 
   const mockDocument: Record<string, unknown> = {
     lang: "zh-CN",
@@ -329,14 +341,17 @@ export function installTestEnv(): TestEnvController {
       instance: {
         push: async (target) => {
           routerPushCalls.push(target);
-          if (target.path) {
-            routerState.path = target.path;
-          } else if (target.name === "documents") {
-            routerState.path = "/documents";
-          }
-          if (target.query) {
-            routerState.query = { ...target.query };
-          }
+          const defaultPush = async (): Promise<void> => {
+            if (target.path) {
+              routerState.path = target.path;
+            } else if (target.name === "documents") {
+              routerState.path = "/documents";
+            }
+            if (target.query) {
+              routerState.query = { ...target.query };
+            }
+          };
+          await routerPushImpl(target, defaultPush);
         },
         replace: async (target) => {
           routerReplaceCalls.push(target);
@@ -413,6 +428,9 @@ export function installTestEnv(): TestEnvController {
     setRoute(path: string, query: Record<string, string | undefined> = {}): void {
       routerState.path = path;
       routerState.query = { ...query };
+    },
+    setRouterPushHandler(handler): void {
+      routerPushImpl = handler;
     },
     lastCredential(): MockCredential | null {
       return recordedLastCredential;

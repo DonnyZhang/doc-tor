@@ -19,11 +19,14 @@ use reqwest::Client;
 use serde_json::Map;
 use url::Url;
 
+pub(crate) use self::ssrf::validate_http_url_syntax;
+
+#[cfg(test)]
+use crate::capture::ssrf::validate_url_for_fetch;
 use crate::capture::images::{dedup_urls, sync_images_to_drive};
 use crate::capture::ssrf::{
     build_http_client, clean_url, expand_tco_url, get_with_safe_redirects, is_http_or_https_url,
-    is_tco_url, read_response_bytes_limited, validate_http_url_syntax, validate_url_for_fetch,
-    SsrfPolicy, MAX_HTML_BYTES,
+    is_tco_url, read_response_bytes_limited, SsrfPolicy, MAX_HTML_BYTES,
 };
 use crate::models::{
     BridgeError, CaptureAndSyncRequest, CaptureAndSyncResult, CaptureSyncStatus,
@@ -41,6 +44,8 @@ const GENERIC_SHARE_TITLES: &[&str] = &[
     "twitter",
 ];
 const DEFAULT_GENERIC_UA: &str = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+/// 当分享内容同时包含合法链接与文本时，去除链接及标点空白后的实质文本不超过该阈值则优先抓取链接。
+const GENERIC_SHARE_SUBSTANTIVE_TEXT_MAX_CHARS: usize = 120;
 
 /// 采集引擎内部运行时配置。
 ///
@@ -88,7 +93,10 @@ fn extract_clean_url_from_text(text: &str) -> Option<String> {
     }
 
     if let Some(prioritized) = candidates.iter().find(|cand| {
-        if wechat::parse_wechat_article_url(cand).is_some() || x::is_x_domain_url(cand) {
+        if wechat::is_wechat_verify_url(cand)
+            || wechat::parse_wechat_article_url(cand).is_some()
+            || x::is_x_domain_url(cand)
+        {
             return true;
         }
         Url::parse(cand).map(|u| is_tco_url(&u)).unwrap_or(false)
@@ -135,6 +143,33 @@ fn non_generic_share_title(raw: Option<&str>) -> Option<String> {
         return None;
     }
     Some(trimmed.to_string())
+}
+
+fn is_punct_or_zero_width(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}'
+    ) || ch.is_whitespace()
+        || ch.is_ascii_punctuation()
+        || matches!(
+            ch,
+            '。' | '，' | '、' | '！' | '？' | '；' | '：' | '“' | '”' | '‘' | '’'
+                | '（' | '）' | '【' | '】' | '《' | '》' | '〈' | '〉' | '「' | '」'
+                | '『' | '』' | '—' | '…' | '·' | '｜'
+        )
+}
+
+/// 统计分享文本去除所有 `http(s)` URL、空白、零宽字符与常见中英文标点后的实质字符数。
+fn substantive_text_len_without_urls(raw: &str) -> usize {
+    let stripped = match Regex::new(r#"(?i)https?://[^\s"'<>）】》。，、！？；：”’》〉」』]+"#)
+    {
+        Ok(re) => re.replace_all(raw, " ").into_owned(),
+        Err(_) => raw.to_string(),
+    };
+    stripped
+        .chars()
+        .filter(|&ch| !is_punct_or_zero_width(ch))
+        .count()
 }
 
 fn derive_title_from_text(text: &str) -> Option<String> {
@@ -235,14 +270,17 @@ async fn capture_generic_or_text(
         None
     };
 
-    let (markdown, title, image_urls, final_url_str) = if let Some(text_body) = raw_text {
-        // 完整无截断保留纯文本内容（含超过 3000 字符的长文本）。
-        let imgs = extract_image_urls_from_text(text_body);
-        let title_opt = non_generic_share_title(request.title.as_deref())
-            .or_else(|| derive_title_from_text(text_body));
-        let final_u = validated_url.as_ref().map(|u| u.to_string());
-        (text_body.to_string(), title_opt, imgs, final_u)
-    } else if let Some(html) = override_html {
+    let should_fetch_url = validated_url.is_some()
+        && raw_text
+            .map(|t| substantive_text_len_without_urls(t) <= GENERIC_SHARE_SUBSTANTIVE_TEXT_MAX_CHARS)
+            .unwrap_or(true);
+
+    let (markdown, title, image_urls, final_url_str) = if let Some(html) = override_html {
+        if html.len() > MAX_HTML_BYTES {
+            return Err(BridgeError::InvalidArgument {
+                message: "页面 HTML 内容大小超过 16 MiB 上限，无法继续收录。".to_string(),
+            });
+        }
         let (html_title, body_md, imgs) = extract_markdown_from_generic_html(html);
         if body_md.trim().is_empty() {
             return Err(BridgeError::InvalidArgument {
@@ -252,8 +290,10 @@ async fn capture_generic_or_text(
         let title_opt = non_generic_share_title(request.title.as_deref()).or(html_title);
         let final_u = validated_url.as_ref().map(|u| u.to_string());
         (body_md, title_opt, imgs, final_u)
-    } else if let Some(target_url) = validated_url.as_ref() {
-        validate_url_for_fetch(target_url, &config.ssrf_policy).await?;
+    } else if should_fetch_url {
+        let target_url = validated_url.as_ref().ok_or_else(|| BridgeError::InvalidArgument {
+            message: "未提供有效的目标链接。".to_string(),
+        })?;
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_GENERIC_UA));
         headers.insert(
@@ -284,6 +324,13 @@ async fn capture_generic_or_text(
         }
         let title_opt = non_generic_share_title(request.title.as_deref()).or(html_title);
         (final_md, title_opt, imgs, Some(final_url.to_string()))
+    } else if let Some(text_body) = raw_text {
+        // 仅在无可用链接或去除链接后确为长篇实质正文（> 120 字符）时，完整无截断作为 markdown 入库。
+        let imgs = extract_image_urls_from_text(text_body);
+        let title_opt = non_generic_share_title(request.title.as_deref())
+            .or_else(|| derive_title_from_text(text_body));
+        let final_u = validated_url.as_ref().map(|u| u.to_string());
+        (text_body.to_string(), title_opt, imgs, final_u)
     } else {
         return Err(BridgeError::InvalidArgument {
             message: "请至少提供分享链接或正文文本。".to_string(),
@@ -351,6 +398,14 @@ pub(crate) async fn capture_and_sync_with_config(
     request: CaptureAndSyncRequest,
     config: &CaptureRuntimeConfig,
 ) -> Result<CaptureAndSyncResult, BridgeError> {
+    if let Some(raw_override) = request.webview_html_override.as_deref() {
+        if raw_override.len() > MAX_HTML_BYTES {
+            return Err(BridgeError::InvalidArgument {
+                message: "页面 HTML 内容大小超过 16 MiB 上限，无法继续收录。".to_string(),
+            });
+        }
+    }
+
     let raw_url = request
         .url
         .as_deref()
@@ -411,6 +466,15 @@ pub(crate) async fn capture_and_sync_with_config(
     };
 
     if let Some(ref url_str) = resolved_url {
+        // 微信安全验证 URL（无论首次或重试、无论是否携带 override HTML）绝不可降级为通用 markdown。
+        if wechat::is_wechat_verify_url(url_str) {
+            return Ok(CaptureAndSyncResult {
+                status: CaptureSyncStatus::WebviewRequired,
+                webview_reason: Some(crate::models::CaptureWebviewReason::WechatCaptcha),
+                resolved_url: Some(url_str.clone()),
+                bundle: None,
+            });
+        }
         if let Some((fetch_url, canonical_url)) = wechat::parse_wechat_article_url(url_str) {
             return wechat::capture_wechat(
                 &client,

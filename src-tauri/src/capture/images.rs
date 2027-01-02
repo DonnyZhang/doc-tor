@@ -55,7 +55,7 @@ pub(crate) fn parse_whitelisted_mime(content_type_header: &str) -> Option<Captur
         .to_ascii_lowercase();
     match base.as_str() {
         "image/png" => Some(CapturedImageMimeType::Png),
-        "image/jpeg" => Some(CapturedImageMimeType::Jpeg),
+        "image/jpeg" | "image/jpg" => Some(CapturedImageMimeType::Jpeg),
         "image/webp" => Some(CapturedImageMimeType::Webp),
         "image/gif" => Some(CapturedImageMimeType::Gif),
         "image/avif" => Some(CapturedImageMimeType::Avif),
@@ -346,25 +346,32 @@ pub(crate) async fn sync_images_to_drive(
 
     let mut saved: Vec<(usize, CapturedImageAsset)> = Vec::new();
     let mut failed: Vec<(usize, String)> = Vec::new();
-    let mut fatal_unauthorized: Option<BridgeError> = None;
+    let mut completed_indices: HashSet<usize> = HashSet::with_capacity(active_urls.len());
 
     while let Some(res) = join_set.join_next().await {
         match res {
-            Ok(SingleImageOutcome::Saved { index, asset }) => saved.push((index, asset)),
-            Ok(SingleImageOutcome::Failed { index, url }) => failed.push((index, url)),
+            Ok(SingleImageOutcome::Saved { index, asset }) => {
+                completed_indices.insert(index);
+                saved.push((index, asset));
+            }
+            Ok(SingleImageOutcome::Failed { index, url }) => {
+                completed_indices.insert(index);
+                failed.push((index, url));
+            }
             Ok(SingleImageOutcome::Unauthorized(err)) => {
-                if fatal_unauthorized.is_none() {
-                    fatal_unauthorized = Some(err);
-                }
+                join_set.abort_all();
+                return Err(err);
             }
             Err(_) => {
-                // 个别任务异常中止不应拖垮整个采集流程。
+                // 个别任务异常中止不应拖垮整个采集流程，缺失索引将在循环后兜底记录为失败。
             }
         }
     }
 
-    if let Some(err) = fatal_unauthorized {
-        return Err(err);
+    for (index, url) in active_urls.iter().enumerate() {
+        if !completed_indices.contains(&index) {
+            failed.push((index, url.clone()));
+        }
     }
 
     saved.sort_by_key(|(idx, _)| *idx);

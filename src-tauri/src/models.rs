@@ -402,14 +402,15 @@ impl CapturedIngestRequest {
 
         match self.payload_kind {
             CapturedPayloadKind::WechatHtml | CapturedPayloadKind::XHtml => {
-                let html_valid = self
-                    .html
-                    .as_deref()
-                    .map(|value| !value.trim().is_empty())
-                    .unwrap_or(false);
-                if !html_valid {
+                let html_str = self.html.as_deref().unwrap_or("");
+                if html_str.trim().is_empty() {
                     return Err(BridgeError::InvalidArgument {
                         message: "当前载荷类型必须提供非空的 html 内容。".to_string(),
+                    });
+                }
+                if html_str.len() > 16 * 1024 * 1024 {
+                    return Err(BridgeError::InvalidArgument {
+                        message: "页面 HTML 内容大小超过 16 MiB 上限，无法继续收录。".to_string(),
                     });
                 }
                 if self.x_payload.is_some() || self.markdown.is_some() {

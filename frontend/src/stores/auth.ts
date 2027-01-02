@@ -401,7 +401,9 @@ export const useAuthStore = defineStore("auth", () => {
       if (isTauriBridgeError(err) && err.code === "unauthorized") {
         driveAccessToken.value = null;
         tokenExpiresAt.value = 0;
-        authError.value = getAuthExpiredMessage(pick);
+        if (isSignedIn.value) {
+          authError.value = getAuthExpiredMessage(pick);
+        }
       }
       return null;
     }
@@ -431,7 +433,9 @@ export const useAuthStore = defineStore("auth", () => {
           const token = await getNativeDriveAccessToken(true);
           if (!token) {
             pendingRetryNativeToken = null;
-            authError.value = getAuthExpiredMessage(pick);
+            if (isSignedIn.value) {
+              authError.value = getAuthExpiredMessage(pick);
+            }
             return false;
           }
           pendingRetryNativeToken = token;

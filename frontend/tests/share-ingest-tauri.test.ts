@@ -452,7 +452,7 @@ describe("useShareIngest 双源采集适配器、WebView 兜底与精确 6 项�
     );
     assertNoInternalCodeLeak(ingest.shareState.stage);
 
-    // 5. 重复文章去重命中
+    // 5. 重复文章去重命中（匹配后端真实契约：uploaded: false, reused: true）
     env.setFetchHandler(async () =>
       jsonResponse({
         document_id: "doc-dup",
@@ -471,10 +471,13 @@ describe("useShareIngest 双源采集适配器、WebView 兜底与精确 6 项�
         images_saved: 0,
         images_failed: 0,
         canonical_url: "https://mp.weixin.qq.com/s/dup",
-        drive_sync: { uploaded: true, folder_name: "投资笔记" },
+        drive_sync: { uploaded: false, reused: true, folder_name: "投资笔记" },
       }),
     );
     await ingest.submitExternalShare({ url: "https://mp.weixin.qq.com/s/dup" });
+    assert.equal(ingest.shareState.driveUploaded, true);
+    assert.equal(ingest.shareState.driveReason, null);
+    assert.equal(ingest.shareState.driveFolderName, "投资笔记");
     assert.equal(
       ingest.shareState.stage,
       "文章「图集文章」此前已收录，未重复保存",
@@ -491,5 +494,271 @@ describe("useShareIngest 双源采集适配器、WebView 兜底与精确 6 项�
     await ingest.submitExternalShare({ url: "https://mp.weixin.qq.com/s/ipc-err" });
     assert.equal(ingest.shareState.status, "error");
     assertNoInternalCodeLeak(ingest.shareState.error ?? "");
+  });
+
+  it("验证码页、登录墙或非文章页 finalUrl 不得覆写兜底重试的 targetUrl", async () => {
+    const authStore = useAuthStore();
+    bindSignedInDriveFolder(authStore);
+
+    const cases = [
+      {
+        reason: "wechat_captcha" as const,
+        targetUrl: "https://mp.weixin.qq.com/s/real-wx-article",
+        badFinalUrl: "https://mp.weixin.qq.com/mp/wappoc_appmsgcaptcha?poc_token=123",
+      },
+      {
+        reason: "wechat_captcha" as const,
+        targetUrl: "https://mp.weixin.qq.com/s/real-wx-article-2",
+        badFinalUrl: "https://mp.weixin.qq.com/mp/secitptpage?foo=bar",
+      },
+      {
+        reason: "wechat_captcha" as const,
+        targetUrl: "https://mp.weixin.qq.com/s/real-wx-article-3",
+        badFinalUrl: "https://mp.weixin.qq.com/profile/index",
+      },
+      {
+        reason: "x_login_or_article" as const,
+        targetUrl: "https://x.com/user/article/778899",
+        badFinalUrl: "https://x.com/i/flow/login",
+      },
+    ];
+
+    const ingest = useShareIngest();
+    for (const item of cases) {
+      let attempt = 0;
+      const seenRetryUrls: string[] = [];
+      env.setInvokeHandler(async (command, args) => {
+        if (command === "oauth_get_valid_access_token") {
+          return { accessToken: "tok-guard", expiresAtMs: Date.now() + 3600_000 };
+        }
+        if (command === "capture_and_sync_shared_content") {
+          attempt += 1;
+          if (attempt === 1) {
+            return {
+              status: "webview_required",
+              webviewReason: item.reason,
+              resolvedUrl: item.targetUrl,
+            };
+          }
+          seenRetryUrls.push(String(args.url ?? ""));
+          return {
+            status: "webview_required",
+            webviewReason: item.reason,
+            resolvedUrl: item.targetUrl,
+          };
+        }
+        if (command === "open_capture_webview") {
+          return {
+            status: "captured",
+            html: "<html><body>placeholder</body></html>",
+            finalUrl: item.badFinalUrl,
+          };
+        }
+        throw { code: "unknown", message: command };
+      });
+
+      await ingest.submitExternalShare({ url: item.targetUrl });
+      assert.deepEqual(seenRetryUrls, [item.targetUrl]);
+    }
+  });
+
+  it("跨 router.push 连续两条原生分享与并发 submitExternalShare 均严格串行且不丢失", async () => {
+    const authStore = useAuthStore();
+    bindSignedInDriveFolder(authStore);
+    env.setRoute("/ontology");
+
+    let releasePush: (() => void) | null = null;
+    const setReleasePush = (fn: () => void): void => {
+      releasePush = fn;
+    };
+    env.setRouterPushHandler(async (_target, defaultPush) => {
+      await new Promise<void>((resolve) => {
+        setReleasePush(resolve);
+      });
+      await defaultPush();
+    });
+
+    const nativeQueue: Array<{ url: string; title: string } | null> = [
+      { url: "https://mp.weixin.qq.com/s/nav-a", title: "导航A" },
+      { url: "https://mp.weixin.qq.com/s/nav-b", title: "导航B" },
+      null,
+    ];
+    const processedUrls: string[] = [];
+
+    env.setInvokeHandler(async (command, args) => {
+      if (command === "consume_pending_share") {
+        return nativeQueue.shift() ?? null;
+      }
+      if (command === "oauth_get_valid_access_token") {
+        return { accessToken: "tok-seq", expiresAtMs: Date.now() + 3600_000 };
+      }
+      if (command === "capture_and_sync_shared_content") {
+        const url = String(args.url ?? "");
+        processedUrls.push(url);
+        return {
+          status: "ok",
+          resolvedUrl: url,
+          bundle: makeSampleBundle(url, false),
+        };
+      }
+      throw { code: "unknown", message: command };
+    });
+
+    env.setFetchHandler(async () =>
+      jsonResponse({
+        document_id: `doc-${processedUrls.length}`,
+        title: "串行测试",
+        format: "markdown",
+        chunks: 1,
+        entities: 0,
+        links: 0,
+        rules: 0,
+        constraints: 0,
+        domains: [],
+        ontology_revision: 1,
+        wiki_pages: [],
+        deduplicated: false,
+        updated: false,
+        images_saved: 0,
+        images_failed: 0,
+        canonical_url: processedUrls[processedUrls.length - 1] ?? "",
+        drive_sync: { uploaded: true, folder_name: "投资笔记" },
+      }),
+    );
+
+    const ingest = useShareIngest();
+    const pFirst = ingest.consumeNativePendingShare();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // router.push 挂起期间再次触发消费，应保持 nativeConsumeInFlight 锁不提前出队丢失 B。
+    const pSecondDuringPush = ingest.consumeNativePendingShare();
+    assert.equal(await pSecondDuringPush, false);
+    assert.equal(
+      env.invokeCalls.filter((c) => c.command === "consume_pending_share").length,
+      1,
+    );
+
+    const release = releasePush as (() => void) | null;
+    if (release) {
+      release();
+    }
+    await pFirst;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    assert.deepEqual(processedUrls, [
+      "https://mp.weixin.qq.com/s/nav-a",
+      "https://mp.weixin.qq.com/s/nav-b",
+    ]);
+
+    // 验证并发 submitExternalShare FIFO 串行排队与相同 key 去重。
+    const fifoOrder: string[] = [];
+    let activeCount = 0;
+    let maxActive = 0;
+    env.setInvokeHandler(async (command, args) => {
+      if (command === "oauth_get_valid_access_token") {
+        return { accessToken: "tok-fifo", expiresAtMs: Date.now() + 3600_000 };
+      }
+      if (command === "capture_and_sync_shared_content") {
+        const url = String(args.url ?? "");
+        activeCount += 1;
+        maxActive = Math.max(maxActive, activeCount);
+        fifoOrder.push(url);
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        activeCount -= 1;
+        return {
+          status: "ok",
+          resolvedUrl: url,
+          bundle: makeSampleBundle(url, false),
+        };
+      }
+      throw { code: "unknown", message: command };
+    });
+
+    const f1 = ingest.submitExternalShare({ url: "https://mp.weixin.qq.com/s/fifo-1" });
+    const f2 = ingest.submitExternalShare({ url: "https://mp.weixin.qq.com/s/fifo-2" });
+    const f2Dup = ingest.submitExternalShare({ url: "https://mp.weixin.qq.com/s/fifo-2" });
+    const f3 = ingest.submitExternalShare({ url: "https://mp.weixin.qq.com/s/fifo-3" });
+    await Promise.all([f1, f2, f2Dup, f3]);
+
+    assert.equal(maxActive, 1);
+    assert.deepEqual(fifoOrder, [
+      "https://mp.weixin.qq.com/s/fifo-1",
+      "https://mp.weixin.qq.com/s/fifo-2",
+      "https://mp.weixin.qq.com/s/fifo-3",
+    ]);
+  });
+
+  it("capturing 态下 visibilitychange 切回前台不提前触发 6 项 Store 刷新", async () => {
+    const authStore = useAuthStore();
+    bindSignedInDriveFolder(authStore);
+    const events = installStoreOrderSpies();
+
+    let releaseCapture: (() => void) | null = null;
+    const setReleaseCapture = (fn: () => void): void => {
+      releaseCapture = fn;
+    };
+
+    env.setInvokeHandler(async (command, args) => {
+      if (command === "consume_pending_share") {
+        return null;
+      }
+      if (command === "oauth_get_valid_access_token") {
+        return { accessToken: "tok-vis", expiresAtMs: Date.now() + 3600_000 };
+      }
+      if (command === "capture_and_sync_shared_content") {
+        await new Promise<void>((resolve) => {
+          setReleaseCapture(resolve);
+        });
+        const url = String(args.url ?? "");
+        return {
+          status: "ok",
+          resolvedUrl: url,
+          bundle: makeSampleBundle(url, false),
+        };
+      }
+      throw { code: "unknown", message: command };
+    });
+
+    env.setFetchHandler(async () =>
+      jsonResponse({
+        document_id: "doc-vis",
+        title: "可见性测试",
+        format: "markdown",
+        chunks: 1,
+        entities: 0,
+        links: 0,
+        rules: 0,
+        constraints: 0,
+        domains: [],
+        ontology_revision: 1,
+        wiki_pages: [],
+        deduplicated: false,
+        updated: false,
+        images_saved: 0,
+        images_failed: 0,
+        canonical_url: "https://mp.weixin.qq.com/s/vis-1",
+        drive_sync: { uploaded: true, folder_name: "投资笔记" },
+      }),
+    );
+
+    const ingest = useShareIngest();
+    const pending = ingest.submitExternalShare({ url: "https://mp.weixin.qq.com/s/vis-1" });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    env.setVisibilityState("hidden");
+    env.emitVisibilityChange();
+    env.setVisibilityState("visible");
+    env.emitVisibilityChange();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    assert.equal(events.length, 0, "capturing 态期间不应提前触发 Store 刷新");
+
+    const release = releaseCapture as (() => void) | null;
+    if (release) {
+      release();
+    }
+    await pending;
+    assert.deepEqual(events.slice(0, 2), ["docs:start", "docs:end"]);
+    assert.equal(events.length, 7);
   });
 });

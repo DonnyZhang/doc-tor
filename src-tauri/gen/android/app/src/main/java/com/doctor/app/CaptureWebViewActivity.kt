@@ -5,9 +5,11 @@ import android.app.Activity
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -22,6 +24,7 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
@@ -29,7 +32,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import org.json.JSONObject
 import org.json.JSONTokener
-import java.util.concurrent.ConcurrentHashMap
+import java.net.URI
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -42,24 +45,65 @@ data class CaptureWebViewResult(
 
 /**
  * `CaptureWebViewActivity` 与 `GoogleOAuthPlugin` 之间的同进程一次性结果暂存桥。
+ *
+ * 强制限制最大容量（2 条）与 TTL（5 分钟），避免异常取消或回调丢失导致内存驻留。
  */
 object CaptureWebViewResultBridge {
-    private val results = ConcurrentHashMap<String, CaptureWebViewResult>()
+    private const val MAX_ENTRIES = 2
+    private const val TTL_MS = 5L * 60L * 1000L
+
+    private class TimedEntry(
+        val result: CaptureWebViewResult,
+        val createdAtElapsedMs: Long
+    )
+
+    private val lock = Any()
+    private val entries = LinkedHashMap<String, TimedEntry>()
 
     fun put(requestId: String, result: CaptureWebViewResult) {
-        results[requestId] = result
+        if (requestId.isBlank()) {
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        synchronized(lock) {
+            pruneExpiredLocked(now)
+            entries.remove(requestId)
+            entries[requestId] = TimedEntry(result = result, createdAtElapsedMs = now)
+            while (entries.size > MAX_ENTRIES) {
+                val oldestKey = entries.entries.firstOrNull()?.key ?: break
+                entries.remove(oldestKey)
+            }
+        }
     }
 
     fun take(requestId: String?): CaptureWebViewResult? {
         if (requestId.isNullOrBlank()) {
             return null
         }
-        return results.remove(requestId)
+        val now = SystemClock.elapsedRealtime()
+        synchronized(lock) {
+            pruneExpiredLocked(now)
+            return entries.remove(requestId)?.result
+        }
     }
 
     fun discard(requestId: String?) {
-        if (!requestId.isNullOrBlank()) {
-            results.remove(requestId)
+        val now = SystemClock.elapsedRealtime()
+        synchronized(lock) {
+            pruneExpiredLocked(now)
+            if (!requestId.isNullOrBlank()) {
+                entries.remove(requestId)
+            }
+        }
+    }
+
+    private fun pruneExpiredLocked(nowElapsedMs: Long) {
+        val iterator = entries.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next().value
+            if (nowElapsedMs - entry.createdAtElapsedMs >= TTL_MS) {
+                iterator.remove()
+            }
         }
     }
 }
@@ -81,8 +125,15 @@ class CaptureWebViewActivity : AppCompatActivity() {
     private val extracting = AtomicBoolean(false)
 
     private var reason: String = REASON_WECHAT_CAPTCHA
+    private var initialTargetUrl: String = ""
     private var requestId: String? = null
     private var autoExtractScheduled = false
+
+    private sealed class ExtractedPayload {
+        data class Success(val result: CaptureWebViewResult) : ExtractedPayload()
+        data object TooLarge : ExtractedPayload()
+        data object InvalidOrEmpty : ExtractedPayload()
+    }
 
     private val probeRunnable = object : Runnable {
         override fun run() {
@@ -96,7 +147,7 @@ class CaptureWebViewActivity : AppCompatActivity() {
 
     private val autoExtractRunnable = Runnable {
         if (!completed.get() && !isFinishing && !isDestroyed) {
-            extractAndFinish()
+            extractAndFinish(fromUserClick = false)
         }
     }
 
@@ -108,8 +159,9 @@ class CaptureWebViewActivity : AppCompatActivity() {
         val targetUrl = intent.getStringExtra(EXTRA_URL)?.trim().orEmpty()
         reason = intent.getStringExtra(EXTRA_REASON)?.trim().orEmpty()
         requestId = intent.getStringExtra(EXTRA_REQUEST_ID)
+        initialTargetUrl = targetUrl
 
-        if (!isAllowedHttpUrl(targetUrl)) {
+        if (!isAllowedInitialUrl(targetUrl, reason)) {
             finishCanceled()
             return
         }
@@ -191,7 +243,7 @@ class CaptureWebViewActivity : AppCompatActivity() {
         doneButton = Button(this).apply {
             text = LABEL_DONE
             isAllCaps = false
-            setOnClickListener { extractAndFinish() }
+            setOnClickListener { extractAndFinish(fromUserClick = true) }
         }
 
         buttonRow.addView(
@@ -283,7 +335,7 @@ class CaptureWebViewActivity : AppCompatActivity() {
                 request: WebResourceRequest?
             ): Boolean {
                 val url = request?.url?.toString().orEmpty()
-                return !isAllowedHttpUrl(url)
+                return !isAllowedNavigationUrl(url, reason)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
@@ -316,8 +368,31 @@ class CaptureWebViewActivity : AppCompatActivity() {
         }
     }
 
-    private fun extractAndFinish() {
-        if (!::webView.isInitialized || completed.get() || !extracting.compareAndSet(false, true)) {
+    private fun showVerifyIncompleteToast() {
+        val message = if (reason == REASON_X_LOGIN_OR_ARTICLE) {
+            TOAST_X_LOGIN_REQUIRED
+        } else {
+            TOAST_WECHAT_VERIFY_REQUIRED
+        }
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun extractAndFinish(fromUserClick: Boolean) {
+        if (!::webView.isInitialized || completed.get()) {
+            return
+        }
+        val currentUrl = webView.url?.trim().orEmpty()
+        val blockedBeforeExtract = isBlockedVerifyOrLoginUrl(currentUrl) ||
+            (currentUrl.isBlank() && isBlockedVerifyOrLoginUrl(initialTargetUrl))
+        if (blockedBeforeExtract) {
+            autoExtractScheduled = false
+            if (fromUserClick) {
+                showVerifyIncompleteToast()
+            }
+            return
+        }
+
+        if (!extracting.compareAndSet(false, true)) {
             return
         }
         doneButton.isEnabled = false
@@ -329,38 +404,66 @@ class CaptureWebViewActivity : AppCompatActivity() {
             if (completed.get()) {
                 return@evaluateJavascript
             }
-            val parsed = parseExtractedPayload(raw)
-            if (parsed == null || parsed.html.isBlank()) {
-                extracting.set(false)
-                doneButton.isEnabled = true
-                autoExtractScheduled = false
-                handler.postDelayed(probeRunnable, PROBE_INTERVAL_MS)
-                return@evaluateJavascript
-            }
-            val reqId = requestId
-            if (!reqId.isNullOrBlank()) {
-                CaptureWebViewResultBridge.put(reqId, parsed)
-            }
-            if (completed.compareAndSet(false, true)) {
-                val data = Intent().putExtra(EXTRA_REQUEST_ID, reqId)
-                setResult(Activity.RESULT_OK, data)
-                finish()
+            when (val parsed = parseExtractedPayload(raw)) {
+                is ExtractedPayload.TooLarge -> {
+                    if (completed.compareAndSet(false, true)) {
+                        val reqId = requestId
+                        CaptureWebViewResultBridge.discard(reqId)
+                        val data = Intent().putExtra(EXTRA_REQUEST_ID, reqId)
+                        setResult(RESULT_HTML_TOO_LARGE, data)
+                        finish()
+                    }
+                }
+                is ExtractedPayload.InvalidOrEmpty -> {
+                    extracting.set(false)
+                    doneButton.isEnabled = true
+                    autoExtractScheduled = false
+                    handler.postDelayed(probeRunnable, PROBE_INTERVAL_MS)
+                }
+                is ExtractedPayload.Success -> {
+                    val result = parsed.result
+                    if (isBlockedVerifyOrLoginUrl(result.finalUrl)) {
+                        extracting.set(false)
+                        doneButton.isEnabled = true
+                        autoExtractScheduled = false
+                        if (fromUserClick) {
+                            showVerifyIncompleteToast()
+                        }
+                        handler.postDelayed(probeRunnable, PROBE_INTERVAL_MS)
+                        return@evaluateJavascript
+                    }
+                    if (completed.compareAndSet(false, true)) {
+                        val reqId = requestId
+                        if (!reqId.isNullOrBlank()) {
+                            CaptureWebViewResultBridge.put(reqId, result)
+                        }
+                        val data = Intent().putExtra(EXTRA_REQUEST_ID, reqId)
+                        setResult(Activity.RESULT_OK, data)
+                        finish()
+                    }
+                }
             }
         }
     }
 
-    private fun parseExtractedPayload(raw: String?): CaptureWebViewResult? {
+    private fun parseExtractedPayload(raw: String?): ExtractedPayload {
         if (raw.isNullOrBlank() || raw == "null") {
-            return null
+            return ExtractedPayload.InvalidOrEmpty
         }
         return try {
-            val unwrapped = JSONTokener(raw).nextValue() as? String ?: return null
+            val unwrapped = JSONTokener(raw).nextValue() as? String ?: return ExtractedPayload.InvalidOrEmpty
             val obj = JSONObject(unwrapped)
             val html = obj.optString("html", "")
             val finalUrl = obj.optString("finalUrl", "")
-            CaptureWebViewResult(html = html, finalUrl = finalUrl)
+            if (html.isBlank()) {
+                return ExtractedPayload.InvalidOrEmpty
+            }
+            if (html.toByteArray(Charsets.UTF_8).size > MAX_HTML_BYTES) {
+                return ExtractedPayload.TooLarge
+            }
+            ExtractedPayload.Success(CaptureWebViewResult(html = html, finalUrl = finalUrl))
         } catch (_: Exception) {
-            null
+            ExtractedPayload.InvalidOrEmpty
         }
     }
 
@@ -373,11 +476,6 @@ class CaptureWebViewActivity : AppCompatActivity() {
         CaptureWebViewResultBridge.discard(requestId)
         setResult(Activity.RESULT_CANCELED)
         finish()
-    }
-
-    private fun isAllowedHttpUrl(rawUrl: String): Boolean {
-        val lowered = rawUrl.trim().lowercase()
-        return lowered.startsWith("https://") || lowered.startsWith("http://")
     }
 
     private fun dp(value: Int): Int {
@@ -414,15 +512,144 @@ class CaptureWebViewActivity : AppCompatActivity() {
         const val REASON_WECHAT_CAPTCHA = "wechat_captcha"
         const val REASON_X_LOGIN_OR_ARTICLE = "x_login_or_article"
 
+        const val MAX_HTML_BYTES = 16 * 1024 * 1024
+        const val RESULT_HTML_TOO_LARGE = Activity.RESULT_FIRST_USER + 1
+
         private const val HINT_WECHAT_CAPTCHA =
             "微信需要短暂安全验证，请在下方页面完成验证后自动继续收录"
         private const val HINT_X_LOGIN_OR_ARTICLE =
             "该 X 文章需要在页面中完成加载或登录，请在下方页面打开正文后自动继续收录"
+        private const val TOAST_WECHAT_VERIFY_REQUIRED =
+            "请先完成页面中的安全验证，待正文加载后再点击继续收录"
+        private const val TOAST_X_LOGIN_REQUIRED =
+            "请先完成页面登录并等待正文加载后，再点击继续收录"
         private const val LABEL_DONE = "完成并继续收录"
         private const val LABEL_CANCEL = "取消收录"
 
         private const val PROBE_INTERVAL_MS = 1200L
         private const val AUTO_EXTRACT_DELAY_MS = 500L
+
+        private val NUMERIC_HOST_REGEX = Regex("""^[0-9a-fx.]+$""")
+
+        private val WECHAT_INITIAL_HOSTS = setOf("mp.weixin.qq.com")
+        private val WECHAT_AUX_VERIFY_HOSTS = setOf(
+            "weixin110.qq.com",
+            "open.weixin.qq.com",
+            "support.weixin.qq.com",
+            "t.captcha.qq.com",
+            "ssl.captcha.qq.com"
+        )
+        private val WECHAT_NAV_HOSTS = WECHAT_INITIAL_HOSTS + WECHAT_AUX_VERIFY_HOSTS
+        private val WECHAT_VERIFY_URL_MARKERS = listOf(
+            "wappoc_appmsgcaptcha",
+            "secitptpage",
+            "appmsgcaptcha"
+        )
+
+        private val X_INITIAL_HOSTS = setOf(
+            "x.com",
+            "www.x.com",
+            "m.x.com",
+            "mobile.x.com",
+            "twitter.com",
+            "www.twitter.com",
+            "m.twitter.com",
+            "mobile.twitter.com",
+            "t.co"
+        )
+        private val X_LOGIN_AUX_HOSTS = setOf(
+            "accounts.google.com",
+            "appleid.apple.com"
+        )
+        private val X_NAV_HOSTS = X_INITIAL_HOSTS + X_LOGIN_AUX_HOSTS + setOf("abs.twimg.com")
+
+        private fun parseNormalizedAllowedHost(rawUrl: String): String? {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty() ||
+                trimmed.contains('\\') ||
+                trimmed.any { it.isWhitespace() || it.isISOControl() }
+            ) {
+                return null
+            }
+            val androidUri = try {
+                Uri.parse(trimmed)
+            } catch (_: Exception) {
+                return null
+            }
+            val beforeQueryOrFragment = trimmed.substringBefore('?').substringBefore('#')
+            val javaUri = try {
+                URI(beforeQueryOrFragment)
+            } catch (_: Exception) {
+                return null
+            }
+            val androidScheme = androidUri.scheme?.lowercase().orEmpty()
+            val javaScheme = javaUri.scheme?.lowercase().orEmpty()
+            if ((androidScheme != "https" && androidScheme != "http") || androidScheme != javaScheme) {
+                return null
+            }
+            if (!androidUri.userInfo.isNullOrEmpty() || !javaUri.userInfo.isNullOrEmpty()) {
+                return null
+            }
+            val androidHost = androidUri.host?.trim()?.trimEnd('.')?.lowercase().orEmpty()
+            val javaHost = javaUri.host?.trim()?.trimEnd('.')?.lowercase().orEmpty()
+            if (androidHost.isEmpty() || androidHost != javaHost) {
+                return null
+            }
+            if (androidHost == "localhost" || androidHost.endsWith(".localhost")) {
+                return null
+            }
+            if (androidHost.contains(':') || NUMERIC_HOST_REGEX.matches(androidHost)) {
+                return null
+            }
+            return androidHost
+        }
+
+        internal fun isAllowedInitialUrl(rawUrl: String, reason: String): Boolean {
+            val host = parseNormalizedAllowedHost(rawUrl) ?: return false
+            return when (reason) {
+                REASON_WECHAT_CAPTCHA -> WECHAT_INITIAL_HOSTS.contains(host)
+                REASON_X_LOGIN_OR_ARTICLE -> X_INITIAL_HOSTS.contains(host)
+                else -> false
+            }
+        }
+
+        internal fun isAllowedNavigationUrl(rawUrl: String, reason: String): Boolean {
+            val host = parseNormalizedAllowedHost(rawUrl) ?: return false
+            return when (reason) {
+                REASON_WECHAT_CAPTCHA -> WECHAT_NAV_HOSTS.contains(host)
+                REASON_X_LOGIN_OR_ARTICLE -> X_NAV_HOSTS.contains(host)
+                else -> false
+            }
+        }
+
+        internal fun isBlockedVerifyOrLoginUrl(rawUrl: String): Boolean {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty()) {
+                return false
+            }
+            val lowered = trimmed.lowercase()
+            if (WECHAT_VERIFY_URL_MARKERS.any { lowered.contains(it) }) {
+                return true
+            }
+            val uri = try {
+                Uri.parse(trimmed)
+            } catch (_: Exception) {
+                return true
+            }
+            val host = uri.host?.trim()?.trimEnd('.')?.lowercase().orEmpty()
+            if (WECHAT_AUX_VERIFY_HOSTS.contains(host) || X_LOGIN_AUX_HOSTS.contains(host)) {
+                return true
+            }
+            val path = uri.path?.lowercase().orEmpty()
+            if (path.contains("/i/flow/login") ||
+                path == "/login" ||
+                path.startsWith("/login/") ||
+                path.startsWith("/account/access")
+            ) {
+                return true
+            }
+            return false
+        }
 
         private const val EXTRACT_PAGE_JS =
             "(function(){try{return JSON.stringify({html:document.documentElement?document.documentElement.outerHTML:'',finalUrl:window.location.href||''});}catch(e){return '';}})();"

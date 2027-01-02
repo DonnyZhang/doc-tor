@@ -260,16 +260,48 @@ describe("移动端配置占位值校验与纯中文错误映射", () => {
       "Capture canceled",
     ] as const;
     for (const cancelMessage of cancelCases) {
-      const cancelErr = new TauriBridgeError("oauth_error", cancelMessage);
-      const authCancelMsg = mapAuthErrorToUserMessage(cancelErr, pick);
-      assert.equal(authCancelMsg, "已取消 Google 账号登录");
-      assertNoInternalCodeLeak(authCancelMsg);
+      for (const code of ["oauth_error", "webview_error"] as const) {
+        const cancelErr = new TauriBridgeError(code, cancelMessage);
+        const authCancelMsg = mapAuthErrorToUserMessage(cancelErr, pick);
+        assert.equal(authCancelMsg, "已取消 Google 账号登录");
+        assertNoInternalCodeLeak(authCancelMsg);
 
-      const captureCancel = mapCaptureErrorToUserMessage(cancelErr, pick);
-      assert.equal(captureCancel.message, "已取消本次收录");
-      assert.equal(captureCancel.actionHint, "none");
-      assertNoInternalCodeLeak(captureCancel.message);
+        const captureCancel = mapCaptureErrorToUserMessage(cancelErr, pick);
+        assert.equal(captureCancel.message, "已取消本次收录");
+        assert.equal(captureCancel.actionHint, "none");
+        assertNoInternalCodeLeak(captureCancel.message);
+      }
     }
+
+    // network / invalid_argument 文本偶含 cancel 或 取消 时绝不能误判为取消提示。
+    const networkWithCancel = new TauriBridgeError("network", "upstream request canceled by proxy");
+    assert.equal(
+      mapAuthErrorToUserMessage(networkWithCancel, pick),
+      "无法连接云端服务，请检查网络及服务地址配置后重试",
+    );
+    assert.deepEqual(mapCaptureErrorToUserMessage(networkWithCancel, pick), {
+      message: "无法连接云端服务，请检查网络及服务地址配置后重试",
+      actionHint: "network",
+    });
+
+    const invalidWithCancel = new TauriBridgeError("invalid_argument", "链接包含取消参数异常");
+    assert.equal(
+      mapAuthErrorToUserMessage(invalidWithCancel, pick),
+      getAndroidOAuthConfigMissingMessage(pick),
+    );
+    assert.deepEqual(mapCaptureErrorToUserMessage(invalidWithCancel, pick), {
+      message: "分享链接格式无效，请检查内容后重试",
+      actionHint: "retry",
+    });
+
+    const oversizeWebviewErr = new TauriBridgeError(
+      "webview_error",
+      "页面内容体积超过 16 MiB 上限，无法完成收录",
+    );
+    const oversizeRes = mapCaptureErrorToUserMessage(oversizeWebviewErr, pick);
+    assert.equal(oversizeRes.message, "页面内容体积超过 16 MiB 上限，无法完成收录");
+    assert.equal(oversizeRes.actionHint, "retry");
+    assertNoInternalCodeLeak(oversizeRes.message);
 
     const deleted = mapCaptureErrorToUserMessage(
       new ApiError("wechat_article_deleted", 422, { code: "wechat_article_deleted" }),

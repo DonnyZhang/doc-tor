@@ -1205,3 +1205,425 @@ async fn generic_text_with_private_url_is_blocked_under_production_policy() {
     .expect_err("生产策略必须拦截本机环回地址");
     assert!(matches!(err, BridgeError::InvalidArgument { .. }));
 }
+
+#[tokio::test]
+async fn wechat_verify_urls_never_downgrade_to_generic_markdown() {
+    let server = MockServer::start(|_| MockResponse::html(200, "unexpected")).await;
+    let config = make_test_config(&server);
+
+    let verify_urls = [
+        "https://mp.weixin.qq.com/mp/wappoc_appmsgcaptcha?poc_token=abc",
+        "https://mp.weixin.qq.com/mp/secitptpage?foo=1",
+    ];
+    let overrides: [Option<&str>; 3] = [
+        None,
+        Some("<html><body>当前环境异常，完成验证后即可继续访问</body></html>"),
+        Some(r#"<html><body><div id="js_content">完成验证后即可继续访问</div></body></html>"#),
+    ];
+
+    for url in verify_urls {
+        for override_html in overrides {
+            let res = capture_and_sync_with_config(
+                CaptureAndSyncRequest {
+                    url: Some(url.to_string()),
+                    text: None,
+                    title: Some("微信".to_string()),
+                    access_token: "tok".to_string(),
+                    folder_id: "rootFolder00001".to_string(),
+                    webview_html_override: override_html.map(str::to_string),
+                },
+                &config,
+            )
+            .await
+            .expect("微信验证码地址应返回 WebviewRequired 而非报错或降级");
+
+            assert_eq!(res.status, CaptureSyncStatus::WebviewRequired, "URL={url}");
+            assert_eq!(
+                res.webview_reason,
+                Some(CaptureWebviewReason::WechatCaptcha),
+                "URL={url}"
+            );
+            assert!(res.bundle.is_none(), "严禁返回可入库的 markdown 脏载荷：{url}");
+        }
+    }
+
+    // 正常文章路径若 override HTML 含验证码标记或短验证提示 #js_content，同样必须拦截。
+    let fake_article_res = capture_and_sync_with_config(
+        CaptureAndSyncRequest {
+            url: Some("https://mp.weixin.qq.com/s/fake-captcha".to_string()),
+            text: None,
+            title: None,
+            access_token: "tok".to_string(),
+            folder_id: "rootFolder00001".to_string(),
+            webview_html_override: Some(
+                r#"<html><body><div id="js_content">当前环境异常，完成验证后即可继续访问</div></body></html>"#
+                    .to_string(),
+            ),
+        },
+        &config,
+    )
+    .await
+    .expect("带短验证提示的微信 override HTML 应识别为验证码页");
+    assert_eq!(fake_article_res.status, CaptureSyncStatus::WebviewRequired);
+    assert_eq!(
+        fake_article_res.webview_reason,
+        Some(CaptureWebviewReason::WechatCaptcha)
+    );
+    assert!(fake_article_res.bundle.is_none());
+    assert!(server.requests().is_empty(), "验证码拦截不应触发多余抓取请求");
+}
+
+#[tokio::test]
+async fn generic_or_text_priority_handles_action_send_links_override_and_long_text() {
+    let origin_holder = Arc::new(Mutex::new(String::new()));
+    let origin_read = origin_holder.clone();
+
+    let server = MockServer::start(move |req| {
+        if let Some(resp) = base_drive_handler(req, true, None) {
+            return resp;
+        }
+        let origin = origin_read.lock().unwrap().clone();
+        match req.path.as_str() {
+            "/article" => MockResponse::html(
+                200,
+                &format!(
+                    r#"<html><head><title>网页抓取标题</title></head><body><article><p>这是通过安全重定向抓回来的网页正文段落。</p><img src="{origin}/gen/pic.png" /></article></body></html>"#
+                ),
+            ),
+            "/gen/pic.png" => MockResponse::bytes(200, "image/png", VALID_PNG.to_vec()),
+            _ => MockResponse::html(404, "not found"),
+        }
+    })
+    .await;
+    *origin_holder.lock().unwrap() = server.origin.clone();
+
+    let config = make_test_config(&server);
+    let article_url = format!("{}/article", server.origin);
+
+    // 1. Android ACTION_SEND 裸链接：同时填 url 与 text，必须走网页抓取。
+    let bare_res = capture_and_sync_with_config(
+        CaptureAndSyncRequest {
+            url: Some(article_url.clone()),
+            text: Some(article_url.clone()),
+            title: None,
+            access_token: "tok_gen".to_string(),
+            folder_id: "rootFolder00001".to_string(),
+            webview_html_override: None,
+        },
+        &config,
+    )
+    .await
+    .expect("裸链接 ACTION_SEND 应抓取网页");
+    let bare_bundle = bare_res.bundle.unwrap();
+    assert_eq!(bare_bundle.payload_kind, CapturedPayloadKind::Markdown);
+    assert!(bare_bundle.markdown.unwrap().contains("这是通过安全重定向抓回来的网页正文段落"));
+    assert_eq!(bare_bundle.title.as_deref(), Some("网页抓取标题"));
+    assert_eq!(bare_bundle.image_assets.len(), 1);
+
+    // 2. Android ACTION_SEND「标题 + 链接」（去 URL 标点后 <= 120 字符）：走网页抓取。
+    let short_title_res = capture_and_sync_with_config(
+        CaptureAndSyncRequest {
+            url: Some(article_url.clone()),
+            text: Some(format!("好文推荐：{article_url}！")),
+            title: None,
+            access_token: "tok_gen".to_string(),
+            folder_id: "rootFolder00001".to_string(),
+            webview_html_override: None,
+        },
+        &config,
+    )
+    .await
+    .expect("标题加链接应优先抓取网页");
+    assert!(short_title_res
+        .bundle
+        .unwrap()
+        .markdown
+        .unwrap()
+        .contains("这是通过安全重定向抓回来的网页正文段落"));
+
+    // 3. 同时传 override_html 与 text + url：override_html 优先且不发起网页网络请求。
+    let article_hits_before = server.requests().iter().filter(|r| r.path == "/article").count();
+    let override_res = capture_and_sync_with_config(
+        CaptureAndSyncRequest {
+            url: Some(article_url.clone()),
+            text: Some(format!("附带说明 {article_url}")),
+            title: None,
+            access_token: "tok_gen".to_string(),
+            folder_id: "rootFolder00001".to_string(),
+            webview_html_override: Some(
+                "<html><head><title>覆盖标题</title></head><body><article><p>覆盖 HTML 提取正文</p></article></body></html>"
+                    .to_string(),
+            ),
+        },
+        &config,
+    )
+    .await
+    .expect("override_html 应优先解析");
+    let override_bundle = override_res.bundle.unwrap();
+    assert_eq!(override_bundle.title.as_deref(), Some("覆盖标题"));
+    assert_eq!(override_bundle.markdown.as_deref(), Some("覆盖 HTML 提取正文"));
+    assert_eq!(
+        server.requests().iter().filter(|r| r.path == "/article").count(),
+        article_hits_before
+    );
+
+    // 4. 附带链接但实质正文 > 120 字符：直接作为 markdown 入库，不发起网页请求。
+    let long_body = format!("{} {article_url}", "实质长正文片段内容".repeat(20));
+    let long_res = capture_and_sync_with_config(
+        CaptureAndSyncRequest {
+            url: Some(article_url),
+            text: Some(long_body.clone()),
+            title: Some("长篇附注".to_string()),
+            access_token: "tok_gen".to_string(),
+            folder_id: "rootFolder00001".to_string(),
+            webview_html_override: None,
+        },
+        &config,
+    )
+    .await
+    .expect("超过 120 字符的长正文应直存 markdown");
+    let long_bundle = long_res.bundle.unwrap();
+    assert_eq!(long_bundle.markdown.as_deref(), Some(long_body.as_str()));
+    assert_eq!(
+        server.requests().iter().filter(|r| r.path == "/article").count(),
+        article_hits_before
+    );
+
+    // 5. 无链接短文本：直存 markdown。
+    let note_res = capture_and_sync_with_config(
+        CaptureAndSyncRequest {
+            url: None,
+            text: Some("纯文本备忘录".to_string()),
+            title: None,
+            access_token: "tok_gen".to_string(),
+            folder_id: "rootFolder00001".to_string(),
+            webview_html_override: None,
+        },
+        &config,
+    )
+    .await
+    .expect("无链接短文本应直存 markdown");
+    assert_eq!(note_res.bundle.unwrap().markdown.as_deref(), Some("纯文本备忘录"));
+}
+
+#[tokio::test]
+async fn ssrf_dns_resolver_blocks_private_rebind_and_new_ipv6_reserved_ranges() {
+    for reserved_v6 in [
+        "64:ff9b:1::1",
+        "2002:c000:201::1",
+        "2001:0:4136:e378::1",
+        "100::1",
+        "2001:2::1",
+    ] {
+        let ip: IpAddr = reserved_v6.parse().unwrap();
+        assert!(is_disallowed_ip(ip), "IPv6 保留段应被拦截：{reserved_v6}");
+        assert!(
+            validate_http_url_syntax(&format!("http://[{reserved_v6}]/")).is_err(),
+            "语法校验应拦截 IPv6 保留段：{reserved_v6}"
+        );
+    }
+
+    for public_v6 in ["2606:2800:220:1:248:1893:25c8:1946", "2001:4860:4860::8888"] {
+        let ip: IpAddr = public_v6.parse().unwrap();
+        assert!(!is_disallowed_ip(ip), "公网 IPv6 不应被误拦：{public_v6}");
+    }
+
+    let server = MockServer::start(|_| MockResponse::html(200, "should-not-reach")).await;
+    let mut policy = SsrfPolicy::default();
+    policy.allowed_test_loopback_ports.push(server.port);
+    policy
+        .mock_dns_overrides
+        .push(("rebind-loopback.example".to_string(), IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    policy
+        .mock_dns_overrides
+        .push(("rebind-private.example".to_string(), IpAddr::V4(Ipv4Addr::new(10, 0, 0, 8))));
+    policy
+        .mock_dns_overrides
+        .push(("mixed-dns.example".to_string(), IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))));
+    policy
+        .mock_dns_overrides
+        .push(("mixed-dns.example".to_string(), IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5))));
+
+    let client = build_http_client(&policy).unwrap();
+    let headers = reqwest::header::HeaderMap::new();
+    for host in [
+        "rebind-loopback.example",
+        "rebind-private.example",
+        "mixed-dns.example",
+    ] {
+        let target = url::Url::parse(&format!("http://{host}:{}/secret", server.port)).unwrap();
+        let err = get_with_safe_redirects(&client, target, &headers, &policy)
+            .await
+            .expect_err("自定义 DNS 解析器应拦截非公网解析结果");
+        assert!(
+            matches!(err, BridgeError::InvalidArgument { .. }),
+            "期望 InvalidArgument，实际为 {err:?}（主机 {host}）"
+        );
+    }
+    assert!(
+        server.requests().is_empty(),
+        "DNS 校验拦截后本地 MockServer 不应收到任何请求"
+    );
+}
+
+#[tokio::test]
+async fn html_override_and_bundle_validate_reject_over_16_mib() {
+    let oversized_html = "a".repeat(super::ssrf::MAX_HTML_BYTES + 1);
+    let config = CaptureRuntimeConfig::production();
+
+    for url in [
+        "https://mp.weixin.qq.com/s/too-large",
+        "https://example.com/too-large",
+    ] {
+        let err = capture_and_sync_with_config(
+            CaptureAndSyncRequest {
+                url: Some(url.to_string()),
+                text: None,
+                title: None,
+                access_token: "tok".to_string(),
+                folder_id: "rootFolder00001".to_string(),
+                webview_html_override: Some(oversized_html.clone()),
+            },
+            &config,
+        )
+        .await
+        .expect_err("超过 16 MiB 的 override HTML 必须在入口拒收");
+        assert!(matches!(err, BridgeError::InvalidArgument { .. }));
+    }
+
+    let oversized_bundle = crate::models::CapturedIngestRequest {
+        url: "https://mp.weixin.qq.com/s/too-large".to_string(),
+        final_url: None,
+        payload_kind: CapturedPayloadKind::WechatHtml,
+        html: Some(oversized_html),
+        x_payload: None,
+        markdown: None,
+        title: None,
+        author: None,
+        published_time: None,
+        tags: None,
+        metadata: serde_json::Map::new(),
+        image_assets: Vec::new(),
+        failed_image_urls: Vec::new(),
+        compile_wiki: true,
+        save_to_drive: None,
+        drive_folder_id: None,
+        drive_folder_name: None,
+        defer_ontology: true,
+    };
+    assert!(matches!(
+        oversized_bundle.validate(),
+        Err(BridgeError::InvalidArgument { .. })
+    ));
+}
+
+#[tokio::test]
+async fn images_accept_image_jpg_alias_and_abort_remaining_tasks_on_drive_401() {
+    assert_eq!(
+        validate_image_format(Some("image/jpg"), VALID_JPEG)
+            .expect("image/jpg 配合合法 JPEG 魔数应归一化通过")
+            .0,
+        CapturedImageMimeType::Jpeg
+    );
+    assert!(validate_image_format(Some("image/jpg"), VALID_PNG).is_err());
+    assert!(validate_image_format(Some("image/jpg"), b"<svg/>").is_err());
+
+    let secret_token = "ya29.ABORT_TEST_SECRET_TOKEN";
+    let image_hits = Arc::new(AtomicUsize::new(0));
+    let image_hits_bg = image_hits.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let hits = image_hits_bg.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let raw_target = head.split_whitespace().nth(1).unwrap_or("/");
+                let (path, query) = match raw_target.split_once('?') {
+                    Some((p, q)) => (p, q),
+                    None => (raw_target, ""),
+                };
+                let resp = if path == "/drive/v3/files"
+                    && query_param(query, "q")
+                        .unwrap_or_default()
+                        .contains("name = 'assets'")
+                {
+                    MockResponse::json(
+                        200,
+                        json!({ "files": [{ "id": "dirFolder000001", "name": "assets", "mimeType": "application/vnd.google-apps.folder" }] }),
+                    )
+                } else if path == "/drive/v3/files" || path == "/upload/drive/v3/files" {
+                    MockResponse::json(401, json!({ "error": { "code": 401 } }))
+                } else if path.starts_with("/slow/") {
+                    let count = hits.fetch_add(1, Ordering::Relaxed);
+                    if count > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    }
+                    let mut body = VALID_JPEG.to_vec();
+                    body.extend_from_slice(path.as_bytes());
+                    MockResponse::bytes(200, "image/jpg", body)
+                } else {
+                    MockResponse::html(404, "not found")
+                };
+                let raw_resp = format!(
+                    "HTTP/1.1 {} {}\r\nConnection: close\r\nContent-Length: {}\r\nContent-Type: {}\r\n\r\n",
+                    resp.status,
+                    resp.reason,
+                    resp.body.len(),
+                    resp.headers[0].1
+                );
+                let _ = stream.write_all(raw_resp.as_bytes()).await;
+                let _ = stream.write_all(&resp.body).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+
+    let mut policy = SsrfPolicy::default();
+    policy.allowed_test_loopback_ports.push(port);
+    let config = CaptureRuntimeConfig {
+        ssrf_policy: policy,
+        fxtwitter_api_base: format!("{origin}/fx"),
+        vxtwitter_api_base: format!("{origin}/vx"),
+        drive_api_base: format!("{origin}/drive/v3"),
+        drive_upload_base: format!("{origin}/upload/drive/v3"),
+        tco_origin_override: Some(origin.clone()),
+        wechat_origin_override: Some(origin.clone()),
+    };
+
+    let mut imgs_html = String::new();
+    for i in 0..12 {
+        imgs_html.push_str(&format!(r#"<img src="{origin}/slow/img_{i}.jpg" />"#));
+    }
+    let err = capture_and_sync_with_config(
+        CaptureAndSyncRequest {
+            url: Some("https://mp.weixin.qq.com/s/abort-401".to_string()),
+            text: None,
+            title: None,
+            access_token: secret_token.to_string(),
+            folder_id: "rootFolder00001".to_string(),
+            webview_html_override: Some(format!(r#"<div id="js_content">{imgs_html}</div>"#)),
+        },
+        &config,
+    )
+    .await
+    .expect_err("Drive 401 必须立即中止其余并发下载并返回 Unauthorized");
+    handle.abort();
+
+    assert!(matches!(err, BridgeError::Unauthorized { .. }));
+    assert!(!err.to_string().contains(secret_token));
+    let downloaded = image_hits.load(Ordering::Relaxed);
+    assert!(
+        downloaded < 12,
+        "遇到 Drive 401 后应中止剩余待执行图片任务（实测下载请求数 {downloaded}）"
+    );
+}

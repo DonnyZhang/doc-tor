@@ -205,7 +205,14 @@ export function registerDriveContextProvider(
   driveContextProviderPriority = nextPriority;
 }
 
-export function registerDriveForceRefreshHandler(handler: ForceRefreshHandler | null): void {
+export function registerDriveForceRefreshHandler(
+  handler: ForceRefreshHandler | null,
+  priority: DriveContextProviderPriority = "web",
+): void {
+  // 若已锁定原生提供器，禁止后续低优先级逻辑覆盖或清空 401 强制续期处理器。
+  if (driveContextProviderPriority === "native" && priority !== "native") {
+    return;
+  }
   driveForceRefreshHandler = handler;
 }
 

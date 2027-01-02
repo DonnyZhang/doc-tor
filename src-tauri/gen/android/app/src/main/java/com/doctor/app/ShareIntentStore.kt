@@ -26,8 +26,12 @@ object ShareIntentStore {
     private val preferredHosts = setOf(
         "mp.weixin.qq.com",
         "x.com",
-        "twitter.com",
+        "www.x.com",
         "m.x.com",
+        "mobile.x.com",
+        "twitter.com",
+        "www.twitter.com",
+        "m.twitter.com",
         "mobile.twitter.com",
         "t.co"
     )

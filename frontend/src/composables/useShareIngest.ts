@@ -106,6 +106,12 @@ interface PendingSharePayload {
   savedAt: number;
 }
 
+interface QueuedExternalShare {
+  key: string;
+  payload: PendingSharePayload;
+  resolvers: Array<(ok: boolean) => void>;
+}
+
 type IngestedCallback = (event?: ShareIngestedEvent) => Promise<void> | void;
 
 interface RefreshStoresDeps {
@@ -140,6 +146,7 @@ const shareState = reactive<ShareCaptureState>({
 });
 
 let inFlightKey: string | null = null;
+const pendingShareQueue: QueuedExternalShare[] = [];
 let lastPayload: PendingSharePayload | null = null;
 let lastFinishedAt = 0;
 let wasCapturingWhileHidden = false;
@@ -190,6 +197,14 @@ export function resetShareIngestForTests(): void {
   registeredCaptureAdapter = null;
   autoInstalledTauriAdapter = false;
   inFlightKey = null;
+  while (pendingShareQueue.length > 0) {
+    const item = pendingShareQueue.shift();
+    if (item) {
+      for (const resolve of item.resolvers) {
+        resolve(false);
+      }
+    }
+  }
   lastPayload = null;
   lastFinishedAt = 0;
   wasCapturingWhileHidden = false;
@@ -268,6 +283,77 @@ async function waitForAuthReady(
       { immediate: true },
     );
   });
+}
+
+const WECHAT_VERIFY_URL_MARKERS = [
+  "wappoc_appmsgcaptcha",
+  "secitptpage",
+  "appmsgcaptcha",
+] as const;
+const WECHAT_AUX_VERIFY_HOSTS = new Set([
+  "weixin110.qq.com",
+  "open.weixin.qq.com",
+  "support.weixin.qq.com",
+  "t.captcha.qq.com",
+  "ssl.captcha.qq.com",
+]);
+const X_LOGIN_AUX_HOSTS = new Set(["accounts.google.com", "appleid.apple.com"]);
+const WECHAT_ARTICLE_PATH_RE = /^\/s\/[A-Za-z0-9_-]+(?:\/|$)/;
+const X_STATUS_PATH_RE = /^\/(?:i\/web|[A-Za-z0-9_]{1,32})\/status(?:es)?\/\d+(?:\/|$)/i;
+const X_ARTICLE_PATH_RE = /^\/(?:i|[A-Za-z0-9_]{1,32})\/articles?\/\d+(?:\/|$)/i;
+
+function resolveWebviewRetryUrl(
+  targetUrl: string,
+  finalUrl: string | undefined,
+  reason: CaptureWebviewReason,
+): string {
+  const candidate = cleanSharedUrl(finalUrl ?? "");
+  if (!candidate) return targetUrl;
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return targetUrl;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return targetUrl;
+  }
+
+  const loweredFull = candidate.toLowerCase();
+  if (WECHAT_VERIFY_URL_MARKERS.some((marker) => loweredFull.includes(marker))) {
+    return targetUrl;
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+  const path = parsed.pathname.toLowerCase();
+  if (WECHAT_AUX_VERIFY_HOSTS.has(host) || X_LOGIN_AUX_HOSTS.has(host)) {
+    return targetUrl;
+  }
+  if (
+    path.includes("/i/flow/login") ||
+    path === "/login" ||
+    path.startsWith("/login/") ||
+    path.startsWith("/account/access")
+  ) {
+    return targetUrl;
+  }
+
+  if (reason === "wechat_captcha") {
+    const isWechatArticlePath =
+      WECHAT_ARTICLE_PATH_RE.test(parsed.pathname) ||
+      parsed.pathname === "/s" ||
+      parsed.pathname === "/s/" ||
+      parsed.pathname.startsWith("/mp/appmsg/show");
+    return host === "mp.weixin.qq.com" && isWechatArticlePath ? candidate : targetUrl;
+  }
+
+  if (host === "t.co" || host === "www.t.co" || !isXUrl(candidate)) {
+    return targetUrl;
+  }
+  if (X_STATUS_PATH_RE.test(parsed.pathname) || X_ARTICLE_PATH_RE.test(parsed.pathname)) {
+    return candidate;
+  }
+  return targetUrl;
 }
 
 function inferWebviewReason(url: string, raw?: CaptureWebviewReason): CaptureWebviewReason {
@@ -423,7 +509,7 @@ export function createTauriShareCaptureAdapter(deps: TauriAdapterDeps): ShareCap
           };
         }
 
-        const retryUrl = webviewRes.finalUrl || targetUrl;
+        const retryUrl = resolveWebviewRetryUrl(targetUrl, webviewRes.finalUrl, reason);
         input.onStage(getCaptureProgressMessage(inferCaptureKind(retryUrl), pick));
 
         // 兜底重试严格限定为 1 轮，严禁再次唤起内置网页视图形成死循环。
@@ -724,7 +810,7 @@ export function useShareIngest(onIngested?: IngestedCallback) {
       }
 
       const uploadedToDrive = Boolean(
-        res.drive_sync?.uploaded ?? res.drive_sync?.reused ?? res.drive_file,
+        res.drive_sync?.uploaded || res.drive_sync?.reused || res.drive_file,
       );
       const rawDriveFolder =
         res.drive_sync?.folder_name ||
@@ -809,7 +895,18 @@ export function useShareIngest(onIngested?: IngestedCallback) {
       if (inFlightKey === key) {
         inFlightKey = null;
       }
-      if (recheckNativeShareAfterCapture && isTauriRuntime()) {
+      if (inFlightKey === null && pendingShareQueue.length > 0) {
+        const next = pendingShareQueue.shift();
+        if (next) {
+          inFlightKey = next.key;
+          writePendingShare(next.payload);
+          void executeCapture(next.payload, next.key).then((ok) => {
+            for (const resolve of next.resolvers) {
+              resolve(ok);
+            }
+          });
+        }
+      } else if (inFlightKey === null && recheckNativeShareAfterCapture && isTauriRuntime()) {
         recheckNativeShareAfterCapture = false;
         void consumeNativePendingShare();
       }
@@ -823,52 +920,71 @@ export function useShareIngest(onIngested?: IngestedCallback) {
     if (!shareUrl && !shareText) return false;
     const key = buildShareKey(shareUrl, shareText, shareTitle);
     if (inFlightKey === key) return true;
-    inFlightKey = key;
     const payload: PendingSharePayload = {
       shareUrl,
       shareText,
       shareTitle,
       savedAt: Date.now(),
     };
+    if (inFlightKey !== null) {
+      const existing = pendingShareQueue.find((item) => item.key === key);
+      if (existing) {
+        return new Promise<boolean>((resolve) => {
+          existing.resolvers.push(resolve);
+        });
+      }
+      return new Promise<boolean>((resolve) => {
+        pendingShareQueue.push({ key, payload, resolvers: [resolve] });
+      });
+    }
+    inFlightKey = key;
     writePendingShare(payload);
     return executeCapture(payload, key);
   }
 
   async function consumeNativePendingShare(): Promise<boolean> {
     if (!isTauriRuntime()) return false;
-    if (nativeConsumeInFlight) return false;
+    if (nativeConsumeInFlight) {
+      recheckNativeShareAfterCapture = true;
+      return false;
+    }
     if (inFlightKey !== null) {
       recheckNativeShareAfterCapture = true;
       return false;
     }
 
     nativeConsumeInFlight = true;
-    let pending: Awaited<ReturnType<typeof tauriBridge.consumePendingShare>>;
+    let capturePromise: Promise<boolean> | null = null;
     try {
-      pending = await tauriBridge.consumePendingShare();
+      const pending = await tauriBridge.consumePendingShare();
+      if (!pending) return false;
+      const shareUrl = (pending.url ?? "").trim();
+      const shareText = (pending.text ?? "").trim();
+      const shareTitle = (pending.title ?? "").trim();
+      if (!shareUrl && !shareText) return false;
+
+      if (route.path !== "/documents") {
+        try {
+          await router.push({ name: "documents" });
+        } catch {
+          // 忽略重复导航异常，继续完成采集
+        }
+      }
+      // 保持 nativeConsumeInFlight 直到已同步调用 submitExternalShare 完成占位或 FIFO 入队。
+      capturePromise = submitExternalShare({
+        url: shareUrl,
+        text: shareText,
+        title: shareTitle,
+      });
     } catch {
       return false;
     } finally {
       nativeConsumeInFlight = false;
     }
-    if (!pending) return false;
-    const shareUrl = (pending.url ?? "").trim();
-    const shareText = (pending.text ?? "").trim();
-    const shareTitle = (pending.title ?? "").trim();
-    if (!shareUrl && !shareText) return false;
-
-    if (route.path !== "/documents") {
-      try {
-        await router.push({ name: "documents" });
-      } catch {
-        // 忽略重复导航异常，继续完成采集
-      }
+    if (capturePromise) {
+      return capturePromise;
     }
-    return submitExternalShare({
-      url: shareUrl,
-      text: shareText,
-      title: shareTitle,
-    });
+    return false;
   }
 
   async function consumeShareQuery(): Promise<boolean> {
@@ -960,6 +1076,14 @@ export function useShareIngest(onIngested?: IngestedCallback) {
   function cancelShare(): void {
     captureSeq += 1;
     inFlightKey = null;
+    while (pendingShareQueue.length > 0) {
+      const item = pendingShareQueue.shift();
+      if (item) {
+        for (const resolve of item.resolvers) {
+          resolve(false);
+        }
+      }
+    }
     recheckNativeShareAfterCapture = false;
     writePendingShare(null);
     lastPayload = null;
@@ -987,14 +1111,14 @@ export function useShareIngest(onIngested?: IngestedCallback) {
       void consumeNativePendingShare();
     }
 
+    // 采集进行中切回前台时不提前触发 6 项 Store 刷新，待入库完成后统一刷新。
+    if (shareState.status === "capturing" || inFlightKey !== null) {
+      return;
+    }
+
     const recentlyFinished =
       lastFinishedAt > 0 && Date.now() - lastFinishedAt <= RECENT_FINISH_WINDOW_MS;
-    if (
-      wasCapturingWhileHidden ||
-      shareState.status === "capturing" ||
-      inFlightKey !== null ||
-      recentlyFinished
-    ) {
+    if (wasCapturingWhileHidden || recentlyFinished) {
       wasCapturingWhileHidden = false;
       void notifyIngestedListeners();
       void refreshAllStores();

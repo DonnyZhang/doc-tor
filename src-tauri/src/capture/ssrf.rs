@@ -1,9 +1,13 @@
 //! SSRF 安全校验、URL 清洗、手动安全重定向、`t.co` 短链展开与有界响应体读取。
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::error::Error as StdError;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use regex::Regex;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{HeaderMap, AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Response, StatusCode};
@@ -174,6 +178,16 @@ fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
+        // NAT64 本地前缀 64:ff9b:1::/48
+        || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
+        // 6to4 2002::/16
+        || seg[0] == 0x2002
+        // Teredo 2001::/32
+        || (seg[0] == 0x2001 && seg[1] == 0x0000)
+        // Discard 100::/64
+        || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
+        // Benchmarking 2001:2::/48
+        || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0x0000)
         // ULA 唯一本地地址 fc00::/7
         || (seg[0] & 0xfe00) == 0xfc00
         // 链路本地 fe80::/10
@@ -277,8 +291,132 @@ pub(crate) fn is_http_or_https_url(raw: &str) -> bool {
     }
 }
 
-/// 在发起真实网络请求前执行完整 SSRF 校验（协议、主机字面量与全部 DNS 解析结果）。
-pub(crate) async fn validate_url_for_fetch(url: &Url, policy: &SsrfPolicy) -> Result<(), BridgeError> {
+/// 在发起请求或传输层建连时用于标注 SSRF DNS 拦截原因的内部错误类型。
+#[derive(Debug)]
+struct SsrfDnsBlockedError(String);
+
+impl fmt::Display for SsrfDnsBlockedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl StdError for SsrfDnsBlockedError {}
+
+/// 将 `reqwest` 发送错误映射为业务错误码；若底层由 `SafeDnsResolver` 拦截，则返回 `InvalidArgument`。
+fn map_reqwest_send_error(err: reqwest::Error, context: &str) -> BridgeError {
+    let mut source_opt: Option<&(dyn StdError + 'static)> = StdError::source(&err);
+    while let Some(source) = source_opt {
+        if let Some(blocked) = source.downcast_ref::<SsrfDnsBlockedError>() {
+            return BridgeError::InvalidArgument {
+                message: blocked.0.clone(),
+            };
+        }
+        source_opt = source.source();
+    }
+    BridgeError::Network {
+        message: format!("{context}：{err}"),
+    }
+}
+
+/// 绑定至 `reqwest::Client` 的安全 DNS 解析器。
+///
+/// 在单次 `lookup_host` 解析后立刻对全部返回 IP 执行 `is_disallowed_ip` 校验，
+/// 并将已通过校验的 `SocketAddr` 直接交付传输层建连，彻底消除 DNS Rebinding TOCTOU 窗口。
+struct SafeDnsResolver {
+    #[cfg(test)]
+    policy: SsrfPolicy,
+}
+
+impl SafeDnsResolver {
+    fn new(_policy: SsrfPolicy) -> Self {
+        Self {
+            #[cfg(test)]
+            policy: _policy,
+        }
+    }
+}
+
+impl Resolve for SafeDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        #[cfg(test)]
+        let policy = self.policy.clone();
+        let norm = name.as_str().trim().trim_end_matches('.').to_ascii_lowercase();
+        Box::pin(async move {
+            if norm.is_empty() || norm == "localhost" || norm.ends_with(".localhost") {
+                return Err(Box::new(SsrfDnsBlockedError(
+                    "出于安全限制，已拦截本地环回域名。".to_string(),
+                )) as Box<dyn StdError + Send + Sync>);
+            }
+
+            if let Ok(ip) = norm.parse::<IpAddr>() {
+                #[cfg(test)]
+                let allowed_test_loopback =
+                    ip == IpAddr::V4(Ipv4Addr::LOCALHOST) && policy.has_test_loopback_ports();
+                #[cfg(not(test))]
+                let allowed_test_loopback = false;
+
+                if !allowed_test_loopback && is_disallowed_ip(ip) {
+                    return Err(Box::new(SsrfDnsBlockedError(format!(
+                        "出于安全限制，已拦截非公网 IP 地址：{ip}。"
+                    ))) as Box<dyn StdError + Send + Sync>);
+                }
+                let addrs: Addrs = Box::new(std::iter::once(SocketAddr::new(ip, 0)));
+                return Ok(addrs);
+            }
+
+            #[cfg(test)]
+            {
+                let mock_ips: Vec<IpAddr> = policy
+                    .mock_dns_overrides
+                    .iter()
+                    .filter(|(host, _)| host.eq_ignore_ascii_case(&norm))
+                    .map(|(_, ip)| *ip)
+                    .collect();
+                if !mock_ips.is_empty() {
+                    let mut validated = Vec::with_capacity(mock_ips.len());
+                    for mock_ip in mock_ips {
+                        if is_disallowed_ip(mock_ip) {
+                            return Err(Box::new(SsrfDnsBlockedError(format!(
+                                "出于安全限制，域名 {norm} 解析到非公网地址：{mock_ip}。"
+                            ))) as Box<dyn StdError + Send + Sync>);
+                        }
+                        validated.push(SocketAddr::new(mock_ip, 0));
+                    }
+                    let addrs: Addrs = Box::new(validated.into_iter());
+                    return Ok(addrs);
+                }
+            }
+
+            let resolved = tokio::net::lookup_host((norm.as_str(), 80))
+                .await
+                .map_err(|err| Box::new(err) as Box<dyn StdError + Send + Sync>)?;
+            let addrs_raw: Vec<SocketAddr> = resolved.collect();
+            if addrs_raw.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("域名解析未返回可用地址：{norm}"),
+                )) as Box<dyn StdError + Send + Sync>);
+            }
+
+            let mut validated = Vec::with_capacity(addrs_raw.len());
+            for addr in addrs_raw {
+                let ip = addr.ip();
+                if is_disallowed_ip(ip) {
+                    return Err(Box::new(SsrfDnsBlockedError(format!(
+                        "出于安全限制，域名 {norm} 解析到非公网地址：{ip}。"
+                    ))) as Box<dyn StdError + Send + Sync>);
+                }
+                validated.push(SocketAddr::new(ip, 0));
+            }
+            let addrs: Addrs = Box::new(validated.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+/// 校验目标 URL 的协议、端口与字面量主机/IP（不触发 DNS 查询，避免与传输层解析形成 TOCTOU）。
+fn validate_url_syntax_with_policy(url: &Url, policy: &SsrfPolicy) -> Result<(), BridgeError> {
     let scheme = url.scheme().to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
         return Err(BridgeError::InvalidArgument {
@@ -327,43 +465,6 @@ pub(crate) async fn validate_url_for_fetch(url: &Url, policy: &SsrfPolicy) -> Re
                         message: format!("出于安全限制，已拦截非公网 IP 地址：{ip}。"),
                     });
                 }
-                return Ok(());
-            }
-
-            #[cfg(test)]
-            if let Some((_, mock_ip)) = policy
-                .mock_dns_overrides
-                .iter()
-                .find(|(host, _)| host.eq_ignore_ascii_case(&norm))
-            {
-                if !policy.is_allowed_test_loopback(*mock_ip, port) && is_disallowed_ip(*mock_ip) {
-                    return Err(BridgeError::InvalidArgument {
-                        message: format!("出于安全限制，域名 {norm} 解析到非公网地址：{mock_ip}。"),
-                    });
-                }
-                return Ok(());
-            }
-
-            let resolved = tokio::net::lookup_host((norm.as_str(), port))
-                .await
-                .map_err(|err| BridgeError::Network {
-                    message: format!("域名解析失败（{norm}）：{err}"),
-                })?;
-
-            let addrs: Vec<_> = resolved.collect();
-            if addrs.is_empty() {
-                return Err(BridgeError::Network {
-                    message: format!("域名解析未返回可用地址：{norm}"),
-                });
-            }
-
-            for addr in addrs {
-                let ip = addr.ip();
-                if !policy.is_allowed_test_loopback(ip, addr.port()) && is_disallowed_ip(ip) {
-                    return Err(BridgeError::InvalidArgument {
-                        message: format!("出于安全限制，域名 {norm} 解析到非公网地址：{ip}。"),
-                    });
-                }
             }
         }
         None => {
@@ -376,10 +477,76 @@ pub(crate) async fn validate_url_for_fetch(url: &Url, policy: &SsrfPolicy) -> Re
     Ok(())
 }
 
-/// 构造强制禁用自动重定向的安全 HTTP 客户端。
+/// 执行完整 SSRF 校验（协议、主机字面量与全部 DNS 解析结果）。
+///
+/// 真实网络请求依赖 `SafeDnsResolver` 在建连时完成单次 DNS 解析并校验，
+/// 本函数用于不发起实际 HTTP 请求的提前返回目标检查与单元测试校验。
+pub(crate) async fn validate_url_for_fetch(url: &Url, policy: &SsrfPolicy) -> Result<(), BridgeError> {
+    validate_url_syntax_with_policy(url, policy)?;
+
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| BridgeError::InvalidArgument {
+            message: "无法确定目标链接端口。".to_string(),
+        })?;
+
+    if let Some(Host::Domain(domain)) = url.host() {
+        let norm = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if norm.parse::<IpAddr>().is_ok() {
+            return Ok(());
+        }
+
+        #[cfg(test)]
+        {
+            let mock_ips: Vec<IpAddr> = policy
+                .mock_dns_overrides
+                .iter()
+                .filter(|(host, _)| host.eq_ignore_ascii_case(&norm))
+                .map(|(_, ip)| *ip)
+                .collect();
+            if !mock_ips.is_empty() {
+                for mock_ip in mock_ips {
+                    if !policy.is_allowed_test_loopback(mock_ip, port) && is_disallowed_ip(mock_ip) {
+                        return Err(BridgeError::InvalidArgument {
+                            message: format!("出于安全限制，域名 {norm} 解析到非公网地址：{mock_ip}。"),
+                        });
+                    }
+                }
+                return Ok(());
+            }
+        }
+
+        let resolved = tokio::net::lookup_host((norm.as_str(), port))
+            .await
+            .map_err(|err| BridgeError::Network {
+                message: format!("域名解析失败（{norm}）：{err}"),
+            })?;
+
+        let addrs: Vec<_> = resolved.collect();
+        if addrs.is_empty() {
+            return Err(BridgeError::Network {
+                message: format!("域名解析未返回可用地址：{norm}"),
+            });
+        }
+
+        for addr in addrs {
+            let ip = addr.ip();
+            if !policy.is_allowed_test_loopback(ip, addr.port()) && is_disallowed_ip(ip) {
+                return Err(BridgeError::InvalidArgument {
+                    message: format!("出于安全限制，域名 {norm} 解析到非公网地址：{ip}。"),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// 构造强制禁用自动重定向并挂载单次校验 DNS 解析器的安全 HTTP 客户端。
 pub(crate) fn build_http_client(policy: &SsrfPolicy) -> Result<Client, BridgeError> {
     let mut builder = Client::builder()
         .redirect(Policy::none())
+        .dns_resolver(Arc::new(SafeDnsResolver::new(policy.clone())))
         .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
         .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS));
 
@@ -423,7 +590,7 @@ pub(crate) async fn get_with_safe_redirects(
     let origin_url = initial_url;
 
     for hop in 0..=MAX_REDIRECT_HOPS {
-        validate_url_for_fetch(&current, policy).await?;
+        validate_url_syntax_with_policy(&current, policy)?;
 
         let mut req_headers = headers.clone();
         if !is_same_origin(&origin_url, &current) {
@@ -437,8 +604,11 @@ pub(crate) async fn get_with_safe_redirects(
             .headers(req_headers)
             .send()
             .await
-            .map_err(|err| BridgeError::Network {
-                message: format!("请求失败（{}）：{err}", current.host_str().unwrap_or("unknown")),
+            .map_err(|err| {
+                map_reqwest_send_error(
+                    err,
+                    &format!("请求失败（{}）", current.host_str().unwrap_or("unknown")),
+                )
             })?;
 
         if is_redirect_status(resp.status()) {
@@ -545,7 +715,7 @@ pub(crate) async fn expand_tco_url(
     }
 
     for hop in 0..=MAX_REDIRECT_HOPS {
-        validate_url_for_fetch(&current, policy).await?;
+        validate_url_syntax_with_policy(&current, policy)?;
 
         let mut resp = client
             .get(current.clone())
@@ -555,9 +725,7 @@ pub(crate) async fn expand_tco_url(
             )
             .send()
             .await
-            .map_err(|err| BridgeError::Network {
-                message: format!("展开短链失败：{err}"),
-            })?;
+            .map_err(|err| map_reqwest_send_error(err, "展开短链失败"))?;
 
         if is_redirect_status(resp.status()) {
             if hop == MAX_REDIRECT_HOPS {

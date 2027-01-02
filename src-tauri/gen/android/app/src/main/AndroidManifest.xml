@@ -39,8 +39,12 @@
                 <data android:scheme="http" />
                 <data android:host="mp.weixin.qq.com" />
                 <data android:host="x.com" />
-                <data android:host="twitter.com" />
+                <data android:host="www.x.com" />
                 <data android:host="m.x.com" />
+                <data android:host="mobile.x.com" />
+                <data android:host="twitter.com" />
+                <data android:host="www.twitter.com" />
+                <data android:host="m.twitter.com" />
                 <data android:host="mobile.twitter.com" />
                 <data android:host="t.co" />
             </intent-filter>
@@ -52,14 +56,12 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
 
-            <!-- Google OAuth 2.0 反转客户端 ID 回调 -->
+            <!-- Google OAuth 2.0 反转客户端 ID 回调（无 host 时不声明 path，路径由 Kotlin/Rust 二次校验） -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data
-                    android:scheme="${googleOAuthScheme}"
-                    android:path="/oauth2redirect" />
+                <data android:scheme="${googleOAuthScheme}" />
             </intent-filter>
         </activity>
 

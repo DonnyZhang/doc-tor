@@ -20,14 +20,24 @@
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
 
-# 保留 Tauri Android 插件反射入口与参数反序列化类，防止发布包混淆裁剪
+# 保留 Tauri Android 插件运行时反射所需的注解元数据与泛型签名
+-keepattributes RuntimeVisibleAnnotations,Signature,InnerClasses,EnclosingMethod
+-keep @interface app.tauri.annotation.** { *; }
+
+# 保留 Tauri Android 插件反射入口、命令与参数反序列化类，防止发布包 R8 混淆裁剪
+-keep @app.tauri.annotation.TauriPlugin class com.doctor.app.** { *; }
 -keep class com.doctor.app.GoogleOAuthPlugin {
     public <init>(android.app.Activity);
 }
--keepclassmembers class com.doctor.app.GoogleOAuthPlugin {
-    @app.tauri.annotation.Command *;
-    @app.tauri.annotation.ActivityCallback *;
+-keepclasseswithmembers class com.doctor.app.** {
+    @app.tauri.annotation.Command <methods>;
+    @app.tauri.annotation.ActivityCallback <methods>;
 }
 -keep @app.tauri.annotation.InvokeArg class com.doctor.app.** {
     *;
+}
+-keepclassmembers @app.tauri.annotation.InvokeArg class com.doctor.app.** {
+    public <init>();
+    <fields>;
+    <methods>;
 }

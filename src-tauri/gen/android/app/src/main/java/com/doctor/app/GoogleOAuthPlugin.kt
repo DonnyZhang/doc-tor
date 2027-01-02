@@ -48,8 +48,16 @@ class OpenCaptureWebviewArgs {
 class GoogleOAuthPlugin(private val activity: Activity) : Plugin(activity) {
     private val tokenStore = KeystoreTokenStore(activity)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val uiStateLock = Any()
+    private val webviewLock = Any()
+
+    @Volatile
     private var pausedDuringOAuth = false
+    @Volatile
     private var cancelCheckRunnable: Runnable? = null
+
+    private var activeCaptureWebviewRequestId: String? = null
+    private var activeCaptureWebviewInvoke: Invoke? = null
 
     @Command
     fun launchCustomTab(invoke: Invoke) {
@@ -80,10 +88,11 @@ class GoogleOAuthPlugin(private val activity: Activity) : Plugin(activity) {
         }
         previous?.invoke?.reject("新的登录请求已覆盖未完成的授权会话", "OAUTH_SUPERSEDED")
 
-        pausedDuringOAuth = false
-        clearCancelCheck()
-
-        activity.runOnUiThread {
+        runOnMainThread {
+            synchronized(uiStateLock) {
+                pausedDuringOAuth = false
+                clearCancelCheckLocked()
+            }
             try {
                 val customTabsIntent = CustomTabsIntent.Builder()
                     .setShowTitle(true)
@@ -187,29 +196,43 @@ class GoogleOAuthPlugin(private val activity: Activity) : Plugin(activity) {
         val args = invoke.parseArgs(OpenCaptureWebviewArgs::class.java)
         val url = args.url?.trim().orEmpty()
         val reason = args.reason?.trim().orEmpty()
-        val lower = url.lowercase()
-        if (!lower.startsWith("https://") && !lower.startsWith("http://")) {
-            invoke.reject("受控网页视图仅支持 http 或 https 链接", "INVALID_URL")
-            return
-        }
         if (reason != CaptureWebViewActivity.REASON_WECHAT_CAPTCHA &&
             reason != CaptureWebViewActivity.REASON_X_LOGIN_OR_ARTICLE
         ) {
             invoke.reject("不支持的受控网页视图原因参数", "INVALID_REASON")
             return
         }
+        if (!CaptureWebViewActivity.isAllowedInitialUrl(url, reason)) {
+            invoke.reject("受控网页视图目标地址不在允许范围内", "INVALID_URL")
+            return
+        }
 
         val requestId = UUID.randomUUID().toString()
+        val acquired = synchronized(webviewLock) {
+            if (activeCaptureWebviewRequestId != null) {
+                false
+            } else {
+                activeCaptureWebviewRequestId = requestId
+                activeCaptureWebviewInvoke = invoke
+                true
+            }
+        }
+        if (!acquired) {
+            invoke.reject("已有正在进行的网页采集页面，请先完成或取消当前操作", "WEBVIEW_IN_FLIGHT")
+            return
+        }
+
         val intent = Intent(activity, CaptureWebViewActivity::class.java).apply {
             putExtra(CaptureWebViewActivity.EXTRA_URL, url)
             putExtra(CaptureWebViewActivity.EXTRA_REASON, reason)
             putExtra(CaptureWebViewActivity.EXTRA_REQUEST_ID, requestId)
         }
 
-        activity.runOnUiThread {
+        runOnMainThread {
             try {
                 startActivityForResult(invoke, intent, "handleCaptureWebviewResult")
             } catch (_: Exception) {
+                releaseCaptureWebviewSlot(requestId)
                 CaptureWebViewResultBridge.discard(requestId)
                 invoke.reject("启动受控网页视图失败", "WEBVIEW_LAUNCH_FAILED")
             }
@@ -218,7 +241,21 @@ class GoogleOAuthPlugin(private val activity: Activity) : Plugin(activity) {
 
     @ActivityCallback
     private fun handleCaptureWebviewResult(invoke: Invoke, result: ActivityResult) {
+        val clearedRequestId = synchronized(webviewLock) {
+            val prevId = activeCaptureWebviewRequestId
+            activeCaptureWebviewRequestId = null
+            activeCaptureWebviewInvoke = null
+            prevId
+        }
         val requestId = result.data?.getStringExtra(CaptureWebViewActivity.EXTRA_REQUEST_ID)
+            ?: clearedRequestId
+
+        if (result.resultCode == CaptureWebViewActivity.RESULT_HTML_TOO_LARGE) {
+            CaptureWebViewResultBridge.discard(requestId)
+            invoke.reject("页面内容体积超过 16 MiB 上限，无法完成收录", "HTML_TOO_LARGE")
+            return
+        }
+
         if (result.resultCode == Activity.RESULT_OK) {
             val captured = CaptureWebViewResultBridge.take(requestId)
             if (captured != null && captured.html.isNotBlank()) {
@@ -237,59 +274,136 @@ class GoogleOAuthPlugin(private val activity: Activity) : Plugin(activity) {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (handleOAuthCallbackIntent(intent)) {
-            clearCancelCheck()
-            pausedDuringOAuth = false
+        if (!isOAuthRedirectIntent(intent)) {
+            return
         }
+        // 回调意图抵达时立即撤销挂起的取消定时器，避免误判 OAUTH_CANCELED。
+        resetOAuthCancelTimerOnly()
+
+        val uri = intent.data ?: return
+        val callbackUri = uri.toString()
+        val actualScheme = uri.scheme?.lowercase().orEmpty()
+        val actualPath = uri.path.orEmpty()
+
+        val matched = synchronized(callbackLock) {
+            val pending = pendingOAuth ?: return@synchronized null
+            if (actualScheme == pending.expectedScheme && actualPath == pending.expectedPath) {
+                pendingOAuth = null
+                pending
+            } else {
+                null
+            }
+        } ?: return
+
+        resetOAuthLifecycleState()
+        matched.invoke.resolve(JSObject().put("callbackUri", callbackUri))
     }
 
     override fun onPause(activity: AppCompatActivity) {
         super.onPause(activity)
         val hasPending = synchronized(callbackLock) { pendingOAuth != null }
         if (hasPending) {
-            pausedDuringOAuth = true
-            clearCancelCheck()
+            runOnMainThread {
+                synchronized(uiStateLock) {
+                    pausedDuringOAuth = true
+                    clearCancelCheckLocked()
+                }
+            }
         }
     }
 
     override fun onResume(activity: AppCompatActivity) {
         super.onResume(activity)
-        val snapshot = synchronized(callbackLock) { pendingOAuth }
-        if (snapshot != null && pausedDuringOAuth) {
-            clearCancelCheck()
-            val runnable = Runnable {
-                val canceled = synchronized(callbackLock) {
-                    if (pendingOAuth === snapshot) {
-                        pendingOAuth = null
-                        true
-                    } else {
-                        false
+        val snapshot = synchronized(callbackLock) { pendingOAuth } ?: return
+        runOnMainThread {
+            synchronized(uiStateLock) {
+                if (!pausedDuringOAuth) {
+                    return@runOnMainThread
+                }
+                clearCancelCheckLocked()
+                val runnable = Runnable {
+                    val canceled = synchronized(callbackLock) {
+                        if (pendingOAuth === snapshot) {
+                            pendingOAuth = null
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (canceled) {
+                        synchronized(uiStateLock) {
+                            pausedDuringOAuth = false
+                            cancelCheckRunnable = null
+                        }
+                        snapshot.invoke.reject("用户已取消授权或未收到回调结果", "OAUTH_CANCELED")
                     }
                 }
-                if (canceled) {
-                    pausedDuringOAuth = false
-                    snapshot.invoke.reject("用户已取消授权或未收到回调结果", "OAUTH_CANCELED")
-                }
+                cancelCheckRunnable = runnable
+                mainHandler.postDelayed(runnable, OAUTH_CANCEL_GRACE_MS)
             }
-            cancelCheckRunnable = runnable
-            mainHandler.postDelayed(runnable, OAUTH_CANCEL_GRACE_MS)
         }
     }
 
     override fun onDestroy(activity: AppCompatActivity) {
-        clearCancelCheck()
+        resetOAuthLifecycleState()
         val pending = synchronized(callbackLock) {
             val current = pendingOAuth
             pendingOAuth = null
             current
         }
         pending?.invoke?.reject("应用页面已关闭，授权流程已中止", "OAUTH_ABORTED")
+
+        val pendingWebview = synchronized(webviewLock) {
+            val reqId = activeCaptureWebviewRequestId
+            val inv = activeCaptureWebviewInvoke
+            activeCaptureWebviewRequestId = null
+            activeCaptureWebviewInvoke = null
+            if (reqId == null && inv == null) null else Pair(reqId, inv)
+        }
+        pendingWebview?.let { (reqId, inv) ->
+            CaptureWebViewResultBridge.discard(reqId)
+            inv?.reject("应用页面已关闭，受控网页采集已中止", "WEBVIEW_ABORTED")
+        }
         super.onDestroy(activity)
     }
 
-    private fun clearCancelCheck() {
+    private fun releaseCaptureWebviewSlot(requestId: String) {
+        synchronized(webviewLock) {
+            if (activeCaptureWebviewRequestId == requestId) {
+                activeCaptureWebviewRequestId = null
+                activeCaptureWebviewInvoke = null
+            }
+        }
+    }
+
+    private fun runOnMainThread(action: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action()
+        } else {
+            mainHandler.post(action)
+        }
+    }
+
+    private fun clearCancelCheckLocked() {
         cancelCheckRunnable?.let { mainHandler.removeCallbacks(it) }
         cancelCheckRunnable = null
+    }
+
+    private fun resetOAuthCancelTimerOnly() {
+        runOnMainThread {
+            synchronized(uiStateLock) {
+                clearCancelCheckLocked()
+            }
+        }
+    }
+
+    private fun resetOAuthLifecycleState() {
+        runOnMainThread {
+            synchronized(uiStateLock) {
+                clearCancelCheckLocked()
+                pausedDuringOAuth = false
+            }
+        }
     }
 
     private class PendingOAuthRequest(
@@ -300,7 +414,7 @@ class GoogleOAuthPlugin(private val activity: Activity) : Plugin(activity) {
 
     companion object {
         private const val OAUTH_REDIRECT_PATH = "/oauth2redirect"
-        private const val OAUTH_CANCEL_GRACE_MS = 600L
+        private const val OAUTH_CANCEL_GRACE_MS = 2000L
 
         private val callbackLock = Any()
         private var pendingOAuth: PendingOAuthRequest? = null
@@ -320,32 +434,6 @@ class GoogleOAuthPlugin(private val activity: Activity) : Plugin(activity) {
             }
             val configuredScheme = BuildConfig.GOOGLE_OAUTH_SCHEME.lowercase()
             return scheme == configuredScheme || scheme.startsWith("com.googleusercontent.apps.")
-        }
-
-        /**
-         * 原子消费单次 OAuth 回调 URI，严格校验 scheme 与 path，避免重复触发。
-         */
-        fun handleOAuthCallbackIntent(intent: Intent?): Boolean {
-            if (!isOAuthRedirectIntent(intent)) {
-                return false
-            }
-            val uri = intent?.data ?: return false
-            val callbackUri = uri.toString()
-            val actualScheme = uri.scheme?.lowercase().orEmpty()
-            val actualPath = uri.path.orEmpty()
-
-            val matched = synchronized(callbackLock) {
-                val pending = pendingOAuth ?: return@synchronized null
-                if (actualScheme == pending.expectedScheme && actualPath == pending.expectedPath) {
-                    pendingOAuth = null
-                    pending
-                } else {
-                    null
-                }
-            } ?: return false
-
-            matched.invoke.resolve(JSObject().put("callbackUri", callbackUri))
-            return true
         }
     }
 }

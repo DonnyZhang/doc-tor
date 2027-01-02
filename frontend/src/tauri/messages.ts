@@ -166,6 +166,11 @@ function isCanceledText(text: string): boolean {
   return lowered.includes("cancel") || text.includes("取消");
 }
 
+function isPayloadTooLargeText(text: string): boolean {
+  const lowered = text.toLowerCase();
+  return lowered.includes("16 mib") || text.includes("超过上限") || text.includes("体积超过");
+}
+
 function isNetworkErrorLike(err: unknown): boolean {
   if (err instanceof TypeError) return true;
   if (err instanceof Error) {
@@ -185,9 +190,6 @@ function isNetworkErrorLike(err: unknown): boolean {
 
 export function mapAuthErrorToUserMessage(err: unknown, pick: PickFn): string {
   if (isTauriBridgeError(err)) {
-    if (isCanceledText(err.message)) {
-      return pick("已取消 Google 账号登录", "Google sign-in was canceled.");
-    }
     switch (err.code) {
       case "unauthorized":
         return getAuthExpiredMessage(pick);
@@ -208,6 +210,9 @@ export function mapAuthErrorToUserMessage(err: unknown, pick: PickFn): string {
           "Native Google sign-in is not supported in this environment. Please use the Android app.",
         );
       case "oauth_error":
+        if (isCanceledText(err.message)) {
+          return pick("已取消 Google 账号登录", "Google sign-in was canceled.");
+        }
         return pick(
           "Google 账号授权流程未能完成，请重新尝试登录",
           "Google sign-in could not be completed. Please try signing in again.",
@@ -218,6 +223,9 @@ export function mapAuthErrorToUserMessage(err: unknown, pick: PickFn): string {
           "Unable to read shared content from the system. Please try again.",
         );
       case "webview_error":
+        if (isCanceledText(err.message)) {
+          return pick("已取消 Google 账号登录", "Google sign-in was canceled.");
+        }
         return pick(
           "内置授权或验证页面加载异常，请稍后重试",
           "The built-in page could not be loaded properly. Please try again.",
@@ -263,12 +271,6 @@ export function mapCaptureErrorToUserMessage(
   pick: PickFn,
 ): CaptureErrorPresentation {
   if (isTauriBridgeError(err)) {
-    if (isCanceledText(err.message)) {
-      return {
-        message: getCaptureCanceledMessage(pick),
-        actionHint: "none",
-      };
-    }
     switch (err.code) {
       case "unauthorized":
         return {
@@ -291,6 +293,15 @@ export function mapCaptureErrorToUserMessage(
           actionHint: "retry",
         };
       case "invalid_argument":
+        if (isPayloadTooLargeText(err.message)) {
+          return {
+            message: pick(
+              "页面内容体积超过 16 MiB 上限，无法完成收录",
+              "The captured page exceeds the 16 MiB limit and cannot be saved.",
+            ),
+            actionHint: "retry",
+          };
+        }
         return {
           message: pick(
             "分享链接格式无效，请检查内容后重试",
@@ -307,6 +318,12 @@ export function mapCaptureErrorToUserMessage(
           actionHint: "acknowledge",
         };
       case "oauth_error":
+        if (isCanceledText(err.message)) {
+          return {
+            message: getCaptureCanceledMessage(pick),
+            actionHint: "none",
+          };
+        }
         return {
           message: pick(
             "Google 账号登录授权出现异常，请重新登录后再试",
@@ -323,6 +340,21 @@ export function mapCaptureErrorToUserMessage(
           actionHint: "retry",
         };
       case "webview_error":
+        if (isCanceledText(err.message)) {
+          return {
+            message: getCaptureCanceledMessage(pick),
+            actionHint: "none",
+          };
+        }
+        if (isPayloadTooLargeText(err.message)) {
+          return {
+            message: pick(
+              "页面内容体积超过 16 MiB 上限，无法完成收录",
+              "The captured page exceeds the 16 MiB limit and cannot be saved.",
+            ),
+            actionHint: "retry",
+          };
+        }
         return {
           message: pick(
             "内置验证或正文加载页面出现异常，请检查网络后重试",

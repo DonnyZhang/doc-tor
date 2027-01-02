@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { beforeEach, describe, it } from "node:test";
 import { createPinia, setActivePinia } from "pinia";
-import { apiRequest, registerDriveContextProvider } from "@/api/client";
+import {
+  apiRequest,
+  registerDriveContextProvider,
+  registerDriveForceRefreshHandler,
+} from "@/api/client";
 import { useAuthStore } from "@/stores/auth";
 import {
   assertNoInternalCodeLeak,
@@ -211,5 +215,37 @@ describe("auth store 在 Tauri 原生容器下的零令牌落盘与续期机制"
       env.localStorage.writes.some((w) => w.key === TOKEN_SESSION_KEY),
       true,
     );
+  });
+
+  it("原生提供器锁定后 registerDriveForceRefreshHandler 不可覆写，且未登录态 401 不写入 authError", async () => {
+    env.setTauriRuntime(true);
+    env.setEnv({
+      VITE_API_BASE_URL: "https://cloudrun.example.com",
+    });
+
+    const authStore = useAuthStore();
+    assert.equal(authStore.user, null);
+
+    // 尝试以默认 web 优先级覆写与清空原生 forceRefresh 处理器，应被拒绝。
+    registerDriveForceRefreshHandler(async () => false);
+    registerDriveForceRefreshHandler(null);
+
+    const forceFlags: boolean[] = [];
+    env.setInvokeHandler(async (command, args) => {
+      if (command === "oauth_get_valid_access_token") {
+        forceFlags.push(Boolean(args.forceRefresh));
+        if (args.forceRefresh) {
+          throw { code: "unauthorized", message: "not signed in" };
+        }
+        return { accessToken: "stale-tok", expiresAtMs: Date.now() + 3600_000 };
+      }
+      throw { code: "unknown", message: command };
+    });
+
+    env.setFetchHandler(async () => jsonResponse({ detail: "unauthorized" }, 401));
+
+    await assert.rejects(() => apiRequest("/api/v1/documents"));
+    assert.deepEqual(forceFlags, [false, true]);
+    assert.equal(authStore.authError, null);
   });
 });

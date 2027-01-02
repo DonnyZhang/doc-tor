@@ -56,9 +56,11 @@ android {
                enable = true
             }
             proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
                 *fileTree(".") {
                   include("**/*.pro")
-                  exclude("build/**")
+                  exclude("build/**", "proguard-rules.pro")
                 }.files.toTypedArray()
             )
         }

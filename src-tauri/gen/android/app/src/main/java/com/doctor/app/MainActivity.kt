@@ -8,23 +8,14 @@ class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
-    dispatchIncomingIntent(intent)
+    // OAuth 回调意图由 ShareIntentStore 内部忽略，分享意图在此原子暂存。
+    ShareIntentStore.captureFromIntent(intent)
   }
 
   override fun onNewIntent(intent: Intent) {
     setIntent(intent)
-    dispatchIncomingIntent(intent)
+    // OAuth 回调统一经 TauriActivity -> PluginManager -> GoogleOAuthPlugin.onNewIntent 单一入口消费。
     super.onNewIntent(intent)
-  }
-
-  private fun dispatchIncomingIntent(incoming: Intent?) {
-    if (incoming == null) {
-      return
-    }
-    if (GoogleOAuthPlugin.isOAuthRedirectIntent(incoming)) {
-      GoogleOAuthPlugin.handleOAuthCallbackIntent(incoming)
-      return
-    }
-    ShareIntentStore.captureFromIntent(incoming)
+    ShareIntentStore.captureFromIntent(intent)
   }
 }
