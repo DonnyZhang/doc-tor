@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 from typing import Any, Literal, Self
+from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -18,6 +19,30 @@ AuthMode = Literal["open_local", "api_token", "firebase_id_token"]
 def is_cloud_run_env() -> bool:
     """Return True when running inside a Cloud Run environment (K_SERVICE is non-empty)."""
     return bool((os.environ.get("K_SERVICE") or "").strip())
+
+
+def _normalize_cors_origin(raw: str) -> str:
+    """对 CORS 来源执行去尾斜杠与协议/主机名小写归一化。"""
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    if cleaned == "*":
+        return "*"
+    stripped = cleaned.rstrip("/")
+    try:
+        parts = urlsplit(stripped)
+        if not parts.scheme or not parts.netloc:
+            return stripped
+        scheme = parts.scheme.lower()
+        hostname = (parts.hostname or "").lower()
+        if not hostname:
+            return stripped
+        port = parts.port
+        formatted_host = f"[{hostname}]" if ":" in hostname else hostname
+        netloc = f"{formatted_host}:{port}" if port is not None else formatted_host
+        return urlunsplit((scheme, netloc, parts.path.rstrip("/"), parts.query, parts.fragment))
+    except ValueError:
+        return stripped
 
 
 class Settings(BaseSettings):
@@ -170,10 +195,7 @@ class Settings(BaseSettings):
         seen: set[str] = set()
         origins: list[str] = []
         for raw in self.cors_allow_origins.split(","):
-            cleaned = raw.strip()
-            if not cleaned:
-                continue
-            normalized = cleaned if cleaned == "*" else cleaned.rstrip("/")
+            normalized = _normalize_cors_origin(raw)
             if normalized and normalized not in seen:
                 seen.add(normalized)
                 origins.append(normalized)

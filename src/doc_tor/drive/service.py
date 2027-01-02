@@ -649,6 +649,33 @@ class DriveSyncService:
 
         DriveOAuthManager(Path(data_dir)).apply_to_settings(settings)
 
+    def _ensure_local_mirror_allowed(
+        self,
+        provider: str | None,
+        folder_ref: str | None = None,
+    ) -> None:
+        from doc_tor.storage.drive_providers import assert_local_mirror_allowed
+
+        assert_local_mirror_allowed(
+            self.kb.settings,
+            provider=provider,
+            folder_ref=folder_ref,
+        )
+
+    def _is_local_mirror_disabled_watch(
+        self,
+        provider: str | None,
+        folder_ref: str | None = None,
+    ) -> bool:
+        from doc_tor.storage.drive_providers import (
+            is_local_mirror_allowed,
+            is_local_mirror_target,
+        )
+
+        return not is_local_mirror_allowed(self.kb.settings) and is_local_mirror_target(
+            provider, folder_ref
+        )
+
     def _provider_for(
         self,
         provider: str,
@@ -658,17 +685,19 @@ class DriveSyncService:
     ) -> DriveFolderProvider:
         from doc_tor.storage.drive_providers import resolve_drive_provider
 
+        effective_provider = provider or self.kb.settings.drive_provider or "auto"
+        self._ensure_local_mirror_allowed(effective_provider, folder_ref)
         self._reload_persisted_drive_oauth()
         token = (access_token or "").strip() or None
         if self._resolve_provider is None or self._resolve_provider is resolve_drive_provider:
             return resolve_drive_provider(
-                provider or "auto",
+                effective_provider,
                 self.kb.settings,
                 folder_ref=folder_ref,
                 access_token_override=token,
             )
         return self._resolve_provider(
-            provider or "auto",
+            effective_provider,
             self.kb.settings,
             folder_ref=folder_ref,
         )
@@ -695,8 +724,10 @@ class DriveSyncService:
         folder_ref = (self.kb.settings.drive_folder_ref or "").strip()
         if not folder_ref:
             return None
+        self._ensure_local_mirror_allowed(self.kb.settings.drive_provider, folder_ref)
         for existing in self.kb.db.list_drive_watches():
             if existing.folder_ref.strip() == folder_ref:
+                self._ensure_local_mirror_allowed(existing.provider, existing.folder_ref)
                 return existing
         parsed = parse_drive_folder_ref(folder_ref)
         derived_name = (
@@ -734,9 +765,13 @@ class DriveSyncService:
                 "sample_file_count": 0,
                 "message": "请输入 Google Drive 目录链接、Folder ID 或本地同步目录路径。",
             }
+        from doc_tor.storage.drive_providers import LocalMirrorDisabledError
+
         try:
             prov = self._provider_for(provider, cleaned_ref, access_token=access_token)
             return prov.check_connection(cleaned_ref)
+        except LocalMirrorDisabledError:
+            raise
         except Exception as exc:
             return {
                 "ok": False,
@@ -770,6 +805,7 @@ class DriveSyncService:
         prov = (provider or "auto").strip().lower()
         if prov not in _VALID_PROVIDERS:
             raise ValueError(f"Unsupported provider '{provider}'.")
+        self._ensure_local_mirror_allowed(prov, cleaned_ref)
         mode = (auto_process_mode or "manual_confirm").strip().lower()
         if mode not in _VALID_AUTO_MODES:
             raise ValueError(f"Unsupported auto_process_mode '{auto_process_mode}'.")
@@ -872,6 +908,7 @@ class DriveSyncService:
             ]
         patch["updated_at"] = utc_now()
         updated = existing.model_copy(update=patch)
+        self._ensure_local_mirror_allowed(updated.provider, updated.folder_ref)
         return self.kb.db.upsert_drive_watch(updated)
 
     def list_watches(self, *, enabled_only: bool = False) -> list[DriveWatchConfig]:
@@ -939,8 +976,19 @@ class DriveSyncService:
         errors: list[dict[str, str]] = []
         auto_watch_ids: list[str] = []
 
+        from doc_tor.storage.drive_providers import LocalMirrorDisabledError
+
         for watch in watches:
             now = utc_now()
+            if trigger == "scheduler" and self._is_local_mirror_disabled_watch(
+                watch.provider, watch.folder_ref
+            ):
+                logger.warning(
+                    "Skipping disabled local_mirror watch '%s' (%s) during scheduled scan.",
+                    watch.name,
+                    watch.id,
+                )
+                continue
             try:
                 prov = self._provider_for(
                     watch.provider,
@@ -953,6 +1001,8 @@ class DriveSyncService:
                     allowed_extensions=watch.allowed_extensions or None,
                 )
                 _, task_entries = _read_task_list(prov, watch.folder_ref)
+            except LocalMirrorDisabledError:
+                raise
             except Exception as exc:
                 err_msg = str(exc)
                 logger.warning(
@@ -1934,6 +1984,11 @@ class DriveSyncService:
             DriveItemStatus.LINKML_COMPLETED.value,
         }
 
+        if watch_id and watch_id.strip():
+            scoped_watch = self.kb.db.get_drive_watch(watch_id.strip())
+            if scoped_watch is not None:
+                self._ensure_local_mirror_allowed(scoped_watch.provider, scoped_watch.folder_ref)
+
         with self._job_lock:
             active_job, active_thread = self._pick_active_job_for_scope_unlocked(
                 watch_id=watch_id,
@@ -1959,6 +2014,11 @@ class DriveSyncService:
                     found = self.kb.db.get_drive_sync_item(raw_id)
                     if found is None or (watch_id and found.watch_id != watch_id):
                         continue
+                    item_watch = self.kb.db.get_drive_watch(found.watch_id)
+                    if item_watch is not None:
+                        self._ensure_local_mirror_allowed(
+                            item_watch.provider, item_watch.folder_ref
+                        )
                     # Hard guard: never process LinkML artifacts or linkml_completed source items.
                     if (
                         found.file_role == "linkml_artifact"
@@ -1985,6 +2045,22 @@ class DriveSyncService:
                     and it.file_role != "linkml_artifact"
                     and it.sync_status not in blocked_statuses
                 ]
+
+            checked_watch_ids: set[str] = set()
+            for target_item in targets:
+                if target_item.watch_id in checked_watch_ids:
+                    continue
+                checked_watch_ids.add(target_item.watch_id)
+                target_watch = self.kb.db.get_drive_watch(target_item.watch_id)
+                if target_watch is not None:
+                    self._ensure_local_mirror_allowed(
+                        target_watch.provider, target_watch.folder_ref
+                    )
+            if not targets and not watch_id and not item_ids and trigger != "scheduler":
+                for enabled_watch in self.kb.db.list_drive_watches(enabled_only=True):
+                    self._ensure_local_mirror_allowed(
+                        enabled_watch.provider, enabled_watch.folder_ref
+                    )
 
             rev_before = self.kb.graph_store.get_ontology_revision()
             now = utc_now()
@@ -2446,6 +2522,8 @@ class DriveSyncService:
                     if watch.auto_process_mode != AutoProcessMode.SCHEDULED_BACKGROUND.value:
                         continue
                     if not self._is_watch_due(watch, now):
+                        continue
+                    if self._is_local_mirror_disabled_watch(watch.provider, watch.folder_ref):
                         continue
                     self.scan(
                         watch_id=watch.id,
@@ -2926,7 +3004,9 @@ class DriveSyncService:
                 ):
                     watch = candidate
                     break
-        if watch is None:
+        from doc_tor.storage.drive_providers import is_local_mirror_allowed
+
+        if watch is None and is_local_mirror_allowed(self.kb.settings):
             enabled = self.kb.db.list_drive_watches(enabled_only=True)
             local_matches = [
                 w
@@ -3978,9 +4058,14 @@ class DriveSyncService:
         clean_folder_name = (folder_name or "").strip()
 
         if clean_folder_id:
+            from doc_tor.storage.drive_providers import _safe_local_path_exists
+
             parsed = parse_drive_folder_ref(clean_folder_id)
-            if parsed["kind"] == "local_path":
-                local_path = parsed["value"]
+            if parsed["kind"] == "local_path" or _safe_local_path_exists(clean_folder_id):
+                local_path = (
+                    parsed["value"] if parsed["kind"] == "local_path" else clean_folder_id
+                )
+                self._ensure_local_mirror_allowed("local_mirror", local_path)
                 matched_watch: DriveWatchConfig | None = None
                 for w in self.kb.db.list_drive_watches():
                     if w.resolved_folder_id == local_path or w.folder_ref.strip() in {
@@ -4891,6 +4976,7 @@ class DriveSyncService:
     ) -> DriveFolderProvider:
         from doc_tor.storage.drive_providers import resolve_drive_provider
 
+        self._ensure_local_mirror_allowed(watch.provider, watch.folder_ref)
         token = (access_token or "").strip() or None
         parsed = parse_drive_folder_ref(watch.folder_ref)
         is_remote_watch = (

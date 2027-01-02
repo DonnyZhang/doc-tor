@@ -231,6 +231,16 @@ class MCPOAuthServer:
         return bool(getattr(self.settings, "mcp_oauth_allow_dcr", True))
 
     @property
+    def _api_docs_enabled(self) -> bool:
+        eff = getattr(self.settings, "effective_enable_api_docs", None)
+        if eff is not None:
+            return bool(eff)
+        explicit = getattr(self.settings, "enable_api_docs", None)
+        if explicit is not None:
+            return bool(explicit)
+        return not is_cloud_run_env()
+
+    @property
     def admin_token(self) -> str:
         explicit = (getattr(self.settings, "mcp_oauth_admin_token", None) or "").strip()
         if explicit:
@@ -285,13 +295,15 @@ class MCPOAuthServer:
         """构建符合 RFC 9728 的受保护资源元数据文档。"""
         base = _normalize_base_url(base_url)
         clean_path = "/" + resource_path.strip("/") if resource_path.strip("/") else ""
-        return {
+        meta: dict[str, Any] = {
             "resource": f"{base}{clean_path}",
             "authorization_servers": [base],
             "bearer_methods_supported": ["header"],
             "scopes_supported": list(DEFAULT_SCOPES),
-            "resource_documentation": f"{base}/docs",
         }
+        if self._api_docs_enabled:
+            meta["resource_documentation"] = f"{base}/docs"
+        return meta
 
     def authorization_server_metadata(self, base_url: str) -> dict[str, Any]:
         """构建符合 RFC 8414 的授权服务器元数据文档。"""
@@ -311,8 +323,9 @@ class MCPOAuthServer:
                 "none",
             ],
             "scopes_supported": list(DEFAULT_SCOPES),
-            "service_documentation": f"{base}/docs",
         }
+        if self._api_docs_enabled:
+            meta["service_documentation"] = f"{base}/docs"
         if self.allow_dcr:
             meta["registration_endpoint"] = f"{base}/oauth/register"
         return meta

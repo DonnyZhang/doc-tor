@@ -49,11 +49,12 @@ from doc_tor.api.routes import (
     wiki,
 )
 from doc_tor.api.routes import mcp_oauth as mcp_oauth_routes
-from doc_tor.config import Settings
+from doc_tor.config import Settings, is_cloud_run_env
 from doc_tor.drive.oauth import DriveOAuthManager
 from doc_tor.mcp.oauth import MCPOAuthServer
 from doc_tor.mcp.server import OntologyMCPServer
 from doc_tor.pipeline import KnowledgeBase
+from doc_tor.storage.drive_providers import LocalMirrorDisabledError
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 logger = logging.getLogger("uvicorn.error")
@@ -123,6 +124,16 @@ def create_app(
     application.state.firebase_verifier = resolved_firebase_verifier
 
     api_token = (resolved_settings.api_token or "").strip()
+
+    @application.exception_handler(LocalMirrorDisabledError)
+    async def _local_mirror_disabled_handler(
+        request: Request,
+        exc: LocalMirrorDisabledError,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=403,
+            content={"detail": {"code": "local_mirror_disabled", "message": str(exc)}},
+        )
 
     @application.exception_handler(StarletteHTTPException)
     async def _http_exception_with_auth_header(
@@ -256,9 +267,15 @@ def create_app(
         return await call_next(request)
 
     # 注册在鉴权中间件之后，确保 CORS 位于最外层以覆盖 OPTIONS 预检与 401/403 响应头
+    cors_origins = resolved_settings.cors_allow_origin_list
+    if is_cloud_run_env() and "*" in cors_origins:
+        logger.warning(
+            "cors_wildcard_in_cloud_run: DOC_TOR_CORS_ALLOW_ORIGINS contains '*' "
+            "under K_SERVICE; configure explicit allowed origins for production."
+        )
     application.add_middleware(
         CORSMiddleware,
-        allow_origins=resolved_settings.cors_allow_origin_list,
+        allow_origins=cors_origins,
         allow_credentials=False,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
         allow_headers=["*"],

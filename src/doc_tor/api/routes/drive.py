@@ -3,20 +3,21 @@
 from __future__ import annotations
 
 import html
-import mimetypes
-import re
+import json
+import secrets
 import sqlite3
-from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
-import httpx
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from doc_tor.api.drive_helpers import (
+    ProxyDownloadTooLargeError,
+    build_bounded_download_response,
+    build_content_disposition,
+    download_user_storage_file_bounded,
     extract_drive_headers,
     map_drive_http_error,
     reject_linkml_artifact_if_needed,
@@ -31,59 +32,27 @@ from doc_tor.drive.oauth import (
     has_server_drive_credentials,
 )
 from doc_tor.drive.service import _guess_artifact_content_type
-from doc_tor.models.drive import parse_drive_folder_ref
 from doc_tor.ontology.linkml_importer import LinkMLImportError
 from doc_tor.pipeline import KnowledgeBase
 from doc_tor.storage.drive_providers import (
-    GOOGLE_WORKSPACE_EXPORTS,
-    DriveAuthError,
-    GoogleDriveRestProvider,
-    _extract_http_error,
-    _is_docs_editor_export_error,
-    _safe_int,
-    _safe_local_path_exists,
+    LocalMirrorDisabledError,
+    assert_local_mirror_allowed,
 )
 from doc_tor.storage.gdrive import DriveSyncError
 
 router = APIRouter(prefix="/drive", tags=["drive-sync"])
 
-# 禁止内联渲染的可执行或高危文档类型，防止通过私有文件代理触发脚本执行。
-_UNSAFE_INLINE_MIMES: frozenset[str] = frozenset(
-    {
-        "image/svg+xml",
-        "text/html",
-        "application/xhtml+xml",
-        "application/javascript",
-        "text/javascript",
-        "application/xml",
-        "text/xml",
-    }
-)
-# 独立拦截高危文件扩展名，防止上游返回错误或宽泛 MIME 时绕过内联降级。
-_UNSAFE_INLINE_EXTENSIONS: frozenset[str] = frozenset(
-    {
-        ".svg",
-        ".svgz",
-        ".html",
-        ".htm",
-        ".xhtml",
-        ".js",
-        ".mjs",
-        ".xml",
-    }
-)
 
-
-def _build_content_disposition(filename: str, *, inline: bool = False) -> str:
-    disposition = "inline" if inline else "attachment"
-    clean_name = (filename or "download").replace("\r", "").replace("\n", "").strip() or "download"
-    ascii_fallback = re.sub(r'[^A-Za-z0-9._-]+', "_", clean_name).strip("._") or "download"
-    encoded = quote(clean_name, safe="")
-    return f'{disposition}; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded}'
-
-
-class _ProxyDownloadTooLargeError(Exception):
-    """Raised when a proxied Google Drive download exceeds the configured byte cap."""
+def _json_for_inline_script(value: Any) -> str:
+    """对写入内联 script 标签的 JSON 文本进行 HTML 与行分隔符转义，防止 XSS。"""
+    raw = json.dumps(value, ensure_ascii=False)
+    return (
+        raw.replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 
 def _ensure_local_mirror_allowed(
@@ -92,205 +61,27 @@ def _ensure_local_mirror_allowed(
     provider: str | None,
     folder_ref: str | None = None,
 ) -> None:
-    if _kb(request).settings.effective_allow_local_mirror:
-        return
-    prov = (provider or "auto").strip().lower()
-    ref = (folder_ref or "").strip()
-    is_local = prov == "local_mirror"
-    if not is_local and prov in {"", "auto"} and ref:
-        parsed = parse_drive_folder_ref(ref)
-        is_local = parsed.get("kind") == "local_path" or _safe_local_path_exists(ref)
-    if is_local:
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "code": "local_mirror_disabled",
-                "message": (
-                    "The local_mirror Drive provider is disabled in this environment "
-                    "(DOC_TOR_ALLOW_LOCAL_MIRROR=false)."
-                ),
-            },
-        )
-
-
-def _check_content_length_cap(headers: httpx.Headers, max_bytes: int) -> None:
-    raw_len = (headers.get("content-length") or "").strip()
-    if not raw_len:
-        return
     try:
-        declared = int(raw_len)
-    except ValueError:
+        assert_local_mirror_allowed(
+            _kb(request).settings,
+            provider=provider,
+            folder_ref=folder_ref,
+        )
+    except LocalMirrorDisabledError as exc:
+        raise _map_drive_error(exc) from exc
+
+
+def _ensure_watch_local_mirror_allowed(request: Request, watch_id: str | None) -> None:
+    cleaned = (watch_id or "").strip()
+    if not cleaned:
         return
-    if declared > max_bytes:
-        raise _ProxyDownloadTooLargeError(
-            f"Download exceeds maximum allowed size of {max_bytes} bytes."
+    existing = _kb(request).drive.get_watch(cleaned)
+    if existing is not None:
+        _ensure_local_mirror_allowed(
+            request,
+            provider=existing.provider,
+            folder_ref=existing.folder_ref,
         )
-
-
-def _read_stream_with_cap(
-    prov: GoogleDriveRestProvider,
-    url: str,
-    *,
-    params: dict[str, str],
-    max_bytes: int,
-) -> tuple[int, bytes, str, str]:
-    """Stream a GET from Google Drive REST API enforcing a hard memory byte cap."""
-    auth_headers, auth_params, refreshable = prov._get_auth(require_write=False)
-    merged_params = {**params, **auth_params}
-    chunk_size = 64 * 1024
-
-    for attempt in range(2):
-        try:
-            with prov._client.stream(
-                "GET",
-                url,
-                params=merged_params,
-                headers=auth_headers,
-            ) as resp:
-                if resp.status_code == 401 and refreshable and attempt == 0:
-                    prov._cached_access_token = None
-                    prov._token_expires_at = 0.0
-                    auth_headers, auth_params, _ = prov._get_auth(require_write=False)
-                    merged_params = {**params, **auth_params}
-                    continue
-                if resp.status_code != 200:
-                    err_body = resp.read().decode("utf-8", errors="replace")[:300]
-                    return resp.status_code, b"", err_body, ""
-                _check_content_length_cap(resp.headers, max_bytes)
-                chunks: list[bytes] = []
-                total = 0
-                for chunk in resp.iter_bytes(chunk_size=chunk_size):
-                    if not chunk:
-                        continue
-                    total += len(chunk)
-                    if total > max_bytes:
-                        raise _ProxyDownloadTooLargeError(
-                            f"Download exceeds maximum allowed size of {max_bytes} bytes."
-                        )
-                    chunks.append(chunk)
-                return 200, b"".join(chunks), "", (resp.headers.get("content-type") or "")
-        except httpx.HTTPError as exc:
-            raise DriveSyncError(f"Google Drive API request failed (GET {url}): {exc}") from exc
-
-    raise DriveSyncError(f"Google Drive API request failed (GET {url}): retry exhausted.")
-
-
-def _download_user_storage_file_bounded(
-    kb: KnowledgeBase,
-    *,
-    access_token: str | None,
-    file_id: str,
-    max_bytes: int,
-) -> tuple[bytes, str, str]:
-    clean_id = (file_id or "").strip()
-    if not clean_id:
-        raise DriveSyncError("Google Drive file_id must not be empty.")
-
-    if access_token:
-        prov_obj = kb.drive._rest_provider_for_token(access_token)
-    else:
-        prov_obj = kb.drive._provider_for("drive_api", "", access_token=None)
-    if not isinstance(prov_obj, GoogleDriveRestProvider):
-        raise DriveSyncError("Google Drive REST provider is required for file downloads.")
-
-    try:
-        meta_resp = prov_obj._request(
-            "GET",
-            f"{prov_obj.api_base_url}/files/{clean_id}",
-            params={
-                "fields": "id,name,mimeType,size,modifiedTime,webViewLink",
-                "supportsAllDrives": "true",
-            },
-        )
-        if meta_resp.status_code != 200:
-            raise DriveSyncError(
-                f"Cannot access Google Drive file '{clean_id}' ({_extract_http_error(meta_resp)})"
-            )
-        meta = meta_resp.json() if meta_resp.content else {}
-        declared_size = _safe_int(meta.get("size"))
-        if declared_size > max_bytes:
-            raise _ProxyDownloadTooLargeError(
-                f"Download exceeds maximum allowed size of {max_bytes} bytes."
-            )
-        name = str(meta.get("name") or f"{clean_id}.bin")
-        mime_type = str(meta.get("mimeType") or "application/octet-stream")
-        ws_spec = GOOGLE_WORKSPACE_EXPORTS.get(mime_type)
-
-        if ws_spec is not None:
-            primary_mime = ws_spec["export_mime_type"]
-            fallback_mime = ws_spec["fallback_mime_type"]
-            export_ext = ws_spec["export_extension"]
-            eff_name = (
-                name
-                if not export_ext or name.lower().endswith(export_ext.lower())
-                else f"{name}{export_ext}"
-            )
-            export_url = f"{prov_obj.api_base_url}/files/{clean_id}/export"
-            status, data, err_text, _ = _read_stream_with_cap(
-                prov_obj,
-                export_url,
-                params={"mimeType": primary_mime},
-                max_bytes=max_bytes,
-            )
-            if status in {400, 403, 415} and fallback_mime != primary_mime:
-                status, data, err_text, _ = _read_stream_with_cap(
-                    prov_obj,
-                    export_url,
-                    params={"mimeType": fallback_mime},
-                    max_bytes=max_bytes,
-                )
-            if status != 200:
-                err_cls = DriveAuthError if status in {401, 403} else DriveSyncError
-                detail = f"HTTP {status}" + (f": {err_text}" if err_text else "")
-                raise err_cls(
-                    f"Failed to export Google Workspace document '{name}' ({clean_id}): {detail}"
-                )
-            return data, eff_name, primary_mime
-
-        status, data, err_text, _ = _read_stream_with_cap(
-            prov_obj,
-            f"{prov_obj.api_base_url}/files/{clean_id}",
-            params={"alt": "media", "supportsAllDrives": "true"},
-            max_bytes=max_bytes,
-        )
-        if status == 403 and any(
-            marker in err_text.lower()
-            for marker in (
-                "only files with binary content",
-                "use export with docs editors",
-                "filenotdownloadable",
-                "exportnotpermitted",
-            )
-        ):
-            status, data, err_text, _ = _read_stream_with_cap(
-                prov_obj,
-                f"{prov_obj.api_base_url}/files/{clean_id}/export",
-                params={"mimeType": "text/plain"},
-                max_bytes=max_bytes,
-            )
-            if status == 200:
-                return data, name, mime_type
-            err_cls = (
-                DriveAuthError
-                if status == 401
-                or (
-                    status == 403
-                    and not _is_docs_editor_export_error(
-                        httpx.Response(status_code=status, text=err_text)
-                    )
-                )
-                else DriveSyncError
-            )
-            detail = f"HTTP {status}" + (f": {err_text}" if err_text else "")
-            raise err_cls(f"Failed to export Google Drive file '{name}' ({clean_id}): {detail}")
-        if status != 200:
-            err_cls = DriveAuthError if status in {401, 403} else DriveSyncError
-            detail = f"HTTP {status}" + (f": {err_text}" if err_text else "")
-            raise err_cls(f"Failed to download Google Drive file '{name}' ({clean_id}): {detail}")
-        out_mime = mime_type or mimetypes.guess_type(name)[0] or "application/octet-stream"
-        return data, name, out_mime
-    finally:
-        prov_obj.close()
 
 
 def _restore_watch_from_headers(request: Request) -> Any:
@@ -356,17 +147,15 @@ def _render_oauth_callback_html(
     message: str,
     email: str = "",
 ) -> HTMLResponse:
-    import json as _json
-
-    payload = _json.dumps(
+    payload = _json_for_inline_script(
         {
             "type": "doc-tor:drive-oauth-complete",
             "ok": ok,
             "email": email,
             "message": message,
-        },
-        ensure_ascii=False,
+        }
     )
+    nonce = secrets.token_urlsafe(16)
     safe_title = html.escape(title)
     safe_message = html.escape(message)
     accent = "#107c10" if ok else "#b90e1c"
@@ -429,10 +218,14 @@ def _render_oauth_callback_html(
     <div class="badge">{"授权成功" if ok else "授权未完成"}</div>
     <h1>{safe_title}</h1>
     <p>{safe_message}</p>
-    <button type="button" onclick="window.close()">关闭此窗口</button>
+    <button type="button" id="close-btn">关闭此窗口</button>
   </div>
-  <script>
+  <script nonce="{nonce}">
     (function () {{
+      var btn = document.getElementById("close-btn");
+      if (btn) {{
+        btn.addEventListener("click", function () {{ window.close(); }});
+      }}
       var data = {payload};
       if (window.opener && !window.opener.closed) {{
         try {{ window.opener.postMessage(data, window.location.origin); }} catch (e) {{}}
@@ -444,7 +237,24 @@ def _render_oauth_callback_html(
   </script>
 </body>
 </html>"""
-    return HTMLResponse(content=doc, status_code=200 if ok else 400)
+    return HTMLResponse(
+        content=doc,
+        status_code=200 if ok else 400,
+        headers={
+            "Cache-Control": "no-store",
+            "Pragma": "no-cache",
+            "Referrer-Policy": "no-referrer",
+            "X-Frame-Options": "DENY",
+            "Content-Security-Policy": (
+                "default-src 'none'; "
+                "style-src 'unsafe-inline'; "
+                f"script-src 'nonce-{nonce}'; "
+                "base-uri 'none'; "
+                "form-action 'none'; "
+                "frame-ancestors 'none'"
+            ),
+        },
+    )
 
 
 def _map_drive_error(exc: DriveSyncError) -> HTTPException:
@@ -755,6 +565,15 @@ async def list_drive_linkml_files(
         elif hdr_folder_id:
             effective_folder_id = hdr_folder_id
 
+    if effective_folder_id:
+        _ensure_local_mirror_allowed(
+            request,
+            provider="auto",
+            folder_ref=effective_folder_id,
+        )
+    elif effective_watch_id:
+        _ensure_watch_local_mirror_allowed(request, effective_watch_id)
+
     try:
         return await run_in_threadpool(
             kb.drive.list_drive_linkml_files,
@@ -801,6 +620,15 @@ async def sync_drive_linkml_files(
         elif hdr_folder_id:
             effective_folder_id = hdr_folder_id
 
+    if effective_folder_id:
+        _ensure_local_mirror_allowed(
+            request,
+            provider="auto",
+            folder_ref=effective_folder_id,
+        )
+    elif effective_watch_id:
+        _ensure_watch_local_mirror_allowed(request, effective_watch_id)
+
     try:
         return await run_in_threadpool(
             kb.drive.sync_linkml_from_drive,
@@ -834,38 +662,27 @@ async def download_drive_storage_file(
     kb = _kb(request)
     max_bytes = kb.settings.max_proxy_download_bytes
     try:
-        data, filename, mime_type = await run_in_threadpool(
-            _download_user_storage_file_bounded,
+        dl = await run_in_threadpool(
+            download_user_storage_file_bounded,
             kb,
             access_token=token,
             file_id=file_id,
             max_bytes=max_bytes,
         )
-    except _ProxyDownloadTooLargeError as exc:
+    except ProxyDownloadTooLargeError as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from exc
     except DriveSyncError as exc:
         raise _map_drive_error(exc) from exc
-    media_type = _guess_artifact_content_type(filename, fallback=mime_type) if inline else mime_type
-    base_media_type = (media_type or "").split(";", 1)[0].strip().lower()
-    base_raw_mime = (mime_type or "").split(";", 1)[0].strip().lower()
-    guessed_name_mime = (mimetypes.guess_type(filename or "")[0] or "").split(";", 1)[0].strip()
-    guessed_name_mime = guessed_name_mime.lower()
-    suffix = Path((filename or "").strip()).suffix.lower()
-    is_unsafe_inline = (
-        base_media_type in _UNSAFE_INLINE_MIMES
-        or base_raw_mime in _UNSAFE_INLINE_MIMES
-        or guessed_name_mime in _UNSAFE_INLINE_MIMES
-        or suffix in _UNSAFE_INLINE_EXTENSIONS
+    media_type = (
+        _guess_artifact_content_type(dl.filename, fallback=dl.mime_type)
+        if inline
+        else dl.mime_type
     )
-    effective_inline = bool(inline and not is_unsafe_inline)
-    return Response(
-        content=data,
+    return build_bounded_download_response(
+        dl,
+        inline=inline,
         media_type=media_type,
-        headers={
-            "Content-Disposition": _build_content_disposition(filename, inline=effective_inline),
-            "X-Content-Type-Options": "nosniff",
-            "Cache-Control": "private, max-age=3600",
-        },
+        cache_control="private, max-age=3600",
     )
 
 
@@ -914,12 +731,15 @@ async def test_drive_connection(
         provider=payload.provider,
         folder_ref=payload.folder_ref,
     )
-    return await run_in_threadpool(
-        _kb(request).drive.test_connection,
-        folder_ref=payload.folder_ref,
-        provider=payload.provider,
-        access_token=_drive_token(request),
-    )
+    try:
+        return await run_in_threadpool(
+            _kb(request).drive.test_connection,
+            folder_ref=payload.folder_ref,
+            provider=payload.provider,
+            access_token=_drive_token(request),
+        )
+    except DriveSyncError as exc:
+        raise _map_drive_error(exc) from exc
 
 
 @router.get("/watches")
@@ -959,6 +779,8 @@ def create_drive_watch(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except DriveSyncError as exc:
+        raise _map_drive_error(exc) from exc
     except sqlite3.IntegrityError as exc:
         raise HTTPException(
             status_code=409,
@@ -974,21 +796,20 @@ def update_drive_watch(
     request: Request,
 ) -> dict[str, Any]:
     updates = payload.model_dump(exclude_unset=True)
-    if "provider" in updates or "folder_ref" in updates:
-        existing = _kb(request).drive.get_watch(watch_id)
-        if existing is None:
-            raise HTTPException(status_code=404, detail=f"Drive watch '{watch_id}' not found")
-        effective_provider = (
-            updates["provider"] if updates.get("provider") is not None else existing.provider
-        )
-        effective_folder_ref = (
-            updates["folder_ref"] if updates.get("folder_ref") is not None else existing.folder_ref
-        )
-        _ensure_local_mirror_allowed(
-            request,
-            provider=effective_provider,
-            folder_ref=effective_folder_ref,
-        )
+    existing = _kb(request).drive.get_watch(watch_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail=f"Drive watch '{watch_id}' not found")
+    effective_provider = (
+        updates["provider"] if updates.get("provider") is not None else existing.provider
+    )
+    effective_folder_ref = (
+        updates["folder_ref"] if updates.get("folder_ref") is not None else existing.folder_ref
+    )
+    _ensure_local_mirror_allowed(
+        request,
+        provider=effective_provider,
+        folder_ref=effective_folder_ref,
+    )
     try:
         updated = _kb(request).drive.update_watch(
             watch_id,
@@ -996,6 +817,8 @@ def update_drive_watch(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except DriveSyncError as exc:
+        raise _map_drive_error(exc) from exc
     if updated is None:
         raise HTTPException(status_code=404, detail=f"Drive watch '{watch_id}' not found")
     return updated.model_dump(mode="json")
@@ -1071,6 +894,7 @@ async def scan_drive_watches(
         and restored is not None
     ):
         effective_watch_id = restored.id
+    _ensure_watch_local_mirror_allowed(request, effective_watch_id)
     try:
         return await run_in_threadpool(
             kb.drive.scan,
@@ -1083,6 +907,8 @@ async def scan_drive_watches(
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except DriveSyncError as exc:
+        raise _map_drive_error(exc) from exc
 
 
 @router.get("/items")
@@ -1141,7 +967,7 @@ async def get_drive_item_artifact(
         content=data,
         media_type=content_type,
         headers={
-            "Content-Disposition": _build_content_disposition(filename, inline=inline),
+            "Content-Disposition": build_content_disposition(filename, inline=inline),
         },
     )
 
@@ -1219,16 +1045,20 @@ async def process_drive_items(
         and restored is not None
     ):
         effective_watch_id = restored.id
-    job = await run_in_threadpool(
-        kb.drive.start_processing,
-        watch_id=effective_watch_id,
-        item_ids=body.item_ids,
-        include_updated=body.include_updated,
-        retry_failed=body.retry_failed,
-        trigger="api",
-        wait=body.wait,
-        access_token=_drive_token(request),
-    )
+    _ensure_watch_local_mirror_allowed(request, effective_watch_id)
+    try:
+        job = await run_in_threadpool(
+            kb.drive.start_processing,
+            watch_id=effective_watch_id,
+            item_ids=body.item_ids,
+            include_updated=body.include_updated,
+            retry_failed=body.retry_failed,
+            trigger="api",
+            wait=body.wait,
+            access_token=_drive_token(request),
+        )
+    except DriveSyncError as exc:
+        raise _map_drive_error(exc) from exc
     return job.model_dump(mode="json")
 
 

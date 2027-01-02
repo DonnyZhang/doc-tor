@@ -7,6 +7,9 @@ import datetime as dt
 import hashlib
 import hmac
 import json
+import logging
+import re
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -16,6 +19,7 @@ import httpx
 import jwt
 import pytest
 from cryptography import x509
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
@@ -32,11 +36,19 @@ from doc_tor.api.auth import (
     ERR_FIREBASE_USER_FORBIDDEN,
     GOOGLE_FIREBASE_CERTS_URL,
     FirebaseIDTokenVerifier,
+    _load_rsa_public_key_from_pem,
+    _parse_cache_max_age,
     is_strict_loopback_request,
 )
 from doc_tor.config import Settings
 from doc_tor.mcp.oauth import MCPOAuthError, MCPOAuthServer
-from doc_tor.storage.drive_providers import GoogleDriveRestProvider
+from doc_tor.models.document import Document, DocumentFormat, utc_now
+from doc_tor.models.drive import DriveItemStatus, DriveSyncItem, DriveWatchConfig
+from doc_tor.storage.drive_providers import (
+    GoogleDriveRestProvider,
+    LocalMirrorDisabledError,
+    resolve_drive_provider,
+)
 
 DEMO_PROJECT_ID = "demo-firebase-project"
 DEMO_ISSUER = f"https://securetoken.google.com/{DEMO_PROJECT_ID}"
@@ -854,3 +866,637 @@ def test_mcp_rejects_firebase_token_and_cloud_run_requires_admin_token(
         assert r_mcp_oauth.status_code == 401
         assert "resource_metadata=" in r_mcp_oauth.headers.get("www-authenticate", "")
         assert r_mcp_oauth.headers.get(AUTH_ERROR_HEADER) == ERR_API_AUTH_REQUIRED
+
+
+def test_p0_1_local_mirror_disabled_full_stack_enforcement(
+    settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    local_dir = tmp_path / "blocked_mirror"
+    local_dir.mkdir()
+    (local_dir / "sample.linkml.yaml").write_text("id: demo\nname: demo\n", encoding="utf-8")
+
+    sec_settings = settings.model_copy(
+        update={
+            "api_token": DEMO_API_TOKEN,
+            "allow_local_mirror": False,
+        }
+    )
+
+    # 1. 底层工厂 resolve_drive_provider 拦截显式禁用与云端无 settings 兜底
+    with pytest.raises(LocalMirrorDisabledError):
+        resolve_drive_provider("local_mirror", sec_settings, folder_ref=str(local_dir))
+    with pytest.raises(LocalMirrorDisabledError):
+        resolve_drive_provider("auto", sec_settings, folder_ref=str(local_dir))
+    with monkeypatch.context() as mp:
+        mp.setenv("K_SERVICE", "demo-cloud-service")
+        with pytest.raises(LocalMirrorDisabledError):
+            resolve_drive_provider("local_mirror", None, folder_ref=str(local_dir))
+        with pytest.raises(LocalMirrorDisabledError):
+            resolve_drive_provider("auto", None, folder_ref=str(local_dir))
+
+    # 2. ensure_default_watch_from_settings 拦截本地目录启动注入
+    app = create_app(sec_settings)
+    auth_headers = {"Authorization": f"Bearer {DEMO_API_TOKEN}"}
+    with TestClient(app) as client:
+        kb = app.state.kb
+        orig_ref = kb.settings.drive_folder_ref
+        kb.settings.drive_folder_ref = str(local_dir)
+        try:
+            with pytest.raises(LocalMirrorDisabledError):
+                kb.drive.ensure_default_watch_from_settings()
+        finally:
+            kb.settings.drive_folder_ref = orig_ref
+
+        # 3. LinkML 列举与同步接口均返回 403 local_mirror_disabled
+        r_list = client.get(
+            "/api/v1/drive/linkml/files",
+            headers=auth_headers,
+            params={"folder_id": str(local_dir)},
+        )
+        assert r_list.status_code == 403
+        assert r_list.json()["detail"]["code"] == "local_mirror_disabled"
+
+        r_sync = client.post(
+            "/api/v1/drive/linkml/sync",
+            headers=auth_headers,
+            json={"folder_id": str(local_dir)},
+        )
+        assert r_sync.status_code == 403
+        assert r_sync.json()["detail"]["code"] == "local_mirror_disabled"
+
+        # 4. 预置既有 local_mirror watch 与待处理条目，验证 PATCH/scan/process/upload 全阻断
+        now = utc_now()
+        watch = DriveWatchConfig(
+            id="watch-local-preexisting",
+            name="preexisting-local",
+            folder_ref=str(local_dir),
+            resolved_folder_id=str(local_dir.resolve()),
+            folder_url=local_dir.resolve().as_uri(),
+            provider="local_mirror",
+            enabled=False,
+            created_at=now,
+            updated_at=now,
+        )
+        kb.db.upsert_drive_watch(watch)
+        item = DriveSyncItem(
+            id="item-local-preexisting",
+            watch_id=watch.id,
+            watch_name=watch.name,
+            remote_file_id="local:demo:sample.md",
+            name="sample.md",
+            rel_path="sample.md",
+            sync_status=DriveItemStatus.PENDING_NEW.value,
+            discovered_at=now,
+            updated_at=now,
+        )
+        kb.db.upsert_drive_sync_item(item)
+
+        r_patch_enable = client.patch(
+            f"/api/v1/drive/watches/{watch.id}",
+            headers=auth_headers,
+            json={"enabled": True},
+        )
+        assert r_patch_enable.status_code == 403
+        assert r_patch_enable.json()["detail"]["code"] == "local_mirror_disabled"
+
+        r_scan = client.post(
+            "/api/v1/drive/scan",
+            headers=auth_headers,
+            json={"watch_id": watch.id},
+        )
+        assert r_scan.status_code == 403
+        assert r_scan.json()["detail"]["code"] == "local_mirror_disabled"
+
+        r_proc_watch = client.post(
+            "/api/v1/drive/process",
+            headers=auth_headers,
+            json={"watch_id": watch.id},
+        )
+        assert r_proc_watch.status_code == 403
+        assert r_proc_watch.json()["detail"]["code"] == "local_mirror_disabled"
+
+        r_proc_item = client.post(
+            "/api/v1/drive/process",
+            headers=auth_headers,
+            json={"item_ids": [item.id]},
+        )
+        assert r_proc_item.status_code == 403
+        assert r_proc_item.json()["detail"]["code"] == "local_mirror_disabled"
+
+        r_upload = client.post(
+            f"/api/v1/drive/watches/{watch.id}/upload",
+            headers=auth_headers,
+            files={"file": ("note.md", b"# Note", "text/markdown")},
+        )
+        assert r_upload.status_code == 403
+        assert r_upload.json()["detail"]["code"] == "local_mirror_disabled"
+
+        # 5. MCP 工具 drive_scan_pending / drive_process_pending / drive_sync_linkml 同样被阻断
+        mcp = app.state.mcp
+        for tool_name, arguments in (
+            ("drive_scan_pending", {"watch_id": watch.id}),
+            ("drive_process_pending", {"watch_id": watch.id}),
+            ("drive_sync_linkml", {"action": "list", "folder_id": str(local_dir)}),
+            ("drive_sync_linkml", {"action": "sync", "folder_id": str(local_dir)}),
+        ):
+            rpc = mcp.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": tool_name, "arguments": arguments},
+                }
+            )
+            assert rpc is not None
+            assert "error" in rpc
+            assert "local_mirror" in rpc["error"]["message"]
+
+
+def test_p0_2_oauth_callback_escapes_script_json_and_sets_security_headers(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    app = create_app(settings.model_copy(update={"api_token": DEMO_API_TOKEN}))
+    evil_desc = "</script><img/src=x>&\u2028\u2029"
+    with TestClient(app) as client:
+        resp = client.get(
+            "/api/v1/drive/oauth/callback",
+            params={"error": "x", "error_description": evil_desc},
+        )
+        assert resp.status_code == 400
+        body = resp.text
+        assert "</script><img/src=x>" not in body
+        assert body.lower().count("</script>") == 1
+        assert "\\u003c/script\\u003e\\u003cimg/src=x\\u003e\\u0026" in body
+        assert "\u2028" not in body
+        assert "\u2029" not in body
+        assert resp.headers.get("cache-control") == "no-store"
+        assert resp.headers.get("referrer-policy") == "no-referrer"
+        assert resp.headers.get("x-frame-options") == "DENY"
+        csp = resp.headers.get("content-security-policy", "")
+        assert "default-src 'none'" in csp
+        assert "frame-ancestors 'none'" in csp
+        assert "script-src 'nonce-" in csp
+        nonce_match = re.search(r"script-src 'nonce-([^']+)'", csp)
+        assert nonce_match is not None
+        assert f'<script nonce="{nonce_match.group(1)}">' in body
+        assert 'onclick="' not in body
+
+
+def test_p0_3_firebase_cert_cache_fail_closed_independent_cooldown_and_nonblocking() -> None:
+    priv1, cert1, kid1 = _generate_rsa_cert_pair("kid-1")
+    priv2, cert2, kid2 = _generate_rsa_cert_pair("kid-2")
+    tok1 = _sign_firebase_token(priv1, kid1)
+    tok2 = _sign_firebase_token(priv2, kid2)
+
+    # 1. max-age=30 到期刷新不被 60s 未知 kid 冷却阻断；断网时严格清空缓存 Fail-Closed
+    state: dict[str, Any] = {
+        "certs": {kid1: cert1},
+        "fail": False,
+        "calls": 0,
+    }
+    clock_box = [1000.0]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        state["calls"] += 1
+        if state["fail"]:
+            raise httpx.ConnectError("network down", request=request)
+        return httpx.Response(
+            200,
+            json=dict(state["certs"]),
+            headers={"Cache-Control": "public, max-age=30"},
+        )
+
+    verifier = FirebaseIDTokenVerifier(
+        project_id=DEMO_PROJECT_ID,
+        allowed_emails=[DEMO_OWNER_EMAIL],
+        transport=httpx.MockTransport(handler),
+        clock=lambda: clock_box[0],
+        refresh_cooldown_seconds=60.0,
+    )
+
+    assert verifier.verify(tok1).ok is True
+    assert state["calls"] == 1
+
+    # 仅过 35s（小于 60s 冷却），但 max-age=30 已到期，必须正常刷新拿到 kid-2
+    state["certs"] = {kid1: cert1, kid2: cert2}
+    clock_box[0] = 1035.0
+    assert verifier.verify(tok2).ok is True
+    assert state["calls"] == 2
+
+    # 再次到期且模拟断网 -> 严格返回 401 Fail-Closed，严禁沿用旧公钥
+    state["fail"] = True
+    clock_box[0] = 1070.0
+    res_fail = verifier.verify(tok1)
+    assert res_fail.ok is False
+    assert res_fail.status_code == 401
+    assert res_fail.error_code == ERR_API_AUTH_REQUIRED
+    assert state["calls"] == 3
+
+    # 2. 锁外单飞慢刷新期间，已缓存 kid 的并发请求不被阻塞且正常通过
+    slow_started = threading.Event()
+    slow_release = threading.Event()
+    slow_calls = [0]
+    slow_clock = [2000.0]
+
+    def slow_handler(request: httpx.Request) -> httpx.Response:
+        slow_calls[0] += 1
+        if slow_calls[0] >= 2:
+            slow_started.set()
+            assert slow_release.wait(timeout=5.0)
+        return httpx.Response(
+            200,
+            json={kid1: cert1},
+            headers={"Cache-Control": "public, max-age=300"},
+        )
+
+    slow_verifier = FirebaseIDTokenVerifier(
+        project_id=DEMO_PROJECT_ID,
+        allowed_emails=[DEMO_OWNER_EMAIL],
+        transport=httpx.MockTransport(slow_handler),
+        clock=lambda: slow_clock[0],
+        refresh_cooldown_seconds=60.0,
+    )
+    assert slow_verifier.verify(tok1).ok is True
+    assert slow_calls[0] == 1
+
+    # 推进至冷却外但缓存仍有效，后台线程用未知 kid 触发慢刷新
+    slow_clock[0] = 2070.0
+    unknown_tok = _sign_firebase_token(priv2, "kid-unknown")
+    bg_result: list[Any] = []
+    bg_thread = threading.Thread(
+        target=lambda: bg_result.append(slow_verifier.verify(unknown_tok)),
+        daemon=True,
+    )
+    bg_thread.start()
+    assert slow_started.wait(timeout=2.0)
+
+    # 在网络刷新仍阻塞时，已缓存 kid-1 必须立即完成验签而不阻塞
+    start_t = time.monotonic()
+    hit_res = slow_verifier.verify(tok1)
+    elapsed = time.monotonic() - start_t
+    assert hit_res.ok is True
+    assert elapsed < 0.5
+
+    slow_release.set()
+    bg_thread.join(timeout=2.0)
+    assert len(bg_result) == 1
+    assert bg_result[0].ok is False
+    assert slow_calls[0] == 2
+
+
+def test_p1_1_firebase_strict_positive_int_timestamps_and_sub_whitespace() -> None:
+    priv1, cert1, kid1 = _generate_rsa_cert_pair("kid-1")
+    verifier, _ = _mock_verifier_bundle(certs_map={kid1: cert1})
+    now = int(time.time())
+
+    def _encode(overrides: dict[str, Any]) -> str:
+        payload: dict[str, Any] = {
+            "iss": DEMO_ISSUER,
+            "aud": DEMO_PROJECT_ID,
+            "sub": "uid-owner-001",
+            "iat": now - 10,
+            "exp": now + 3600,
+            "auth_time": now - 20,
+            "email": DEMO_OWNER_EMAIL,
+            "email_verified": True,
+        }
+        payload.update(overrides)
+        return jwt.encode(payload, priv1, algorithm="RS256", headers={"kid": kid1})
+
+    malformed_cases: list[dict[str, Any]] = [
+        {"exp": float(now + 3600) + 0.5},
+        {"exp": str(now + 3600)},
+        {"exp": 0},
+        {"exp": -10},
+        {"exp": float("nan")},
+        {"exp": float("-inf")},
+        {"iat": float(now - 10) + 0.5},
+        {"iat": str(now - 10)},
+        {"iat": 0},
+        {"iat": -10},
+        {"iat": float("nan")},
+        {"iat": float("-inf")},
+        {"auth_time": float(now - 20) + 0.5},
+        {"auth_time": str(now - 20)},
+        {"auth_time": 0},
+        {"auth_time": -10},
+        {"auth_time": float("nan")},
+        {"auth_time": float("-inf")},
+        {"sub": "uid 123"},
+        {"sub": "uid\t123"},
+        {"sub": "uid\n123"},
+    ]
+    for overrides in malformed_cases:
+        tok = _encode(overrides)
+        res = verifier.verify(tok)
+        assert res.ok is False, overrides
+        assert res.status_code == 401, overrides
+        assert res.error_code == ERR_API_AUTH_REQUIRED, overrides
+
+
+def test_p1_2_and_p1_3_documents_drive_401_contract_and_bounded_streaming(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    err_bytes_read = [0]
+
+    class _LargeErrorStream(httpx.SyncByteStream):
+        def __iter__(self):
+            for _ in range(50):
+                chunk = b"E" * 1024
+                err_bytes_read[0] += len(chunk)
+                yield chunk
+
+    class _ChunkedOkStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b"hello-"
+            yield b"stream"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        parsed = urlparse(str(request.url))
+        qs = parse_qs(parsed.query)
+        if request.headers.get("authorization") != f"Bearer {DEMO_DRIVE_TOKEN}":
+            return httpx.Response(401, json={"error": {"message": "Invalid Credentials"}})
+        if parsed.path == "/drive/v3/files/1DocOk":
+            if qs.get("alt") == ["media"]:
+                return httpx.Response(
+                    200,
+                    stream=_ChunkedOkStream(),
+                    headers={"content-type": "text/plain"},
+                )
+            return httpx.Response(
+                200,
+                json={"id": "1DocOk", "name": "ok.txt", "mimeType": "text/plain", "size": "12"},
+            )
+        if parsed.path == "/drive/v3/files/1DocBig":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "1DocBig",
+                    "name": "big.bin",
+                    "mimeType": "application/octet-stream",
+                    "size": "4096",
+                },
+            )
+        if parsed.path == "/drive/v3/files/1BigErr":
+            if qs.get("alt") == ["media"]:
+                return httpx.Response(500, stream=_LargeErrorStream())
+            return httpx.Response(
+                200,
+                json={"id": "1BigErr", "name": "err.txt", "mimeType": "text/plain"},
+            )
+        if parsed.path == "/drive/v3/files/1GDocFallback":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "1GDocFallback",
+                    "name": "Board Memo",
+                    "mimeType": "application/vnd.google-apps.document",
+                },
+            )
+        if parsed.path == "/drive/v3/files/1GDocFallback/export":
+            if qs.get("mimeType") == ["text/markdown"]:
+                return httpx.Response(400, json={"error": {"message": "Markdown disabled"}})
+            if qs.get("mimeType") == ["text/plain"]:
+                return httpx.Response(200, content=b"Plain fallback body")
+        if parsed.path == "/drive/v3/files/1SvgUnsafe":
+            if qs.get("alt") == ["media"]:
+                return httpx.Response(
+                    200,
+                    content=b"<svg><script>alert(1)</script></svg>",
+                    headers={"content-type": "image/svg+xml"},
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "id": "1SvgUnsafe",
+                    "name": "bad.svg",
+                    "mimeType": "image/svg+xml",
+                    "size": "36",
+                },
+            )
+        return httpx.Response(404, json={"error": {"message": "Not found"}})
+
+    orig_init = GoogleDriveRestProvider.__init__
+
+    def _patched_init(self: GoogleDriveRestProvider, *args: Any, **kwargs: Any) -> None:
+        kwargs["transport"] = httpx.MockTransport(handler)
+        orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(GoogleDriveRestProvider, "__init__", _patched_init)
+
+    app = create_app(
+        settings.model_copy(
+            update={
+                "api_token": DEMO_API_TOKEN,
+                "max_proxy_download_bytes": 1024,
+            }
+        )
+    )
+    auth_headers = {"Authorization": f"Bearer {DEMO_API_TOKEN}"}
+    drv_headers = {**auth_headers, "X-DocTor-Drive-Token": DEMO_DRIVE_TOKEN}
+
+    with TestClient(app) as client:
+        kb = app.state.kb
+        now = utc_now()
+        doc_ok = Document(
+            id="doc-drive-ok",
+            title="Drive Ok",
+            source_path="gdrive://w/1DocOk",
+            format=DocumentFormat.TEXT,
+            markdown="hello-stream",
+            content_hash="h-ok",
+            char_count=12,
+            metadata={"drive_file_id": "1DocOk"},
+            created_at=now,
+            updated_at=now,
+        )
+        doc_big = Document(
+            id="doc-drive-big",
+            title="Drive Big",
+            source_path="gdrive://w/1DocBig",
+            format=DocumentFormat.TEXT,
+            markdown="big-content",
+            content_hash="h-big",
+            char_count=11,
+            metadata={"drive_file_id": "1DocBig"},
+            created_at=now,
+            updated_at=now,
+        )
+        kb.db.upsert_document(doc_ok)
+        kb.db.upsert_document(doc_big)
+
+        # P1-2: 两处缺失 Drive 令牌均统一返回 drive_auth_required 与响应头
+        r_dl_401 = client.get(f"/api/v1/documents/{doc_ok.id}/drive-download", headers=auth_headers)
+        assert r_dl_401.status_code == 401
+        assert r_dl_401.headers.get(AUTH_ERROR_HEADER) == ERR_DRIVE_AUTH_REQUIRED
+        assert r_dl_401.json()["detail"]["code"] == ERR_DRIVE_AUTH_REQUIRED
+
+        r_del_401 = client.delete(
+            f"/api/v1/documents/{doc_ok.id}",
+            headers=auth_headers,
+            params={"delete_from_drive": "true"},
+        )
+        assert r_del_401.status_code == 401
+        assert r_del_401.headers.get(AUTH_ERROR_HEADER) == ERR_DRIVE_AUTH_REQUIRED
+        assert r_del_401.json()["detail"]["code"] == ERR_DRIVE_AUTH_REQUIRED
+
+        # P1-2: drive-download 正常下载补齐 nosniff/private 且超限返回 413
+        r_dl_ok = client.get(f"/api/v1/documents/{doc_ok.id}/drive-download", headers=drv_headers)
+        assert r_dl_ok.status_code == 200
+        assert r_dl_ok.content == b"hello-stream"
+        assert r_dl_ok.headers.get("x-content-type-options") == "nosniff"
+        assert r_dl_ok.headers.get("cache-control") == "private"
+        assert r_dl_ok.headers.get("content-disposition", "").startswith("attachment;")
+
+        r_dl_413 = client.get(f"/api/v1/documents/{doc_big.id}/drive-download", headers=drv_headers)
+        assert r_dl_413.status_code == 413
+
+        # P1-3: 非 200 大错误体截断在 <= 4096 字节
+        r_err = client.get("/api/v1/drive/storage/files/1BigErr/download", headers=drv_headers)
+        assert r_err.status_code == 502
+        assert err_bytes_read[0] <= 4096
+
+        # P1-3: Google Workspace 导出回退返回实际 fallback MIME 与 .txt 扩展名
+        r_fb = client.get(
+            "/api/v1/drive/storage/files/1GDocFallback/download",
+            headers=drv_headers,
+        )
+        assert r_fb.status_code == 200
+        assert r_fb.content == b"Plain fallback body"
+        assert r_fb.headers.get("content-type", "").startswith("text/plain")
+        assert "Board_Memo.txt" in r_fb.headers.get("content-disposition", "")
+
+        # P1-3: 高危 SVG inline=true 仍强制降级 attachment 并保留缓存/nosniff 头
+        r_svg = client.get(
+            "/api/v1/drive/storage/files/1SvgUnsafe/download?inline=true",
+            headers=drv_headers,
+        )
+        assert r_svg.status_code == 200
+        assert r_svg.headers.get("content-disposition", "").startswith("attachment;")
+        assert r_svg.headers.get("x-content-type-options") == "nosniff"
+        assert r_svg.headers.get("cache-control") == "private, max-age=3600"
+
+
+def test_p2_1_to_p2_4_config_cache_cors_and_oauth_docs_hygiene(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # P2-1: 非 Cloud Run 环境下仅配置邮箱白名单而缺项目 ID 同样拒绝启动
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    with pytest.raises(ValueError, match="DOC_TOR_FIREBASE_PROJECT_ID"):
+        create_app(
+            settings.model_copy(
+                update={
+                    "firebase_project_id": "",
+                    "firebase_allowed_emails": DEMO_OWNER_EMAIL,
+                }
+            )
+        )
+
+    # P2-2: max-age=0 不回退 300s，超大 TTL 收敛至 86400s，UnsupportedAlgorithm/TypeError 返回 None
+    assert _parse_cache_max_age("public, max-age=0", 300.0) == 0.0
+    assert _parse_cache_max_age("public, max-age=999999", 300.0) == 86400.0
+    assert _parse_cache_max_age(None, 300.0) == 300.0
+
+    priv1, cert1, kid1 = _generate_rsa_cert_pair("kid-1")
+    tok1 = _sign_firebase_token(priv1, kid1)
+    fetch_count = [0]
+
+    def zero_ttl_handler(request: httpx.Request) -> httpx.Response:
+        fetch_count[0] += 1
+        return httpx.Response(
+            200,
+            json={kid1: cert1},
+            headers={"Cache-Control": "public, max-age=0"},
+        )
+
+    zero_verifier = FirebaseIDTokenVerifier(
+        project_id=DEMO_PROJECT_ID,
+        allowed_emails=[DEMO_OWNER_EMAIL],
+        transport=httpx.MockTransport(zero_ttl_handler),
+        clock=lambda: 1000.0,
+    )
+    assert zero_verifier.verify(tok1).ok is True
+    assert zero_verifier.verify(tok1).ok is True
+    assert fetch_count[0] == 2
+
+    def _raise_unsupported(_data: bytes) -> Any:
+        raise UnsupportedAlgorithm("unsupported")
+
+    monkeypatch.setattr(x509, "load_pem_x509_certificate", _raise_unsupported)
+    monkeypatch.setattr(serialization, "load_pem_public_key", _raise_unsupported)
+    assert _load_rsa_public_key_from_pem("dummy") is None
+
+    def _raise_type_error(_data: bytes) -> Any:
+        raise TypeError("bad type")
+
+    monkeypatch.setattr(x509, "load_pem_x509_certificate", _raise_type_error)
+    monkeypatch.setattr(serialization, "load_pem_public_key", _raise_type_error)
+    assert _load_rsa_public_key_from_pem("dummy") is None
+
+    # P2-3: CORS 来源协议/主机名小写归一化去重，Cloud Run 通配符告警
+    cors_settings = settings.model_copy(
+        update={
+            "cors_allow_origins": (
+                "HTTPS://App.Example.COM:8443/, https://app.example.com:8443, TAURI://LocalHost/"
+            )
+        }
+    )
+    assert cors_settings.cors_allow_origin_list == [
+        "https://app.example.com:8443",
+        "tauri://localhost",
+    ]
+
+    monkeypatch.setenv("K_SERVICE", "demo-cloud-service")
+    with caplog.at_level(logging.WARNING, logger="uvicorn.error"):
+        create_app(
+            settings.model_copy(
+                update={
+                    "api_token": DEMO_API_TOKEN,
+                    "cors_allow_origins": "*",
+                }
+            )
+        )
+    assert any("cors_wildcard_in_cloud_run" in rec.message for rec in caplog.records)
+
+    # P2-4: 关闭 API 文档时 OAuth 元数据省略 *_documentation，开启时保留
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    docs_off_app = create_app(
+        settings.model_copy(
+            update={
+                "mcp_oauth_enabled": True,
+                "enable_api_docs": False,
+            }
+        )
+    )
+    with TestClient(docs_off_app) as client:
+        pr = client.get("/.well-known/oauth-protected-resource/mcp")
+        assert pr.status_code == 200
+        assert "resource_documentation" not in pr.json()
+        az = client.get("/.well-known/oauth-authorization-server")
+        assert az.status_code == 200
+        assert "service_documentation" not in az.json()
+
+    docs_on_app = create_app(
+        settings.model_copy(
+            update={
+                "mcp_oauth_enabled": True,
+                "enable_api_docs": True,
+            }
+        )
+    )
+    with TestClient(docs_on_app) as client:
+        pr_on = client.get("/.well-known/oauth-protected-resource/mcp")
+        assert pr_on.status_code == 200
+        assert pr_on.json()["resource_documentation"].endswith("/docs")
+        az_on = client.get("/.well-known/oauth-authorization-server")
+        assert az_on.status_code == 200
+        assert az_on.json()["service_documentation"].endswith("/docs")

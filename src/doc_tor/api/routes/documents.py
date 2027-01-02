@@ -15,6 +15,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from starlette.concurrency import run_in_threadpool
 
 from doc_tor.api.drive_helpers import (
+    ProxyDownloadTooLargeError,
+    build_bounded_download_response,
+    download_user_storage_file_bounded,
     extract_drive_headers,
     map_drive_http_error,
     reject_linkml_artifact_if_needed,
@@ -1197,30 +1200,20 @@ async def download_document_from_drive(doc_id: str, request: Request) -> Respons
             detail="Document is not backed by Google Drive storage.",
         )
     token, _, _ = _drive_headers(request)
-    if not token:
-        raise HTTPException(
-            status_code=401,
-            detail=(
-                "Google Drive OAuth token required to download from Google Drive "
-                "(请先授权 Google Drive 后再下载原件)."
-            ),
-        )
+    token = require_drive_token(token)
     try:
-        data, filename, mime_type = await run_in_threadpool(
-            kb.drive.download_user_storage_file,
+        dl = await run_in_threadpool(
+            download_user_storage_file_bounded,
+            kb,
             access_token=token,
             file_id=drive_file_id,
+            max_bytes=kb.settings.max_proxy_download_bytes,
         )
+    except ProxyDownloadTooLargeError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
     except DriveSyncError as exc:
         raise _map_drive_http_error(exc) from exc
-    encoded = quote(filename)
-    return Response(
-        content=data,
-        media_type=mime_type,
-        headers={
-            "Content-Disposition": f"attachment; filename*=UTF-8''{encoded}",
-        },
-    )
+    return build_bounded_download_response(dl, inline=False, cache_control="private")
 
 
 @router.patch("/{doc_id}", response_model=Document)
@@ -1299,14 +1292,7 @@ async def delete_document(
     drive_file_id = str(existing.metadata.get("drive_file_id") or "").strip()
     if delete_from_drive and drive_file_id:
         token, _, _ = _drive_headers(request)
-        if not token:
-            raise HTTPException(
-                status_code=401,
-                detail=(
-                    "Google Drive OAuth token required to move file to Google Drive Trash "
-                    "(请先授权 Google Drive 后再删除云端文件)."
-                ),
-            )
+        token = require_drive_token(token)
         try:
             await run_in_threadpool(
                 kb.drive.trash_user_storage_file,
