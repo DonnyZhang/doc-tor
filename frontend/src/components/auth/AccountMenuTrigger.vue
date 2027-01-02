@@ -4,6 +4,8 @@ import FluentButton from "@/components/ui/FluentButton.vue";
 import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
 import { useAuthStore } from "@/stores/auth";
+import { hasConfiguredAndroidOAuthClientId } from "@/tauri/config";
+import { isTauriRuntime } from "@/utils/runtime";
 
 const { pick } = useI18n();
 const toast = useToast();
@@ -66,6 +68,11 @@ async function handleSignIn() {
         `Signed in as ${authStore.user?.displayName || authStore.user?.email || "Google"}`,
       ),
     );
+  } else if (isTauriRuntime() && !hasConfiguredAndroidOAuthClientId()) {
+    authStore.accountDrawerOpen = true;
+    if (authStore.authError) {
+      toast.warning(authStore.authError);
+    }
   } else if (authStore.popupFallbackUrl) {
     authStore.accountDrawerOpen = true;
     toast.warning(

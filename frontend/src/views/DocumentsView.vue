@@ -180,7 +180,7 @@ watch(() => route.query.tab, (qTab) => {
 });
 watch(() => route.query.doc, (qDoc) => { if (qDoc) openDocFromRouteQuery(qDoc); });
 
-const { shareState, consumeShareQuery, retryShare, dismissShare } = useShareIngest(handleShareIngested);
+const { shareState, consumeShareQuery, retryShare, cancelShare, dismissShare } = useShareIngest(handleShareIngested);
 function openDefaultIngest() {
   ingestPreset.value = {};
   ingestOpen.value = true;
@@ -267,8 +267,10 @@ onMounted(() => {
         :state="shareState"
         @view-doc="openDissect"
         @retry="retryShare"
+        @cancel="cancelShare"
         @dismiss="dismissShare"
         @manual-paste="openManualPasteFromShare"
+        @check-service-url="authStore.accountDrawerOpen = true"
       />
 
       <FluentDataList :items="filteredDocs" :columns="docColumns" :aria-label="pick('文档数据列表', 'Documents data list')">

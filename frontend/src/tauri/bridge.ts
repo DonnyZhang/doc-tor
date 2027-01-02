@@ -17,6 +17,7 @@ export const TAURI_COMMANDS = {
   oauthSignOutGoogle: "oauth_sign_out_google",
   consumePendingShare: "consume_pending_share",
   captureAndSyncSharedContent: "capture_and_sync_shared_content",
+  openCaptureWebview: "open_capture_webview",
 } as const;
 
 export type TauriCommandName = (typeof TAURI_COMMANDS)[keyof typeof TAURI_COMMANDS];
@@ -196,6 +197,19 @@ export interface CaptureAndSyncSharedContentResponse {
   bundle?: CapturedIngestRequest;
 }
 
+export type CaptureWebviewStatus = "captured" | "canceled";
+
+export interface OpenCaptureWebviewRequest {
+  url: string;
+  reason: "wechat_captcha" | "x_login_or_article";
+}
+
+export interface OpenCaptureWebviewResult {
+  status: "captured" | "canceled";
+  html?: string;
+  finalUrl?: string;
+}
+
 export function oauthSignInGoogle(
   request: OAuthSignInGoogleRequest,
 ): Promise<OAuthSignInGoogleResponse> {
@@ -243,6 +257,15 @@ export function captureAndSyncSharedContent(
   );
 }
 
+export function openCaptureWebview(
+  request: OpenCaptureWebviewRequest,
+): Promise<OpenCaptureWebviewResult> {
+  return invokeTauriCommand<OpenCaptureWebviewResult>(TAURI_COMMANDS.openCaptureWebview, {
+    url: request.url,
+    reason: request.reason,
+  });
+}
+
 export const tauriBridge = {
   isTauriRuntime,
   assertTauriRuntime,
@@ -251,4 +274,5 @@ export const tauriBridge = {
   oauthSignOutGoogle,
   consumePendingShare,
   captureAndSyncSharedContent,
+  openCaptureWebview,
 } as const;
