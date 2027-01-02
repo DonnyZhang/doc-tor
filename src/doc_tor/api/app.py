@@ -46,12 +46,13 @@ from doc_tor.api.routes import (
     ontologies_v2,
     ontology,
     retrieval,
+    system,
     wiki,
 )
 from doc_tor.api.routes import mcp_oauth as mcp_oauth_routes
 from doc_tor.config import Settings, is_cloud_run_env
 from doc_tor.drive.oauth import DriveOAuthManager
-from doc_tor.mcp.oauth import MCPOAuthServer
+from doc_tor.mcp.oauth import BoundedSessionRegistry, MCPOAuthServer
 from doc_tor.mcp.server import OntologyMCPServer
 from doc_tor.pipeline import KnowledgeBase
 from doc_tor.storage.drive_providers import LocalMirrorDisabledError
@@ -91,16 +92,22 @@ def create_app(
         drive_oauth.apply_to_settings(resolved_settings)
         kb = KnowledgeBase(resolved_settings)
         kb.initialize()
+        kb.snapshot.restore_on_startup()
+        mcp_oauth_server.attach_database(kb.db)
         kb.drive.start_background_scheduler()
         application.state.drive_oauth = drive_oauth
         application.state.kb = kb
         application.state.mcp = OntologyMCPServer(kb)
         if not hasattr(application.state, "mcp_sessions"):
-            application.state.mcp_sessions = set()
+            application.state.mcp_sessions = BoundedSessionRegistry(
+                max_entries=resolved_settings.mcp_sessions_max_entries,
+                ttl_seconds=resolved_settings.mcp_sessions_ttl_seconds,
+            )
         try:
             yield
         finally:
             kb.drive.stop_background_scheduler()
+            kb.snapshot.backup_on_shutdown(timeout_seconds=5.0)
             kb.close()
 
     application = FastAPI(
@@ -118,7 +125,10 @@ def create_app(
         openapi_url="/openapi.json" if enable_docs else None,
         lifespan=lifespan,
     )
-    application.state.mcp_sessions = set()
+    application.state.mcp_sessions = BoundedSessionRegistry(
+        max_entries=resolved_settings.mcp_sessions_max_entries,
+        ttl_seconds=resolved_settings.mcp_sessions_ttl_seconds,
+    )
     application.state.mcp_oauth = mcp_oauth_server
     application.state.auth_mode = effective_auth_mode
     application.state.firebase_verifier = resolved_firebase_verifier
@@ -320,7 +330,7 @@ def create_app(
                 },
             )
 
-        sessions: set[str] = request.app.state.mcp_sessions
+        sessions = request.app.state.mcp_sessions
         incoming_sid = (request.headers.get("mcp-session-id") or "").strip()
         is_init = (isinstance(payload, dict) and payload.get("method") == "initialize") or (
             isinstance(payload, list)
@@ -334,7 +344,11 @@ def create_app(
             sid = incoming_sid if (incoming_sid and incoming_sid in sessions) else str(uuid.uuid4())
             sessions.add(sid)
             resp_headers["Mcp-Session-Id"] = sid
-        elif incoming_sid and incoming_sid in sessions:
+        elif incoming_sid and (
+            sessions.touch(incoming_sid)
+            if hasattr(sessions, "touch")
+            else incoming_sid in sessions
+        ):
             resp_headers["Mcp-Session-Id"] = incoming_sid
 
         drive_token, drive_folder_id, drive_folder_name = extract_drive_headers(request)
@@ -474,6 +488,7 @@ def create_app(
     application.include_router(ontology.router, prefix="/api/v1")
     application.include_router(wiki.router, prefix="/api/v1")
     application.include_router(conversations.router, prefix="/api/v1")
+    application.include_router(system.router, prefix="/api/v1")
 
     _share_zero_width_re = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
     _share_leading_punct = "\"'“‘([<{（【《〈「『"

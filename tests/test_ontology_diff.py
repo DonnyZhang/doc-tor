@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -284,17 +285,37 @@ def test_cli_and_api_diff_plus_web_ui_dissection_assets(tmp_path: Path) -> None:
         home = client.get("/")
         assert home.status_code == 200
         assert 'id="app"' in home.text
+        assert "/static/app.js" not in home.text
+        assert "/static/styles.css" not in home.text
 
-        js = client.get("/static/app.js")
-        assert js.status_code == 200
-        assert "dissect-dialog" in js.text
-        assert "/api/v1/ontology/diff" in js.text
-        assert "/api/v1/ontology/evaluate" in js.text
-        assert "合规打分卡" in js.text
-        assert "跨期对比" in js.text
+        ref_urls = sorted(set(re.findall(r"/static/assets/[^\"'\s>]+", home.text)))
+        assert ref_urls, "入口 HTML 未包含哈希静态资产引用"
+        for ref_url in ref_urls:
+            ref_resp = client.get(ref_url)
+            assert ref_resp.status_code == 200, ref_url
+            assert ref_resp.content, ref_url
 
-        css = client.get("/static/styles.css")
-        assert css.status_code == 200
-        assert ".f-drawer" in css.text
-        assert ".f-datalist" in css.text
-        assert ".f-toast-host" in css.text
+        assets_dir = Path(__file__).resolve().parent.parent / "src" / "doc_tor" / "web" / "assets"
+        assert assets_dir.is_dir(), "缺少拆包静态资产目录 src/doc_tor/web/assets"
+        js_chunks: list[str] = []
+        for js_file in sorted(assets_dir.glob("*.js")):
+            resp = client.get(f"/static/assets/{js_file.name}")
+            assert resp.status_code == 200, js_file.name
+            js_chunks.append(resp.text)
+        css_chunks: list[str] = []
+        for css_file in sorted(assets_dir.glob("*.css")):
+            resp = client.get(f"/static/assets/{css_file.name}")
+            assert resp.status_code == 200, css_file.name
+            css_chunks.append(resp.text)
+
+        combined_js = "\n".join(js_chunks)
+        assert "dissect-dialog" in combined_js
+        assert "/api/v1/ontology/diff" in combined_js
+        assert "/api/v1/ontology/evaluate" in combined_js
+        assert "合规打分卡" in combined_js
+        assert "跨期对比" in combined_js
+
+        combined_css = "\n".join(css_chunks)
+        assert ".f-drawer" in combined_css
+        assert ".f-datalist" in combined_css
+        assert ".f-toast-host" in combined_css

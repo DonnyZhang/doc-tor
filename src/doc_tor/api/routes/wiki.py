@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from doc_tor.models.document import utc_now
 from doc_tor.models.wiki import WikiLintCategory, WikiLintIssue, WikiPage, WikiPageType
 from doc_tor.pipeline import KnowledgeBase
+from doc_tor.storage.database import normalize_and_validate_wiki_slug
 from doc_tor.wiki.store import extract_wikilinks
 
 router = APIRouter(prefix="/wiki", tags=["wiki"])
@@ -41,18 +42,11 @@ def _kb(request: Request) -> KnowledgeBase:
 
 
 def _validate_wiki_slug(slug: str) -> str:
-    """Normalize a Wiki slug and reject empty, absolute, backslash, or traversal paths."""
-    raw = slug.strip()
-    if not raw:
-        raise HTTPException(status_code=400, detail="Wiki slug must not be empty.")
-    if "\x00" in raw or "\\" in raw or raw.startswith("/"):
-        raise HTTPException(status_code=400, detail=f"Invalid Wiki slug: {slug!r}")
-
-    cleaned = raw.removesuffix(".md")
-    parts = cleaned.split("/")
-    if not cleaned or any(part in {"", ".", ".."} for part in parts):
-        raise HTTPException(status_code=400, detail=f"Invalid Wiki slug: {slug!r}")
-    return "/".join(parts)
+    """Normalize a Wiki slug and reject empty, absolute, backslash, drive, or traversal paths."""
+    try:
+        return normalize_and_validate_wiki_slug(slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def _resolve_safe_page_path(wiki_dir: Path, clean_slug: str) -> Path:
@@ -86,17 +80,15 @@ def list_pages(request: Request) -> list[WikiPage]:
 
 @router.get("/export")
 def export_wiki_zip(request: Request) -> StreamingResponse:
-    wiki_dir = _kb(request).wiki_store.wiki_dir.resolve()
+    store = _kb(request).wiki_store
+    try:
+        entries = store.export_all_markdown()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for path in sorted(wiki_dir.rglob("*.md")):
-            if path.is_symlink() or not path.is_file():
-                continue
-            resolved = path.resolve()
-            if not resolved.is_relative_to(wiki_dir):
-                continue
-            arcname = resolved.relative_to(wiki_dir).as_posix()
-            zf.writestr(arcname, resolved.read_bytes())
+        for arcname, raw_bytes in entries:
+            zf.writestr(arcname, raw_bytes)
     buf.seek(0)
     return StreamingResponse(
         iter([buf.getvalue()]),
@@ -113,9 +105,10 @@ def compile_wiki(request: Request) -> dict[str, int]:
 
 @router.post("/stamp", response_model=WikiPage)
 def stamp_wiki_page(payload: StampPageRequest, request: Request) -> WikiPage:
+    clean_slug = _validate_wiki_slug(payload.slug)
     try:
         return _kb(request).wiki_store.stamp_page(
-            payload.slug,
+            clean_slug,
             note=payload.note,
             actor=payload.actor,
             refresh_source_hashes=payload.refresh_source_hashes,
@@ -214,11 +207,13 @@ def delete_page(slug: str, request: Request) -> dict[str, Any]:
         )
 
     store = _kb(request).wiki_store
-    target = _resolve_safe_page_path(store.wiki_dir, clean_slug)
-    if not target.is_file():
+    if not store.uses_sqlite:
+        target = _resolve_safe_page_path(store.wiki_dir, clean_slug)
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="Wiki page not found")
+    deleted = store.delete_page(clean_slug)
+    if not deleted:
         raise HTTPException(status_code=404, detail="Wiki page not found")
-
-    target.unlink()
     store.rebuild_index()
     store.append_log(
         "delete_page",

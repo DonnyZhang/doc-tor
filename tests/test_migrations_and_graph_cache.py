@@ -102,7 +102,7 @@ def test_legacy_db_migrates_to_v8_and_preserves_data(tmp_path: Path, legacy_vers
     try:
         assert db.schema_version() == legacy_version
         db.initialize()
-        assert SCHEMA_VERSION == 13
+        assert SCHEMA_VERSION == 14
         assert db.schema_version() == SCHEMA_VERSION
 
         # Existing data is preserved intact.
@@ -177,7 +177,7 @@ def test_migrate_v11_to_v12_adds_palantir_interface_and_value_type_tables(tmp_pa
         assert migrated.schema_version() == 11
         migrated.initialize()
         fresh.initialize()
-        assert migrated.schema_version() == fresh.schema_version() == SCHEMA_VERSION == 13
+        assert migrated.schema_version() == fresh.schema_version() == SCHEMA_VERSION == 14
 
         mig_ot_cols = {
             str(r["name"])
@@ -205,7 +205,7 @@ def test_migrate_v11_to_v12_adds_palantir_interface_and_value_type_tables(tmp_pa
 
         # Idempotent re-initialize
         migrated.initialize()
-        assert migrated.schema_version() == 13
+        assert migrated.schema_version() == 14
     finally:
         migrated.close()
         fresh.close()

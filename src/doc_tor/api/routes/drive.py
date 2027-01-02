@@ -29,7 +29,9 @@ from doc_tor.drive.oauth import (
     DEFAULT_DRIVE_OAUTH_SCOPE,
     DriveOAuthError,
     DriveOAuthManager,
+    DriveServerOAuthDisabledError,
     has_server_drive_credentials,
+    is_server_drive_oauth_enabled,
 )
 from doc_tor.drive.service import _guess_artifact_content_type
 from doc_tor.ontology.linkml_importer import LinkMLImportError
@@ -335,6 +337,21 @@ class DriveLinkMLSyncRequest(BaseModel):
     force_reimport: bool = False
 
 
+def _ensure_drive_server_oauth_enabled(request: Request) -> None:
+    settings = _kb(request).settings
+    if not is_server_drive_oauth_enabled(settings):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "drive_server_oauth_disabled",
+                "message": (
+                    "当前运行模式已禁用服务端 Google Drive OAuth 写盘路由，"
+                    "请改用端侧授权透传。"
+                ),
+            },
+        )
+
+
 @router.get("/oauth/status")
 def get_drive_oauth_status(
     request: Request,
@@ -342,8 +359,10 @@ def get_drive_oauth_status(
 ) -> dict[str, Any]:
     settings = _kb(request).settings
     mgr = _drive_oauth(request)
-    mgr.apply_to_settings(settings)
     effective_redirect = (redirect_uri or "").strip() or _default_oauth_redirect_uri(request)
+    if not is_server_drive_oauth_enabled(settings):
+        return mgr.get_status(settings, redirect_uri=effective_redirect)
+    mgr.apply_to_settings(settings)
     return mgr.get_status(settings, redirect_uri=effective_redirect)
 
 
@@ -352,6 +371,7 @@ def save_drive_oauth_config(
     payload: DriveOAuthConfigRequest,
     request: Request,
 ) -> dict[str, Any]:
+    _ensure_drive_server_oauth_enabled(request)
     settings = _kb(request).settings
     mgr = _drive_oauth(request)
     try:
@@ -360,6 +380,11 @@ def save_drive_oauth_config(
             client_id=payload.client_id,
             client_secret=payload.client_secret,
         )
+    except DriveServerOAuthDisabledError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "drive_server_oauth_disabled", "message": str(exc)},
+        ) from exc
     except DriveOAuthError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     status["redirect_uri"] = _default_oauth_redirect_uri(request)
@@ -373,6 +398,7 @@ def start_drive_oauth(
     redirect_uri: str | None = Query(default=None),
     scope: str = Query(default=DEFAULT_DRIVE_OAUTH_SCOPE),
 ) -> Any:
+    _ensure_drive_server_oauth_enabled(request)
     settings = _kb(request).settings
     mgr = _drive_oauth(request)
     effective_redirect = (redirect_uri or "").strip() or _default_oauth_redirect_uri(request)
@@ -382,6 +408,11 @@ def start_drive_oauth(
             redirect_uri=effective_redirect,
             scope=scope,
         )
+    except DriveServerOAuthDisabledError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "drive_server_oauth_disabled", "message": str(exc)},
+        ) from exc
     except DriveOAuthError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if redirect:
@@ -402,6 +433,7 @@ async def drive_oauth_callback(
     error: str = Query(default=""),
     error_description: str = Query(default=""),
 ) -> HTMLResponse:
+    _ensure_drive_server_oauth_enabled(request)
     if error:
         desc = (error_description or error).strip()
         return _render_oauth_callback_html(
@@ -419,6 +451,11 @@ async def drive_oauth_callback(
             state=state,
             redirect_uri=_default_oauth_redirect_uri(request),
         )
+    except DriveServerOAuthDisabledError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "drive_server_oauth_disabled", "message": str(exc)},
+        ) from exc
     except DriveOAuthError as exc:
         return _render_oauth_callback_html(
             ok=False,
@@ -439,11 +476,26 @@ async def drive_oauth_callback(
     )
 
 
+@router.post("/oauth/disconnect")
+@router.delete("/oauth/disconnect")
+def disconnect_drive_oauth(
+    request: Request,
+    clear_client: bool = Query(default=False),
+) -> dict[str, Any]:
+    _ensure_drive_server_oauth_enabled(request)
+    settings = _kb(request).settings
+    mgr = _drive_oauth(request)
+    status = mgr.clear_token(settings, clear_client=clear_client)
+    status["redirect_uri"] = _default_oauth_redirect_uri(request)
+    return status
+
+
 @router.delete("/oauth/token")
 def delete_drive_oauth_token(
     request: Request,
     clear_client: bool = Query(default=False),
 ) -> dict[str, Any]:
+    _ensure_drive_server_oauth_enabled(request)
     settings = _kb(request).settings
     mgr = _drive_oauth(request)
     status = mgr.clear_token(settings, clear_client=clear_client)

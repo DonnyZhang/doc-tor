@@ -2,8 +2,8 @@
 title: Architecture
 type: concept
 created_at: '2026-12-24T16:38:35.132902+00:00'
-updated_at: '2027-01-02T05:47:38.383986+00:00'
-revision: 32
+updated_at: '2027-01-02T07:58:12.350250+00:00'
+revision: 34
 body_hash: c03cf3f38c843342
 updated_by: manual
 origin: manual
@@ -11,21 +11,10 @@ sources:
 - path: pyproject.toml
   content_hash: 597421f6179f3d75ea1d8745df66f1d89637d7b29c3274878bef923eb0ac0aba
 - path: src/doc_tor/pipeline.py
-  content_hash: f032b85b255d1d07f435f32e0f4db273cd8f8f73eb102d522a83dfae01b8b316
+  content_hash: 0510f122ed4e8f41bc435451809409f650fb6670b504ac13c4c91fdf37bbc2c4
 - path: src/doc_tor/wiki/linter.py
-  content_hash: edff75dd4305f3cdfd4a39b9cc7699699965372b2b53072bf9af7ea1a6592cba
+  content_hash: f9e474d7cef595cf882d02aff4f55663ca12cd6864c59879ee3d517be13c7422
 changelog:
-- rev: 13
-  at: '2026-12-28T18:00:36.064760+00:00'
-  by: manual
-  note: Add OntologyDiffEngine (doc-tor diff, /api/v1/ontology/diff) and Web UI dissection/compliance/diff
-    views
-  body_hash: b9b2fa5ffc40a1f2
-- rev: 14
-  at: '2026-12-28T23:51:21.497126+00:00'
-  by: manual
-  note: Add universal LinkML ontology modeling and typed data instance export
-  body_hash: b9b2fa5ffc40a1f2
 - rev: 15
   at: '2026-12-29T15:28:11.349787+00:00'
   by: manual
@@ -124,6 +113,16 @@ changelog:
   at: '2027-01-02T05:47:38.383986+00:00'
   by: manual
   note: sync
+  body_hash: c03cf3f38c843342
+- rev: 33
+  at: '2027-01-02T07:12:37.021784+00:00'
+  by: manual
+  note: '同步 Issue #39 云端可靠性加固与 SQLite Wiki 存储后端变更'
+  body_hash: c03cf3f38c843342
+- rev: 34
+  at: '2027-01-02T07:58:12.350250+00:00'
+  by: manual
+  note: '同步 Issue #39 独立只读 QA 盲审返工修复变更'
   body_hash: c03cf3f38c843342
 ---
 

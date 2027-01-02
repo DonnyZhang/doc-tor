@@ -244,9 +244,7 @@ class WikiCompiler:
                 and page_doc_id in {"", doc_id}
             )
             if matches_id or matches_title:
-                path = self.wiki_store._page_path(page.slug)
-                if path.is_file():
-                    path.unlink()
+                self.wiki_store.delete_page(page.slug)
                 removed_source_slugs.add(page.slug)
                 affected.append(page.slug)
 
