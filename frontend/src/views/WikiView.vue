@@ -9,12 +9,13 @@ import FluentDataList, { type DataListColumn } from "@/components/ui/FluentDataL
 import FluentDrawer from "@/components/ui/FluentDrawer.vue";
 import FluentEmptyState from "@/components/ui/FluentEmptyState.vue";
 import FluentPivot, { type PivotTab } from "@/components/ui/FluentPivot.vue";
+import MarkdownViewer from "@/components/ui/MarkdownViewer.vue";
 import { useAsyncAction } from "@/composables/useAsyncAction";
 import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
 import { useWikiStore } from "@/stores/wiki";
 import type { WikiLintIssue, WikiPageDetail, WikiPageSummary } from "@/types/api";
-import { formatDateTime, renderMarkdown } from "@/utils/format";
+import { formatDateTime } from "@/utils/format";
 
 const TYPE_LABELS: Record<string, [string, string]> = {
   source: ["文档源", "source"], concept: ["概念", "concept"], entity: ["实体", "entity"],
@@ -71,6 +72,7 @@ const filteredPages = computed(() =>
 const canEditPage = computed(() => Boolean(activePage.value && !["index", "log"].includes(activePage.value.slug)));
 const canDeletePage = computed(() => Boolean(activePage.value && !["index", "schema", "log"].includes(activePage.value.slug)));
 const canStampPage = computed(() => Boolean(activePage.value && activePage.value.slug !== "log"));
+const activePageContent = computed(() => activePage.value?.body ?? activePage.value?.content ?? "");
 
 const pageColumns = computed<DataListColumn[]>(() => [
   { key: "title", label: pick("页面标题与 Slug", "Page & Slug"), width: "minmax(200px, 2fr)" },
@@ -261,7 +263,12 @@ onMounted(() => wikiStore.fetchAll());
         <FluentButton v-if="canEditPage" size="sm" appearance="primary" @click="openEditor(activePage)">{{ pick("编辑", "Edit") }}</FluentButton>
         <FluentButton v-if="canDeletePage" size="sm" appearance="danger" :loading="deletePageAction.loading.value" @click="deletePageAction.run()">{{ pick("删除", "Delete") }}</FluentButton>
       </template>
-      <div v-if="activePage" class="f-prose" v-html="renderMarkdown(activePage.body ?? activePage.content ?? '')" />
+      <MarkdownViewer
+        v-if="readerOpen && activePage"
+        :key="activePage.slug"
+        :content="activePageContent"
+        :title="activePage.title"
+      />
     </FluentDrawer>
 
     <FluentDrawer v-model:open="editorOpen" size="md" :title="isEditingExisting ? pick('编辑笔记', 'Edit Note') : pick('新建笔记', 'New Note')">

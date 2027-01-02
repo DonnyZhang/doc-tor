@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "vue-tsc --noEmit",
+    "test": "vue-tsc -p tsconfig.tests.json --noEmit && node --test tests/wiki-docs-gdrive-images.test.ts",
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview"
   },
