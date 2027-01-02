@@ -1563,17 +1563,24 @@ def extract_x_payload_to_markdown(
     return None
 
 
+_X_SUBSTANTIVE_BODY_MIN_LEN = 600
+
+
 def _is_x_blocked_response(text: str) -> bool:
     """判断 X / Twitter 的 Jina Reader 返回或页面文本是否为登录墙或错误脏页。"""
     raw = text or ""
     lowered = raw.lower()
-    if any(marker in lowered for marker in _X_BLOCKED_URL_MARKERS):
-        return True
-    if any(marker in lowered for marker in _X_BLOCKED_TEXT_MARKERS):
-        return True
     envelope, body = _parse_jina_envelope(raw)
-    title_l = str(envelope.get("title") or "").strip().lower()
     stripped_body = body.strip()
+    source_url = str(envelope.get("jina_url_source") or "").lower()
+    if any(marker in source_url for marker in _X_BLOCKED_URL_MARKERS):
+        return True
+    if len(stripped_body) < _X_SUBSTANTIVE_BODY_MIN_LEN:
+        if any(marker in lowered for marker in _X_BLOCKED_URL_MARKERS):
+            return True
+        if any(marker in lowered for marker in _X_BLOCKED_TEXT_MARKERS):
+            return True
+    title_l = str(envelope.get("title") or "").strip().lower()
     if title_l in _X_GENERIC_TITLES and len(stripped_body) < 300:
         return True
     return len(stripped_body) < 40 and ("x.com" in lowered or "twitter.com" in lowered)
@@ -1891,7 +1898,10 @@ def extract_x_article_from_html(
             body_blocks.insert(0, cover_md)
         body_md = "\n\n".join(body_blocks).strip()
 
-    if not body_md or any(marker in body_md.lower() for marker in _X_BLOCKED_TEXT_MARKERS):
+    if not body_md or (
+        len(body_md) < _X_SUBSTANTIVE_BODY_MIN_LEN
+        and any(marker in body_md.lower() for marker in _X_BLOCKED_TEXT_MARKERS)
+    ):
         if diag is not None:
             diag["reason"] = "x_login_wall"
         return None

@@ -17,6 +17,7 @@ from doc_tor.config import Settings
 from doc_tor.ingestion.url_loader import (
     JinaReaderClient,
     UrlFetchError,
+    _is_x_blocked_response,
     canonicalize_x_url,
     extract_wechat_article_from_html,
     extract_x_article_from_html,
@@ -710,3 +711,235 @@ def test_cors_private_proxy_assets_ignore_and_share_priority(
         assert parse_qs(r_tco.headers["location"].split("?", 1)[1])["share_url"] == [
             "https://t.co/AbCdEf12"
         ]
+
+
+def test_private_proxy_blocks_unsafe_mime_variants_and_extensions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    unsafe_cases = {
+        "1SvgUpper_001": (b"<svg/>", "a.bin", "IMAGE/SVG+XML; charset=utf-8"),
+        "1HtmlUpper_01": (b"<html/>", "b.bin", "Text/HTML; charset=UTF-8"),
+        "1XhtmlParam_1": (b"<html/>", "c.bin", "Application/XHTML+XML; charset=utf-8"),
+        "1SvgXml_00001": (b"<svg/>", "evil.svg", "application/xml"),
+        "1XmlText_0001": (b"<xml/>", "evil.xml", "text/xml"),
+        "1SvgPng_00001": (b"<svg/>", "evil.svg", "image/png"),
+        "1HtmlPlain_01": (b"<script/>", "evil.html", "text/plain"),
+        "1MjsOctet_001": (b"export {}", "evil.mjs", "application/octet-stream"),
+    }
+    _mock_drive_provider(monkeypatch, download_map=unsafe_cases)
+    app = _make_app(tmp_path)
+    hdrs = {"X-DocTor-Drive-Token": "ya29.stage1-test-token"}
+    with TestClient(app) as client:
+        for fid in unsafe_cases:
+            resp = client.get(
+                f"/api/v1/drive/storage/files/{fid}/download?inline=true",
+                headers=hdrs,
+            )
+            assert resp.status_code == 200, fid
+            assert resp.headers.get("x-content-type-options") == "nosniff", fid
+            assert resp.headers.get("cache-control") == "private, max-age=3600", fid
+            cd = resp.headers.get("content-disposition", "")
+            assert cd.startswith("attachment;"), f"{fid}: {cd}"
+
+
+def test_ingest_captured_local_then_backfill_drive_then_dedup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    uploads = _mock_drive_provider(monkeypatch)
+    headers = {
+        "X-DocTor-Drive-Token": "ya29.stage1-test-token",
+        "X-DocTor-Drive-Folder-Id": "1Stage1RootFolder_01",
+        "X-DocTor-Drive-Folder-Name": "Stage1Vault",
+    }
+    payload = {
+        "url": WX_SHORT_URL,
+        "payload_kind": "wechat_html",
+        "html": SAMPLE_WX_HTML,
+        "compile_wiki": False,
+        "defer_ontology": True,
+    }
+    app = _make_app(tmp_path)
+    with TestClient(app) as client:
+        # 1. 先仅落本地（无 drive_file_id）
+        r1 = client.post(
+            "/api/v1/documents/ingest-captured",
+            json={**payload, "save_to_drive": False},
+        )
+        assert r1.status_code == 200, r1.text
+        d1 = r1.json()
+        assert d1["deduplicated"] is False
+        assert len(uploads) == 0
+
+        # 2. 同内容开启 save_to_drive：补上传 Drive 并复用原 document_id
+        r2 = client.post(
+            "/api/v1/documents/ingest-captured",
+            headers=headers,
+            json={**payload, "save_to_drive": True},
+        )
+        assert r2.status_code == 200, r2.text
+        d2 = r2.json()
+        assert d2["document_id"] == d1["document_id"]
+        assert d2["updated"] is True
+        assert d2["drive_sync"]["uploaded"] is True
+        assert len(uploads) == 1
+
+        # 3. 已有 drive_file_id 后第三次提交：直接短路跳过上传
+        r3 = client.post(
+            "/api/v1/documents/ingest-captured",
+            headers=headers,
+            json={**payload, "save_to_drive": True},
+        )
+        assert r3.status_code == 200, r3.text
+        d3 = r3.json()
+        assert d3["document_id"] == d1["document_id"]
+        assert d3["deduplicated"] is True
+        assert d3["drive_sync"]["uploaded"] is False
+        assert d3["drive_sync"]["reused"] is True
+        assert len(uploads) == 1
+
+
+def test_ingest_captured_multibyte_16mib_limit_and_zero_outbound_http(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 5,600,000 个中文字符小于 16M 字符，但 UTF-8 字节数约为 16.8 MiB，必须返回 422。
+    oversized_zh = "中" * 5_600_000
+    app = _make_app(tmp_path)
+    with TestClient(app) as client:
+        r_html = client.post(
+            "/api/v1/documents/ingest-captured",
+            json={
+                "url": WX_SHORT_URL,
+                "payload_kind": "wechat_html",
+                "html": f"<div id='js_content'>{oversized_zh}</div>",
+                "save_to_drive": False,
+            },
+        )
+        assert r_html.status_code == 422
+
+        r_md = client.post(
+            "/api/v1/documents/ingest-captured",
+            json={
+                "url": "https://example.com/big-md",
+                "payload_kind": "markdown",
+                "markdown": oversized_zh,
+                "save_to_drive": False,
+            },
+        )
+        assert r_md.status_code == 422
+
+        r_x_json = client.post(
+            "/api/v1/documents/ingest-captured",
+            json={
+                "url": "https://x.com/alice/status/999000",
+                "payload_kind": "x_fxtwitter_json",
+                "x_payload": {"text": oversized_zh},
+                "save_to_drive": False,
+            },
+        )
+        assert r_x_json.status_code == 422
+
+        # 显式拦截所有外网 HTTP 调用与 JinaReaderClient.fetch，确认 4 种载荷均零外网抓取。
+        real_send = httpx.Client.send
+
+        def _forbid_external_send(
+            self: httpx.Client, request: httpx.Request, *args: Any, **kwargs: Any
+        ) -> httpx.Response:
+            if request.url.host != "testserver":
+                raise AssertionError(f"检测到非预期第三方外网请求：{request.url}")
+            return real_send(self, request, *args, **kwargs)
+
+        def _forbid_jina_fetch(self: JinaReaderClient, url: str) -> Any:
+            raise AssertionError(f"ingest-captured 不应调用 url_loader.fetch：{url}")
+
+        monkeypatch.setattr(httpx.Client, "send", _forbid_external_send)
+        monkeypatch.setattr(JinaReaderClient, "fetch", _forbid_jina_fetch)
+
+        for body in (
+            {
+                "url": WX_SHORT_URL,
+                "payload_kind": "wechat_html",
+                "html": SAMPLE_WX_HTML,
+                "compile_wiki": False,
+                "save_to_drive": False,
+            },
+            {
+                "url": "https://x.com/alice_dev/status/111222",
+                "payload_kind": "x_fxtwitter_json",
+                "x_payload": SAMPLE_X_ARTICLE_PAYLOAD,
+                "compile_wiki": False,
+                "save_to_drive": False,
+            },
+            {
+                "url": "https://x.com/bob_arch/article/555666",
+                "payload_kind": "x_html",
+                "html": SAMPLE_X_HTML,
+                "compile_wiki": False,
+                "save_to_drive": False,
+            },
+            {
+                "url": "https://example.com/note-offline",
+                "payload_kind": "markdown",
+                "markdown": "完全离线入库的 Markdown 内容。",
+                "compile_wiki": False,
+                "save_to_drive": False,
+            },
+        ):
+            resp = client.post("/api/v1/documents/ingest-captured", json=body)
+            assert resp.status_code == 200, resp.text
+
+
+def test_long_x_article_mentioning_login_phrase_is_not_blocked(tmp_path: Path) -> None:
+    paragraph = (
+        "在讨论身份验证与浏览器会话边界时，许多架构文章会引用诸如 "
+        "Log in to X 或立即登录等界面文案作为示例。"
+    )
+    long_body = "".join(f"<p>{paragraph}</p>" for _ in range(20))
+    long_html = f"""<!doctype html>
+    <html>
+      <head><meta property="og:title" content="认证架构长文" /></head>
+      <body>
+        <main>
+          <div data-testid="twitterArticleReadView">
+            <h1 data-testid="twitterArticleTitle">认证架构长文</h1>
+            <div data-testid="longformRichTextComponent">{long_body}</div>
+          </div>
+        </main>
+      </body>
+    </html>"""
+
+    extracted = extract_x_article_from_html(
+        long_html,
+        final_url="https://x.com/bob_arch/article/888999",
+        canonical_url="https://x.com/bob_arch/article/888999",
+    )
+    assert extracted is not None
+    assert len(extracted[1]) >= 600
+    assert "Log in to X" in extracted[1]
+    assert "立即登录" in extracted[1]
+
+    # Jina 文本响应若正文长度 >= 600 字符且非登录源 URL，不应误判拦截。
+    long_jina_text = (
+        "Title: 认证架构长文\n"
+        "URL Source: https://x.com/bob_arch/article/888999\n"
+        "Markdown Content:\n"
+        + (paragraph * 20)
+    )
+    assert _is_x_blocked_response(long_jina_text) is False
+
+    app = _make_app(tmp_path)
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/documents/ingest-captured",
+            json={
+                "url": "https://x.com/bob_arch/article/888999",
+                "payload_kind": "x_html",
+                "html": long_html,
+                "compile_wiki": False,
+                "save_to_drive": False,
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["canonical_url"] == "https://x.com/bob_arch/article/888999"

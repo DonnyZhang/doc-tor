@@ -1,5 +1,6 @@
 import { onBeforeUnmount } from "vue";
 import { apiDownloadBlob } from "@/api/client";
+import { useI18n } from "@/composables/useI18n";
 
 const GDRIVE_FILE_ID_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
 const UNSAFE_INLINE_IMAGE_MIMES = new Set([
@@ -8,30 +9,38 @@ const UNSAFE_INLINE_IMAGE_MIMES = new Set([
   "application/xhtml+xml",
   "application/javascript",
   "text/javascript",
+  "application/xml",
+  "text/xml",
 ]);
-const LOAD_FAILED_TEXT = "图片加载失败，请确认 Google Drive 授权有效后刷新重试";
-const RELOAD_BTN_TEXT = "重新加载";
 
-function createFallbackPlaceholder(onRetry: () => void): HTMLSpanElement {
+function createFallbackPlaceholder(
+  messageText: string,
+  reloadText: string,
+  onRetry?: () => void,
+): HTMLSpanElement {
   const wrap = document.createElement("span");
   wrap.className = "f-gdrive-img-fallback";
   wrap.setAttribute("role", "status");
 
   const label = document.createElement("span");
   label.className = "f-gdrive-img-fallback-text";
-  label.textContent = LOAD_FAILED_TEXT;
+  label.textContent = messageText;
   wrap.appendChild(label);
 
-  const btn = document.createElement("button");
-  btn.type = "button";
-  btn.className = "f-gdrive-img-retry-btn";
-  btn.textContent = RELOAD_BTN_TEXT;
-  btn.addEventListener("click", (evt) => {
-    evt.preventDefault();
-    evt.stopPropagation();
-    onRetry();
-  });
-  wrap.appendChild(btn);
+  if (onRetry) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "f-gdrive-img-retry-btn";
+    btn.textContent = reloadText;
+    btn.addEventListener("click", (evt) => {
+      evt.preventDefault();
+      evt.stopPropagation();
+      if (btn.disabled) return;
+      btn.disabled = true;
+      onRetry();
+    });
+    wrap.appendChild(btn);
+  }
 
   return wrap;
 }
@@ -41,10 +50,23 @@ function createFallbackPlaceholder(onRetry: () => void): HTMLSpanElement {
  * 并在重渲染或组件卸载时彻底释放已创建的 ObjectURL。
  */
 export function useGdriveImages() {
+  const { pick } = useI18n();
   const activeUrls = new Set<string>();
   const urlByFileId = new Map<string, string>();
+  const retryingImgs = new WeakSet<HTMLImageElement>();
   let generation = 0;
   let activeController: AbortController | null = null;
+
+  function loadFailedText(): string {
+    return pick(
+      "图片加载失败，请确认 Google Drive 授权有效后刷新重试",
+      "Failed to load image. Verify Google Drive authorization and retry.",
+    );
+  }
+
+  function reloadButtonText(): string {
+    return pick("重新加载", "Reload");
+  }
 
   function revokeAll(): void {
     generation += 1;
@@ -62,9 +84,12 @@ export function useGdriveImages() {
   async function fetchImageObjectUrl(
     fileId: string,
     signal: AbortSignal,
+    forceRefetch = false,
   ): Promise<string> {
-    const existing = urlByFileId.get(fileId);
-    if (existing) return existing;
+    if (!forceRefetch) {
+      const existing = urlByFileId.get(fileId);
+      if (existing) return existing;
+    }
 
     const result = await apiDownloadBlob(
       `/api/v1/drive/storage/files/${encodeURIComponent(fileId)}/download`,
@@ -95,11 +120,14 @@ export function useGdriveImages() {
     img.hidden = false;
   }
 
-  function showImageFallback(img: HTMLImageElement, retry: () => void): void {
+  function showImageFallback(img: HTMLImageElement, retry?: () => void): void {
     clearImageFallback(img);
     img.removeAttribute("src");
     img.hidden = true;
-    img.insertAdjacentElement("afterend", createFallbackPlaceholder(retry));
+    img.insertAdjacentElement(
+      "afterend",
+      createFallbackPlaceholder(loadFailedText(), reloadButtonText(), retry),
+    );
   }
 
   async function loadSingleImage(
@@ -107,9 +135,12 @@ export function useGdriveImages() {
     fileId: string,
     gen: number,
     signal: AbortSignal,
+    forceRefetch = false,
   ): Promise<void> {
+    if (retryingImgs.has(img)) return;
+    retryingImgs.add(img);
     try {
-      const objectUrl = await fetchImageObjectUrl(fileId, signal);
+      const objectUrl = await fetchImageObjectUrl(fileId, signal, forceRefetch);
       if (gen !== generation || signal.aborted || !img.isConnected) return;
       clearImageFallback(img);
       img.src = objectUrl;
@@ -118,15 +149,13 @@ export function useGdriveImages() {
       if (err instanceof DOMException && err.name === "AbortError") return;
       showImageFallback(img, () => {
         if (gen !== generation || signal.aborted || !img.isConnected) return;
-        const stale = urlByFileId.get(fileId);
-        if (stale) {
-          URL.revokeObjectURL(stale);
-          activeUrls.delete(stale);
-          urlByFileId.delete(fileId);
-        }
         clearImageFallback(img);
-        void loadSingleImage(img, fileId, gen, signal);
+        // 仅跳过缓存重新拉取，不立刻撤销可能仍被同文档其他节点引用的旧 ObjectURL；
+        // 旧 URL 仍保留在 activeUrls 中，于重渲染或卸载时统一 revokeAll() 释放。
+        void loadSingleImage(img, fileId, gen, signal, true);
       });
+    } finally {
+      retryingImgs.delete(img);
     }
   }
 
@@ -148,7 +177,7 @@ export function useGdriveImages() {
     for (const img of imgs) {
       const fileId = (img.dataset.gdriveFileId ?? "").trim();
       if (!GDRIVE_FILE_ID_PATTERN.test(fileId)) {
-        showImageFallback(img, () => undefined);
+        showImageFallback(img);
         continue;
       }
       const group = byFileId.get(fileId) ?? [];
@@ -172,7 +201,8 @@ export function useGdriveImages() {
           if (!img.isConnected) continue;
           showImageFallback(img, () => {
             if (currentGen !== generation || controller.signal.aborted || !img.isConnected) return;
-            void loadSingleImage(img, fileId, currentGen, controller.signal);
+            clearImageFallback(img);
+            void loadSingleImage(img, fileId, currentGen, controller.signal, true);
           });
         }
       }

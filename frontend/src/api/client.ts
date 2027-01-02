@@ -151,6 +151,27 @@ export interface DriveContextProviderRegistration {
 
 let driveContextHeaderProvider: ExtraHeaderProvider | null = null;
 let driveForceRefreshHandler: ForceRefreshHandler | null = null;
+let inFlightForceRefresh: Promise<boolean> | null = null;
+
+function runSingleFlightForceRefresh(): Promise<boolean> {
+  if (!driveForceRefreshHandler) return Promise.resolve(false);
+  if (inFlightForceRefresh) return inFlightForceRefresh;
+  const handler = driveForceRefreshHandler;
+  const pending = (async () => {
+    try {
+      return await handler();
+    } catch {
+      return false;
+    }
+  })();
+  inFlightForceRefresh = pending;
+  void pending.finally(() => {
+    if (inFlightForceRefresh === pending) {
+      inFlightForceRefresh = null;
+    }
+  });
+  return pending;
+}
 
 export function registerDriveContextProvider(
   provider: ExtraHeaderProvider | DriveContextProviderRegistration | null,
@@ -158,6 +179,7 @@ export function registerDriveContextProvider(
   if (!provider) {
     driveContextHeaderProvider = null;
     driveForceRefreshHandler = null;
+    inFlightForceRefresh = null;
     return;
   }
   if (typeof provider === "function") {
@@ -196,12 +218,7 @@ async function fetchWithAuthRetry(
   if (firstRes.status !== 401 || !driveForceRefreshHandler) {
     return firstRes;
   }
-  let refreshed = false;
-  try {
-    refreshed = await driveForceRefreshHandler();
-  } catch {
-    return firstRes;
-  }
+  const refreshed = await runSingleFlightForceRefresh();
   if (!refreshed) {
     return firstRes;
   }

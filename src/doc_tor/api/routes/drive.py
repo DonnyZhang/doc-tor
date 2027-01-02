@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import html
+import mimetypes
 import re
 import sqlite3
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
@@ -42,6 +44,21 @@ _UNSAFE_INLINE_MIMES: frozenset[str] = frozenset(
         "application/xhtml+xml",
         "application/javascript",
         "text/javascript",
+        "application/xml",
+        "text/xml",
+    }
+)
+# 独立拦截高危文件扩展名，防止上游返回错误或宽泛 MIME 时绕过内联降级。
+_UNSAFE_INLINE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".svg",
+        ".svgz",
+        ".html",
+        ".htm",
+        ".xhtml",
+        ".js",
+        ".mjs",
+        ".xml",
     }
 )
 
@@ -603,11 +620,16 @@ async def download_drive_storage_file(
     media_type = _guess_artifact_content_type(filename, fallback=mime_type) if inline else mime_type
     base_media_type = (media_type or "").split(";", 1)[0].strip().lower()
     base_raw_mime = (mime_type or "").split(";", 1)[0].strip().lower()
-    effective_inline = bool(
-        inline
-        and base_media_type not in _UNSAFE_INLINE_MIMES
-        and base_raw_mime not in _UNSAFE_INLINE_MIMES
+    guessed_name_mime = (mimetypes.guess_type(filename or "")[0] or "").split(";", 1)[0].strip()
+    guessed_name_mime = guessed_name_mime.lower()
+    suffix = Path((filename or "").strip()).suffix.lower()
+    is_unsafe_inline = (
+        base_media_type in _UNSAFE_INLINE_MIMES
+        or base_raw_mime in _UNSAFE_INLINE_MIMES
+        or guessed_name_mime in _UNSAFE_INLINE_MIMES
+        or suffix in _UNSAFE_INLINE_EXTENSIONS
     )
+    effective_inline = bool(inline and not is_unsafe_inline)
     return Response(
         content=data,
         media_type=media_type,

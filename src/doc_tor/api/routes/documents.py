@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import json
 import re
 from pathlib import Path
 from typing import Any, Literal
@@ -45,6 +46,7 @@ from doc_tor.storage.gdrive import DriveSyncError
 router = APIRouter(prefix="/documents", tags=["documents"])
 
 _MAX_CAPTURED_HTML_BYTES = 16 * 1024 * 1024
+_MAX_CAPTURED_PAYLOAD_BYTES = _MAX_CAPTURED_HTML_BYTES
 _ALLOWED_CAPTURED_IMAGE_MIMES: frozenset[str] = frozenset(
     {
         "image/png",
@@ -196,11 +198,16 @@ class CapturedIngestRequest(BaseModel):
         elif self.payload_kind == "x_fxtwitter_json":
             if not isinstance(self.x_payload, dict) or not self.x_payload:
                 raise ValueError("当前载荷类型必须提供非空的结构化数据对象。")
+            serialized_x = json.dumps(self.x_payload, ensure_ascii=False, separators=(",", ":"))
+            if len(serialized_x.encode("utf-8")) > _MAX_CAPTURED_PAYLOAD_BYTES:
+                raise ValueError("结构化数据体积超过 16 MiB 上限。")
             if self.html is not None or self.markdown is not None:
                 raise ValueError("结构化载荷类型不得同时携带网页内容或正文文本。")
         elif self.payload_kind == "markdown":
             if not self.markdown or not self.markdown.strip():
                 raise ValueError("当前载荷类型必须提供非空的正文内容。")
+            if len(self.markdown.encode("utf-8")) > _MAX_CAPTURED_PAYLOAD_BYTES:
+                raise ValueError("正文内容体积超过 16 MiB 上限。")
             if self.html is not None or self.x_payload is not None:
                 raise ValueError("正文载荷类型不得同时携带网页内容或结构化数据。")
 

@@ -53,7 +53,12 @@ export interface ShareCaptureAdapterInput {
 }
 
 export type ShareCaptureAdapterOutcome =
-  | { status: "handled"; result: IngestDocumentResult; imagesSaved?: number; imagesFailed?: number }
+  | {
+      status: "handled";
+      result: IngestDocumentResult & { images_saved?: number; images_failed?: number };
+      imagesSaved?: number;
+      imagesFailed?: number;
+    }
   | { status: "deleted"; message?: string }
   | { status: "webview_required"; reason: "wechat_captcha" | "x_login_or_article"; message?: string }
   | { status: "fallback" };
@@ -252,6 +257,7 @@ export function useShareIngest(
               "该文章已被删除或暂不可访问，无法完成收录",
               "This article has been deleted or is currently unavailable.",
             );
+          writePendingShare(null);
           shareState.status = "error";
           shareState.error = deletedMsg;
           shareState.stage = pick("抓取失败", "Capture failed");
@@ -278,8 +284,12 @@ export function useShareIngest(
         }
         if (outcome.status === "handled") {
           res = outcome.result;
-          imagesSaved = outcome.imagesSaved ?? 0;
-          imagesFailed = outcome.imagesFailed ?? 0;
+          imagesSaved =
+            outcome.imagesSaved ??
+            (typeof outcome.result.images_saved === "number" ? outcome.result.images_saved : 0);
+          imagesFailed =
+            outcome.imagesFailed ??
+            (typeof outcome.result.images_failed === "number" ? outcome.result.images_failed : 0);
         }
       }
 
@@ -516,6 +526,7 @@ export function useShareIngest(
     ) {
       wasCapturingWhileHidden = false;
       void onIngested();
+      void refreshStoresAfterIngest();
     }
   }
 
