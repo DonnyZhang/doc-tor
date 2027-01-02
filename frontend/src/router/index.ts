@@ -1,11 +1,12 @@
 import { createRouter, createWebHashHistory } from "vue-router";
-import AskView from "@/views/AskView.vue";
-import DocsView from "@/views/DocsView.vue";
-import DoctorView from "@/views/DoctorView.vue";
-import DocumentsView from "@/views/DocumentsView.vue";
-import McpView from "@/views/McpView.vue";
-import OntologyView from "@/views/OntologyView.vue";
-import WikiView from "@/views/WikiView.vue";
+
+const AskView = () => import("@/views/AskView.vue");
+const DocsView = () => import("@/views/DocsView.vue");
+const DoctorView = () => import("@/views/DoctorView.vue");
+const DocumentsView = () => import("@/views/DocumentsView.vue");
+const McpView = () => import("@/views/McpView.vue");
+const OntologyView = () => import("@/views/OntologyView.vue");
+const WikiView = () => import("@/views/WikiView.vue");
 
 export const router = createRouter({
   history: createWebHashHistory(),
