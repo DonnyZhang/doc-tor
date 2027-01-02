@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+import httpx
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
@@ -30,8 +31,18 @@ from doc_tor.drive.oauth import (
     has_server_drive_credentials,
 )
 from doc_tor.drive.service import _guess_artifact_content_type
+from doc_tor.models.drive import parse_drive_folder_ref
 from doc_tor.ontology.linkml_importer import LinkMLImportError
 from doc_tor.pipeline import KnowledgeBase
+from doc_tor.storage.drive_providers import (
+    GOOGLE_WORKSPACE_EXPORTS,
+    DriveAuthError,
+    GoogleDriveRestProvider,
+    _extract_http_error,
+    _is_docs_editor_export_error,
+    _safe_int,
+    _safe_local_path_exists,
+)
 from doc_tor.storage.gdrive import DriveSyncError
 
 router = APIRouter(prefix="/drive", tags=["drive-sync"])
@@ -69,6 +80,217 @@ def _build_content_disposition(filename: str, *, inline: bool = False) -> str:
     ascii_fallback = re.sub(r'[^A-Za-z0-9._-]+', "_", clean_name).strip("._") or "download"
     encoded = quote(clean_name, safe="")
     return f'{disposition}; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded}'
+
+
+class _ProxyDownloadTooLargeError(Exception):
+    """Raised when a proxied Google Drive download exceeds the configured byte cap."""
+
+
+def _ensure_local_mirror_allowed(
+    request: Request,
+    *,
+    provider: str | None,
+    folder_ref: str | None = None,
+) -> None:
+    if _kb(request).settings.effective_allow_local_mirror:
+        return
+    prov = (provider or "auto").strip().lower()
+    ref = (folder_ref or "").strip()
+    is_local = prov == "local_mirror"
+    if not is_local and prov in {"", "auto"} and ref:
+        parsed = parse_drive_folder_ref(ref)
+        is_local = parsed.get("kind") == "local_path" or _safe_local_path_exists(ref)
+    if is_local:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "local_mirror_disabled",
+                "message": (
+                    "The local_mirror Drive provider is disabled in this environment "
+                    "(DOC_TOR_ALLOW_LOCAL_MIRROR=false)."
+                ),
+            },
+        )
+
+
+def _check_content_length_cap(headers: httpx.Headers, max_bytes: int) -> None:
+    raw_len = (headers.get("content-length") or "").strip()
+    if not raw_len:
+        return
+    try:
+        declared = int(raw_len)
+    except ValueError:
+        return
+    if declared > max_bytes:
+        raise _ProxyDownloadTooLargeError(
+            f"Download exceeds maximum allowed size of {max_bytes} bytes."
+        )
+
+
+def _read_stream_with_cap(
+    prov: GoogleDriveRestProvider,
+    url: str,
+    *,
+    params: dict[str, str],
+    max_bytes: int,
+) -> tuple[int, bytes, str, str]:
+    """Stream a GET from Google Drive REST API enforcing a hard memory byte cap."""
+    auth_headers, auth_params, refreshable = prov._get_auth(require_write=False)
+    merged_params = {**params, **auth_params}
+    chunk_size = 64 * 1024
+
+    for attempt in range(2):
+        try:
+            with prov._client.stream(
+                "GET",
+                url,
+                params=merged_params,
+                headers=auth_headers,
+            ) as resp:
+                if resp.status_code == 401 and refreshable and attempt == 0:
+                    prov._cached_access_token = None
+                    prov._token_expires_at = 0.0
+                    auth_headers, auth_params, _ = prov._get_auth(require_write=False)
+                    merged_params = {**params, **auth_params}
+                    continue
+                if resp.status_code != 200:
+                    err_body = resp.read().decode("utf-8", errors="replace")[:300]
+                    return resp.status_code, b"", err_body, ""
+                _check_content_length_cap(resp.headers, max_bytes)
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in resp.iter_bytes(chunk_size=chunk_size):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise _ProxyDownloadTooLargeError(
+                            f"Download exceeds maximum allowed size of {max_bytes} bytes."
+                        )
+                    chunks.append(chunk)
+                return 200, b"".join(chunks), "", (resp.headers.get("content-type") or "")
+        except httpx.HTTPError as exc:
+            raise DriveSyncError(f"Google Drive API request failed (GET {url}): {exc}") from exc
+
+    raise DriveSyncError(f"Google Drive API request failed (GET {url}): retry exhausted.")
+
+
+def _download_user_storage_file_bounded(
+    kb: KnowledgeBase,
+    *,
+    access_token: str | None,
+    file_id: str,
+    max_bytes: int,
+) -> tuple[bytes, str, str]:
+    clean_id = (file_id or "").strip()
+    if not clean_id:
+        raise DriveSyncError("Google Drive file_id must not be empty.")
+
+    if access_token:
+        prov_obj = kb.drive._rest_provider_for_token(access_token)
+    else:
+        prov_obj = kb.drive._provider_for("drive_api", "", access_token=None)
+    if not isinstance(prov_obj, GoogleDriveRestProvider):
+        raise DriveSyncError("Google Drive REST provider is required for file downloads.")
+
+    try:
+        meta_resp = prov_obj._request(
+            "GET",
+            f"{prov_obj.api_base_url}/files/{clean_id}",
+            params={
+                "fields": "id,name,mimeType,size,modifiedTime,webViewLink",
+                "supportsAllDrives": "true",
+            },
+        )
+        if meta_resp.status_code != 200:
+            raise DriveSyncError(
+                f"Cannot access Google Drive file '{clean_id}' ({_extract_http_error(meta_resp)})"
+            )
+        meta = meta_resp.json() if meta_resp.content else {}
+        declared_size = _safe_int(meta.get("size"))
+        if declared_size > max_bytes:
+            raise _ProxyDownloadTooLargeError(
+                f"Download exceeds maximum allowed size of {max_bytes} bytes."
+            )
+        name = str(meta.get("name") or f"{clean_id}.bin")
+        mime_type = str(meta.get("mimeType") or "application/octet-stream")
+        ws_spec = GOOGLE_WORKSPACE_EXPORTS.get(mime_type)
+
+        if ws_spec is not None:
+            primary_mime = ws_spec["export_mime_type"]
+            fallback_mime = ws_spec["fallback_mime_type"]
+            export_ext = ws_spec["export_extension"]
+            eff_name = (
+                name
+                if not export_ext or name.lower().endswith(export_ext.lower())
+                else f"{name}{export_ext}"
+            )
+            export_url = f"{prov_obj.api_base_url}/files/{clean_id}/export"
+            status, data, err_text, _ = _read_stream_with_cap(
+                prov_obj,
+                export_url,
+                params={"mimeType": primary_mime},
+                max_bytes=max_bytes,
+            )
+            if status in {400, 403, 415} and fallback_mime != primary_mime:
+                status, data, err_text, _ = _read_stream_with_cap(
+                    prov_obj,
+                    export_url,
+                    params={"mimeType": fallback_mime},
+                    max_bytes=max_bytes,
+                )
+            if status != 200:
+                err_cls = DriveAuthError if status in {401, 403} else DriveSyncError
+                detail = f"HTTP {status}" + (f": {err_text}" if err_text else "")
+                raise err_cls(
+                    f"Failed to export Google Workspace document '{name}' ({clean_id}): {detail}"
+                )
+            return data, eff_name, primary_mime
+
+        status, data, err_text, _ = _read_stream_with_cap(
+            prov_obj,
+            f"{prov_obj.api_base_url}/files/{clean_id}",
+            params={"alt": "media", "supportsAllDrives": "true"},
+            max_bytes=max_bytes,
+        )
+        if status == 403 and any(
+            marker in err_text.lower()
+            for marker in (
+                "only files with binary content",
+                "use export with docs editors",
+                "filenotdownloadable",
+                "exportnotpermitted",
+            )
+        ):
+            status, data, err_text, _ = _read_stream_with_cap(
+                prov_obj,
+                f"{prov_obj.api_base_url}/files/{clean_id}/export",
+                params={"mimeType": "text/plain"},
+                max_bytes=max_bytes,
+            )
+            if status == 200:
+                return data, name, mime_type
+            err_cls = (
+                DriveAuthError
+                if status == 401
+                or (
+                    status == 403
+                    and not _is_docs_editor_export_error(
+                        httpx.Response(status_code=status, text=err_text)
+                    )
+                )
+                else DriveSyncError
+            )
+            detail = f"HTTP {status}" + (f": {err_text}" if err_text else "")
+            raise err_cls(f"Failed to export Google Drive file '{name}' ({clean_id}): {detail}")
+        if status != 200:
+            err_cls = DriveAuthError if status in {401, 403} else DriveSyncError
+            detail = f"HTTP {status}" + (f": {err_text}" if err_text else "")
+            raise err_cls(f"Failed to download Google Drive file '{name}' ({clean_id}): {detail}")
+        out_mime = mime_type or mimetypes.guess_type(name)[0] or "application/octet-stream"
+        return data, name, out_mime
+    finally:
+        prov_obj.close()
 
 
 def _restore_watch_from_headers(request: Request) -> Any:
@@ -213,7 +435,7 @@ def _render_oauth_callback_html(
     (function () {{
       var data = {payload};
       if (window.opener && !window.opener.closed) {{
-        try {{ window.opener.postMessage(data, "*"); }} catch (e) {{}}
+        try {{ window.opener.postMessage(data, window.location.origin); }} catch (e) {{}}
       }}
       if (data.ok && window.opener && !window.opener.closed) {{
         setTimeout(function () {{ window.close(); }}, 1500);
@@ -609,12 +831,18 @@ async def download_drive_storage_file(
     inline: bool = Query(default=False),
 ) -> Response:
     token = _require_drive_token(request)
+    kb = _kb(request)
+    max_bytes = kb.settings.max_proxy_download_bytes
     try:
         data, filename, mime_type = await run_in_threadpool(
-            _kb(request).drive.download_user_storage_file,
+            _download_user_storage_file_bounded,
+            kb,
             access_token=token,
             file_id=file_id,
+            max_bytes=max_bytes,
         )
+    except _ProxyDownloadTooLargeError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
     except DriveSyncError as exc:
         raise _map_drive_error(exc) from exc
     media_type = _guess_artifact_content_type(filename, fallback=mime_type) if inline else mime_type
@@ -681,6 +909,11 @@ async def test_drive_connection(
     payload: TestDriveConnectionRequest,
     request: Request,
 ) -> dict[str, Any]:
+    _ensure_local_mirror_allowed(
+        request,
+        provider=payload.provider,
+        folder_ref=payload.folder_ref,
+    )
     return await run_in_threadpool(
         _kb(request).drive.test_connection,
         folder_ref=payload.folder_ref,
@@ -704,6 +937,11 @@ def create_drive_watch(
     payload: CreateDriveWatchRequest,
     request: Request,
 ) -> dict[str, Any]:
+    _ensure_local_mirror_allowed(
+        request,
+        provider=payload.provider,
+        folder_ref=payload.folder_ref,
+    )
     try:
         watch = _kb(request).drive.create_watch(
             name=payload.name,
@@ -735,10 +973,26 @@ def update_drive_watch(
     payload: UpdateDriveWatchRequest,
     request: Request,
 ) -> dict[str, Any]:
+    updates = payload.model_dump(exclude_unset=True)
+    if "provider" in updates or "folder_ref" in updates:
+        existing = _kb(request).drive.get_watch(watch_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"Drive watch '{watch_id}' not found")
+        effective_provider = (
+            updates["provider"] if updates.get("provider") is not None else existing.provider
+        )
+        effective_folder_ref = (
+            updates["folder_ref"] if updates.get("folder_ref") is not None else existing.folder_ref
+        )
+        _ensure_local_mirror_allowed(
+            request,
+            provider=effective_provider,
+            folder_ref=effective_folder_ref,
+        )
     try:
         updated = _kb(request).drive.update_watch(
             watch_id,
-            **payload.model_dump(exclude_unset=True),
+            **updates,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

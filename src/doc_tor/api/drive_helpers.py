@@ -6,6 +6,7 @@ from urllib.parse import unquote
 
 from fastapi import HTTPException, Request
 
+from doc_tor.api.auth import AUTH_ERROR_HEADER, ERR_DRIVE_AUTH_REQUIRED
 from doc_tor.drive.protocol import (
     LINKML_ARTIFACT_REJECT_MESSAGE,
     classify_yaml_artifact,
@@ -71,13 +72,14 @@ def require_drive_token(request_or_token: Request | str | None) -> str:
         raise HTTPException(
             status_code=401,
             detail={
-                "code": "drive_auth_required",
+                "code": ERR_DRIVE_AUTH_REQUIRED,
                 "message": (
                     "Google Drive OAuth token required. Please sign in with Google and "
                     "authorize Drive access "
                     "(请先使用 Google 账号登录并授权 Google Drive 访问)."
                 ),
             },
+            headers={AUTH_ERROR_HEADER: ERR_DRIVE_AUTH_REQUIRED},
         )
     return token
 
@@ -112,7 +114,11 @@ def map_drive_http_error(exc: DriveSyncError) -> HTTPException:
         or "Missing Google Drive OAuth" in msg
         or "credentials are not configured" in low
     ):
-        return HTTPException(status_code=401, detail=msg)
+        return HTTPException(
+            status_code=401,
+            detail={"code": ERR_DRIVE_AUTH_REQUIRED, "message": msg},
+            headers={AUTH_ERROR_HEADER: ERR_DRIVE_AUTH_REQUIRED},
+        )
     return HTTPException(status_code=502, detail=msg)
 
 

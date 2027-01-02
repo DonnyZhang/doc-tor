@@ -76,3 +76,5 @@ updated_at: '2026-12-24T16:38:35.144406+00:00'
 - **[2027-01-02 03:12:06 UTC] `stamp`** | actor=`manual` | pages=`concepts/agent-engineering-linkml-models` — 创建已导入 LinkML 本体模型概览概念页并建立 3 篇源页入向引用
 
 - **[2027-01-02 03:12:10 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — 同步 pipeline.py 与阶段 1 双源采集架构变更印记
+
+- **[2027-01-02 05:47:38 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — sync

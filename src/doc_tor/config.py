@@ -1,14 +1,23 @@
 """Configuration settings for doc-tor."""
 
+import os
 from pathlib import Path
-from typing import Literal, Self
+from typing import Any, Literal, Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_DATA_DIR = Path(".doc-tor")
 DEFAULT_WIKI_DIR = Path("docs")
+DEFAULT_MAX_PROXY_DOWNLOAD_BYTES = 25 * 1024 * 1024
+
+AuthMode = Literal["open_local", "api_token", "firebase_id_token"]
+
+
+def is_cloud_run_env() -> bool:
+    """Return True when running inside a Cloud Run environment (K_SERVICE is non-empty)."""
+    return bool((os.environ.get("K_SERVICE") or "").strip())
 
 
 class Settings(BaseSettings):
@@ -28,7 +37,14 @@ class Settings(BaseSettings):
     chunk_overlap: int = Field(default=120, ge=0)
     vector_backend: Literal["sqlite", "lancedb"] = "sqlite"
     max_upload_bytes: int = Field(default=25 * 1024 * 1024, ge=1024)
+    max_proxy_download_bytes: int = Field(default=DEFAULT_MAX_PROXY_DOWNLOAD_BYTES, ge=1)
     api_token: str | None = None
+    auth_mode: AuthMode | None = None
+    firebase_project_id: str | None = None
+    firebase_allowed_emails: str = ""
+    cors_allow_origins: str = "*"
+    allow_local_mirror: bool | None = None
+    enable_api_docs: bool | None = None
 
     llm_provider: Literal["auto", "openai", "local"] = "auto"
     llm_preset: str | None = None
@@ -79,6 +95,55 @@ class Settings(BaseSettings):
     mcp_oauth_token_ttl_seconds: int = Field(default=3600, ge=60)
     mcp_oauth_refresh_ttl_seconds: int = Field(default=30 * 86400, ge=300)
 
+    @field_validator("auth_mode", mode="before")
+    @classmethod
+    def _normalize_auth_mode(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            return cleaned or None
+        return value
+
+    @field_validator("firebase_project_id", mode="before")
+    @classmethod
+    def _normalize_optional_str(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return cleaned or None
+        return value
+
+    @field_validator("allow_local_mirror", "enable_api_docs", mode="before")
+    @classmethod
+    def _normalize_optional_bool(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("firebase_allowed_emails", mode="before")
+    @classmethod
+    def _normalize_firebase_allowed_emails(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, (list, tuple, set, frozenset)):
+            return ",".join(str(item) for item in value)
+        return str(value)
+
+    @field_validator("cors_allow_origins", mode="before")
+    @classmethod
+    def _normalize_cors_allow_origins(cls, value: Any) -> str:
+        if value is None:
+            return "*"
+        if isinstance(value, (list, tuple, set, frozenset)):
+            joined = ",".join(str(item).strip() for item in value if str(item).strip())
+            return joined or "*"
+        cleaned = str(value).strip()
+        return cleaned or "*"
+
     @model_validator(mode="after")
     def _resolve_wiki_dir(self) -> Self:
         """Isolate wiki_dir under custom data_dir unless wiki_dir was explicitly set."""
@@ -89,6 +154,44 @@ class Settings(BaseSettings):
         ):
             self.wiki_dir = self.data_dir / "docs"
         return self
+
+    @property
+    def firebase_allowed_email_set(self) -> frozenset[str]:
+        """Return normalized lowercase email allowlist parsed from comma-separated settings."""
+        return frozenset(
+            item.strip().lower()
+            for item in self.firebase_allowed_emails.split(",")
+            if item.strip()
+        )
+
+    @property
+    def cors_allow_origin_list(self) -> list[str]:
+        """Return deduplicated CORS allowed origins preserving order."""
+        seen: set[str] = set()
+        origins: list[str] = []
+        for raw in self.cors_allow_origins.split(","):
+            cleaned = raw.strip()
+            if not cleaned:
+                continue
+            normalized = cleaned if cleaned == "*" else cleaned.rstrip("/")
+            if normalized and normalized not in seen:
+                seen.add(normalized)
+                origins.append(normalized)
+        return origins or ["*"]
+
+    @property
+    def effective_allow_local_mirror(self) -> bool:
+        """Allow local_mirror by default locally; disable by default on Cloud Run."""
+        if self.allow_local_mirror is not None:
+            return bool(self.allow_local_mirror)
+        return not is_cloud_run_env()
+
+    @property
+    def effective_enable_api_docs(self) -> bool:
+        """Enable OpenAPI docs by default locally; disable by default on Cloud Run."""
+        if self.enable_api_docs is not None:
+            return bool(self.enable_api_docs)
+        return not is_cloud_run_env()
 
     @property
     def db_path(self) -> Path:

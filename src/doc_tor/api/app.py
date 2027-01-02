@@ -14,6 +14,7 @@ from typing import Any
 from urllib.parse import urlencode, urlparse
 
 from fastapi import FastAPI, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import (
     FileResponse,
@@ -23,8 +24,20 @@ from fastapi.responses import (
     StreamingResponse,
 )
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from doc_tor import __version__
+from doc_tor.api.auth import (
+    AUTH_ERROR_HEADER,
+    ERR_API_AUTH_REQUIRED,
+    ERR_DRIVE_AUTH_REQUIRED,
+    AuthResult,
+    FirebaseIDTokenVerifier,
+    build_auth_status_payload,
+    is_strict_loopback_request,
+    resolve_effective_auth_mode,
+)
 from doc_tor.api.drive_helpers import extract_drive_headers
 from doc_tor.api.routes import (
     conversations,
@@ -46,9 +59,30 @@ WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 logger = logging.getLogger("uvicorn.error")
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+_EXEMPT_API_PATHS: frozenset[str] = frozenset(
+    {
+        "/api/v1/drive/oauth/callback",
+        "/api/v1/auth/status",
+    }
+)
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    firebase_verifier: FirebaseIDTokenVerifier | None = None,
+) -> FastAPI:
     """Build and configure the FastAPI application."""
     resolved_settings = settings or Settings()
+    effective_auth_mode = resolve_effective_auth_mode(resolved_settings)
+    resolved_firebase_verifier: FirebaseIDTokenVerifier | None = None
+    if effective_auth_mode == "firebase_id_token":
+        resolved_firebase_verifier = firebase_verifier or FirebaseIDTokenVerifier(
+            project_id=resolved_settings.firebase_project_id or "",
+            allowed_emails=resolved_settings.firebase_allowed_email_set,
+        )
+    mcp_oauth_server = MCPOAuthServer(resolved_settings)
+    enable_docs = resolved_settings.effective_enable_api_docs
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -78,23 +112,51 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "REST Query DSL (/api/v2/ontologies), MCP Streamable HTTP (/mcp), "
             "Google Drive LinkML sync & import, and RAG/Wiki."
         ),
+        docs_url="/docs" if enable_docs else None,
+        redoc_url="/redoc" if enable_docs else None,
+        openapi_url="/openapi.json" if enable_docs else None,
         lifespan=lifespan,
     )
     application.state.mcp_sessions = set()
-    mcp_oauth_server = MCPOAuthServer(resolved_settings)
     application.state.mcp_oauth = mcp_oauth_server
+    application.state.auth_mode = effective_auth_mode
+    application.state.firebase_verifier = resolved_firebase_verifier
 
     api_token = (resolved_settings.api_token or "").strip()
 
-    def _unauthorized_response(
+    @application.exception_handler(StarletteHTTPException)
+    async def _http_exception_with_auth_header(
+        request: Request,
+        exc: StarletteHTTPException,
+    ) -> Response:
+        response = await http_exception_handler(request, exc)
+        if (
+            exc.status_code == 401
+            and isinstance(exc.detail, dict)
+            and exc.detail.get("code") == ERR_DRIVE_AUTH_REQUIRED
+            and AUTH_ERROR_HEADER not in response.headers
+        ):
+            response.headers[AUTH_ERROR_HEADER] = ERR_DRIVE_AUTH_REQUIRED
+        return response
+
+    def _auth_error_response(
         request: Request,
         *,
+        status_code: int = 401,
+        detail: str = "Unauthorized",
+        error_code: str = ERR_API_AUTH_REQUIRED,
         www_authenticate: str | None = None,
     ) -> Response:
-        headers = {"WWW-Authenticate": www_authenticate} if www_authenticate else None
+        headers: dict[str, str] = {AUTH_ERROR_HEADER: error_code}
+        if www_authenticate:
+            headers["WWW-Authenticate"] = www_authenticate
         if request.method.upper() == "HEAD":
-            return Response(status_code=401, headers=headers)
-        return JSONResponse(status_code=401, content={"detail": "Unauthorized"}, headers=headers)
+            return Response(status_code=status_code, headers=headers)
+        return JSONResponse(
+            status_code=status_code,
+            content={"detail": detail, "code": error_code},
+            headers=headers,
+        )
 
     @application.middleware("http")
     async def _auth_guard(
@@ -107,56 +169,96 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         is_mcp = path == "/mcp" or path.startswith("/mcp/")
         is_api = (
             path == "/api/v1"
-            or (path.startswith("/api/v1/") and path != "/api/v1/drive/oauth/callback")
+            or (path.startswith("/api/v1/") and path not in _EXEMPT_API_PATHS)
             or path == "/api/v2"
             or path.startswith("/api/v2/")
         )
-        if is_mcp and mcp_oauth_server.enabled:
-            auth = request.headers.get("authorization", "")
-            scheme, _, token = auth.partition(" ")
-            claims = (
-                mcp_oauth_server.verify_access_token(token.strip())
-                if scheme.lower() == "bearer"
-                else None
-            )
-            incoming_sid = (request.headers.get("mcp-session-id") or "").strip()
-            active_delete_session = (
-                request.method.upper() == "DELETE"
-                and bool(incoming_sid)
-                and incoming_sid in request.app.state.mcp_sessions
-            )
-            if claims is None and not active_delete_session:
-                fwd_proto = request.headers.get("x-forwarded-proto", "")
-                fwd_host = request.headers.get("x-forwarded-host", "")
-                if fwd_proto and not fwd_host:
-                    fwd_host = request.headers.get("host", "")
-                base_url = mcp_oauth_server.resolve_base_url(
-                    request_base_url=str(request.base_url),
-                    forwarded_proto=fwd_proto,
-                    forwarded_host=fwd_host,
+        if is_mcp:
+            # MCP boundary is strictly isolated: never accepts Firebase ID tokens.
+            if mcp_oauth_server.enabled:
+                auth = request.headers.get("authorization", "")
+                scheme, _, token = auth.partition(" ")
+                claims = (
+                    mcp_oauth_server.verify_access_token(token.strip())
+                    if scheme.lower() == "bearer"
+                    else None
                 )
-                resource_meta = f"{base_url}/.well-known/oauth-protected-resource/mcp"
-                www_auth = f'Bearer realm="doc-tor-mcp", resource_metadata="{resource_meta}"'
-                logger.info(
-                    "mcp_auth_challenge method=%s has_auth=%s has_session=%s",
-                    request.method.upper(),
-                    bool(auth),
-                    bool(incoming_sid),
+                incoming_sid = (request.headers.get("mcp-session-id") or "").strip()
+                active_delete_session = (
+                    request.method.upper() == "DELETE"
+                    and bool(incoming_sid)
+                    and incoming_sid in request.app.state.mcp_sessions
                 )
-                return _unauthorized_response(request, www_authenticate=www_auth)
-            if claims is not None:
-                request.state.mcp_auth = claims
-        elif (is_mcp or is_api) and api_token:
-            auth = request.headers.get("authorization", "")
-            scheme, _, token = auth.partition(" ")
-            if scheme.lower() != "bearer" or not hmac.compare_digest(token.strip(), api_token):
-                return _unauthorized_response(request)
+                if claims is None and not active_delete_session:
+                    fwd_proto = request.headers.get("x-forwarded-proto", "")
+                    fwd_host = request.headers.get("x-forwarded-host", "")
+                    if fwd_proto and not fwd_host:
+                        fwd_host = request.headers.get("host", "")
+                    base_url = mcp_oauth_server.resolve_base_url(
+                        request_base_url=str(request.base_url),
+                        forwarded_proto=fwd_proto,
+                        forwarded_host=fwd_host,
+                    )
+                    resource_meta = f"{base_url}/.well-known/oauth-protected-resource/mcp"
+                    www_auth = f'Bearer realm="doc-tor-mcp", resource_metadata="{resource_meta}"'
+                    logger.info(
+                        "mcp_auth_challenge method=%s has_auth=%s has_session=%s",
+                        request.method.upper(),
+                        bool(auth),
+                        bool(incoming_sid),
+                    )
+                    return _auth_error_response(
+                        request,
+                        status_code=401,
+                        detail="Unauthorized",
+                        error_code=ERR_API_AUTH_REQUIRED,
+                        www_authenticate=www_auth,
+                    )
+                if claims is not None:
+                    request.state.mcp_auth = claims
+            elif api_token:
+                auth = request.headers.get("authorization", "")
+                scheme, _, token = auth.partition(" ")
+                if scheme.lower() != "bearer" or not hmac.compare_digest(token.strip(), api_token):
+                    return _auth_error_response(request)
+            elif effective_auth_mode == "open_local":
+                if not is_strict_loopback_request(request):
+                    return _auth_error_response(request)
+            else:
+                return _auth_error_response(request)
+        elif is_api:
+            if effective_auth_mode == "open_local":
+                if not is_strict_loopback_request(request):
+                    return _auth_error_response(request)
+            elif effective_auth_mode == "api_token":
+                auth = request.headers.get("authorization", "")
+                scheme, _, token = auth.partition(" ")
+                if scheme.lower() != "bearer" or not hmac.compare_digest(token.strip(), api_token):
+                    return _auth_error_response(request)
+            elif effective_auth_mode == "firebase_id_token":
+                auth = request.headers.get("authorization", "")
+                scheme, _, token = auth.partition(" ")
+                if scheme.lower() != "bearer" or not token.strip():
+                    return _auth_error_response(request)
+                assert resolved_firebase_verifier is not None
+                result: AuthResult = await run_in_threadpool(
+                    resolved_firebase_verifier.verify,
+                    token.strip(),
+                )
+                if not result.ok:
+                    return _auth_error_response(
+                        request,
+                        status_code=result.status_code,
+                        detail=result.detail,
+                        error_code=result.error_code,
+                    )
+                request.state.auth = result
         return await call_next(request)
 
-    # 注册在鉴权中间件之后，确保 CORS 位于最外层以覆盖 OPTIONS 预检与 401 响应头
+    # 注册在鉴权中间件之后，确保 CORS 位于最外层以覆盖 OPTIONS 预检与 401/403 响应头
     application.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=resolved_settings.cors_allow_origin_list,
         allow_credentials=False,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
         allow_headers=["*"],
@@ -165,12 +267,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "MCP-Protocol-Version",
             "WWW-Authenticate",
             "Content-Disposition",
+            AUTH_ERROR_HEADER,
         ],
     )
 
     @application.get("/health", tags=["system"])
     def health() -> dict[str, str]:
         return {"status": "ok", "version": __version__}
+
+    @application.get("/api/v1/auth/status", tags=["system"])
+    def auth_status() -> dict[str, Any]:
+        """Return public read-only gateway auth mode metadata."""
+        return build_auth_status_payload(effective_auth_mode)
 
     @application.get("/api/v1/doctor", tags=["system"])
     def doctor(request: Request, check_network: bool = False) -> dict[str, Any]:
