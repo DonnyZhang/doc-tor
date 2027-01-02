@@ -22,7 +22,7 @@
 - **严禁硬编码敏感信息**：禁止在代码仓库、`cloudbuild.yaml`、`.dockerignore` 或镜像构建参数中写入任何真实 GCP 项目标识、线上域名、调试签名指纹、接口令牌、OAuth 密钥或私钥内容；
 - **密钥外部托管**：生产环境请通过 Google Secret Manager 创建密钥，并使用 `gcloud run services update --update-secrets` 将密钥挂载为运行时环境变量；
 - **摘要优先**：远程 MCP OAuth 2.1 模式优先配置 `DOC_TOR_MCP_OAUTH_CLIENT_SECRET_SHA256`（客户端密钥的 SHA-256 十六进制摘要），避免在环境变量中明文存放客户端密钥；
-- **端侧直连原则**：在 Google Drive 端侧直连模式下，服务端不托管、不持久化用户的长期刷新令牌，相关 `DOC_TOR_DRIVE_*` 凭据变量均应留空。
+- **端侧直连原则**：在 Google Drive 端侧直连模式下，服务端不托管、不持久化用户的长期刷新令牌，相关 `DOC_TOR_DRIVE_*` 凭据变量默认无需配置（不要设置）。
 
 ## 四、Cloud Build 与 Cloud Run 部署步骤
 
@@ -54,6 +54,8 @@ gcloud builds submit --config cloudbuild.yaml \
   --substitutions="_SERVICE_NAME=${SERVICE_NAME},_REGION=${REGION},_IMAGE=${IMAGE}"
 ```
 
+> 若需同时传递多个 `_INSTALL_EXTRAS`（例如 `pdf` 与 `office`），由于 `gcloud` 默认以逗号拆分 `--substitutions` 键值对，须使用自定义分隔符语法（例如 `--substitutions="^;^_SERVICE_NAME=${SERVICE_NAME};_REGION=${REGION};_IMAGE=${IMAGE};_INSTALL_EXTRAS=pdf,office"`），或直接传递空格分隔值（例如 `--substitutions="_SERVICE_NAME=${SERVICE_NAME},_REGION=${REGION},_IMAGE=${IMAGE},_INSTALL_EXTRAS=pdf office"`；`Dockerfile` 第 38、54 行通过 `tr ',' ' '` 同时兼容逗号与空格分隔）。
+
 ### 3. 通过 Secret Manager 注入敏感环境变量（按需）
 
 ```bash
@@ -77,7 +79,7 @@ gcloud run services update "${SERVICE_NAME}" \
 | `_SERVICE_NAME` | `doc-tor` | 目标 Cloud Run 服务名称 |
 | `_REGION` | `asia-east1` | Artifact Registry 与 Cloud Run 部署区域 |
 | `_IMAGE` | `asia-east1-docker.pkg.dev/YOUR_GCP_PROJECT_ID/doc-tor/doc-tor:latest` | 完整镜像推送与部署地址占位符 |
-| `_INSTALL_EXTRAS` | （空） | 可选 Python 扩展依赖，逗号分隔（如 `pdf,office`） |
+| `_INSTALL_EXTRAS` | （空） | 可选 Python 扩展依赖（兼容逗号或空格分隔，如 `pdf,office` 或 `pdf office`）；通过 `gcloud builds submit --substitutions` 传递多个扩展时须使用自定义分隔符（如 `--substitutions="^;^_SERVICE_NAME=...;_REGION=...;_IMAGE=...;_INSTALL_EXTRAS=pdf,office"`），或直接传递空格分隔值（如 `_INSTALL_EXTRAS=pdf office`） |
 | `_MEMORY` | `1Gi` | Cloud Run 实例内存上限 |
 | `_CPU` | `1` | Cloud Run 实例 CPU 核数 |
 | `_MIN_INSTANCES` | `0` | 最小常驻实例数（设为 `0` 支持按量缩容至零） |
@@ -114,7 +116,7 @@ gcloud run services update "${SERVICE_NAME}" \
 | 变量名 | 示例值 / 默认状态 | 用途说明 |
 | --- | --- | --- |
 | `DOC_TOR_LLM_PROVIDER` | `auto` | LLM 提供方模式：`auto`、`openai` 或 `local` |
-| `DOC_TOR_LLM_PRESET` | （留空） | 可选预设名称（如 `gemini`、`openrouter`、`groq`、`siliconflow`、`ollama`、`lmstudio`） |
+| `DOC_TOR_LLM_PRESET` | （留空） | 可选预设名称（如 `gemini`、`openrouter`、`groq`、`cloudflare`、`siliconflow`、`ollama`、`lmstudio`） |
 | `DOC_TOR_LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI 兼容接口地址，显式设置会覆盖预设默认值 |
 | `DOC_TOR_LLM_API_KEY` | （留空，建议经 Secret Manager 注入） | 大语言模型接口密钥 |
 | `DOC_TOR_LLM_MODEL` | `gpt-4o-mini` | 默认推理模型名称 |
@@ -159,21 +161,21 @@ gcloud run services update "${SERVICE_NAME}" \
 
 ### 6. Google Drive 同步配置（可选）
 
-端侧直连架构下服务端不托管用户长期刷新令牌，以下变量默认全部留空，仅在企业自托管场景下按需启用。
+端侧直连架构下服务端不托管用户长期刷新令牌，默认**无需配置（不要设置）**以下环境变量，仅在企业自托管场景下按需添加；**切勿**将 `DOC_TOR_DRIVE_PROVIDER`、`DOC_TOR_DRIVE_AUTO_POLL_ENABLED`、`DOC_TOR_DRIVE_DEFAULT_POLL_SECONDS` 显式设为空字符串，否则会触发 `pydantic_core.ValidationError` 导致容器启动失败。
 
 | 变量名 | 示例值 / 默认状态 | 用途说明 |
 | --- | --- | --- |
-| `DOC_TOR_DRIVE_PROVIDER` | `auto`（可留空） | 数据源提供器：`auto`、`drive_api`、`gdrive_cli` 或 `local_mirror` |
-| `DOC_TOR_DRIVE_FOLDER_REF` | （留空） | 默认监控的 Google Drive 目录引用 |
-| `DOC_TOR_DRIVE_ACCESS_TOKEN` | （留空） | 临时访问令牌，严禁提交真实值 |
-| `DOC_TOR_DRIVE_REFRESH_TOKEN` | （留空） | 刷新令牌，端侧直连与 Cloud Run 模式请留空 |
-| `DOC_TOR_DRIVE_CLIENT_ID` | （留空） | Google OAuth 客户端标识 |
-| `DOC_TOR_DRIVE_CLIENT_SECRET` | （留空，建议经 Secret Manager 注入） | Google OAuth 客户端密钥 |
-| `DOC_TOR_DRIVE_SERVICE_ACCOUNT_FILE` | （留空） | 服务账号 JSON 文件路径（仅企业自托管按需挂载） |
-| `DOC_TOR_DRIVE_API_KEY` | （留空，建议经 Secret Manager 注入） | 公开只读目录访问密钥 |
-| `DOC_TOR_DRIVE_AUTO_POLL_ENABLED` | `true` | 是否启用后台自动轮询 |
-| `DOC_TOR_DRIVE_DEFAULT_POLL_SECONDS` | `300` | 后台自动轮询间隔（秒） |
-| `GOOGLE_APPLICATION_CREDENTIALS` | （留空） | 标准 GCP 凭据文件路径；未设置 `DOC_TOR_DRIVE_SERVICE_ACCOUNT_FILE` 时用作兜底引用 |
+| `DOC_TOR_DRIVE_PROVIDER` | `auto`（不设置时生效，切勿设为空字符串） | 数据源提供器：`auto`、`drive_api`、`gdrive_cli` 或 `local_mirror` |
+| `DOC_TOR_DRIVE_FOLDER_REF` | （默认不设置） | 默认监控的 Google Drive 目录引用 |
+| `DOC_TOR_DRIVE_ACCESS_TOKEN` | （默认不设置） | 临时访问令牌，严禁提交真实值 |
+| `DOC_TOR_DRIVE_REFRESH_TOKEN` | （默认不设置） | 刷新令牌，端侧直连与 Cloud Run 模式无需配置（不要设置） |
+| `DOC_TOR_DRIVE_CLIENT_ID` | （默认不设置） | Google OAuth 客户端标识 |
+| `DOC_TOR_DRIVE_CLIENT_SECRET` | （默认不设置，建议经 Secret Manager 注入） | Google OAuth 客户端密钥 |
+| `DOC_TOR_DRIVE_SERVICE_ACCOUNT_FILE` | （默认不设置） | 服务账号 JSON 文件路径（仅企业自托管按需挂载，切勿设为空字符串） |
+| `DOC_TOR_DRIVE_API_KEY` | （默认不设置，建议经 Secret Manager 注入） | 公开只读目录访问密钥 |
+| `DOC_TOR_DRIVE_AUTO_POLL_ENABLED` | `true`（不设置时生效，切勿设为空字符串） | 是否启用后台自动轮询 |
+| `DOC_TOR_DRIVE_DEFAULT_POLL_SECONDS` | `300`（不设置时生效，切勿设为空字符串） | 后台自动轮询间隔（秒） |
+| `GOOGLE_APPLICATION_CREDENTIALS` | （默认不设置） | 标准 GCP 凭据文件路径；未设置 `DOC_TOR_DRIVE_SERVICE_ACCOUNT_FILE` 时用作兜底引用 |
 
 ## 六、本地构建与双端口自检命令
 
@@ -196,7 +198,7 @@ docker rm -f doc-tor-check-9090
 
 ## 七、无状态存储与持久化提示
 
-Cloud Run 实例本地文件系统（包含编排模板中配置的 `/tmp/doc-tor`）属于临时存储，容器缩容或实例重建后本地 SQLite 数据库不会自动保留。生产使用建议：
+Cloud Run 实例本地文件系统属于临时内存存储：不仅编排模板中配置的 `DOC_TOR_DATA_DIR=/tmp/doc-tor`（本地 SQLite 数据库与原始文件副本）会在容器缩容或实例重建后清空，对 `DOC_TOR_WIKI_DIR=/app/docs` 的运行期 Wiki 增量写入同样仅驻留实例临时内存层，缩容或重建后会回退至镜像基线版本，并在运行期间占用实例内存配额（默认 `_MEMORY: "1Gi"`）。生产使用建议：
 
 - 优先采用端侧 Google Drive 持久化与同步架构；
 - 若需在服务端长期保存知识库与索引数据，请评估挂载 Cloud Storage 卷或其他外部持久化方案，并在修改前完成数据一致性与并发写入验证。

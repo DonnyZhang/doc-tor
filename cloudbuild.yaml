@@ -9,6 +9,7 @@ substitutions:
   _SERVICE_NAME: "doc-tor"
   _REGION: "asia-east1"
   _IMAGE: "asia-east1-docker.pkg.dev/YOUR_GCP_PROJECT_ID/doc-tor/doc-tor:latest"
+  # 传递多个扩展时，gcloud --substitutions 须使用 ^;^ 自定义分隔符（如 ^;^...;_INSTALL_EXTRAS=pdf,office）或改用空格分隔（如 _INSTALL_EXTRAS=pdf office）
   _INSTALL_EXTRAS: ""
   _MEMORY: "1Gi"
   _CPU: "1"
