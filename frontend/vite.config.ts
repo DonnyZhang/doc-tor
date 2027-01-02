@@ -2,6 +2,10 @@ import { fileURLToPath, URL } from "node:url";
 import { defineConfig } from "vite";
 import vue from "@vitejs/plugin-vue";
 
+const FIREBASE_AUTH_RE = /\/node_modules\/firebase\/auth(?:\/|$)/;
+const FIREBASE_FIRESTORE_RE = /\/node_modules\/firebase\/firestore(?:\/|$)/;
+const FIREBASE_APP_RE = /\/node_modules\/firebase\/app(?:\/|$)/;
+
 function resolveManualChunk(id: string): string | undefined {
   const normalized = id.replace(/\\/g, "/");
   if (!normalized.includes("/node_modules/")) {
@@ -17,7 +21,7 @@ function resolveManualChunk(id: string): string | undefined {
     return "vendor-vue";
   }
   if (
-    normalized.includes("/node_modules/firebase/auth") ||
+    FIREBASE_AUTH_RE.test(normalized) ||
     normalized.includes("/node_modules/@firebase/auth/")
   ) {
     return "vendor-firebase-auth";
@@ -29,13 +33,13 @@ function resolveManualChunk(id: string): string | undefined {
     return "vendor-firebase-firestore-deps";
   }
   if (
-    normalized.includes("/node_modules/firebase/firestore") ||
+    FIREBASE_FIRESTORE_RE.test(normalized) ||
     normalized.includes("/node_modules/@firebase/firestore/")
   ) {
     return "vendor-firebase-firestore";
   }
   if (
-    normalized.includes("/node_modules/firebase/app") ||
+    FIREBASE_APP_RE.test(normalized) ||
     normalized.includes("/node_modules/@firebase/app/") ||
     normalized.includes("/node_modules/@firebase/component/") ||
     normalized.includes("/node_modules/@firebase/logger/") ||

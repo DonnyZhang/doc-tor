@@ -67,6 +67,8 @@ def test_web_ui_index_served(settings: Settings) -> None:
 
         legacy_js = client.get("/static/app.js")
         assert legacy_js.status_code == 404
+        legacy_css = client.get("/static/styles.css")
+        assert legacy_css.status_code == 404
 
         manifest_resp = client.get("/manifest.webmanifest")
         assert manifest_resp.status_code == 200
