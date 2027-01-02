@@ -35,6 +35,40 @@ const apiBaseUrlInput = ref(getApiBaseUrl());
 const savedApiBaseUrl = ref(getApiBaseUrl());
 const apiBaseUrlStatus = ref<"idle" | "ok" | "error">("idle");
 const apiBaseUrlMessage = ref("");
+const apiTokenInput = ref("");
+const apiTokenVisible = ref(false);
+
+const gatewayAuthModeBadge = computed(() => {
+  switch (authStore.authMode) {
+    case "firebase_id_token":
+      return {
+        tone: "brand" as const,
+        label: pick("Google 身份令牌模式", "Firebase ID Token"),
+        desc: pick(
+          "业务接口通过 Firebase 身份令牌校验，并严格核验已验证邮箱白名单。",
+          "API requests are verified with Firebase ID tokens against the verified email allowlist.",
+        ),
+      };
+    case "api_token":
+      return {
+        tone: "info" as const,
+        label: pick("接口访问令牌模式", "API Token"),
+        desc: pick(
+          "业务接口通过静态 Bearer 接口访问令牌进行鉴权，令牌仅保存在当前浏览器本地存储。",
+          "API requests authenticate with a static Bearer API token stored locally in this browser.",
+        ),
+      };
+    default:
+      return {
+        tone: "neutral" as const,
+        label: pick("本地免鉴权模式", "Open Local"),
+        desc: pick(
+          "当前仅允许本机回环地址免鉴权访问，适合本地桌面开发与测试环境。",
+          "Authentication is disabled for direct loopback requests in local development.",
+        ),
+      };
+  }
+});
 
 watch(
   () => authStore.accountDrawerOpen,
@@ -45,9 +79,52 @@ watch(
       savedApiBaseUrl.value = current;
       apiBaseUrlStatus.value = "idle";
       apiBaseUrlMessage.value = "";
+      apiTokenInput.value = "";
+      apiTokenVisible.value = false;
     }
   },
 );
+
+const reprobeAuthAction = useAsyncAction(async () => {
+  await authStore.probeAuthStatus();
+});
+
+const drawerSwitchAccountAction = useAsyncAction(async () => {
+  const ok = await authStore.switchAccount();
+  if (ok) {
+    toast.success(
+      pick(
+        `已切换账号：${authStore.user?.email || authStore.user?.displayName || "Google"}`,
+        `Switched account to ${authStore.user?.email || authStore.user?.displayName || "Google"}`,
+      ),
+    );
+    emit("synced");
+  } else if (authStore.authError) {
+    toast.warning(authStore.authError);
+  }
+});
+
+function handleSaveApiToken(): void {
+  const ok = authStore.saveApiToken(apiTokenInput.value);
+  if (!ok) {
+    toast.warning(
+      pick("请输入有效的接口访问令牌", "Please enter a valid API access token."),
+    );
+    return;
+  }
+  apiTokenInput.value = "";
+  apiTokenVisible.value = false;
+  toast.success(pick("已保存接口访问令牌", "API access token saved."));
+  emit("synced");
+}
+
+function handleClearApiToken(): void {
+  authStore.removeApiToken();
+  apiTokenInput.value = "";
+  apiTokenVisible.value = false;
+  toast.info(pick("已清除本地保存的接口访问令牌", "Cleared saved API access token."));
+  emit("synced");
+}
 
 const saveAndTestApiBaseAction = useAsyncAction(async () => {
   apiBaseUrlStatus.value = "idle";
@@ -77,6 +154,7 @@ const saveAndTestApiBaseAction = useAsyncAction(async () => {
     apiBaseUrlMessage.value = persisted
       ? pick(`已保存并连接云端服务：${persisted}`, `Saved and connected: ${persisted}`)
       : pick("已恢复默认同源地址并验证连通", "Reset to default same-origin endpoint.");
+    await authStore.probeAuthStatus(persisted);
     toast.success(apiBaseUrlMessage.value);
     emit("synced");
   } catch {
@@ -89,12 +167,13 @@ const saveAndTestApiBaseAction = useAsyncAction(async () => {
   }
 });
 
-function handleResetApiBaseUrl(): void {
+async function handleResetApiBaseUrl(): Promise<void> {
   resetApiBaseUrl();
   apiBaseUrlInput.value = "";
   savedApiBaseUrl.value = "";
   apiBaseUrlStatus.value = "idle";
   apiBaseUrlMessage.value = pick("已恢复默认服务地址", "Reset to default service URL.");
+  await authStore.probeAuthStatus();
   toast.info(apiBaseUrlMessage.value);
   emit("synced");
 }
@@ -258,6 +337,114 @@ const signOutAction = useAsyncAction(async () => {
               {{ pick("恢复默认", "Reset") }}
             </FluentButton>
           </div>
+        </div>
+      </section>
+
+      <section class="f-acct-section" data-testid="gateway-auth-mode-section">
+        <div class="f-acct-sec-head">
+          <h4>{{ pick("服务端鉴权模式", "Server Authentication Mode") }}</h4>
+          <FluentBadge :tone="gatewayAuthModeBadge.tone">
+            {{ gatewayAuthModeBadge.label }}
+          </FluentBadge>
+        </div>
+
+        <div class="f-acct-card">
+          <p class="f-muted">{{ gatewayAuthModeBadge.desc }}</p>
+
+          <div v-if="authStore.isGatewayForbidden" class="f-acct-forbidden" role="alert">
+            <FluentBadge tone="danger">
+              {{ pick("账号未在白名单", "Not Allowlisted") }}
+            </FluentBadge>
+            <p class="f-api-url-msg is-error">
+              {{ authStore.gatewayForbiddenMessage }}
+            </p>
+            <div class="f-acct-actions">
+              <FluentButton
+                type="button"
+                appearance="primary"
+                size="sm"
+                :loading="drawerSwitchAccountAction.loading.value"
+                @click="drawerSwitchAccountAction.run()"
+              >
+                {{ pick("切换账号", "Switch Account") }}
+              </FluentButton>
+              <FluentButton
+                type="button"
+                appearance="secondary"
+                size="sm"
+                :loading="signOutAction.loading.value"
+                @click="signOutAction.run()"
+              >
+                {{ pick("退出登录", "Sign Out") }}
+              </FluentButton>
+            </div>
+          </div>
+
+          <div v-if="authStore.authStatusError" class="f-acct-actions">
+            <p class="f-api-url-msg is-error" role="status">{{ authStore.authStatusError }}</p>
+            <FluentButton
+              type="button"
+              appearance="subtle"
+              size="sm"
+              :loading="reprobeAuthAction.loading.value"
+              @click="reprobeAuthAction.run()"
+            >
+              {{ pick("重新探测", "Retry Probe") }}
+            </FluentButton>
+          </div>
+
+          <form
+            v-if="authStore.supportsApiTokenAuth || authStore.apiTokenConfigured"
+            class="f-acct-token-form"
+            @submit.prevent="handleSaveApiToken"
+          >
+            <div class="f-kv-row">
+              <label class="f-label" for="gateway-api-token">
+                {{ pick("接口访问令牌", "API Access Token") }}
+              </label>
+              <FluentBadge :tone="authStore.apiTokenConfigured ? 'success' : 'neutral'">
+                {{ authStore.apiTokenConfigured ? pick("已保存", "Saved") : pick("未配置", "Not Set") }}
+              </FluentBadge>
+            </div>
+            <div class="f-acct-token-row">
+              <input
+                id="gateway-api-token"
+                v-model="apiTokenInput"
+                name="api_token"
+                class="f-input f-acct-token-input"
+                :type="apiTokenVisible ? 'text' : 'password'"
+                autocomplete="current-password"
+                autocorrect="off"
+                autocapitalize="none"
+                spellcheck="false"
+                enterkeyhint="done"
+                :placeholder="pick('输入新的接口访问令牌（不回显已保存值）', 'Enter new API token (saved value is hidden)')"
+              />
+              <FluentButton
+                type="button"
+                appearance="subtle"
+                size="sm"
+                :aria-pressed="apiTokenVisible"
+                @click="apiTokenVisible = !apiTokenVisible"
+              >
+                {{ apiTokenVisible ? pick("隐藏", "Hide") : pick("显示", "Show") }}
+              </FluentButton>
+            </div>
+            <div class="f-acct-actions">
+              <FluentButton type="submit" appearance="primary" size="sm">
+                {{ pick("保存令牌", "Save Token") }}
+              </FluentButton>
+              <FluentButton
+                v-if="authStore.apiTokenConfigured"
+                type="button"
+                appearance="subtle"
+                size="sm"
+                @click="handleClearApiToken"
+              >
+                {{ pick("清除令牌", "Clear Token") }}
+              </FluentButton>
+            </div>
+          </form>
         </div>
       </section>
 
@@ -433,7 +620,7 @@ const signOutAction = useAsyncAction(async () => {
         </div>
       </section>
 
-      <DriveOAuthPanel v-if="!inTauri" />
+      <DriveOAuthPanel v-if="!inTauri && authStore.accountDrawerOpen && authStore.canAccessWorkspace" />
     </div>
 
     <template #footer>
@@ -599,5 +786,30 @@ const signOutAction = useAsyncAction(async () => {
 
 .f-api-url-msg.is-error {
   color: var(--color-status-danger-fg);
+}
+
+.f-acct-forbidden,
+.f-acct-token-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--color-neutral-stroke-3);
+}
+
+.f-acct-forbidden {
+  align-items: flex-start;
+}
+
+.f-acct-token-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.f-acct-token-input {
+  flex: 1 1 180px;
+  min-width: 0;
 }
 </style>

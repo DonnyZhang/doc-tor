@@ -117,6 +117,34 @@ export function getAuthExpiredMessage(pick: PickFn): string {
   );
 }
 
+export function getGatewayForbiddenMessage(pick: PickFn): string {
+  return pick(
+    "当前 Google 账号邮箱未通过验证，或不在本实例允许访问的白名单内，请切换授权账号后重试。",
+    "This Google account email is either unverified or not in the allowlist for this instance. Please switch accounts and try again.",
+  );
+}
+
+export function getGatewayReauthMessage(pick: PickFn): string {
+  return pick(
+    "当前登录会话已失效，请重新使用 Google 账号登录后继续访问。",
+    "Your sign-in session has expired. Please sign in again with Google to continue.",
+  );
+}
+
+export function getGatewayAuthRequiredMessage(pick: PickFn): string {
+  return pick(
+    "当前服务需要身份认证后方可访问，请先登录或填写有效的接口访问令牌。",
+    "Authentication is required to access this service. Please sign in or enter a valid API access token.",
+  );
+}
+
+export function getGatewayAuthProbeErrorMessage(pick: PickFn): string {
+  return pick(
+    "未能获取服务端鉴权状态，请检查网络连接与服务地址配置。",
+    "Unable to reach the server authentication status endpoint. Check your network and service URL.",
+  );
+}
+
 export function getArticleDeletedMessage(pick: PickFn): string {
   return pick(
     "该文章已被删除或暂不可访问，无法完成收录",
@@ -374,7 +402,20 @@ export function mapCaptureErrorToUserMessage(
   }
 
   if (err instanceof ApiError) {
+    if (err.status === 403 && err.code?.toLowerCase() === "firebase_user_forbidden") {
+      return {
+        message: getGatewayForbiddenMessage(pick),
+        actionHint: "relogin",
+      };
+    }
     if (err.status === 401) {
+      const loweredCode = err.code?.toLowerCase() ?? "";
+      if (loweredCode === "api_auth_required" || loweredCode === "firebase_token_expired") {
+        return {
+          message: getGatewayReauthMessage(pick),
+          actionHint: "relogin",
+        };
+      }
       return {
         message: getAuthExpiredMessage(pick),
         actionHint: "relogin",

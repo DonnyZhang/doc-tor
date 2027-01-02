@@ -3,6 +3,85 @@
  */
 
 export const API_BASE_URL_STORAGE_KEY = "doc-tor-api-base-url";
+export const API_TOKEN_STORAGE_KEY = "doc-tor-api-token";
+export const AUTH_ERROR_HEADER = "X-DocTor-Auth-Error";
+
+export const AUTH_ERROR_CODES = {
+  apiAuthRequired: "api_auth_required",
+  firebaseTokenExpired: "firebase_token_expired",
+  firebaseUserForbidden: "firebase_user_forbidden",
+  driveAuthRequired: "drive_auth_required",
+} as const;
+
+export type GatewayAuthMode = "open_local" | "api_token" | "firebase_id_token";
+
+export interface GatewayAuthStatus {
+  auth_mode: GatewayAuthMode;
+  auth_required: boolean;
+  methods: GatewayAuthMode[];
+}
+
+export type ApiAuthFailureReason =
+  | "refresh_failed"
+  | "reauth_required"
+  | "api_auth_required";
+
+export type ApiAuthTokenProvider = (
+  forceRefresh?: boolean,
+) => Promise<string | null> | string | null;
+
+export interface ApiAuthProviderRegistration {
+  getToken: ApiAuthTokenProvider;
+  onAuthFailure?: (reason: ApiAuthFailureReason) => void;
+  onForbidden?: (message: string) => void;
+}
+
+export const GATEWAY_FORBIDDEN_MESSAGE_ZH =
+  "当前 Google 账号邮箱未通过验证，或不在本实例允许访问的白名单内，请切换授权账号后重试。";
+const GATEWAY_REAUTH_MESSAGE_ZH =
+  "当前登录会话已失效，请重新使用 Google 账号登录后继续访问。";
+const GATEWAY_API_AUTH_REQUIRED_MESSAGE_ZH =
+  "当前服务需要身份认证后方可访问，请先登录或填写有效的接口访问令牌。";
+
+const VALID_AUTH_MODES: ReadonlySet<string> = new Set<GatewayAuthMode>([
+  "open_local",
+  "api_token",
+  "firebase_id_token",
+]);
+
+export function getApiToken(): string {
+  try {
+    return (localStorage.getItem(API_TOKEN_STORAGE_KEY) ?? "").trim();
+  } catch {
+    return "";
+  }
+}
+
+export function setApiToken(raw: string): string {
+  const normalized = raw.trim();
+  try {
+    if (!normalized) {
+      localStorage.removeItem(API_TOKEN_STORAGE_KEY);
+    } else {
+      localStorage.setItem(API_TOKEN_STORAGE_KEY, normalized);
+    }
+  } catch {
+    // 忽略受限存储环境异常
+  }
+  return normalized;
+}
+
+export function clearApiToken(): void {
+  try {
+    localStorage.removeItem(API_TOKEN_STORAGE_KEY);
+  } catch {
+    // 忽略受限存储环境异常
+  }
+}
+
+export function hasApiToken(): boolean {
+  return Boolean(getApiToken());
+}
 
 export class ApiError extends Error {
   readonly status: number;
@@ -124,6 +203,57 @@ export async function probeServerHealth(baseUrl: string): Promise<{ status: stri
   }
 }
 
+export async function fetchAuthStatus(
+  overrideBaseUrl?: string,
+  signal?: AbortSignal,
+): Promise<GatewayAuthStatus> {
+  const url = resolveApiUrl("/api/v1/auth/status", overrideBaseUrl);
+  const controller = signal ? null : new AbortController();
+  const timer = controller
+    ? globalThis.setTimeout(() => controller.abort(), 8000)
+    : null;
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal: signal ?? controller?.signal,
+    });
+    if (!res.ok) {
+      throw new ApiError(`HTTP ${res.status}`, res.status);
+    }
+    const raw = (await res.json()) as {
+      auth_mode?: unknown;
+      auth_required?: unknown;
+      methods?: unknown;
+    };
+    const authMode: GatewayAuthMode =
+      typeof raw?.auth_mode === "string" && VALID_AUTH_MODES.has(raw.auth_mode)
+        ? (raw.auth_mode as GatewayAuthMode)
+        : "open_local";
+    const authRequired =
+      typeof raw?.auth_required === "boolean"
+        ? raw.auth_required
+        : authMode !== "open_local";
+    const methods = Array.isArray(raw?.methods)
+      ? raw.methods.filter(
+          (item): item is GatewayAuthMode =>
+            typeof item === "string" && VALID_AUTH_MODES.has(item),
+        )
+      : authRequired
+        ? [authMode]
+        : [];
+    return {
+      auth_mode: authMode,
+      auth_required: authRequired,
+      methods,
+    };
+  } finally {
+    if (timer !== null) {
+      globalThis.clearTimeout(timer);
+    }
+  }
+}
+
 function buildUrl(
   path: string,
   params?: Record<string, string | number | boolean | undefined | null>,
@@ -149,13 +279,58 @@ export type DriveContextProviderPriority = "web" | "native";
 export interface DriveContextProviderRegistration {
   getHeaders: ExtraHeaderProvider;
   forceRefresh?: ForceRefreshHandler;
+  onAuthRequired?: () => void;
   priority?: DriveContextProviderPriority;
 }
 
 let driveContextHeaderProvider: ExtraHeaderProvider | null = null;
 let driveForceRefreshHandler: ForceRefreshHandler | null = null;
+let driveAuthRequiredHandler: (() => void) | null = null;
 let driveContextProviderPriority: DriveContextProviderPriority | null = null;
 let inFlightForceRefresh: Promise<boolean> | null = null;
+
+let currentGatewayAuthMode: GatewayAuthMode | null = null;
+let apiAuthTokenProvider: ApiAuthTokenProvider | null = null;
+let apiAuthFailureHandler: ((reason: ApiAuthFailureReason) => void) | null = null;
+let apiAuthForbiddenHandler: ((message: string) => void) | null = null;
+let inFlightApiAuthRefresh: Promise<string | null> | null = null;
+let lastRefreshedApiToken: string | null = null;
+let apiAuthRefreshGeneration = 0;
+
+export function setGatewayAuthMode(mode: GatewayAuthMode | null): void {
+  currentGatewayAuthMode = mode;
+}
+
+export function getGatewayAuthMode(): GatewayAuthMode | null {
+  return currentGatewayAuthMode;
+}
+
+export function resetApiAuthRefreshCache(): void {
+  lastRefreshedApiToken = null;
+  inFlightApiAuthRefresh = null;
+  apiAuthRefreshGeneration += 1;
+}
+
+export function registerApiAuthProvider(
+  provider: ApiAuthTokenProvider | ApiAuthProviderRegistration | null,
+): void {
+  if (!provider) {
+    apiAuthTokenProvider = null;
+    apiAuthFailureHandler = null;
+    apiAuthForbiddenHandler = null;
+    resetApiAuthRefreshCache();
+    return;
+  }
+  if (typeof provider === "function") {
+    apiAuthTokenProvider = provider;
+    apiAuthFailureHandler = null;
+    apiAuthForbiddenHandler = null;
+    return;
+  }
+  apiAuthTokenProvider = provider.getToken;
+  apiAuthFailureHandler = provider.onAuthFailure ?? null;
+  apiAuthForbiddenHandler = provider.onForbidden ?? null;
+}
 
 function runSingleFlightForceRefresh(): Promise<boolean> {
   if (!driveForceRefreshHandler) return Promise.resolve(false);
@@ -177,12 +352,57 @@ function runSingleFlightForceRefresh(): Promise<boolean> {
   return pending;
 }
 
+async function runSingleFlightApiAuthRefresh(
+  observedGeneration: number,
+  usedToken: string | null,
+): Promise<string | null> {
+  if (!apiAuthTokenProvider) return null;
+  if (
+    apiAuthRefreshGeneration > observedGeneration &&
+    lastRefreshedApiToken &&
+    lastRefreshedApiToken !== usedToken
+  ) {
+    return lastRefreshedApiToken;
+  }
+  if (inFlightApiAuthRefresh) {
+    return inFlightApiAuthRefresh;
+  }
+  const provider = apiAuthTokenProvider;
+  const startGeneration = apiAuthRefreshGeneration;
+  const pending = (async (): Promise<string | null> => {
+    try {
+      const raw = await provider(true);
+      const nextToken = typeof raw === "string" ? raw.trim() : "";
+      if (!nextToken) {
+        return null;
+      }
+      if (apiAuthRefreshGeneration !== startGeneration) {
+        return null;
+      }
+      lastRefreshedApiToken = nextToken;
+      apiAuthRefreshGeneration += 1;
+      return nextToken;
+    } catch {
+      return null;
+    }
+  })();
+  inFlightApiAuthRefresh = pending;
+  try {
+    return await pending;
+  } finally {
+    if (inFlightApiAuthRefresh === pending) {
+      inFlightApiAuthRefresh = null;
+    }
+  }
+}
+
 export function registerDriveContextProvider(
   provider: ExtraHeaderProvider | DriveContextProviderRegistration | null,
 ): void {
   if (!provider) {
     driveContextHeaderProvider = null;
     driveForceRefreshHandler = null;
+    driveAuthRequiredHandler = null;
     driveContextProviderPriority = null;
     inFlightForceRefresh = null;
     return;
@@ -202,6 +422,7 @@ export function registerDriveContextProvider(
   }
   driveContextHeaderProvider = provider.getHeaders;
   driveForceRefreshHandler = provider.forceRefresh ?? null;
+  driveAuthRequiredHandler = provider.onAuthRequired ?? null;
   driveContextProviderPriority = nextPriority;
 }
 
@@ -216,36 +437,270 @@ export function registerDriveForceRefreshHandler(
   driveForceRefreshHandler = handler;
 }
 
-async function getAuthHeaders(): Promise<Record<string, string>> {
-  const headers: Record<string, string> = {};
-  const token = localStorage.getItem("doc-tor-api-token");
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
+export function registerDriveAuthRequiredHandler(
+  handler: (() => void) | null,
+  priority: DriveContextProviderPriority = "web",
+): void {
+  if (driveContextProviderPriority === "native" && priority !== "native") {
+    return;
   }
+  driveAuthRequiredHandler = handler;
+}
+
+function extractPathname(pathOrUrl: string): string {
+  const trimmed = pathOrUrl.trim();
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      return new URL(trimmed).pathname;
+    } catch {
+      return trimmed;
+    }
+  }
+  const withoutHash = trimmed.split("#", 1)[0] ?? trimmed;
+  const withoutQuery = withoutHash.split("?", 1)[0] ?? withoutHash;
+  if (!withoutQuery) return "/";
+  return withoutQuery.startsWith("/") ? withoutQuery : `/${withoutQuery}`;
+}
+
+function isPublicUnauthenticatedPath(pathname: string): boolean {
+  return (
+    pathname === "/health" ||
+    pathname === "/api/v1/auth/status" ||
+    pathname === "/api/v1/drive/oauth/callback"
+  );
+}
+
+function isMcpPath(pathname: string): boolean {
+  return pathname === "/mcp" || pathname.startsWith("/mcp/");
+}
+
+function isGatewayApiPath(pathname: string): boolean {
+  return (
+    pathname === "/api/v1" ||
+    (pathname.startsWith("/api/v1/") && !isPublicUnauthenticatedPath(pathname)) ||
+    pathname === "/api/v2" ||
+    pathname.startsWith("/api/v2/")
+  );
+}
+
+type BearerSource = "none" | "static_api_token" | "firebase_id_token";
+
+interface BuiltAuthHeaders {
+  headers: Record<string, string>;
+  bearerSource: BearerSource;
+  bearerToken: string | null;
+}
+
+async function resolveFirebaseBearerToken(): Promise<string> {
+  if (!apiAuthTokenProvider) return "";
+  try {
+    const raw = await apiAuthTokenProvider(false);
+    return typeof raw === "string" ? raw.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+async function buildAuthHeaders(
+  pathname: string,
+  overrideGatewayBearer?: string,
+): Promise<BuiltAuthHeaders> {
+  if (isPublicUnauthenticatedPath(pathname)) {
+    return { headers: {}, bearerSource: "none", bearerToken: null };
+  }
+
+  const headers: Record<string, string> = {};
+  let bearerSource: BearerSource = "none";
+  let bearerToken: string | null = null;
+
+  if (isMcpPath(pathname)) {
+    // MCP 边界严格独立，严禁注入 Firebase ID Token
+    const staticToken = getApiToken();
+    if (staticToken) {
+      headers.Authorization = `Bearer ${staticToken}`;
+      bearerSource = "static_api_token";
+      bearerToken = staticToken;
+    }
+  } else if (isGatewayApiPath(pathname) || !isPublicUnauthenticatedPath(pathname)) {
+    if (overrideGatewayBearer) {
+      headers.Authorization = `Bearer ${overrideGatewayBearer}`;
+      bearerSource = "firebase_id_token";
+      bearerToken = overrideGatewayBearer;
+    } else if (currentGatewayAuthMode === "firebase_id_token") {
+      const fbToken = await resolveFirebaseBearerToken();
+      if (fbToken) {
+        headers.Authorization = `Bearer ${fbToken}`;
+        bearerSource = "firebase_id_token";
+        bearerToken = fbToken;
+      }
+    } else if (currentGatewayAuthMode === "api_token") {
+      const staticToken = getApiToken();
+      if (staticToken) {
+        headers.Authorization = `Bearer ${staticToken}`;
+        bearerSource = "static_api_token";
+        bearerToken = staticToken;
+      }
+    } else if (currentGatewayAuthMode === "open_local") {
+      // 本地免鉴权模式不注入 Firebase ID Token
+    } else {
+      const fbToken = await resolveFirebaseBearerToken();
+      if (fbToken) {
+        headers.Authorization = `Bearer ${fbToken}`;
+        bearerSource = "firebase_id_token";
+        bearerToken = fbToken;
+      } else {
+        const staticToken = getApiToken();
+        if (staticToken) {
+          headers.Authorization = `Bearer ${staticToken}`;
+          bearerSource = "static_api_token";
+          bearerToken = staticToken;
+        }
+      }
+    }
+  }
+
   if (driveContextHeaderProvider) {
     const extra = await driveContextHeaderProvider();
     for (const [k, v] of Object.entries(extra)) {
       if (v) headers[k] = v;
     }
   }
-  return headers;
+
+  return { headers, bearerSource, bearerToken };
+}
+
+async function readAuthErrorCode(res: Response): Promise<string> {
+  const headerCode = res.headers.get(AUTH_ERROR_HEADER)?.trim().toLowerCase();
+  if (headerCode) return headerCode;
+  const contentType = res.headers.get("content-type") ?? "";
+  if (!contentType.includes("application/json") || typeof res.clone !== "function") {
+    return "";
+  }
+  try {
+    const errJson = (await res.clone().json()) as { detail?: unknown; code?: unknown };
+    const detailCode = extractErrorCode(errJson?.detail);
+    if (detailCode) return detailCode.toLowerCase();
+    if (typeof errJson?.code === "string" && errJson.code.trim()) {
+      return errJson.code.trim().toLowerCase();
+    }
+  } catch {
+    // 忽略异常响应体解析错误
+  }
+  return "";
 }
 
 async function fetchWithAuthRetry(
+  path: string,
   url: string,
   initFactory: (authHeaders: Record<string, string>) => RequestInit,
 ): Promise<Response> {
-  const initialHeaders = await getAuthHeaders();
-  const firstRes = await fetch(url, initFactory(initialHeaders));
-  if (firstRes.status !== 401 || !driveForceRefreshHandler) {
+  const pathname = extractPathname(path);
+  if (isPublicUnauthenticatedPath(pathname)) {
+    return fetch(url, initFactory({}));
+  }
+
+  const apiAuthGenBefore = apiAuthRefreshGeneration;
+  const initial = await buildAuthHeaders(pathname);
+  const firstRes = await fetch(url, initFactory(initial.headers));
+
+  if (isMcpPath(pathname)) {
+    return firstRes;
+  }
+
+  if (firstRes.status === 403) {
+    const code = await readAuthErrorCode(firstRes);
+    if (code === AUTH_ERROR_CODES.firebaseUserForbidden) {
+      apiAuthForbiddenHandler?.(GATEWAY_FORBIDDEN_MESSAGE_ZH);
+    }
+    return firstRes;
+  }
+
+  if (firstRes.status !== 401) {
+    return firstRes;
+  }
+
+  const authCode = await readAuthErrorCode(firstRes);
+
+  // Google Drive 授权失效：严禁触发 Firebase ID Token 刷新
+  if (authCode === AUTH_ERROR_CODES.driveAuthRequired) {
+    if (!driveForceRefreshHandler) {
+      driveAuthRequiredHandler?.();
+      return firstRes;
+    }
+    const refreshed = await runSingleFlightForceRefresh();
+    if (!refreshed) {
+      driveAuthRequiredHandler?.();
+      return firstRes;
+    }
+    const retryDrive = await buildAuthHeaders(pathname);
+    const retryRes = await fetch(url, initFactory(retryDrive.headers));
+    if (retryRes.status === 401) {
+      const retryCode = await readAuthErrorCode(retryRes);
+      if (retryCode === AUTH_ERROR_CODES.driveAuthRequired || !retryCode) {
+        driveAuthRequiredHandler?.();
+      }
+    }
+    return retryRes;
+  }
+
+  // Firebase ID Token 失效或 firebase_id_token 模式缺失/失效：单飞强制刷新并至多重试 1 次
+  const shouldRefreshFirebase =
+    Boolean(apiAuthTokenProvider) &&
+    (authCode === AUTH_ERROR_CODES.firebaseTokenExpired ||
+      (authCode === AUTH_ERROR_CODES.apiAuthRequired &&
+        (currentGatewayAuthMode === "firebase_id_token" ||
+          initial.bearerSource === "firebase_id_token")));
+
+  if (shouldRefreshFirebase) {
+    const refreshedToken = await runSingleFlightApiAuthRefresh(
+      apiAuthGenBefore,
+      initial.bearerToken,
+    );
+    if (!refreshedToken) {
+      apiAuthFailureHandler?.("refresh_failed");
+      return firstRes;
+    }
+    const retryAuth = await buildAuthHeaders(pathname, refreshedToken);
+    const retryRes = await fetch(url, initFactory(retryAuth.headers));
+    if (retryRes.status === 403) {
+      const retryCode = await readAuthErrorCode(retryRes);
+      if (retryCode === AUTH_ERROR_CODES.firebaseUserForbidden) {
+        apiAuthForbiddenHandler?.(GATEWAY_FORBIDDEN_MESSAGE_ZH);
+      }
+    } else if (retryRes.status === 401) {
+      const retryCode = await readAuthErrorCode(retryRes);
+      if (retryCode === AUTH_ERROR_CODES.driveAuthRequired) {
+        driveAuthRequiredHandler?.();
+      } else {
+        lastRefreshedApiToken = null;
+        apiAuthFailureHandler?.("reauth_required");
+      }
+    }
+    return retryRes;
+  }
+
+  if (
+    authCode === AUTH_ERROR_CODES.apiAuthRequired ||
+    authCode === AUTH_ERROR_CODES.firebaseTokenExpired
+  ) {
+    apiAuthFailureHandler?.(
+      authCode === AUTH_ERROR_CODES.firebaseTokenExpired
+        ? "reauth_required"
+        : "api_auth_required",
+    );
+    return firstRes;
+  }
+
+  // 兼容未携带标准 X-DocTor-Auth-Error 与错误码的既有 Drive 401 响应
+  if (!driveForceRefreshHandler) {
     return firstRes;
   }
   const refreshed = await runSingleFlightForceRefresh();
   if (!refreshed) {
     return firstRes;
   }
-  const retryHeaders = await getAuthHeaders();
-  return fetch(url, initFactory(retryHeaders));
+  const retryHeaders = await buildAuthHeaders(pathname);
+  return fetch(url, initFactory(retryHeaders.headers));
 }
 
 function formatErrorDetail(detail: unknown): string | null {
@@ -303,10 +758,28 @@ function extractErrorCode(detail: unknown): string | undefined {
   return undefined;
 }
 
+function mapGatewayAuthErrorMessage(
+  status: number,
+  code: string | undefined,
+): string | null {
+  const normalized = code?.trim().toLowerCase() ?? "";
+  if (status === 403 && normalized === AUTH_ERROR_CODES.firebaseUserForbidden) {
+    return GATEWAY_FORBIDDEN_MESSAGE_ZH;
+  }
+  if (status === 401 && normalized === AUTH_ERROR_CODES.firebaseTokenExpired) {
+    return GATEWAY_REAUTH_MESSAGE_ZH;
+  }
+  if (status === 401 && normalized === AUTH_ERROR_CODES.apiAuthRequired) {
+    return GATEWAY_API_AUTH_REQUIRED_MESSAGE_ZH;
+  }
+  return null;
+}
+
 async function extractErrorInfo(
   res: Response,
 ): Promise<{ message: string; code?: string; detail?: unknown }> {
   const fallback = `HTTP ${res.status}`;
+  const headerCode = res.headers.get(AUTH_ERROR_HEADER)?.trim() || undefined;
   const contentType = res.headers.get("content-type") ?? "";
   if (contentType.includes("application/json")) {
     try {
@@ -315,32 +788,46 @@ async function extractErrorInfo(
       const formatted = formatErrorDetail(detail) ?? formatErrorDetail(errJson?.message);
       const code =
         extractErrorCode(detail) ??
-        (typeof errJson?.code === "string" && errJson.code.trim() ? errJson.code.trim() : undefined);
+        (typeof errJson?.code === "string" && errJson.code.trim() ? errJson.code.trim() : undefined) ??
+        headerCode;
+      const mapped = mapGatewayAuthErrorMessage(res.status, code);
+      if (mapped) return { message: mapped, code, detail };
       if (formatted) return { message: formatted, code, detail };
+      return { message: fallback, code, detail };
     } catch {
-      // Fallback to status string
+      const mapped = mapGatewayAuthErrorMessage(res.status, headerCode);
+      return { message: mapped ?? fallback, code: headerCode };
     }
-    return { message: fallback };
   }
 
   try {
     const text = (await res.text()).trim();
-    if (!text) return { message: fallback };
+    if (!text) {
+      const mapped = mapGatewayAuthErrorMessage(res.status, headerCode);
+      return { message: mapped ?? fallback, code: headerCode };
+    }
     try {
       const errJson = JSON.parse(text) as { detail?: unknown; message?: unknown; code?: unknown };
       const detail = errJson?.detail;
       const formatted = formatErrorDetail(detail) ?? formatErrorDetail(errJson?.message);
       const code =
         extractErrorCode(detail) ??
-        (typeof errJson?.code === "string" && errJson.code.trim() ? errJson.code.trim() : undefined);
+        (typeof errJson?.code === "string" && errJson.code.trim() ? errJson.code.trim() : undefined) ??
+        headerCode;
+      const mapped = mapGatewayAuthErrorMessage(res.status, code);
+      if (mapped) return { message: mapped, code, detail };
       if (formatted) return { message: formatted, code, detail };
+      return { message: fallback, code, detail };
     } catch {
-      if (!text.startsWith("<")) return { message: text.slice(0, 300) };
+      const mapped = mapGatewayAuthErrorMessage(res.status, headerCode);
+      if (mapped) return { message: mapped, code: headerCode };
+      if (!text.startsWith("<")) return { message: text.slice(0, 300), code: headerCode };
     }
   } catch {
     // Fallback to status string
   }
-  return { message: fallback };
+  const mapped = mapGatewayAuthErrorMessage(res.status, headerCode);
+  return { message: mapped ?? fallback, code: headerCode };
 }
 
 function parseContentDispositionFilename(header: string | null): string | null {
@@ -369,7 +856,7 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
     payload = JSON.stringify(options.body);
   }
 
-  const res = await fetchWithAuthRetry(url, (authHeaders) => {
+  const res = await fetchWithAuthRetry(path, url, (authHeaders) => {
     const headers: Record<string, string> = {
       ...authHeaders,
       ...(options.headers ?? {}),
@@ -428,7 +915,7 @@ export async function apiDownloadBlob(
   options?: DownloadBlobOptions,
 ): Promise<void | BlobFetchResult> {
   const url = buildUrl(path, params);
-  const res = await fetchWithAuthRetry(url, (authHeaders) => ({
+  const res = await fetchWithAuthRetry(path, url, (authHeaders) => ({
     method: "GET",
     headers: {
       ...authHeaders,
@@ -474,7 +961,7 @@ export async function apiFetchText(
   params?: RequestOptions["params"],
 ): Promise<TextFetchResult> {
   const url = buildUrl(path, params);
-  const res = await fetchWithAuthRetry(url, (authHeaders) => ({
+  const res = await fetchWithAuthRetry(path, url, (authHeaders) => ({
     method: "GET",
     headers: {
       ...authHeaders,
@@ -505,7 +992,7 @@ export async function apiStreamSse(
   signal?: AbortSignal,
 ): Promise<void> {
   const url = resolveApiUrl(path);
-  const res = await fetchWithAuthRetry(url, (authHeaders) => ({
+  const res = await fetchWithAuthRetry(path, url, (authHeaders) => ({
     method: "POST",
     headers: {
       "Content-Type": "application/json",
