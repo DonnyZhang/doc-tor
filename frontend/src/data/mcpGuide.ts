@@ -20,6 +20,44 @@ export interface McpExampleDoc {
   args: Record<string, unknown>;
 }
 
+export interface McpAuthBoundaryItem {
+  id: string;
+  labelZh: string;
+  labelEn: string;
+  detailZh: string;
+  detailEn: string;
+}
+
+export const MCP_AUTH_BOUNDARY_ITEMS: McpAuthBoundaryItem[] = [
+  {
+    id: "isolated-boundary",
+    labelZh: "独立鉴权边界",
+    labelEn: "Isolated Auth Boundary",
+    detailZh:
+      "/mcp 端点不接受 Firebase ID Token（浏览器 Google 登录凭证），避免业务端与外部 Agent 凭据混用。",
+    detailEn:
+      "/mcp strictly rejects Firebase ID tokens so browser sign-in sessions and external agent credentials remain isolated.",
+  },
+  {
+    id: "oauth-admin-token",
+    labelZh: "云端 MCP OAuth 2.1",
+    labelEn: "Cloud MCP OAuth 2.1",
+    detailZh:
+      "在 Cloud Run 启用 MCP OAuth 2.1 时，必须显式独立配置 DOC_TOR_MCP_OAUTH_ADMIN_TOKEN=<MCP_OAUTH_ADMIN_TOKEN> 与 DOC_TOR_MCP_OAUTH_PUBLIC_BASE_URL=https://<YOUR_DOMAIN>。",
+    detailEn:
+      "When enabling MCP OAuth 2.1 on Cloud Run, explicitly configure DOC_TOR_MCP_OAUTH_ADMIN_TOKEN=<MCP_OAUTH_ADMIN_TOKEN> and DOC_TOR_MCP_OAUTH_PUBLIC_BASE_URL=https://<YOUR_DOMAIN>.",
+  },
+  {
+    id: "static-token",
+    labelZh: "静态令牌接入",
+    labelEn: "Static API Token",
+    detailZh:
+      "未启用 MCP OAuth 时，远程代理需携带独立配置的 DOC_TOR_API_TOKEN=<DOC_TOR_API_TOKEN>。",
+    detailEn:
+      "When MCP OAuth is disabled, remote agents must present DOC_TOR_API_TOKEN=<DOC_TOR_API_TOKEN>.",
+  },
+];
+
 export const MCP_TOOLS_CATALOG: McpToolDoc[] = [
   {
     name: "ontology_query_domains",
@@ -253,7 +291,7 @@ export function buildStdioConfig(): string {
       mcpServers: {
         "doc-tor-ontology": {
           command: "uv",
-          args: ["run", "doc-tor", "mcp", "--data-dir", "/path/to/.doc-tor"],
+          args: ["run", "doc-tor", "mcp", "--data-dir", "<DOC_TOR_DATA_DIR>"],
         },
       },
     },
@@ -270,7 +308,7 @@ export function buildHttpConfig(origin: string): string {
           url: `${origin}/mcp`,
           headers: {
             "Content-Type": "application/json",
-            Authorization: "Bearer <DOC_TOR_API_TOKEN>",
+            Authorization: "Bearer <MCP_ACCESS_TOKEN_OR_DOC_TOR_API_TOKEN>",
             "X-DocTor-Drive-Token": "<OPTIONAL_GOOGLE_DRIVE_OAUTH_TOKEN>",
             "X-DocTor-Drive-Folder-Id": "<OPTIONAL_USER_DRIVE_FOLDER_ID>",
           },
@@ -286,6 +324,7 @@ export function buildCurlSnippet(origin: string): string {
   return [
     `curl -sS -X POST ${origin}/mcp \\`,
     `  -H 'Content-Type: application/json' \\`,
+    `  -H 'Authorization: Bearer <MCP_ACCESS_TOKEN_OR_DOC_TOR_API_TOKEN>' \\`,
     `  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'`,
   ].join("\n");
 }

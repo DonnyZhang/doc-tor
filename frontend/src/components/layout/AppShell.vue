@@ -1,15 +1,18 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import AccountMenuTrigger from "@/components/auth/AccountMenuTrigger.vue";
 import AccountStorageDrawer from "@/components/auth/AccountStorageDrawer.vue";
 import DriveOnboardingDrawer from "@/components/auth/DriveOnboardingDrawer.vue";
 import DocumentIngestDrawer from "@/components/documents/DocumentIngestDrawer.vue";
 import GlobalSearchDrawer from "@/components/layout/GlobalSearchDrawer.vue";
+import FluentBadge from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
 import FluentToastHost from "@/components/ui/FluentToastHost.vue";
+import { useAsyncAction } from "@/composables/useAsyncAction";
 import { useI18n } from "@/composables/useI18n";
 import { useShareIngest } from "@/composables/useShareIngest";
+import { useToast } from "@/composables/useToast";
 import { useAppStore } from "@/stores/app";
 import { useAuthStore } from "@/stores/auth";
 import { useConversationsStore } from "@/stores/conversations";
@@ -17,24 +20,42 @@ import { useDocumentsStore } from "@/stores/documents";
 import { useDriveStore } from "@/stores/drive";
 import { useOntologyStore } from "@/stores/ontology";
 import { useWikiStore } from "@/stores/wiki";
-import { hasConfiguredCloudApiBaseUrl } from "@/tauri/config";
-import { getCloudServiceUnconfiguredMessage } from "@/tauri/messages";
+import {
+  hasConfiguredAndroidOAuthClientId,
+  hasConfiguredCloudApiBaseUrl,
+} from "@/tauri/config";
+import {
+  getAndroidOAuthConfigMissingMessage,
+  getCloudServiceUnconfiguredMessage,
+} from "@/tauri/messages";
 import { isTauriRuntime } from "@/utils/runtime";
 
 const route = useRoute();
 const router = useRouter();
 const { pick, t } = useI18n();
+const toast = useToast();
 const inTauri = isTauriRuntime();
 const cloudApiConfigured = ref(hasConfiguredCloudApiBaseUrl());
+const gateUid = useId();
+const gateHeadingId = `f-auth-gate-title-${gateUid}`;
+const gateTokenInputId = `f-auth-gate-token-${gateUid}`;
+const gateTokenInput = ref("");
+const gateTokenVisible = ref(false);
+const gateNativeOAuthConfigured = computed(() =>
+  inTauri ? hasConfiguredAndroidOAuthClientId() && authStore.isTauriOAuthConfigured : true,
+);
 
 const appStore = useAppStore();
 const authStore = useAuthStore();
+authStore.enableGatewayGate();
 const docsStore = useDocumentsStore();
 const driveStore = useDriveStore();
 const ontologyStore = useOntologyStore();
 const wikiStore = useWikiStore();
 const convStore = useConversationsStore();
 const { consumeNativePendingShare } = useShareIngest();
+
+let workspaceRefreshInFlight: Promise<void> | null = null;
 
 const searchOpen = ref(false);
 const ingestOpen = ref(false);
@@ -152,6 +173,9 @@ async function refreshDriveWorkspace() {
     return;
   }
   cloudApiConfigured.value = hasConfiguredCloudApiBaseUrl();
+  if (!authStore.canAccessWorkspace) {
+    return;
+  }
   if (authStore.authReady && authStore.isDriveStorageActive) {
     try {
       await driveStore.ensureBoundFolderWatch(authStore);
@@ -166,23 +190,126 @@ async function refreshDriveWorkspace() {
   ]);
 }
 
-async function refreshWorkspace() {
+async function refreshWorkspace(): Promise<void> {
   cloudApiConfigured.value = hasConfiguredCloudApiBaseUrl();
   if (inTauri && !cloudApiConfigured.value) {
     return;
   }
-  await Promise.allSettled([
+  if (!authStore.canAccessWorkspace) {
+    return;
+  }
+  if (workspaceRefreshInFlight) {
+    return workspaceRefreshInFlight;
+  }
+  const task = Promise.allSettled([
     appStore.refreshSystem(),
     docsStore.fetchAll(),
     refreshDriveWorkspace(),
     ontologyStore.fetchAll(),
     wikiStore.fetchAll(),
     convStore.fetchAll(),
-  ]);
+  ]).then(() => undefined);
+  workspaceRefreshInFlight = task;
+  try {
+    await task;
+  } finally {
+    if (workspaceRefreshInFlight === task) {
+      workspaceRefreshInFlight = null;
+    }
+  }
+}
+
+async function bootstrapWorkspace() {
+  cloudApiConfigured.value = hasConfiguredCloudApiBaseUrl();
+  if (inTauri && !cloudApiConfigured.value) {
+    return;
+  }
+  const wasAllowed = authStore.canAccessWorkspace;
+  await authStore.probeAuthStatus();
+  if (wasAllowed && authStore.canAccessWorkspace) {
+    void refreshWorkspace();
+    if (inTauri) {
+      void consumeNativePendingShare();
+    }
+  }
+}
+
+async function handleAccountSynced() {
+  cloudApiConfigured.value = hasConfiguredCloudApiBaseUrl();
+  if (inTauri && !cloudApiConfigured.value) {
+    return;
+  }
+  if (!authStore.authStatusLoaded && !authStore.authStatusFailed && !authStore.authStatusLoading) {
+    await authStore.probeAuthStatus();
+  }
+  if (authStore.canAccessWorkspace) {
+    void refreshWorkspace();
+  }
+}
+
+function openSearch(): void {
+  if (!authStore.canAccessWorkspace) return;
+  searchOpen.value = true;
+}
+
+function openIngest(): void {
+  if (!authStore.canAccessWorkspace) return;
+  ingestOpen.value = true;
+}
+
+const gateSignInAction = useAsyncAction(async () => {
+  const ok = await authStore.signInWithGoogle("drive");
+  if (ok) {
+    toast.success(
+      pick(
+        `已登录：${authStore.user?.displayName || authStore.user?.email || "Google"}`,
+        `Signed in as ${authStore.user?.displayName || authStore.user?.email || "Google"}`,
+      ),
+    );
+  } else if (authStore.authError) {
+    toast.warning(authStore.authError);
+  }
+});
+
+const gateSwitchAccountAction = useAsyncAction(async () => {
+  const ok = await authStore.switchAccount();
+  if (ok) {
+    toast.success(
+      pick(
+        `已切换账号：${authStore.user?.email || authStore.user?.displayName || "Google"}`,
+        `Switched account to ${authStore.user?.email || authStore.user?.displayName || "Google"}`,
+      ),
+    );
+  } else if (authStore.authError) {
+    toast.warning(authStore.authError);
+  }
+});
+
+const gateSignOutAction = useAsyncAction(async () => {
+  await authStore.signOutUser();
+  toast.success(pick("已退出当前 Google 账号", "Signed out."));
+});
+
+const gateRetryProbeAction = useAsyncAction(async () => {
+  await authStore.probeAuthStatus();
+});
+
+function handleGateSaveApiToken() {
+  const ok = authStore.saveApiToken(gateTokenInput.value);
+  if (!ok) {
+    toast.warning(
+      pick("请输入有效的接口访问令牌", "Please enter a valid API access token."),
+    );
+    return;
+  }
+  gateTokenInput.value = "";
+  gateTokenVisible.value = false;
+  toast.success(pick("已保存接口访问令牌", "API access token saved."));
 }
 
 function onGlobalKeydown(e: KeyboardEvent) {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+    if (!authStore.canAccessWorkspace) return;
     e.preventDefault();
     searchOpen.value = true;
     return;
@@ -200,14 +327,35 @@ watch(
 );
 
 watch(
+  [() => authStore.canAccessWorkspace, () => authStore.authMode],
+  ([allowed, nextMode], [prevAllowed, prevMode]) => {
+    if (!allowed) {
+      searchOpen.value = false;
+      ingestOpen.value = false;
+    }
+    if (allowed || nextMode !== prevMode) {
+      gateTokenInput.value = "";
+      gateTokenVisible.value = false;
+    }
+    if (allowed && !prevAllowed) {
+      void refreshWorkspace();
+      if (inTauri) {
+        void consumeNativePendingShare();
+      }
+    }
+  },
+);
+
+watch(
   () => [
+    authStore.canAccessWorkspace,
     authStore.authReady,
     authStore.storageProfile?.driveFolderId ?? "",
     authStore.storageProfile?.driveStorageEnabled ?? true,
     authStore.hasValidDriveToken,
   ] as const,
-  ([ready, folderId, enabled]) => {
-    if (ready && folderId && enabled) {
+  ([canAccess, ready, folderId, enabled]) => {
+    if (canAccess && ready && folderId && enabled) {
       void refreshDriveWorkspace();
     }
   },
@@ -220,13 +368,7 @@ onMounted(() => {
     mobileMediaQuery.addEventListener("change", syncMobileViewport);
   }
   authStore.init();
-  cloudApiConfigured.value = hasConfiguredCloudApiBaseUrl();
-  if (!inTauri || cloudApiConfigured.value) {
-    void refreshWorkspace();
-  }
-  if (inTauri) {
-    void consumeNativePendingShare();
-  }
+  void bootstrapWorkspace();
   window.addEventListener("keydown", onGlobalKeydown);
 });
 
@@ -253,7 +395,12 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- Desktop centered search bar -->
-      <button type="button" class="f-search-trigger f-desktop-only" @click="searchOpen = true">
+      <button
+        type="button"
+        class="f-search-trigger f-desktop-only"
+        :disabled="!authStore.canAccessWorkspace"
+        @click="openSearch"
+      >
         <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
           <circle cx="9" cy="9" r="6" />
           <path d="M13.5 13.5L17.5 17.5" stroke-linecap="round" />
@@ -267,8 +414,9 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="f-mobile-icon-btn"
+          :disabled="!authStore.canAccessWorkspace"
           :aria-label="pick('全局搜索', 'Search')"
-          @click="searchOpen = true"
+          @click="openSearch"
         >
           <svg width="19" height="19" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
             <circle cx="9" cy="9" r="6" />
@@ -279,8 +427,9 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="f-mobile-icon-btn is-accent"
+          :disabled="!authStore.canAccessWorkspace"
           :aria-label="pick('添加文档', 'Add Document')"
-          @click="ingestOpen = true"
+          @click="openIngest"
         >
           <svg width="19" height="19" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
             <path d="M10 4v12M4 10h12" stroke-linecap="round" />
@@ -288,7 +437,13 @@ onBeforeUnmount(() => {
         </button>
 
         <!-- Desktop utility controls -->
-        <FluentButton class="f-desktop-only" appearance="secondary" size="sm" @click="ingestOpen = true">
+        <FluentButton
+          class="f-desktop-only"
+          appearance="secondary"
+          size="sm"
+          :disabled="!authStore.canAccessWorkspace"
+          @click="openIngest"
+        >
           + {{ t("add_cta") }}
         </FluentButton>
         <FluentButton
@@ -431,7 +586,232 @@ onBeforeUnmount(() => {
               {{ pick("前往配置", "Configure") }}
             </FluentButton>
           </section>
-          <slot />
+          <section
+            v-if="(!inTauri || cloudApiConfigured) && authStore.isGatewayChecking"
+            class="f-auth-gate f-auth-gate-loading"
+            role="status"
+            aria-live="polite"
+          >
+            <h1 class="f-auth-gate-title">
+              {{ pick("正在确认服务端鉴权状态", "Checking server authentication status") }}
+            </h1>
+            <p class="f-auth-gate-desc">
+              {{ pick("完成身份核验前暂不加载工作台数据，请稍候。", "Workspace requests are paused until authentication status is verified.") }}
+            </p>
+          </section>
+
+          <section
+            v-else-if="(!inTauri || cloudApiConfigured) && authStore.isGatewayBlocked"
+            class="f-auth-gate"
+            data-testid="auth-gateway-gate"
+            :aria-labelledby="gateHeadingId"
+          >
+            <template v-if="authStore.authStatusFailed">
+              <div class="f-auth-gate-head">
+                <FluentBadge tone="danger">
+                  {{ pick("探测失败", "Probe Failed") }}
+                </FluentBadge>
+                <h1 :id="gateHeadingId" class="f-auth-gate-title">
+                  {{ pick("无法确认服务端鉴权状态", "Unable to verify server authentication status") }}
+                </h1>
+              </div>
+              <p class="f-auth-gate-desc" role="alert">
+                {{
+                  authStore.authStatusError ||
+                    pick(
+                      "未能获取服务端鉴权状态，请检查网络连接与服务地址配置。",
+                      "Unable to reach the server authentication status endpoint. Check your network and service URL.",
+                    )
+                }}
+              </p>
+              <div class="f-auth-gate-actions">
+                <FluentButton
+                  type="button"
+                  appearance="primary"
+                  :loading="gateRetryProbeAction.loading.value"
+                  @click="gateRetryProbeAction.run()"
+                >
+                  {{ pick("重新探测", "Retry Status Check") }}
+                </FluentButton>
+                <FluentButton
+                  type="button"
+                  appearance="secondary"
+                  @click="authStore.accountDrawerOpen = true"
+                >
+                  {{ pick("检查云端服务地址与账号设置", "Check Cloud Service & Account Settings") }}
+                </FluentButton>
+              </div>
+            </template>
+
+            <template v-else-if="authStore.isGatewayForbidden">
+              <div class="f-auth-gate-head">
+                <FluentBadge tone="danger">
+                  {{ pick("访问受限", "Access Denied") }}
+                </FluentBadge>
+                <h1 :id="gateHeadingId" class="f-auth-gate-title">
+                  {{ pick("当前账号无权访问此实例", "This account is not authorized") }}
+                </h1>
+              </div>
+              <p class="f-auth-gate-desc" role="alert">
+                {{
+                  authStore.gatewayForbiddenMessage ||
+                    pick(
+                      "当前 Google 账号邮箱未通过验证，或不在本实例允许访问的白名单内，请切换授权账号后重试。",
+                      "This Google account email is either unverified or not in the allowlist for this instance.",
+                    )
+                }}
+              </p>
+              <p v-if="authStore.user?.email" class="f-auth-gate-account">
+                {{ pick("当前登录账号：", "Current account: ") }}<strong>{{ authStore.user.email }}</strong>
+              </p>
+              <div class="f-auth-gate-actions">
+                <FluentButton
+                  type="button"
+                  appearance="primary"
+                  :loading="gateSwitchAccountAction.loading.value"
+                  @click="gateSwitchAccountAction.run()"
+                >
+                  {{ pick("切换 Google 账号", "Switch Google Account") }}
+                </FluentButton>
+                <FluentButton
+                  type="button"
+                  appearance="secondary"
+                  :loading="gateSignOutAction.loading.value"
+                  @click="gateSignOutAction.run()"
+                >
+                  {{ pick("退出当前账号", "Sign Out") }}
+                </FluentButton>
+              </div>
+            </template>
+
+            <template v-else>
+              <div class="f-auth-gate-head">
+                <FluentBadge tone="warning">
+                  {{
+                    authStore.gatewayReauthRequired
+                      ? pick("会话已失效", "Session Expired")
+                      : pick("需要身份验证", "Authentication Required")
+                  }}
+                </FluentBadge>
+                <h1 :id="gateHeadingId" class="f-auth-gate-title">
+                  {{ pick("请先完成身份验证", "Sign in to continue") }}
+                </h1>
+              </div>
+              <p class="f-auth-gate-desc">
+                {{
+                  pick(
+                    "当前服务端已开启访问鉴权。完成身份认证后，工作台将自动恢复并加载您的知识库数据。",
+                    "Authentication is enabled on this server. Workspace data will load automatically after you sign in.",
+                  )
+                }}
+              </p>
+
+              <p
+                v-if="authStore.gatewayAuthError"
+                class="f-auth-gate-error"
+                role="alert"
+              >
+                {{ authStore.gatewayAuthError }}
+              </p>
+
+              <div v-if="authStore.supportsFirebaseAuth" class="f-auth-gate-block">
+                <p v-if="inTauri && !gateNativeOAuthConfigured" class="f-auth-gate-note">
+                  {{ getAndroidOAuthConfigMissingMessage(pick) }}
+                </p>
+                <div class="f-auth-gate-actions">
+                  <FluentButton
+                    v-if="!inTauri || gateNativeOAuthConfigured"
+                    type="button"
+                    appearance="primary"
+                    :loading="gateSignInAction.loading.value"
+                    @click="gateSignInAction.run()"
+                  >
+                    {{ pick("使用 Google 账号登录", "Sign in with Google") }}
+                  </FluentButton>
+                  <FluentButton
+                    v-if="inTauri && !gateNativeOAuthConfigured"
+                    type="button"
+                    appearance="secondary"
+                    @click="authStore.accountDrawerOpen = true"
+                  >
+                    {{ pick("打开账号与服务设置", "Open Settings") }}
+                  </FluentButton>
+                </div>
+                <a
+                  v-if="authStore.popupFallbackUrl"
+                  :href="authStore.popupFallbackUrl"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="f-auth-gate-link"
+                >
+                  {{ pick("在新浏览器标签页打开并登录", "Open in Browser to Sign In") }}
+                </a>
+              </div>
+
+              <form
+                v-if="authStore.supportsApiTokenAuth"
+                class="f-auth-gate-form"
+                @submit.prevent="handleGateSaveApiToken"
+              >
+                <label class="f-label" :for="gateTokenInputId">
+                  {{ pick("接口访问令牌", "API Access Token") }}
+                </label>
+                <div class="f-auth-gate-token-row">
+                  <input
+                    :id="gateTokenInputId"
+                    v-model="gateTokenInput"
+                    name="api_token"
+                    class="f-input f-auth-gate-token-input"
+                    :type="gateTokenVisible ? 'text' : 'password'"
+                    autocomplete="current-password"
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                    enterkeyhint="done"
+                    required
+                    :placeholder="pick('请输入服务端配置的接口访问令牌', 'Enter the server API access token')"
+                  />
+                  <FluentButton
+                    type="button"
+                    appearance="subtle"
+                    size="sm"
+                    :aria-pressed="gateTokenVisible"
+                    @click="gateTokenVisible = !gateTokenVisible"
+                  >
+                    {{ gateTokenVisible ? pick("隐藏", "Hide") : pick("显示", "Show") }}
+                  </FluentButton>
+                </div>
+                <div class="f-auth-gate-actions">
+                  <FluentButton type="submit" appearance="primary">
+                    {{ pick("保存令牌并进入工作台", "Save Token & Continue") }}
+                  </FluentButton>
+                </div>
+              </form>
+
+              <div class="f-auth-gate-footer">
+                <FluentButton
+                  type="button"
+                  appearance="subtle"
+                  size="sm"
+                  @click="authStore.accountDrawerOpen = true"
+                >
+                  {{ pick("检查云端服务地址与账号设置", "Check Cloud Service & Account Settings") }}
+                </FluentButton>
+                <FluentButton
+                  v-if="authStore.authStatusError"
+                  type="button"
+                  appearance="subtle"
+                  size="sm"
+                  :loading="gateRetryProbeAction.loading.value"
+                  @click="gateRetryProbeAction.run()"
+                >
+                  {{ pick("重新探测", "Retry Status Check") }}
+                </FluentButton>
+              </div>
+            </template>
+          </section>
+
+          <slot v-else-if="(!inTauri || cloudApiConfigured) && authStore.canAccessWorkspace" />
         </div>
       </main>
     </div>
@@ -628,7 +1008,7 @@ onBeforeUnmount(() => {
     />
     <GlobalSearchDrawer v-model:open="searchOpen" />
     <DriveOnboardingDrawer @configured="refreshWorkspace" />
-    <AccountStorageDrawer @synced="refreshWorkspace" />
+    <AccountStorageDrawer @synced="handleAccountSynced" />
     <FluentToastHost />
   </div>
 </template>
@@ -653,6 +1033,105 @@ onBeforeUnmount(() => {
   font-size: var(--font-size-200);
   line-height: 1.5;
   color: var(--color-neutral-foreground-1);
+}
+
+.f-auth-gate {
+  max-width: 560px;
+  margin: var(--space-xxl) auto;
+  padding: var(--space-xxl);
+  border-radius: var(--radius-xlarge);
+  border: 1px solid var(--color-neutral-stroke-2);
+  background: var(--color-neutral-background-1);
+  box-shadow: var(--shadow-8);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-l);
+}
+
+.f-auth-gate-head {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-s);
+}
+
+.f-auth-gate-title {
+  margin: 0;
+  font-size: var(--font-size-500);
+  line-height: var(--line-height-500);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-neutral-foreground-1);
+}
+
+.f-auth-gate-desc,
+.f-auth-gate-note,
+.f-auth-gate-account {
+  margin: 0;
+  font-size: var(--font-size-300);
+  line-height: 1.6;
+  color: var(--color-neutral-foreground-2);
+}
+
+.f-auth-gate-error {
+  margin: 0;
+  padding: var(--space-s) var(--space-m);
+  border-radius: var(--radius-medium);
+  border: 1px solid var(--color-status-danger-border);
+  background: var(--color-status-danger-bg);
+  color: var(--color-status-danger-fg);
+  font-size: var(--font-size-200);
+  line-height: 1.5;
+}
+
+.f-auth-gate-block,
+.f-auth-gate-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-s);
+}
+
+.f-auth-gate-token-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-s);
+  flex-wrap: wrap;
+}
+
+.f-auth-gate-token-input {
+  flex: 1 1 220px;
+  min-width: 0;
+  min-height: 44px;
+}
+
+.f-auth-gate-actions,
+.f-auth-gate-footer {
+  display: flex;
+  align-items: center;
+  gap: var(--space-s);
+  flex-wrap: wrap;
+}
+
+.f-auth-gate-footer {
+  padding-top: var(--space-s);
+  border-top: 1px solid var(--color-neutral-stroke-3);
+}
+
+.f-auth-gate-link {
+  color: var(--color-brand-foreground-link);
+  font-size: var(--font-size-200);
+  text-decoration: none;
+  font-weight: var(--font-weight-medium);
+}
+
+.f-auth-gate-link:hover {
+  text-decoration: underline;
+}
+
+@media (max-width: 640px) {
+  .f-auth-gate {
+    margin: var(--space-l) auto;
+    padding: var(--space-l);
+  }
 }
 
 .f-skip-link:focus-visible {

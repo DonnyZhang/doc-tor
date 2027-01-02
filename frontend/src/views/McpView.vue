@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
+import { ApiError, getApiBaseUrl } from "@/api/client";
 import { mcpApi, type McpInspectSummary } from "@/api/modules/mcp";
 import FluentBadge from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
@@ -13,26 +14,31 @@ import {
   buildHttpConfig,
   buildJsonRpcPayload,
   buildStdioConfig,
+  MCP_AUTH_BOUNDARY_ITEMS,
   MCP_CALL_EXAMPLES,
   MCP_RESOURCES_CATALOG,
   MCP_TOOLS_CATALOG,
   type McpExampleDoc,
 } from "@/data/mcpGuide";
+import { useAuthStore } from "@/stores/auth";
 import { copyToClipboard } from "@/utils/format";
 
 const { pick, t } = useI18n();
 const toast = useToast();
+const authStore = useAuthStore();
 
 const activeTab = ref<"connect" | "catalog" | "examples">("connect");
 const liveInfo = ref<McpInspectSummary | null>(null);
 const runningExampleId = ref("");
 const exampleOutputs = ref<Record<string, string>>({});
 
-const origin = computed(() =>
-  typeof window !== "undefined" && window.location.origin !== "null"
+const origin = computed(() => {
+  const configured = getApiBaseUrl();
+  if (configured) return configured;
+  return typeof window !== "undefined" && window.location.origin !== "null"
     ? window.location.origin
-    : "http://127.0.0.1:8000",
-);
+    : "http://127.0.0.1:8000";
+});
 const httpEndpoint = computed(() => `${origin.value}/mcp`);
 const stdioSnippet = computed(() => buildStdioConfig());
 const httpSnippet = computed(() => buildHttpConfig(origin.value));
@@ -99,15 +105,39 @@ const resourceRows = computed(() => {
   }));
 });
 
+function handleMcpAuthBoundaryError(err: unknown): boolean {
+  if (
+    err instanceof ApiError &&
+    err.status === 401 &&
+    authStore.authMode === "firebase_id_token"
+  ) {
+    toast.warning(
+      pick(
+        "当前服务端采用独立 MCP 鉴权边界，不接受浏览器 Google 登录凭证；请使用独立的 MCP OAuth 2.1 或静态接口访问令牌接入。",
+        "/mcp does not accept browser Firebase ID tokens. Configure standalone MCP OAuth 2.1 or a static API token.",
+      ),
+    );
+    return true;
+  }
+  return false;
+}
+
 const pingAction = useAsyncAction(async () => {
-  const info = await mcpApi.inspect();
-  liveInfo.value = info;
-  toast.success(
-    pick(
-      `MCP 已连通 · ${info.serverName} v${info.serverVersion}（${info.tools.length} Tools / ${info.resources.length} Resources）`,
-      `MCP online: ${info.serverName} v${info.serverVersion} (${info.tools.length} tools / ${info.resources.length} resources)`,
-    ),
-  );
+  try {
+    const info = await mcpApi.inspect();
+    liveInfo.value = info;
+    toast.success(
+      pick(
+        `MCP 已连通 · ${info.serverName} v${info.serverVersion}（${info.tools.length} Tools / ${info.resources.length} Resources）`,
+        `MCP online: ${info.serverName} v${info.serverVersion} (${info.tools.length} tools / ${info.resources.length} resources)`,
+      ),
+    );
+  } catch (err) {
+    if (handleMcpAuthBoundaryError(err)) {
+      return;
+    }
+    throw err;
+  }
 });
 
 async function copyText(text: string) {
@@ -126,6 +156,9 @@ async function runExample(ex: McpExampleDoc) {
     };
     toast.success(pick(`${ex.toolName} 执行成功`, `${ex.toolName} succeeded`));
   } catch (err) {
+    if (handleMcpAuthBoundaryError(err)) {
+      return;
+    }
     toast.error(err instanceof Error ? err.message : String(err));
   } finally {
     runningExampleId.value = "";
@@ -174,12 +207,25 @@ async function runExample(ex: McpExampleDoc) {
         </div>
         <div class="f-endpoint-item">
           <span class="f-label">Stdio CLI</span>
-          <code>doc-tor mcp --data-dir ./.doc-tor</code>
+          <code>doc-tor mcp --data-dir &lt;DOC_TOR_DATA_DIR&gt;</code>
         </div>
         <FluentButton type="button" size="sm" appearance="subtle" @click="copyText(httpEndpoint)">
           {{ pick("复制地址", "Copy URL") }}
         </FluentButton>
       </div>
+
+      <section class="f-auth-note" role="note" data-testid="mcp-auth-boundary-note">
+        <div class="f-auth-note-head">
+          <h2 class="f-section-h2">{{ pick("独立鉴权边界说明", "Independent Authentication Boundary") }}</h2>
+          <FluentBadge tone="info">{{ pick("不接受 Firebase 令牌", "No Firebase ID Token") }}</FluentBadge>
+        </div>
+        <ul class="f-auth-note-list">
+          <li v-for="item in MCP_AUTH_BOUNDARY_ITEMS" :key="item.id" class="f-auth-note-item">
+            <strong>{{ pick(item.labelZh, item.labelEn) }}：</strong>
+            <span>{{ pick(item.detailZh, item.detailEn) }}</span>
+          </li>
+        </ul>
+      </section>
 
       <div class="f-code-section">
         <div class="f-code-head">
@@ -272,6 +318,14 @@ async function runExample(ex: McpExampleDoc) {
   line-height: 1.55; overflow-x: auto; max-width: 100%;
 }
 .f-code-out { max-height: 300px; overflow-y: auto; border-inline-start: 3px solid var(--color-brand-background); }
+.f-auth-note {
+  display: flex; flex-direction: column; gap: var(--space-s);
+  padding: var(--space-m) var(--space-l); border-radius: var(--radius-xlarge);
+  border: 1px solid var(--color-status-info-bg); background: var(--color-neutral-background-2);
+}
+.f-auth-note-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-s); flex-wrap: wrap; }
+.f-auth-note-list { margin: 0; padding-inline-start: 18px; display: flex; flex-direction: column; gap: 6px; font-size: var(--font-size-200); line-height: 1.55; color: var(--color-neutral-foreground-2); }
+.f-auth-note-item { overflow-wrap: anywhere; }
 @media (max-width: 480px) {
   .f-title-row :deep(.f-badge) { white-space: normal; line-height: 1.35; text-align: left; }
 }

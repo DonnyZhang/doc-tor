@@ -15,6 +15,7 @@ import {
   isTauriRuntime,
   tauriBridge,
 } from "@/tauri/bridge";
+import { hasConfiguredCloudApiBaseUrl } from "@/tauri/config";
 import {
   formatImageSyncProgress,
   getArticleDeletedMessage,
@@ -660,7 +661,30 @@ export function useShareIngest(onIngested?: IngestedCallback) {
 
   ensureTauriAdapterInstalled();
 
+  function isBlockedByGateway(): boolean {
+    if (isTauriRuntime() && !hasConfiguredCloudApiBaseUrl()) {
+      return true;
+    }
+    if (
+      authStore.authStatusFailed ||
+      authStore.isGatewayForbidden ||
+      authStore.gatewayReauthRequired
+    ) {
+      return true;
+    }
+    if (!authStore.authGateEnforced) {
+      return false;
+    }
+    if (authStore.authStatusLoading || !authStore.authStatusLoaded) {
+      return true;
+    }
+    return !authStore.canAccessWorkspace;
+  }
+
   function refreshAllStores(): Promise<void> {
+    if (isBlockedByGateway()) {
+      return Promise.resolve();
+    }
     return refreshStoresAfterIngest(storeDeps);
   }
 
@@ -943,7 +967,7 @@ export function useShareIngest(onIngested?: IngestedCallback) {
   }
 
   async function consumeNativePendingShare(): Promise<boolean> {
-    if (!isTauriRuntime()) return false;
+    if (!isTauriRuntime() || isBlockedByGateway()) return false;
     if (nativeConsumeInFlight) {
       recheckNativeShareAfterCapture = true;
       return false;
@@ -1106,6 +1130,7 @@ export function useShareIngest(onIngested?: IngestedCallback) {
       return;
     }
     if (document.visibilityState !== "visible") return;
+    if (isBlockedByGateway()) return;
 
     if (isTauriRuntime()) {
       void consumeNativePendingShare();

@@ -5,7 +5,7 @@
  * 并统一拦截内部错误码、命令名与异常堆栈，避免向界面泄露工程术语。
  */
 
-import { ApiError } from "@/api/client";
+import { ApiError, getGatewayAuthMode } from "@/api/client";
 import { type CaptureWebviewReason, isTauriBridgeError } from "@/tauri/bridge";
 
 export type PickFn = (zh: string, en: string) => string;
@@ -114,6 +114,41 @@ export function getAuthExpiredMessage(pick: PickFn): string {
   return pick(
     "Google 账号授权已失效，请重新登录后继续保存至 Google Drive",
     "Google authorization has expired. Please sign in again to continue saving to Google Drive.",
+  );
+}
+
+export function getGatewayForbiddenMessage(pick: PickFn): string {
+  return pick(
+    "当前 Google 账号邮箱未通过验证，或不在本实例允许访问的白名单内，请切换授权账号后重试。",
+    "This Google account email is either unverified or not in the allowlist for this instance. Please switch accounts and try again.",
+  );
+}
+
+export function getGatewayReauthMessage(pick: PickFn): string {
+  return pick(
+    "当前登录会话已失效，请重新使用 Google 账号登录后继续访问。",
+    "Your sign-in session has expired. Please sign in again with Google to continue.",
+  );
+}
+
+export function getGatewayAuthRequiredMessage(pick: PickFn): string {
+  return pick(
+    "当前服务需要身份认证后方可访问，请先登录或填写有效的接口访问令牌。",
+    "Authentication is required to access this service. Please sign in or enter a valid API access token.",
+  );
+}
+
+export function getGatewayTokenInvalidMessage(pick: PickFn): string {
+  return pick(
+    "接口访问令牌无效或已过期，请重新输入有效的接口访问令牌。",
+    "The API access token is invalid or expired. Please enter a valid API access token.",
+  );
+}
+
+export function getGatewayAuthProbeErrorMessage(pick: PickFn): string {
+  return pick(
+    "未能获取服务端鉴权状态，请检查网络连接与服务地址配置。",
+    "Unable to reach the server authentication status endpoint. Check your network and service URL.",
   );
 }
 
@@ -374,7 +409,39 @@ export function mapCaptureErrorToUserMessage(
   }
 
   if (err instanceof ApiError) {
+    if (err.status === 403 && err.code?.toLowerCase() === "firebase_user_forbidden") {
+      return {
+        message: getGatewayForbiddenMessage(pick),
+        actionHint: "relogin",
+      };
+    }
     if (err.status === 401) {
+      const loweredCode = err.code?.toLowerCase() ?? "";
+      if (loweredCode === "firebase_token_expired") {
+        return {
+          message: getGatewayReauthMessage(pick),
+          actionHint: "relogin",
+        };
+      }
+      if (loweredCode === "api_auth_required") {
+        const mode = getGatewayAuthMode();
+        if (mode === "api_token") {
+          return {
+            message: getGatewayTokenInvalidMessage(pick),
+            actionHint: "relogin",
+          };
+        }
+        if (mode === "firebase_id_token") {
+          return {
+            message: getGatewayReauthMessage(pick),
+            actionHint: "relogin",
+          };
+        }
+        return {
+          message: getGatewayAuthRequiredMessage(pick),
+          actionHint: "relogin",
+        };
+      }
       return {
         message: getAuthExpiredMessage(pick),
         actionHint: "relogin",

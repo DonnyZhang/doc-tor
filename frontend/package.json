@@ -9,7 +9,7 @@
     "build": "vue-tsc --noEmit && vite build",
     "build:tauri": "vite build --mode tauri",
     "tauri": "tauri",
-    "test": "vue-tsc -p tsconfig.tests.json --noEmit && node --import ./tests/setup-loader.mjs --test tests/tauri-bridge.test.ts tests/auth-tauri.test.ts tests/share-ingest-tauri.test.ts && node --test tests/wiki-docs-gdrive-images.test.ts && node --test tests/bundle-split.test.ts",
+    "test": "vue-tsc -p tsconfig.tests.json --noEmit && node --import ./tests/setup-loader.mjs --test tests/tauri-bridge.test.ts tests/auth-tauri.test.ts tests/share-ingest-tauri.test.ts && node --import ./tests/setup-loader.mjs --test tests/auth-gateway.test.ts && node --test tests/wiki-docs-gdrive-images.test.ts && node --test tests/bundle-split.test.ts",
     "preview": "vite preview"
   },
   "dependencies": {
