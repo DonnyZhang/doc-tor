@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Doc-Tor 默认基础能力清单",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}
