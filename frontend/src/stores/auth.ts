@@ -333,6 +333,7 @@ export const useAuthStore = defineStore("auth", () => {
   let initialized = false;
   let unsubscribeAuth: (() => void) | null = null;
   let userDocExistsInFirestore = false;
+  let probeSeq = 0;
   // 仅保存在内存中的单次 401 强制续期重试令牌，消费一次即清空。
   let pendingRetryNativeToken: string | null = null;
   // 同步缓存当前 Firebase User 对象，确保测试替身与跨会话场景下可安全读取 getIdToken。
@@ -361,6 +362,7 @@ export const useAuthStore = defineStore("auth", () => {
     return false;
   });
   const isGatewayChecking = computed(() => {
+    if (authStatusLoading.value) return true;
     if (authStatusFailed.value) return false;
     if (!authStatusLoaded.value) return true;
     if (
@@ -592,12 +594,13 @@ export const useAuthStore = defineStore("auth", () => {
   }
 
   async function probeAuthStatus(overrideBaseUrl?: string): Promise<GatewayAuthStatus | null> {
+    const currentSeq = ++probeSeq;
     authGateEnforced.value = true;
     authStatusLoading.value = true;
+    authStatusLoaded.value = false;
     resetApiAuthRefreshCache();
     clearGatewayErrorState();
     if (overrideBaseUrl !== undefined) {
-      authStatusLoaded.value = false;
       authStatusFailed.value = false;
       authMode.value = null;
       authMethods.value = [];
@@ -605,6 +608,9 @@ export const useAuthStore = defineStore("auth", () => {
     }
     try {
       const status = await fetchAuthStatus(overrideBaseUrl);
+      if (currentSeq !== probeSeq) {
+        return null;
+      }
       authMode.value = status.auth_mode;
       authRequired.value = status.auth_required;
       authMethods.value = status.methods;
@@ -614,6 +620,9 @@ export const useAuthStore = defineStore("auth", () => {
       authStatusLoaded.value = true;
       return status;
     } catch {
+      if (currentSeq !== probeSeq) {
+        return null;
+      }
       authStatusFailed.value = true;
       authStatusLoaded.value = false;
       authMode.value = null;
@@ -624,7 +633,9 @@ export const useAuthStore = defineStore("auth", () => {
       onboardingOpen.value = false;
       return null;
     } finally {
-      authStatusLoading.value = false;
+      if (currentSeq === probeSeq) {
+        authStatusLoading.value = false;
+      }
     }
   }
 

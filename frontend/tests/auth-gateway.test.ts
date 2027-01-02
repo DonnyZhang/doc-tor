@@ -187,6 +187,7 @@ interface MountedShell {
 let domEnv: DomTestEnv;
 let env: TestEnvController;
 let AppShellComp: Component;
+let AccountStorageDrawerComp: Component;
 let createPiniaFn: typeof import("pinia").createPinia;
 let setActivePiniaFn: typeof import("pinia").setActivePinia;
 let createAppFn: typeof import("vue").createApp;
@@ -214,6 +215,7 @@ let apiStreamSseFn: typeof import("@/api/client").apiStreamSse;
 let mcpApiRef: typeof import("@/api/modules/mcp").mcpApi;
 let firebaseAuthInstance: typeof import("@/firebase").auth;
 let useAuthStoreFn: typeof import("@/stores/auth").useAuthStore;
+let useToastFn: typeof import("@/composables/useToast").useToast;
 let clearAllToastsFn: typeof import("@/composables/useToast").clearAllToasts;
 let resetShareIngestForTestsFn: typeof import("@/composables/useShareIngest").resetShareIngestForTests;
 let mapCaptureErrorToUserMessageFn: typeof import("@/tauri/messages").mapCaptureErrorToUserMessage;
@@ -268,9 +270,34 @@ function installCombinedEnv(): TestEnvController {
       toJSON: () => ({}),
     });
   }
+  if (elProto && typeof elProto.getRootNode !== "function") {
+    elProto.getRootNode = () => doc;
+  }
+  const sampleInputProto = Object.getPrototypeOf(doc.createElement("input")) as Record<string, unknown>;
+  if (sampleInputProto && typeof sampleInputProto.getRootNode !== "function") {
+    sampleInputProto.getRootNode = () => doc;
+  }
+  const sampleDivProto = Object.getPrototypeOf(doc.createElement("div")) as Record<string, unknown>;
+  if (sampleDivProto && typeof sampleDivProto.getRootNode !== "function") {
+    sampleDivProto.getRootNode = () => doc;
+  }
+  const nodeProto = sampleDivProto
+    ? (Object.getPrototypeOf(sampleDivProto) as Record<string, unknown> | null)
+    : null;
+  if (nodeProto && typeof nodeProto.getRootNode !== "function") {
+    nodeProto.getRootNode = () => doc;
+  }
   const testEnv = installTestEnv();
   const winRecord = globalThis.window as unknown as Record<string, unknown>;
   const domGlobal = globalThis as unknown as Record<string, unknown>;
+  if (typeof domGlobal.Document !== "function") {
+    domGlobal.Document = doc.constructor;
+  }
+  if (typeof domGlobal.ShadowRoot !== "function") {
+    domGlobal.ShadowRoot = class {};
+  }
+  winRecord.Document = domGlobal.Document;
+  winRecord.ShadowRoot = domGlobal.ShadowRoot;
   const rafShim = (cb: (ts: number) => void): number =>
     Number(globalThis.setTimeout(() => cb(Date.now()), 0));
   const cafShim = (id: number): void => {
@@ -341,7 +368,19 @@ async function mountAppShell(): Promise<MountedShell> {
 before(async () => {
   installVueOverlayHooks();
   domEnv = installDomEnvironment();
-  const [piniaMod, vueMod, clientMod, mcpMod, fbMod, authMod, toastMod, shareMod, messagesMod, shellMod] =
+  const [
+    piniaMod,
+    vueMod,
+    clientMod,
+    mcpMod,
+    fbMod,
+    authMod,
+    toastMod,
+    shareMod,
+    messagesMod,
+    shellMod,
+    drawerMod,
+  ] =
     await Promise.all([
       import("pinia"),
       import("vue"),
@@ -353,6 +392,7 @@ before(async () => {
       import("@/composables/useShareIngest"),
       import("@/tauri/messages"),
       import("@/components/layout/AppShell.vue"),
+      import("@/components/auth/AccountStorageDrawer.vue"),
     ]);
   createPiniaFn = piniaMod.createPinia;
   setActivePiniaFn = piniaMod.setActivePinia;
@@ -381,10 +421,12 @@ before(async () => {
   mcpApiRef = mcpMod.mcpApi;
   firebaseAuthInstance = fbMod.auth;
   useAuthStoreFn = authMod.useAuthStore;
+  useToastFn = toastMod.useToast;
   clearAllToastsFn = toastMod.clearAllToasts;
   resetShareIngestForTestsFn = shareMod.resetShareIngestForTests;
   mapCaptureErrorToUserMessageFn = messagesMod.mapCaptureErrorToUserMessage;
   AppShellComp = shellMod.default;
+  AccountStorageDrawerComp = drawerMod.default;
 });
 
 beforeEach(() => {
@@ -1579,5 +1621,312 @@ describe("Issue #40 前端鉴权状态探测、门禁阻断与双层 401/403 分
       assertNoInternalCodeLeak(err.message);
       return true;
     });
+  });
+
+  it("回归 6（NEW-P0-1）：反斜杠协议相对 URL、userinfo 与编码斜杠穿越全拦截且正常编码路径放行", async () => {
+    const authStore = useAuthStoreFn();
+    authStore.init();
+    setGatewayAuthModeFn("firebase_id_token");
+    authStore.authMode = "firebase_id_token";
+    authStore.authRequired = true;
+    authStore.authMethods = ["firebase_id_token"];
+    authStore.authStatusLoaded = true;
+
+    let refreshCount = 0;
+    let failureCount = 0;
+    let forbiddenCount = 0;
+
+    registerApiAuthProviderFn({
+      getToken: async (force) => {
+        if (force) refreshCount += 1;
+        return "firebase-guard-jwt";
+      },
+      onAuthFailure: () => {
+        failureCount += 1;
+      },
+      onForbidden: () => {
+        forbiddenCount += 1;
+      },
+    });
+    registerDriveContextProviderFn({
+      priority: "web",
+      getHeaders: () => ({ "X-DocTor-Drive-Token": "drive-guard-token" }),
+    });
+
+    const blockedTargets = [
+      "/\\evil.com/api/v1/documents",
+      "\\/evil.com/api/v1/documents",
+      "\\\\evil.com/api/v1/documents",
+      "https://user:pass@app.example.com/api/v1/documents",
+      "/api/v1/..%2f..%2fmcp",
+      "https://app.example.com/api/v1/..%2f..%2fmcp",
+      "/api/v1/..%5c..%5cmcp",
+      "/api/v1/..%252f..%252fmcp",
+    ];
+    const allowedTargets = [
+      "/api/v1/wiki/pages/%E6%A6%82%E8%A7%88",
+      "/api/v1/documents/a%2Fb",
+    ];
+
+    const envModes: Array<{ name: string; env: Record<string, string | undefined> }> = [
+      { name: "未配置基准地址", env: {} },
+      { name: "已配置基准地址", env: { VITE_API_BASE_URL: "https://app.example.com" } },
+    ];
+
+    for (const mode of envModes) {
+      env.setEnv(mode.env);
+      env.resetCounters();
+      env.setFetchHandler(async () =>
+        authErrorResponse(401, AUTH_ERROR_CODES_VAL.apiAuthRequired, {
+          detail: "Unauthorized",
+          code: AUTH_ERROR_CODES_VAL.apiAuthRequired,
+        }),
+      );
+
+      for (const target of blockedTargets) {
+        await assert.rejects(() => apiRequestFn(target));
+      }
+      assert.equal(env.fetchCalls.length, blockedTargets.length, `${mode.name} 下应均无重试`);
+      for (const call of env.fetchCalls) {
+        assert.equal(
+          headerValue(call.init?.headers, "Authorization"),
+          "",
+          `${mode.name} 下危险目标 ${call.url} 严禁注入 Authorization`,
+        );
+        assert.equal(
+          headerValue(call.init?.headers, "X-DocTor-Drive-Token"),
+          "",
+          `${mode.name} 下危险目标 ${call.url} 严禁注入 X-DocTor-Drive-Token`,
+        );
+      }
+      assert.equal(refreshCount, 0, `${mode.name} 下危险目标 401 不得触发刷新`);
+      assert.equal(failureCount, 0, `${mode.name} 下危险目标 401 不得锁定工作台`);
+      assert.equal(forbiddenCount, 0, `${mode.name} 下危险目标不得触发禁止态`);
+
+      // 正向验证：正常编码中文与路径段内 %2F 仍属于合法业务接口并正常注入令牌
+      env.resetCounters();
+      env.setFetchHandler(async () => jsonResponse({ ok: true }));
+      for (const target of allowedTargets) {
+        await apiRequestFn(target);
+      }
+      assert.equal(env.fetchCalls.length, allowedTargets.length);
+      for (const call of env.fetchCalls) {
+        assert.equal(
+          headerValue(call.init?.headers, "Authorization"),
+          "Bearer firebase-guard-jwt",
+          `${mode.name} 下合法目标 ${call.url} 应注入 Authorization`,
+        );
+        assert.equal(
+          headerValue(call.init?.headers, "X-DocTor-Drive-Token"),
+          "drive-guard-token",
+          `${mode.name} 下合法目标 ${call.url} 应注入 Drive 头`,
+        );
+      }
+    }
+  });
+
+  it("回归 7（NEW-P1-1）：配置 VITE_API_BASE_URL 时恢复默认地址探测真实默认地址并准确反馈成败", async () => {
+    const defaultBase = "https://default.example.com";
+    const customBase = "https://custom.example.com";
+    env.setEnv({ VITE_API_BASE_URL: defaultBase });
+    setApiBaseUrlFn(customBase);
+
+    const probedUrls: string[] = [];
+    let shouldFail = false;
+    env.setFetchHandler(async (url) => {
+      if (url.endsWith("/api/v1/auth/status")) {
+        probedUrls.push(url);
+        if (shouldFail) {
+          return new Response("Service Unavailable", { status: 503 });
+        }
+        return jsonResponse({
+          auth_mode: "open_local",
+          auth_required: false,
+          methods: [],
+        });
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    const root = domEnv.createMountPoint();
+    const pinia = createPiniaFn();
+    setActivePiniaFn(pinia);
+    let syncedCount = 0;
+
+    const app = createAppFn({
+      render: () =>
+        hFn(AccountStorageDrawerComp, {
+          onSynced: () => {
+            syncedCount += 1;
+          },
+        }),
+    });
+    app.use(pinia);
+    app.mount(root as unknown as Element);
+
+    try {
+      const authStore = useAuthStoreFn();
+      const toast = useToastFn();
+      authStore.accountDrawerOpen = true;
+      await flushAsync(8, nextTickFn);
+
+      const urlInput =
+        domEnv.document.querySelector("#cloud-api-base-url") ??
+        root.querySelector("#cloud-api-base-url");
+      assert.ok(urlInput, "抽屉应渲染云端服务地址输入框");
+      assert.equal(urlInput.value, customBase);
+
+      const findResetBtn = () =>
+        Array.from(domEnv.document.querySelectorAll("button"))
+          .concat(Array.from(root.querySelectorAll("button")))
+          .find((btn) => btn.textContent.includes("恢复默认"));
+
+      // 子场景 A：探测环境默认地址成功，输入框回填为 defaultBase 并触发 synced
+      const resetBtnA = findResetBtn();
+      assert.ok(resetBtnA, "应提供恢复默认按钮");
+      resetBtnA.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      await flushAsync(10, nextTickFn);
+
+      assert.deepEqual(probedUrls, [`${defaultBase}/api/v1/auth/status`]);
+      assert.equal(urlInput.value, defaultBase);
+      assert.equal(authStore.authStatusFailed, false);
+      assert.equal(authStore.canAccessWorkspace, true);
+      assert.equal(syncedCount, 1);
+      assert.equal(
+        toast.toasts.value.some((item) => item.severity === "info" && item.message.includes(defaultBase)),
+        true,
+      );
+
+      // 子场景 B：再次写入自定义地址后恢复默认，但默认地址返回 503，应 Fail-Closed 且不触发 synced
+      clearAllToastsFn();
+      setApiBaseUrlFn(customBase);
+      authStore.accountDrawerOpen = false;
+      await flushAsync(4, nextTickFn);
+      authStore.accountDrawerOpen = true;
+      await flushAsync(6, nextTickFn);
+      syncedCount = 0;
+      probedUrls.length = 0;
+      shouldFail = true;
+
+      const resetBtnB = findResetBtn();
+      assert.ok(resetBtnB);
+      resetBtnB.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      await flushAsync(10, nextTickFn);
+
+      assert.deepEqual(probedUrls, [`${defaultBase}/api/v1/auth/status`]);
+      assert.equal(urlInput.value, defaultBase);
+      assert.equal(authStore.authStatusFailed, true);
+      assert.equal(authStore.canAccessWorkspace, false);
+      assert.equal(syncedCount, 0, "默认地址探测失败严禁触发 synced");
+      assert.equal(
+        toast.toasts.value.some((item) => item.severity === "warning"),
+        true,
+        "默认地址探测失败应弹出 warning 提示",
+      );
+      for (const item of toast.toasts.value) {
+        assertNoInternalCodeLeak(item.message);
+      }
+    } finally {
+      app.unmount();
+      await flushAsync(3, nextTickFn);
+    }
+  });
+
+  it("回归 8（NEW-P2-1）：并发乱序 probeAuthStatus 丢弃过期结果，重探在途期间严禁瞬态放行", async () => {
+    const authStore = useAuthStoreFn();
+    authStore.init();
+
+    // 子场景 A：并发乱序（慢请求 1 晚于快请求 2 返回成功与失败两种情况）
+    let resolveSlow!: (res: Response) => void;
+    let rejectSlowFail!: (err: Error) => void;
+    let callIdx = 0;
+    env.setFetchHandler(async () => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return new Promise<Response>((resolve) => {
+          resolveSlow = resolve;
+        });
+      }
+      if (callIdx === 2) {
+        return jsonResponse({
+          auth_mode: "api_token",
+          auth_required: true,
+          methods: ["api_token"],
+        });
+      }
+      if (callIdx === 3) {
+        return new Promise<Response>((_resolve, reject) => {
+          rejectSlowFail = reject;
+        });
+      }
+      return jsonResponse({
+        auth_mode: "open_local",
+        auth_required: false,
+        methods: [],
+      });
+    });
+
+    const p1 = authStore.probeAuthStatus("https://slow.example.com");
+    const p2 = authStore.probeAuthStatus("https://fast.example.com");
+    const res2 = await p2;
+    assert.ok(res2 && res2.auth_mode === "api_token");
+    assert.equal(authStore.authMode, "api_token");
+    assert.equal(authStore.authStatusLoading, false);
+
+    resolveSlow(
+      jsonResponse({
+        auth_mode: "open_local",
+        auth_required: false,
+        methods: [],
+      }),
+    );
+    const res1 = await p1;
+    assert.equal(res1, null, "过期慢请求结果必须被丢弃");
+    assert.equal(authStore.authMode, "api_token", "不得被过期慢响应覆盖");
+    assert.equal(authStore.authRequired, true);
+
+    const p3 = authStore.probeAuthStatus("https://slow-fail.example.com");
+    const p4 = authStore.probeAuthStatus("https://fast-ok.example.com");
+    const res4 = await p4;
+    assert.ok(res4 && res4.auth_mode === "open_local");
+    rejectSlowFail(new TypeError("stale failure"));
+    const res3 = await p3;
+    assert.equal(res3, null);
+    assert.equal(authStore.authStatusFailed, false, "过期失败不得污染新状态");
+    assert.equal(authStore.authMode, "open_local");
+
+    // 子场景 B：403 态下发起无参 probeAuthStatus()，在途期间 canAccessWorkspace 全程为 false
+    authStore.authMode = "firebase_id_token";
+    authStore.authRequired = true;
+    authStore.authMethods = ["firebase_id_token"];
+    authStore.authStatusLoaded = true;
+    authStore.gatewayForbiddenMessage = "无权访问";
+    assert.equal(authStore.isGatewayForbidden, true);
+    assert.equal(authStore.canAccessWorkspace, false);
+
+    let releaseReprobe!: (res: Response) => void;
+    env.setFetchHandler(
+      async () =>
+        new Promise<Response>((resolve) => {
+          releaseReprobe = resolve;
+        }),
+    );
+
+    const reprobePromise = authStore.probeAuthStatus();
+    assert.equal(authStore.authStatusLoading, true);
+    assert.equal(authStore.isGatewayChecking, true);
+    assert.equal(authStore.canAccessWorkspace, false, "探测在途期间严禁瞬态放行");
+    assert.equal(authStore.isGatewayBlocked, true);
+
+    releaseReprobe(
+      jsonResponse({
+        auth_mode: "firebase_id_token",
+        auth_required: true,
+        methods: ["firebase_id_token"],
+      }),
+    );
+    await reprobePromise;
+    assert.equal(authStore.authStatusLoading, false);
+    assert.equal(authStore.authStatusLoaded, true);
   });
 });

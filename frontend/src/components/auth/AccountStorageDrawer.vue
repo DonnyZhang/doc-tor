@@ -212,13 +212,29 @@ const saveAndTestApiBaseAction = useAsyncAction(async () => {
 
 async function handleResetApiBaseUrl(): Promise<void> {
   resetApiBaseUrl();
-  apiBaseUrlInput.value = "";
-  savedApiBaseUrl.value = "";
+  const defaultBase = getApiBaseUrl();
+  apiBaseUrlInput.value = defaultBase;
+  savedApiBaseUrl.value = defaultBase;
   apiTokenInput.value = "";
   apiTokenVisible.value = false;
   apiBaseUrlStatus.value = "idle";
-  apiBaseUrlMessage.value = pick("已恢复默认服务地址", "Reset to default service URL.");
-  await authStore.probeAuthStatus("");
+  apiBaseUrlMessage.value = "";
+  const status = await authStore.probeAuthStatus(defaultBase);
+  if (!status) {
+    apiBaseUrlStatus.value = "error";
+    apiBaseUrlMessage.value =
+      authStore.authStatusError ||
+      pick(
+        "已重置为默认服务地址，但未能确认服务端鉴权状态，请检查网络或服务配置后重试。",
+        "Reset to the default service URL, but server authentication status could not be verified.",
+      );
+    toast.warning(apiBaseUrlMessage.value);
+    return;
+  }
+  apiBaseUrlStatus.value = "ok";
+  apiBaseUrlMessage.value = defaultBase
+    ? pick(`已恢复默认服务地址：${defaultBase}`, `Reset to default service URL: ${defaultBase}`)
+    : pick("已恢复默认服务地址", "Reset to default service URL.");
   toast.info(apiBaseUrlMessage.value);
   emit("synced");
 }

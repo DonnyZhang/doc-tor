@@ -505,16 +505,32 @@ function getTrustedOriginAndPrefix(): TrustedOriginAndPrefix | null {
   return null;
 }
 
-function normalizePathSegments(rawPath: string): string {
+const ENCODED_SLASH_RE = /%(?:25)*(?:2f|5c)/i;
+
+function normalizePathSegments(rawPath: string): string | null {
+  if (rawPath.includes("\\") || rawPath.includes("\0")) {
+    return null;
+  }
   const withoutHash = rawPath.split("#", 1)[0] ?? rawPath;
   const withoutQuery = withoutHash.split("?", 1)[0] ?? withoutHash;
   const collapsed = withoutQuery.replace(/\/{2,}/g, "/");
   const withLeadingSlash = collapsed.startsWith("/") ? collapsed : `/${collapsed}`;
+  if (/^[/\\]{2}/.test(withLeadingSlash)) {
+    return null;
+  }
   let resolvedPath = withLeadingSlash;
   try {
-    resolvedPath = new URL(withLeadingSlash, "http://local.invalid").pathname;
+    const parsed = new URL(withLeadingSlash, "http://local.invalid");
+    if (
+      parsed.origin !== "http://local.invalid" ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return null;
+    }
+    resolvedPath = parsed.pathname;
   } catch {
-    resolvedPath = withLeadingSlash;
+    return null;
   }
   const normalized = resolvedPath.replace(/\/{2,}/g, "/").toLowerCase();
   if (normalized.length > 1) {
@@ -523,13 +539,65 @@ function normalizePathSegments(rawPath: string): string {
   return normalized || "/";
 }
 
+function classifyRelativePathname(relativePath: string): RequestTargetKind {
+  if (
+    relativePath === "/health" ||
+    relativePath === "/api/v1/auth/status" ||
+    relativePath === "/api/v1/drive/oauth/callback"
+  ) {
+    return "public";
+  }
+  if (relativePath === "/mcp" || relativePath.startsWith("/mcp/")) {
+    return "mcp";
+  }
+  if (
+    relativePath === "/api/v1" ||
+    relativePath.startsWith("/api/v1/") ||
+    relativePath === "/api/v2" ||
+    relativePath.startsWith("/api/v2/")
+  ) {
+    return "gateway_api";
+  }
+  return "other_internal";
+}
+
+function hasUnsafeEncodedTraversal(
+  relativePath: string,
+  initialKind: RequestTargetKind,
+): boolean {
+  if (!ENCODED_SLASH_RE.test(relativePath)) {
+    return false;
+  }
+  let decoded = relativePath;
+  for (let round = 0; round < 3; round += 1) {
+    let next: string;
+    try {
+      next = decodeURIComponent(decoded);
+    } catch {
+      return true;
+    }
+    if (next === decoded) break;
+    decoded = next;
+    if (!ENCODED_SLASH_RE.test(decoded)) break;
+  }
+  if (ENCODED_SLASH_RE.test(decoded) || decoded.includes("\0") || /^[/\\]{2}/.test(decoded)) {
+    return true;
+  }
+  const unified = decoded.replace(/\\/g, "/");
+  const renormalized = normalizePathSegments(unified);
+  if (!renormalized) {
+    return true;
+  }
+  return classifyRelativePathname(renormalized) !== initialKind;
+}
+
 function classifyRequestTarget(pathOrUrl: string): ClassifiedRequestTarget {
   const trimmed = pathOrUrl.trim();
-  let relativePath = "";
-
-  if (trimmed.startsWith("//")) {
+  if (!trimmed || /^[/\\]{2}/.test(trimmed) || trimmed.includes("\\")) {
     return { kind: "external", pathname: "/" };
   }
+
+  let relativePath = "";
 
   if (/^https?:\/\//i.test(trimmed)) {
     let parsed: URL;
@@ -538,13 +606,22 @@ function classifyRequestTarget(pathOrUrl: string): ClassifiedRequestTarget {
     } catch {
       return { kind: "external", pathname: "/" };
     }
+    if (parsed.username || parsed.password) {
+      return { kind: "external", pathname: "/" };
+    }
     const trusted = getTrustedOriginAndPrefix();
     if (!trusted || parsed.origin !== trusted.origin) {
-      return { kind: "external", pathname: normalizePathSegments(parsed.pathname) };
+      return { kind: "external", pathname: "/" };
     }
     const normalizedFull = normalizePathSegments(parsed.pathname);
+    if (!normalizedFull) {
+      return { kind: "external", pathname: "/" };
+    }
     if (trusted.basePrefix) {
       const normalizedPrefix = normalizePathSegments(trusted.basePrefix);
+      if (!normalizedPrefix) {
+        return { kind: "external", pathname: "/" };
+      }
       if (normalizedFull === normalizedPrefix) {
         relativePath = "/";
       } else if (normalizedFull.startsWith(`${normalizedPrefix}/`)) {
@@ -558,28 +635,35 @@ function classifyRequestTarget(pathOrUrl: string): ClassifiedRequestTarget {
   } else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
     return { kind: "external", pathname: "/" };
   } else {
-    relativePath = normalizePathSegments(trimmed);
+    const trusted = getTrustedOriginAndPrefix();
+    let candidatePath = trimmed;
+    if (trusted) {
+      try {
+        const parsedRel = new URL(trimmed, `${trusted.origin}/`);
+        if (
+          parsedRel.origin !== trusted.origin ||
+          parsedRel.username ||
+          parsedRel.password
+        ) {
+          return { kind: "external", pathname: "/" };
+        }
+        candidatePath = parsedRel.pathname;
+      } catch {
+        return { kind: "external", pathname: "/" };
+      }
+    }
+    const normalizedRel = normalizePathSegments(candidatePath);
+    if (!normalizedRel) {
+      return { kind: "external", pathname: "/" };
+    }
+    relativePath = normalizedRel;
   }
 
-  if (
-    relativePath === "/health" ||
-    relativePath === "/api/v1/auth/status" ||
-    relativePath === "/api/v1/drive/oauth/callback"
-  ) {
-    return { kind: "public", pathname: relativePath };
+  const kind = classifyRelativePathname(relativePath);
+  if (hasUnsafeEncodedTraversal(relativePath, kind)) {
+    return { kind: "external", pathname: "/" };
   }
-  if (relativePath === "/mcp" || relativePath.startsWith("/mcp/")) {
-    return { kind: "mcp", pathname: relativePath };
-  }
-  if (
-    relativePath === "/api/v1" ||
-    relativePath.startsWith("/api/v1/") ||
-    relativePath === "/api/v2" ||
-    relativePath.startsWith("/api/v2/")
-  ) {
-    return { kind: "gateway_api", pathname: relativePath };
-  }
-  return { kind: "other_internal", pathname: relativePath };
+  return { kind, pathname: relativePath };
 }
 
 function isPassThroughBody(body: unknown): body is BodyInit {
