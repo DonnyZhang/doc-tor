@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 OAUTH_STORE_FILENAME = "mcp_oauth.json"
 DEFAULT_SCOPES: tuple[str, ...] = ("mcp:read", "mcp:write")
 AUTH_CODE_TTL_SECONDS = 300.0
+DB_REVOKE_PRUNE_INTERVAL_SECONDS = 60.0
 _SIGNING_KEY_ATTRS: tuple[str, ...] = (
     "mcp_oauth_signing_key",
     "mcp_oauth_client_secret",
@@ -63,9 +64,11 @@ class BoundedSessionRegistry:
 
     def _prune_unlocked(self, now: float) -> None:
         cutoff = now - self.ttl_seconds
-        expired = [sid for sid, seen_at in self._entries.items() if seen_at <= cutoff]
-        for sid in expired:
-            self._entries.pop(sid, None)
+        while self._entries:
+            _, oldest_seen = next(iter(self._entries.items()))
+            if oldest_seen > cutoff:
+                break
+            self._entries.popitem(last=False)
 
     def add(self, session_id: str) -> None:
         sid = (session_id or "").strip()
@@ -200,8 +203,9 @@ class MCPOAuthServer:
         self._codes: dict[str, dict[str, Any]] = {}
         self._ephemeral_key = secrets.token_bytes(32)
         self._db: Database | None = db
+        self._last_db_prune_at: float = 0.0
         self._state = self._load_store()
-        if self.enabled and is_cloud_run_env():
+        if self.enabled and _is_cloud_run_mode(self.settings):
             explicit_admin = (getattr(self.settings, "mcp_oauth_admin_token", None) or "").strip()
             if not explicit_admin:
                 raise ValueError(
@@ -238,6 +242,7 @@ class MCPOAuthServer:
             if exp_val > now:
                 self._db.revoke_mcp_oauth_token(str(token_hash), exp_val, revoked_at=now)
         self._db.prune_expired_mcp_oauth_revoked_tokens(now=now)
+        self._last_db_prune_at = now
 
     def _is_token_revoked_unlocked(self, token_hash: str, now: float) -> bool:
         if self._db is not None:
@@ -294,7 +299,7 @@ class MCPOAuthServer:
         tmp.write_text(json.dumps(self._state, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(self.store_path)
 
-    def _prune_unlocked(self, now: float) -> None:
+    def _prune_unlocked(self, now: float, *, force_db_prune: bool = False) -> None:
         expired_codes = [k for k, v in self._codes.items() if now >= float(v.get("exp", 0))]
         for k in expired_codes:
             self._codes.pop(k, None)
@@ -310,8 +315,11 @@ class MCPOAuthServer:
         for k in expired_rev:
             revoked.pop(k, None)
             changed = True
-        if self._db is not None:
+        if self._db is not None and (
+            force_db_prune or (now - self._last_db_prune_at) >= DB_REVOKE_PRUNE_INTERVAL_SECONDS
+        ):
             self._db.prune_expired_mcp_oauth_revoked_tokens(now=now)
+            self._last_db_prune_at = now
         if changed:
             self._persist_unlocked()
 
@@ -414,7 +422,7 @@ class MCPOAuthServer:
         explicit = (getattr(self.settings, "mcp_oauth_admin_token", None) or "").strip()
         if explicit:
             return explicit
-        if is_cloud_run_env():
+        if _is_cloud_run_mode(self.settings):
             return ""
         return (getattr(self.settings, "api_token", None) or "").strip()
 
@@ -667,7 +675,7 @@ class MCPOAuthServer:
     ) -> str:
         """校验管理员授权口令（云端强制必填，禁止免口令签发授权码）。"""
         expected_admin = self.admin_token
-        if is_cloud_run_env() and not expected_admin:
+        if _is_cloud_run_mode(self.settings) and not expected_admin:
             raise MCPOAuthError(
                 "access_denied",
                 "云端环境禁止在未配置 DOC_TOR_MCP_OAUTH_ADMIN_TOKEN 时签发授权码。",
@@ -824,7 +832,7 @@ class MCPOAuthServer:
         now = time.time()
         hashed = _sha256_hex(clean_rt)
         with self._lock:
-            self._prune_unlocked(now)
+            self._prune_unlocked(now, force_db_prune=True)
             if self._is_token_revoked_unlocked(hashed, now):
                 raise MCPOAuthError("invalid_grant", "refresh_token 无效、已过期或已撤销。")
             rec = self._state["refresh_tokens"].pop(hashed, None)
@@ -889,6 +897,7 @@ class MCPOAuthServer:
         hashed = _sha256_hex(clean)
         now = time.time()
         with self._lock:
+            self._prune_unlocked(now, force_db_prune=True)
             removed_a = self._state["access_tokens"].pop(hashed, None) is not None
             removed_r = self._state["refresh_tokens"].pop(hashed, None) is not None
             revoked_signed = False

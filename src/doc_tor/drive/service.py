@@ -2561,7 +2561,7 @@ class DriveSyncService:
                         recovered_processing += 1
                     else:
                         has_prior = bool(
-                            row["document_id"] is not None
+                            str(row["document_id"] or "").strip()
                             or str(row["last_processed_checksum"] or "").strip()
                         )
                         target_status = "pending_updated" if has_prior else "pending_new"

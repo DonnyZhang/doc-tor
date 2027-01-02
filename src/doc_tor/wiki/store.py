@@ -16,6 +16,7 @@ import yaml
 from doc_tor.ingestion.converter import extract_frontmatter
 from doc_tor.models.document import utc_now
 from doc_tor.models.wiki import WikiPage, WikiPageType
+from doc_tor.storage.database import normalize_and_validate_wiki_slug
 
 if TYPE_CHECKING:
     from doc_tor.storage.database import Database
@@ -233,8 +234,13 @@ class WikiStore:
     def uses_sqlite(self) -> bool:
         return self.storage_backend == "sqlite"
 
+    @staticmethod
+    def _normalize_and_validate_slug(slug: str) -> str:
+        """统一规范化并校验 Wiki slug，严禁路径穿越、盘符注入与 Zip Slip。"""
+        return normalize_and_validate_wiki_slug(slug)
+
     def _page_path(self, slug: str) -> Path:
-        clean = slug.removesuffix(".md").strip("/")
+        clean = self._normalize_and_validate_slug(slug)
         return self.wiki_dir / f"{clean}.md"
 
     def _atomic_write_text_unlocked(self, path: Path, content: str) -> None:
@@ -249,7 +255,7 @@ class WikiStore:
             raise
 
     def page_exists(self, slug: str) -> bool:
-        clean = slug.removesuffix(".md").strip("/")
+        clean = self._normalize_and_validate_slug(slug)
         with self._lock:
             if self.uses_sqlite:
                 assert self.db is not None
@@ -258,7 +264,7 @@ class WikiStore:
 
     def read_raw_markdown(self, slug: str) -> str | None:
         """读取指定页面的原始 Markdown 文本（兼容 filesystem 与 sqlite 双后端）。"""
-        clean = slug.removesuffix(".md").strip("/")
+        clean = self._normalize_and_validate_slug(slug)
         with self._lock:
             if self.uses_sqlite:
                 assert self.db is not None
@@ -271,7 +277,7 @@ class WikiStore:
 
     def read_raw_page(self, slug: str) -> tuple[Path, dict[str, Any], str] | None:
         """Read raw frontmatter dict and body string from authoritative backend without defaults."""
-        clean = slug.removesuffix(".md").strip("/")
+        clean = self._normalize_and_validate_slug(slug)
         with self._lock:
             path = self._page_path(clean)
             raw = self.read_raw_markdown(clean)
@@ -282,7 +288,7 @@ class WikiStore:
 
     def delete_page(self, slug: str) -> bool:
         """删除指定 Wiki 页面并返回是否实际删除。"""
-        clean = slug.removesuffix(".md").strip("/")
+        clean = self._normalize_and_validate_slug(slug)
         with self._lock:
             if self.uses_sqlite:
                 assert self.db is not None
@@ -297,14 +303,15 @@ class WikiStore:
             return True
 
     def export_all_markdown(self) -> list[tuple[str, bytes]]:
-        """按相对 POSIX 路径升序返回全部 Markdown 页面字节内容（供 ZIP 导出）。"""
+        """按相对 POSIX 路径升序返回全部 Markdown 页面字节内容（供 ZIP 导出，防 Zip Slip）。"""
         with self._lock:
             if self.uses_sqlite:
                 assert self.db is not None
-                return [
-                    (f"{rec['slug']}.md", str(rec["content"]).encode("utf-8"))
-                    for rec in self.db.list_wiki_pages()
-                ]
+                sqlite_entries: list[tuple[str, bytes]] = []
+                for rec in self.db.list_wiki_pages():
+                    safe_slug = self._normalize_and_validate_slug(str(rec["slug"]))
+                    sqlite_entries.append((f"{safe_slug}.md", str(rec["content"]).encode("utf-8")))
+                return sqlite_entries
             root = self.wiki_dir.resolve()
             entries: list[tuple[str, bytes]] = []
             if not root.is_dir():
@@ -329,7 +336,7 @@ class WikiStore:
         force_revision: bool = False,
     ) -> Path:
         """Write a Wiki page with deterministic, idempotent change-tracking frontmatter."""
-        clean_slug = page.slug.removesuffix(".md").strip("/")
+        clean_slug = self._normalize_and_validate_slug(page.slug)
         with self._lock:
             path = self._page_path(clean_slug)
             body_clean = page.body.strip()
@@ -443,7 +450,7 @@ class WikiStore:
             return path
 
     def read_page(self, slug: str) -> WikiPage | None:
-        clean = slug.removesuffix(".md").strip("/")
+        clean = self._normalize_and_validate_slug(slug)
         with self._lock:
             raw_loaded = self.read_raw_page(clean)
             if raw_loaded is None:
@@ -635,7 +642,8 @@ class WikiStore:
         workspace_root: Path | None = None,
     ) -> WikiPage:
         """Record a manual/external update on a page, refresh hashes, and append to log.md."""
-        page = self.read_page(slug)
+        clean_slug = self._normalize_and_validate_slug(slug)
+        page = self.read_page(clean_slug)
         if page is None:
             raise FileNotFoundError(f"Wiki page not found: {slug}")
         if page.page_type == WikiPageType.LOG:

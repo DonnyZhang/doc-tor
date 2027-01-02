@@ -901,9 +901,9 @@ class KnowledgeBase:
                 self._embed_and_store_entities(self.graph_store.list_entities())
             self._refresh_constraint_evaluations()
             affected: list[str] = []
-            if doc is not None and sync_wiki and (self.settings.wiki_dir / "index.md").exists():
+            if doc is not None and sync_wiki and self.wiki_store.page_exists("index"):
                 affected = self.wiki.remove_document_page(doc_id, title=doc.title)
-            if (self.settings.wiki_dir / "log.md").exists() or affected:
+            if self.wiki_store.page_exists("log") or affected:
                 self.wiki_store.append_log(
                     "delete_document",
                     f"Deleted document '{doc_id}' from knowledge base.",
@@ -1160,36 +1160,6 @@ class KnowledgeBase:
                 "jina_reader_base_url": self._probe_url(self.settings.jina_reader_base_url),
             }
         return report
-
-    def _cloud_reliability_diagnostics(self) -> dict[str, Any]:
-        from doc_tor.mcp.oauth import has_stable_mcp_signing_key
-
-        snap_status = self.snapshot.status(check_remote=False)
-        scheduler_thread = self.drive._scheduler_thread
-        return {
-            "deployment_mode": self.settings.effective_deployment_mode,
-            "mcp_oauth_enabled": bool(self.settings.mcp_oauth_enabled),
-            "mcp_oauth_dcr_enabled": self.settings.effective_mcp_oauth_dcr_enabled,
-            "mcp_oauth_has_stable_signing_key": has_stable_mcp_signing_key(self.settings),
-            "drive_server_oauth_enabled": self.settings.effective_drive_server_oauth_enabled,
-            "drive_auto_poll_enabled": self.settings.effective_drive_auto_poll_enabled,
-            "drive_scheduler_running": bool(
-                scheduler_thread is not None and scheduler_thread.is_alive()
-            ),
-            "wiki_storage": self.settings.effective_wiki_storage,
-            "schema_version": self.db.schema_version(),
-            "stale_recovery": dict(self.last_stale_recovery),
-            "snapshot": {
-                "enabled": snap_status["enabled"],
-                "hidden_dir": snap_status["hidden_dir"],
-                "filename": snap_status["filename"],
-                "folder_configured": snap_status["folder_configured"],
-                "has_server_credentials": snap_status["has_server_credentials"],
-                "last_backup": snap_status["last_backup"],
-                "last_restore": snap_status["last_restore"],
-                "last_error": snap_status["last_error"],
-            },
-        }
 
     def _cloud_reliability_diagnostics(self) -> dict[str, Any]:
         from doc_tor.mcp.oauth import has_stable_mcp_signing_key

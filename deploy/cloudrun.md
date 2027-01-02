@@ -190,11 +190,13 @@ gcloud run services update "${SERVICE_NAME}" \
 | `DOC_TOR_DRIVE_CLIENT_SECRET` | （默认不设置，建议经 Secret Manager 注入） | Google OAuth 客户端密钥 |
 | `DOC_TOR_DRIVE_SERVICE_ACCOUNT_FILE` | （默认不设置） | 服务账号 JSON 文件路径（仅企业自托管按需挂载，切勿设为空字符串） |
 | `DOC_TOR_DRIVE_API_KEY` | （默认不设置，建议经 Secret Manager 注入） | 公开只读目录访问密钥 |
-| `DOC_TOR_DRIVE_AUTO_POLL_ENABLED` | （不设置时本地默认 `true`、Cloud Run 默认 `false`，切勿设为空字符串） | 是否启用进程内后台自动轮询守护线程 |
-| `DOC_TOR_DRIVE_DEFAULT_POLL_SECONDS` | `300`（不设置时生效，切勿设为空字符串） | 后台自动轮询间隔（秒） |
+| `DOC_TOR_DRIVE_AUTO_POLL_ENABLED` | （留空视同未设置：本地默认 `true`、Cloud Run 默认 `false`） | 是否启用进程内后台自动轮询守护线程 |
+| `DOC_TOR_DRIVE_DEFAULT_POLL_SECONDS` | `300`（留空视同未设置，使用默认值） | 后台自动轮询间隔（秒） |
 | `DOC_TOR_DRIVE_SERVER_OAUTH_ENABLED` | （留空自动判定：本地 `true`，Cloud Run `false`） | 是否允许服务端明文落盘 Drive OAuth 刷新令牌；禁用时相关路由返回 `403` |
 | `DOC_TOR_DRIVE_SNAPSHOT_ENABLED` | （留空自动判定：本地 `false`，Cloud Run `true`） | 是否启用 Google Drive 隐藏目录 `.doc-tor-system/` 压缩快照备份与恢复 |
-| `DOC_TOR_DRIVE_SNAPSHOT_FILENAME` | `.doc-tor-snapshot.db.gz` | 隐藏目录中的 SQLite gzip 快照文件名 |
+| `DOC_TOR_DRIVE_SNAPSHOT_FILENAME` | `.doc-tor-snapshot.db.gz` | 隐藏目录中的 SQLite gzip 快照文件名（禁止路径分隔符、`.`、`..`、冒号与控制字符） |
+| `DOC_TOR_DRIVE_SNAPSHOT_MAX_COMPRESSED_BYTES` | `134217728`（128 MiB，留空使用默认） | 远端快照压缩包有界流式下载字节上限 |
+| `DOC_TOR_DRIVE_SNAPSHOT_MAX_DECOMPRESSED_BYTES` | `536870912`（512 MiB，留空使用默认） | 快照解压后最大字节上限（防 Gzip 炸弹） |
 | `GOOGLE_APPLICATION_CREDENTIALS` | （默认不设置） | 标准 GCP 凭据文件路径；未设置 `DOC_TOR_DRIVE_SERVICE_ACCOUNT_FILE` 时用作兜底引用 |
 
 ## 六、本地构建与双端口自检命令

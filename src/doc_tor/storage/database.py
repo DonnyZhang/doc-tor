@@ -910,6 +910,46 @@ def _row_to_ontology_function(row: sqlite3.Row) -> OntologyFunction:
 SCHEMA_VERSION = 14
 _SQLITE_HEADER_MAGIC = b"SQLite format 3\x00"
 _SNAPSHOT_IO_CHUNK_BYTES = 64 * 1024
+DEFAULT_SNAPSHOT_MAX_DECOMPRESSED_BYTES = 512 * 1024 * 1024
+
+
+class SnapshotRestoreCancelledError(RuntimeError):
+    """快照恢复在超时取消后中止，拒绝覆盖在线数据库。"""
+
+
+def normalize_and_validate_wiki_slug(slug: str) -> str:
+    """规范化并严格校验 Wiki slug，防止路径穿越、盘符注入与 Zip Slip。"""
+    if not isinstance(slug, str):
+        raise ValueError(f"Invalid Wiki slug: {slug!r}")
+    raw = slug.strip()
+    if not raw:
+        raise ValueError("Wiki slug must not be empty.")
+    if (
+        "\x00" in raw
+        or "\\" in raw
+        or raw.startswith("/")
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw)
+    ):
+        raise ValueError(f"Invalid Wiki slug: {slug!r}")
+    cleaned = raw.removesuffix(".md")
+    if not cleaned or cleaned.endswith("/"):
+        raise ValueError(f"Invalid Wiki slug: {slug!r}")
+    parts = cleaned.split("/")
+    if any(part in {"", ".", ".."} or ":" in part for part in parts):
+        raise ValueError(f"Invalid Wiki slug: {slug!r}")
+    return "/".join(parts)
+
+
+def _move_sqlite_with_sidecars(src_db: Path, dst_db: Path) -> list[str]:
+    """原子移动 SQLite 主文件及其存在的 -wal/-shm 旁路文件，返回实际移动的后缀列表。"""
+    moved: list[str] = []
+    for suffix in ("", "-wal", "-shm"):
+        src_part = Path(f"{src_db}{suffix}")
+        dst_part = Path(f"{dst_db}{suffix}")
+        if src_part.exists():
+            os.replace(src_part, dst_part)
+            moved.append(suffix)
+    return moved
 
 
 def _cleanup_sqlite_sidecars(path: Path) -> None:
@@ -2201,6 +2241,8 @@ class Database:
     def backup_to_gzip(self, dest_path: Path) -> dict[str, Any]:
         """执行 WAL 安全的在线备份并原子产出 gzip 压缩快照及校验元数据。"""
         dest = Path(dest_path)
+        if dest.resolve() == self.db_path.resolve():
+            raise ValueError("Backup destination must differ from the active database path.")
         dest.parent.mkdir(parents=True, exist_ok=True)
         token = uuid.uuid4().hex
         raw_tmp = dest.parent / f".{dest.name}.{token}.db.tmp"
@@ -2248,15 +2290,22 @@ class Database:
         self,
         src_path: Path,
         expected_sha256: str | None = None,
+        *,
+        max_decompressed_bytes: int = DEFAULT_SNAPSHOT_MAX_DECOMPRESSED_BYTES,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
-        """校验 gzip 摘要、SQLite 文件魔数与 quick_check 后原子替换并重开当前数据库。"""
+        """校验 gzip 摘要、解压上限、魔数、完整性与 Schema 后带回滚原子恢复数据库。"""
         src = Path(src_path)
         if not src.is_file():
             raise ValueError(f"快照文件不存在：{src}")
+        if max_decompressed_bytes < 100:
+            raise ValueError("max_decompressed_bytes 必须不小于 100 字节。")
 
         digest = hashlib.sha256()
         with src.open("rb") as fh:
             while chunk := fh.read(_SNAPSHOT_IO_CHUNK_BYTES):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise SnapshotRestoreCancelledError("快照恢复已取消，已放弃替换在线数据库。")
                 digest.update(chunk)
         actual_sha256 = digest.hexdigest()
         size_bytes = src.stat().st_size
@@ -2269,12 +2318,25 @@ class Database:
                 )
 
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_db = self.db_path.parent / f".{self.db_path.name}.restore.{uuid.uuid4().hex}.tmp"
+        token = uuid.uuid4().hex
+        tmp_db = self.db_path.parent / f".{self.db_path.name}.restore.{token}.tmp"
+        rollback_db = self.db_path.parent / f".{self.db_path.name}.rollback.{token}.tmp"
         restored_schema_version = 0
         try:
+            decompressed_bytes = 0
             try:
                 with gzip.open(src, "rb") as gz_fh, tmp_db.open("wb") as out_fh:
                     while chunk := gz_fh.read(_SNAPSHOT_IO_CHUNK_BYTES):
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise SnapshotRestoreCancelledError(
+                                "快照恢复在解压期间已取消，已放弃替换在线数据库。"
+                            )
+                        decompressed_bytes += len(chunk)
+                        if decompressed_bytes > max_decompressed_bytes:
+                            raise ValueError(
+                                f"快照解压后大小超过上限（{max_decompressed_bytes} 字节），"
+                                "已中止恢复并保留原数据库。"
+                            )
                         out_fh.write(chunk)
             except (OSError, EOFError, gzip.BadGzipFile, zlib.error) as exc:
                 raise ValueError(f"快照 gzip 解压失败：{exc}") from exc
@@ -2302,25 +2364,69 @@ class Database:
                     check_conn.close()
             _cleanup_sqlite_sidecars(tmp_db)
 
+            # 在触碰在线主库之前，使用独立临时实例预检 Schema 初始化与向前迁移
+            probe_db: Database | None = None
+            try:
+                probe_db = Database(tmp_db)
+                probe_db.initialize()
+                final_schema_version = probe_db.schema_version()
+                with probe_db.lock:
+                    probe_db.conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            except sqlite3.Error as exc:
+                raise ValueError(f"快照数据库 Schema 预检失败：{exc}") from exc
+            finally:
+                if probe_db is not None:
+                    probe_db.close()
+            _cleanup_sqlite_sidecars(tmp_db)
+
             with self._lock:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise SnapshotRestoreCancelledError(
+                        "快照恢复在替换临界区前已取消，已放弃覆盖在线数据库。"
+                    )
+                with contextlib.suppress(sqlite3.Error):
+                    self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
                 self.conn.close()
+
+                moved_rollback_parts: list[str] = []
+                new_conn: sqlite3.Connection | None = None
                 try:
-                    _cleanup_sqlite_sidecars(self.db_path)
+                    moved_rollback_parts = _move_sqlite_with_sidecars(self.db_path, rollback_db)
                     os.replace(tmp_db, self.db_path)
                     _cleanup_sqlite_sidecars(self.db_path)
+
+                    new_conn = self._open_connection()
+                    probe_row = new_conn.execute("PRAGMA quick_check;").fetchone()
+                    probe_ok = str(probe_row[0]).lower() == "ok" if probe_row else False
+                    if not probe_ok:
+                        raise sqlite3.DatabaseError("重开后的快照数据库完整性探活失败。")
+                    new_conn.execute("SELECT COUNT(*) FROM documents").fetchone()
                 except Exception:
-                    # 若原子替换失败，立即重开原库连接以确保实例可继续安全读取或退出
+                    if new_conn is not None:
+                        with contextlib.suppress(Exception):
+                            new_conn.close()
+                    _cleanup_sqlite_sidecars(self.db_path)
+                    with contextlib.suppress(OSError):
+                        self.db_path.unlink(missing_ok=True)
+                    if moved_rollback_parts:
+                        for suffix in moved_rollback_parts:
+                            rb_part = Path(f"{rollback_db}{suffix}")
+                            if rb_part.exists():
+                                os.replace(rb_part, Path(f"{self.db_path}{suffix}"))
                     self.conn = self._open_connection()
                     raise
-                self.conn = self._open_connection()
-                self.initialize()
-                final_schema_version = self.schema_version()
+                else:
+                    self.conn = new_conn
+                    for suffix in ("", "-wal", "-shm"):
+                        with contextlib.suppress(OSError):
+                            Path(f"{rollback_db}{suffix}").unlink(missing_ok=True)
 
             return {
                 "path": str(self.db_path),
                 "source_path": str(src),
                 "sha256": actual_sha256,
                 "size_bytes": size_bytes,
+                "decompressed_bytes": decompressed_bytes,
                 "source_schema_version": restored_schema_version,
                 "schema_version": final_schema_version,
                 "restored_at": datetime.now(UTC).isoformat(),
@@ -2328,6 +2434,8 @@ class Database:
         finally:
             tmp_db.unlink(missing_ok=True)
             _cleanup_sqlite_sidecars(tmp_db)
+            rollback_db.unlink(missing_ok=True)
+            _cleanup_sqlite_sidecars(rollback_db)
 
     def close(self) -> None:
         with self._lock:
@@ -2412,7 +2520,7 @@ class Database:
         sha256: str | None = None,
     ) -> dict[str, Any]:
         """写入或更新 SQLite 中的 Wiki 页面原文（支持 log.md 权威存储）。"""
-        clean_slug = slug.removesuffix(".md").strip("/")
+        clean_slug = normalize_and_validate_wiki_slug(slug)
         clean_category = (category or "concept").strip() or "concept"
         ts = updated_at or datetime.now(UTC).isoformat()
         digest = sha256 or hashlib.sha256(content.encode("utf-8")).hexdigest()
@@ -2439,7 +2547,7 @@ class Database:
 
     def get_wiki_page(self, slug: str) -> dict[str, Any] | None:
         """按 slug 读取 SQLite 中的 Wiki 页面记录。"""
-        clean_slug = slug.removesuffix(".md").strip("/")
+        clean_slug = normalize_and_validate_wiki_slug(slug)
         with self._lock:
             row = self.conn.execute(
                 "SELECT slug, category, content, sha256, updated_at FROM wiki_pages WHERE slug = ?",
@@ -2489,7 +2597,7 @@ class Database:
 
     def delete_wiki_page(self, slug: str) -> bool:
         """删除 SQLite 中指定 slug 的 Wiki 页面并返回是否实际删除。"""
-        clean_slug = slug.removesuffix(".md").strip("/")
+        clean_slug = normalize_and_validate_wiki_slug(slug)
         with self._lock, self.conn:
             cur = self.conn.execute("DELETE FROM wiki_pages WHERE slug = ?", (clean_slug,))
         return int(cur.rowcount) > 0

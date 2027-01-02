@@ -1811,29 +1811,196 @@ class GoogleDriveRestProvider(DriveFolderProvider):
             "mime_type": found["mime_type"],
         }
 
+    def _check_stream_size_cap(
+        self,
+        declared_size: int,
+        max_bytes: int | None,
+        *,
+        label: str,
+    ) -> None:
+        if max_bytes is not None and declared_size > max_bytes:
+            raise ValueError(
+                f"Google Drive 文件 '{label}' 大小（{declared_size} 字节）超过上限"
+                f"（{max_bytes} 字节），已拒绝下载。"
+            )
+
+    def _stream_media_to_path(
+        self,
+        file_id: str,
+        filename: str,
+        dest_path: Path,
+        *,
+        max_bytes: int | None = None,
+        cancel_event: Any = None,
+    ) -> int:
+        """使用有界分块流将 Drive 媒体内容写入临时文件，避免整块读入内存。"""
+        dest = Path(dest_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dest = dest.parent / f".{dest.name}.{uuid.uuid4().hex}.download.tmp"
+        url = f"{self.api_base_url}/files/{file_id}"
+        auth_headers, auth_params, refreshable = self._get_auth(require_write=False)
+        params = {"alt": "media", "supportsAllDrives": "true", **auth_params}
+        try:
+            for attempt in range(2):
+                try:
+                    with self._client.stream(
+                        "GET",
+                        url,
+                        params=params,
+                        headers=auth_headers,
+                    ) as resp:
+                        if resp.status_code == 401 and refreshable and attempt == 0:
+                            self._cached_access_token = None
+                            self._token_expires_at = 0.0
+                            auth_headers, auth_params, _ = self._get_auth(require_write=False)
+                            params = {"alt": "media", "supportsAllDrives": "true", **auth_params}
+                            continue
+                        if resp.status_code != 200:
+                            err_chunks: list[bytes] = []
+                            err_total = 0
+                            for err_chunk in resp.iter_bytes(chunk_size=1024):
+                                if not err_chunk:
+                                    continue
+                                remain = 4096 - err_total
+                                if remain <= 0:
+                                    break
+                                piece = err_chunk[:remain]
+                                err_chunks.append(piece)
+                                err_total += len(piece)
+                            err_text = b"".join(err_chunks).decode("utf-8", errors="replace")
+                            err_cls = (
+                                DriveAuthError
+                                if resp.status_code in {401, 403}
+                                else DriveSyncError
+                            )
+                            raise err_cls(
+                                f"Failed to download Google Drive file '{filename}' ({file_id}): "
+                                f"HTTP {resp.status_code}"
+                                + (f": {err_text}" if err_text else "")
+                            )
+                        raw_cl = (resp.headers.get("content-length") or "").strip()
+                        if raw_cl:
+                            try:
+                                declared_cl = int(raw_cl)
+                            except ValueError:
+                                declared_cl = 0
+                            self._check_stream_size_cap(declared_cl, max_bytes, label=filename)
+                        total = 0
+                        with tmp_dest.open("wb") as out_fh:
+                            for chunk in resp.iter_bytes(chunk_size=64 * 1024):
+                                if cancel_event is not None and cancel_event.is_set():
+                                    from doc_tor.storage.database import (
+                                        SnapshotRestoreCancelledError,
+                                    )
+
+                                    raise SnapshotRestoreCancelledError("快照下载已取消。")
+                                if not chunk:
+                                    continue
+                                total += len(chunk)
+                                if max_bytes is not None and total > max_bytes:
+                                    raise ValueError(
+                                        f"Google Drive 文件 '{filename}' 下载字节数超过上限"
+                                        f"（{max_bytes} 字节），已中止并清理临时文件。"
+                                    )
+                                out_fh.write(chunk)
+                        os.replace(tmp_dest, dest)
+                        return total
+                except httpx.HTTPError as exc:
+                    raise DriveSyncError(
+                        f"Google Drive API request failed (GET {url}): {exc}"
+                    ) from exc
+            raise DriveSyncError(f"Google Drive API request failed (GET {url}): retry exhausted.")
+        finally:
+            tmp_dest.unlink(missing_ok=True)
+
+    def download_file_in_subdir_to_path(
+        self,
+        folder_ref: str,
+        rel_subdir: str,
+        filename: str,
+        dest_path: Path,
+        *,
+        max_bytes: int | None = None,
+        cancel_event: Any = None,
+    ) -> dict[str, Any] | None:
+        """前置校验元数据大小并通过有界流式写入将子目录文件落盘至 dest_path。"""
+        meta = self.find_file_in_subdir(folder_ref, rel_subdir, filename)
+        if meta is None:
+            return None
+        declared_size = _safe_int(meta.get("size"))
+        self._check_stream_size_cap(declared_size, max_bytes, label=str(meta["name"]))
+        downloaded_size = self._stream_media_to_path(
+            str(meta["file_id"]),
+            str(meta["name"]),
+            dest_path,
+            max_bytes=max_bytes,
+            cancel_event=cancel_event,
+        )
+        return {**meta, "downloaded_bytes": downloaded_size}
+
     def read_file_in_subdir(
         self,
         folder_ref: str,
         rel_subdir: str,
         filename: str,
+        *,
+        max_bytes: int | None = None,
     ) -> tuple[bytes, dict[str, Any]] | None:
-        """只读下载子目录中的指定二进制文件字节及元数据。"""
+        """只读下载子目录中的指定二进制文件字节及元数据（支持可选字节上限校验）。"""
         meta = self.find_file_in_subdir(folder_ref, rel_subdir, filename)
         if meta is None:
             return None
+        declared_size = _safe_int(meta.get("size"))
+        self._check_stream_size_cap(declared_size, max_bytes, label=str(meta["name"]))
         fid = str(meta["file_id"])
-        resp = self._request(
-            "GET",
-            f"{self.api_base_url}/files/{fid}",
-            params={"alt": "media", "supportsAllDrives": "true"},
-        )
-        if resp.status_code != 200:
-            err_cls = DriveAuthError if resp.status_code in {401, 403} else DriveSyncError
-            raise err_cls(
-                f"Failed to download Google Drive file '{meta['name']}' ({fid}): "
-                f"{_extract_http_error(resp)}"
-            )
-        return resp.content, meta
+        url = f"{self.api_base_url}/files/{fid}"
+        auth_headers, auth_params, refreshable = self._get_auth(require_write=False)
+        params = {"alt": "media", "supportsAllDrives": "true", **auth_params}
+        for attempt in range(2):
+            try:
+                with self._client.stream("GET", url, params=params, headers=auth_headers) as resp:
+                    if resp.status_code == 401 and refreshable and attempt == 0:
+                        self._cached_access_token = None
+                        self._token_expires_at = 0.0
+                        auth_headers, auth_params, _ = self._get_auth(require_write=False)
+                        params = {"alt": "media", "supportsAllDrives": "true", **auth_params}
+                        continue
+                    if resp.status_code != 200:
+                        err_text = resp.read().decode("utf-8", errors="replace")[:4096]
+                        err_cls = (
+                            DriveAuthError
+                            if resp.status_code in {401, 403}
+                            else DriveSyncError
+                        )
+                        raise err_cls(
+                            f"Failed to download Google Drive file '{meta['name']}' ({fid}): "
+                            f"HTTP {resp.status_code}" + (f": {err_text}" if err_text else "")
+                        )
+                    raw_cl = (resp.headers.get("content-length") or "").strip()
+                    if raw_cl:
+                        try:
+                            declared_cl = int(raw_cl)
+                        except ValueError:
+                            declared_cl = 0
+                        self._check_stream_size_cap(declared_cl, max_bytes, label=str(meta["name"]))
+                    chunks: list[bytes] = []
+                    total = 0
+                    for chunk in resp.iter_bytes(chunk_size=64 * 1024):
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if max_bytes is not None and total > max_bytes:
+                            raise ValueError(
+                                f"Google Drive 文件 '{meta['name']}' 大小超过上限"
+                                f"（{max_bytes} 字节），已中止下载。"
+                            )
+                        chunks.append(chunk)
+                    return b"".join(chunks), meta
+            except httpx.HTTPError as exc:
+                raise DriveSyncError(
+                    f"Google Drive API request failed (GET {url}): {exc}"
+                ) from exc
+        raise DriveSyncError(f"Google Drive API request failed (GET {url}): retry exhausted.")
 
 
 class LocalMirrorDriveProvider(DriveFolderProvider):

@@ -80,3 +80,5 @@ updated_at: '2026-12-24T16:38:35.144406+00:00'
 - **[2027-01-02 05:47:38 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — sync
 
 - **[2027-01-02 07:12:37 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — 同步 Issue #39 云端可靠性加固与 SQLite Wiki 存储后端变更
+
+- **[2027-01-02 07:58:12 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — 同步 Issue #39 独立只读 QA 盲审返工修复变更

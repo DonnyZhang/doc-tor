@@ -2,8 +2,8 @@
 title: Architecture
 type: concept
 created_at: '2026-12-24T16:38:35.132902+00:00'
-updated_at: '2027-01-02T07:12:37.021784+00:00'
-revision: 33
+updated_at: '2027-01-02T07:58:12.350250+00:00'
+revision: 34
 body_hash: c03cf3f38c843342
 updated_by: manual
 origin: manual
@@ -11,15 +11,10 @@ sources:
 - path: pyproject.toml
   content_hash: 597421f6179f3d75ea1d8745df66f1d89637d7b29c3274878bef923eb0ac0aba
 - path: src/doc_tor/pipeline.py
-  content_hash: a65d6fc4b6c548dcd7b2963ec179fcaf09233876dc97ec91e9cfc6fe04edfc6d
+  content_hash: 0510f122ed4e8f41bc435451809409f650fb6670b504ac13c4c91fdf37bbc2c4
 - path: src/doc_tor/wiki/linter.py
   content_hash: f9e474d7cef595cf882d02aff4f55663ca12cd6864c59879ee3d517be13c7422
 changelog:
-- rev: 14
-  at: '2026-12-28T23:51:21.497126+00:00'
-  by: manual
-  note: Add universal LinkML ontology modeling and typed data instance export
-  body_hash: b9b2fa5ffc40a1f2
 - rev: 15
   at: '2026-12-29T15:28:11.349787+00:00'
   by: manual
@@ -123,6 +118,11 @@ changelog:
   at: '2027-01-02T07:12:37.021784+00:00'
   by: manual
   note: '同步 Issue #39 云端可靠性加固与 SQLite Wiki 存储后端变更'
+  body_hash: c03cf3f38c843342
+- rev: 34
+  at: '2027-01-02T07:58:12.350250+00:00'
+  by: manual
+  note: '同步 Issue #39 独立只读 QA 盲审返工修复变更'
   body_hash: c03cf3f38c843342
 ---
 

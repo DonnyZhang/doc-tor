@@ -926,3 +926,548 @@ def test_local_default_mode_zero_regression(
         assert rel["snapshot"]["enabled"] is False
         assert rel["drive_server_oauth_enabled"] is True
         assert rel["mcp_oauth_dcr_enabled"] is True
+
+
+def test_p0_1_gzip_bomb_and_remote_compressed_size_caps(
+    tmp_path: Path,
+) -> None:
+    # 1. 高压缩比全零 gzip 炸弹超过 max_decompressed_bytes 时立即中止、无残余临时文件且原库完好
+    db_dir = tmp_path / "bomb_db"
+    kb = KnowledgeBase(Settings(data_dir=db_dir, drive_auto_poll_enabled=False))
+    kb.initialize()
+    try:
+        saved = kb.ingest_text("保留原库内容", title="防炸弹文档", compile_wiki=False)
+        doc_id = saved["document_id"]
+        bomb_gz = tmp_path / "bomb.db.gz"
+        with gzip.open(bomb_gz, "wb") as fh:
+            fh.write(b"\x00" * (2 * 1024 * 1024))
+        assert bomb_gz.stat().st_size < 32 * 1024
+
+        with pytest.raises(ValueError, match="解压后大小超过上限"):
+            kb.db.restore_from_gzip(bomb_gz, max_decompressed_bytes=128 * 1024)
+
+        assert kb.db.get_document(doc_id) is not None
+        assert list(db_dir.glob("*.restore.*.tmp")) == []
+        assert list(db_dir.glob("*.rollback.*.tmp")) == []
+    finally:
+        kb.close()
+
+    # 2. 远端元数据 size 超限 -> 前置拒绝下载（零媒体 GET）
+    media_called = [False]
+
+    def meta_big_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/files") and "mimeType" in request.url.params.get("q", ""):
+            return httpx.Response(
+                200,
+                json={"files": [{"id": "hidden-dir", "name": ".doc-tor-system"}]},
+            )
+        if request.url.path.endswith("/files"):
+            return httpx.Response(
+                200,
+                json={
+                    "files": [
+                        {
+                            "id": "big-snap",
+                            "name": ".doc-tor-snapshot.db.gz",
+                            "mimeType": "application/gzip",
+                            "size": str(4096),
+                            "modifiedTime": "2027-01-01T00:00:00Z",
+                        }
+                    ]
+                },
+            )
+        media_called[0] = True
+        return httpx.Response(200, content=b"x" * 4096)
+
+    prov_meta = GoogleDriveRestProvider(
+        access_token=DEMO_DRIVE_TOKEN,
+        transport=httpx.MockTransport(meta_big_handler),
+    )
+    dest_meta = tmp_path / "dl_meta.db.gz"
+    try:
+        with pytest.raises(ValueError, match="超过上限"):
+            prov_meta.download_file_in_subdir_to_path(
+                DEMO_FOLDER_ID,
+                SNAPSHOT_HIDDEN_DIR,
+                ".doc-tor-snapshot.db.gz",
+                dest_meta,
+                max_bytes=1024,
+            )
+        assert media_called[0] is False
+        assert not dest_meta.exists()
+        assert list(tmp_path.glob("*.download.tmp")) == []
+    finally:
+        prov_meta.close()
+
+    # 3. 远端响应头无准确 Content-Length 且流式正文超限 -> 中止清理临时文件
+    def stream_big_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/files") and "mimeType" in request.url.params.get("q", ""):
+            return httpx.Response(
+                200,
+                json={"files": [{"id": "hidden-dir", "name": ".doc-tor-system"}]},
+            )
+        if request.url.path.endswith("/files"):
+            return httpx.Response(
+                200,
+                json={
+                    "files": [
+                        {
+                            "id": "stream-snap",
+                            "name": ".doc-tor-snapshot.db.gz",
+                            "mimeType": "application/gzip",
+                            "size": "100",
+                            "modifiedTime": "2027-01-01T00:00:00Z",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, content=b"z" * 2048)
+
+    prov_stream = GoogleDriveRestProvider(
+        access_token=DEMO_DRIVE_TOKEN,
+        transport=httpx.MockTransport(stream_big_handler),
+    )
+    dest_stream = tmp_path / "dl_stream.db.gz"
+    try:
+        with pytest.raises(ValueError, match="超过上限"):
+            prov_stream.download_file_in_subdir_to_path(
+                DEMO_FOLDER_ID,
+                SNAPSHOT_HIDDEN_DIR,
+                ".doc-tor-snapshot.db.gz",
+                dest_stream,
+                max_bytes=1024,
+            )
+        assert not dest_stream.exists()
+        assert list(tmp_path.glob("*.download.tmp")) == []
+    finally:
+        prov_stream.close()
+
+
+def test_p0_2_wiki_sqlite_slug_traversal_and_zip_slip_blocked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("K_SERVICE", "demo-cloud-service")
+    settings = Settings(
+        data_dir=tmp_path / "wiki_sec",
+        api_token=DEMO_API_TOKEN,
+        wiki_storage="sqlite",
+    )
+    headers = {"Authorization": f"Bearer {DEMO_API_TOKEN}"}
+    bad_slugs = [
+        "../evil",
+        "concepts/../../evil",
+        "concepts\\evil",
+        "/tmp/pwned",
+        "C:/evil",
+        "concepts/bad\x00name",
+        "concepts/./dot",
+    ]
+    with TestClient(create_app(settings)) as client:
+        kb = client.app.state.kb
+        for bad_slug in bad_slugs:
+            with pytest.raises(ValueError, match="Invalid Wiki slug"):
+                kb.wiki_store.write_page(
+                    WikiPage(
+                        slug=bad_slug,
+                        title="bad",
+                        page_type=WikiPageType.CONCEPT,
+                        body="bad",
+                    )
+                )
+            with pytest.raises(ValueError, match="Invalid Wiki slug"):
+                kb.wiki_store.delete_page(bad_slug)
+            with pytest.raises(ValueError, match="Invalid Wiki slug"):
+                kb.db.upsert_wiki_page(bad_slug, "concept", "bad")
+            stamp_resp = client.post(
+                "/api/v1/wiki/stamp",
+                headers=headers,
+                json={"slug": bad_slug, "note": "evil"},
+            )
+            assert stamp_resp.status_code == 400, f"stamp accepted {bad_slug!r}"
+
+        # 直接向 SQLite 注入恶意 slug 记录，验证 ZIP 导出拒绝防 Zip Slip
+        with kb.db.lock, kb.db.conn:
+            kb.db.conn.execute(
+                """
+                INSERT INTO wiki_pages (slug, category, content, sha256, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                ("../../pwned", "concept", "evil", "0" * 64, "2027-01-01T00:00:00+00:00"),
+            )
+        export_resp = client.get("/api/v1/wiki/export", headers=headers)
+        assert export_resp.status_code == 400
+
+
+def test_p0_3_snapshot_routes_reject_local_paths_before_backup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("K_SERVICE", "demo-cloud-service")
+    headers = {"Authorization": f"Bearer {DEMO_API_TOKEN}"}
+    backup_calls = [0]
+
+    settings_blocked = Settings(
+        data_dir=tmp_path / "snap_local_block",
+        api_token=DEMO_API_TOKEN,
+        allow_local_mirror=False,
+        wiki_storage="sqlite",
+    )
+    with TestClient(create_app(settings_blocked)) as client:
+        orig_backup = client.app.state.kb.db.backup_to_gzip
+
+        def _counting_backup(dest_path: Path) -> dict[str, Any]:
+            backup_calls[0] += 1
+            return orig_backup(dest_path)
+
+        monkeypatch.setattr(client.app.state.kb.db, "backup_to_gzip", _counting_backup)
+        for bad_path in ("/etc", "file:///tmp", "C:/temp"):
+            r_status_q = client.get(
+                "/api/v1/system/snapshot/status",
+                headers=headers,
+                params={"folder_id": bad_path, "check_remote": "false"},
+            )
+            assert r_status_q.status_code == 403
+            assert r_status_q.json()["detail"]["code"] == "local_mirror_disabled"
+
+            r_status_h = client.get(
+                "/api/v1/system/snapshot/status",
+                headers={**headers, "X-DocTor-Drive-Folder-Id": bad_path},
+                params={"check_remote": "false"},
+            )
+            assert r_status_h.status_code == 403
+            assert r_status_h.json()["detail"]["code"] == "local_mirror_disabled"
+
+            r_backup_b = client.post(
+                "/api/v1/system/snapshot/backup",
+                headers={**headers, "X-DocTor-Drive-Token": DEMO_DRIVE_TOKEN},
+                json={"folder_id": bad_path},
+            )
+            assert r_backup_b.status_code == 403
+            assert r_backup_b.json()["detail"]["code"] == "local_mirror_disabled"
+
+            r_restore_h = client.post(
+                "/api/v1/system/snapshot/restore",
+                headers={
+                    **headers,
+                    "X-DocTor-Drive-Token": DEMO_DRIVE_TOKEN,
+                    "X-DocTor-Drive-Folder-Id": bad_path,
+                },
+            )
+            assert r_restore_h.status_code == 403
+            assert r_restore_h.json()["detail"]["code"] == "local_mirror_disabled"
+        assert backup_calls[0] == 0
+
+    # allow_local_mirror=True 时同样在备份前返回 400（不泄露内部 provider 提示）
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    settings_allowed = Settings(
+        data_dir=tmp_path / "snap_local_allow",
+        api_token=DEMO_API_TOKEN,
+        allow_local_mirror=True,
+        drive_auto_poll_enabled=False,
+    )
+    with TestClient(create_app(settings_allowed)) as client:
+        monkeypatch.setattr(client.app.state.kb.db, "backup_to_gzip", _counting_backup)
+        r_local = client.post(
+            "/api/v1/system/snapshot/backup",
+            headers={**headers, "X-DocTor-Drive-Token": DEMO_DRIVE_TOKEN},
+            json={"folder_id": "/etc"},
+        )
+        assert r_local.status_code == 400
+        assert "LocalMirrorDriveProvider" not in r_local.text
+        assert backup_calls[0] == 0
+
+
+def test_p1_1_empty_env_vars_do_not_break_settings_or_cloud_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DOC_TOR_DRIVE_AUTO_POLL_ENABLED", "")
+    monkeypatch.setenv("DOC_TOR_DRIVE_DEFAULT_POLL_SECONDS", "")
+    monkeypatch.setenv("DOC_TOR_DRIVE_SNAPSHOT_MAX_COMPRESSED_BYTES", "")
+    monkeypatch.setenv("DOC_TOR_DRIVE_SNAPSHOT_MAX_DECOMPRESSED_BYTES", "")
+
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    local_cfg = Settings(_env_file=None)
+    assert "drive_auto_poll_enabled" not in local_cfg.model_fields_set
+    assert local_cfg.effective_drive_auto_poll_enabled is True
+    assert local_cfg.drive_default_poll_seconds == 300
+    assert local_cfg.drive_snapshot_max_compressed_bytes == 128 * 1024 * 1024
+    assert local_cfg.drive_snapshot_max_decompressed_bytes == 512 * 1024 * 1024
+
+    monkeypatch.setenv("K_SERVICE", "demo-cloud-service")
+    cloud_cfg = Settings(_env_file=None)
+    assert "drive_auto_poll_enabled" not in cloud_cfg.model_fields_set
+    assert cloud_cfg.effective_drive_auto_poll_enabled is False
+
+
+def test_p1_2_delete_document_syncs_sqlite_wiki_and_log(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("K_SERVICE", "demo-cloud-service")
+    kb = KnowledgeBase(
+        Settings(
+            data_dir=tmp_path / "del_sqlite_wiki",
+            wiki_dir=tmp_path / "nonexistent_docs",
+            wiki_storage="sqlite",
+            drive_auto_poll_enabled=False,
+        )
+    )
+    kb.initialize()
+    try:
+        ing = kb.ingest_text("待删除文档正文内容。", title="待删文档", compile_wiki=True)
+        doc_id = ing["document_id"]
+        assert kb.wiki_store.page_exists("sources/待删文档") is True
+
+        assert kb.delete_document(doc_id, sync_wiki=True) is True
+        assert kb.wiki_store.page_exists("sources/待删文档") is False
+        log_md = kb.wiki_store.read_raw_markdown("log") or ""
+        assert "delete_document" in log_md
+        assert doc_id in log_md
+    finally:
+        kb.close()
+
+
+def test_p1_3_startup_restore_timeout_cancels_and_shutdown_backup_nonblocking(
+    tmp_path: Path,
+) -> None:
+    # 1. 准备合法远端快照
+    seed_kb = KnowledgeBase(
+        Settings(data_dir=tmp_path / "seed_cancel", drive_auto_poll_enabled=False)
+    )
+    seed_kb.initialize()
+    try:
+        old_doc = seed_kb.ingest_text("旧快照数据", title="旧文档", compile_wiki=False)
+        old_doc_id = old_doc["document_id"]
+        gz_file = tmp_path / "seed.db.gz"
+        seed_info = seed_kb.db.backup_to_gzip(gz_file)
+        seed_bytes = gz_file.read_bytes()
+    finally:
+        seed_kb.close()
+
+    release_download = threading.Event()
+    download_finished = threading.Event()
+
+    class _SlowRestoreProvider:
+        def close(self) -> None:
+            return None
+
+        def find_file_in_subdir(
+            self,
+            folder_ref: str,
+            rel_subdir: str,
+            filename: str,
+        ) -> dict[str, Any] | None:
+            return {"file_id": "slow-1", "name": filename, "size": len(seed_bytes)}
+
+        def read_file_in_subdir(
+            self,
+            folder_ref: str,
+            rel_subdir: str,
+            filename: str,
+            *,
+            max_bytes: int | None = None,
+        ) -> tuple[bytes, dict[str, Any]] | None:
+            if filename.endswith(".meta.json"):
+                meta_bytes = json_bytes({"sha256": seed_info["sha256"]})
+                return meta_bytes, {"file_id": "slow-meta", "name": filename}
+            release_download.wait(timeout=5.0)
+            download_finished.set()
+            return seed_bytes, {"file_id": "slow-1", "name": filename}
+
+    def json_bytes(obj: dict[str, Any]) -> bytes:
+        import json as _json
+
+        return _json.dumps(obj).encode("utf-8")
+
+    kb = KnowledgeBase(
+        Settings(
+            data_dir=tmp_path / "online_kb",
+            drive_folder_ref=DEMO_FOLDER_ID,
+            drive_snapshot_enabled=True,
+            drive_auto_poll_enabled=False,
+        )
+    )
+    kb.initialize()
+    try:
+        kb.snapshot = DriveSnapshotService(
+            kb,
+            provider_factory=lambda _tok, _fld: _SlowRestoreProvider(),
+        )
+        res = kb.snapshot.restore_on_startup(timeout_seconds=0.15)
+        assert res is None
+
+        # 应用继续服务，写入新文档并吊销令牌
+        live_doc = kb.ingest_text("启动后新增数据", title="在线文档", compile_wiki=False)
+        live_doc_id = live_doc["document_id"]
+        kb.db.revoke_mcp_oauth_token("live-revoked-hash", expires_at=9999999999.0)
+
+        # 放行慢下载迟到完成，验证取消令牌阻止覆盖在线库
+        release_download.set()
+        assert download_finished.wait(timeout=2.0) is True
+        assert kb.db.get_document(live_doc_id) is not None
+        assert kb.db.get_document(old_doc_id) is None
+        assert kb.db.is_mcp_oauth_token_revoked("live-revoked-hash", now=100.0) is True
+
+        # 2. 停机备份慢上传超时立即返回，不阻塞 kb.close()
+        upload_release = threading.Event()
+        upload_done = threading.Event()
+
+        class _SlowUploadProvider:
+            def close(self) -> None:
+                return None
+
+            def upload_file(self, *args: Any, **kwargs: Any) -> DriveRemoteFile:
+                upload_release.wait(timeout=5.0)
+                upload_done.set()
+                return DriveRemoteFile(
+                    remote_file_id="up-1",
+                    name="snap",
+                    rel_path="snap",
+                )
+
+        kb.snapshot = DriveSnapshotService(
+            kb,
+            provider_factory=lambda _tok, _fld: _SlowUploadProvider(),
+        )
+        assert kb.snapshot.backup_on_shutdown(timeout_seconds=0.15) is None
+        assert "超时" in kb.snapshot.last_error
+        upload_release.set()
+        upload_done.wait(timeout=2.0)
+    finally:
+        kb.close()
+
+
+def test_p1_4_restore_schema_preflight_failure_rolls_back_cleanly(tmp_path: Path) -> None:
+    db_dir = tmp_path / "schema_preflight"
+    kb = KnowledgeBase(Settings(data_dir=db_dir, drive_auto_poll_enabled=False))
+    kb.initialize()
+    try:
+        saved = kb.ingest_text("原库完整内容", title="原库文档", compile_wiki=False)
+        doc_id = saved["document_id"]
+
+        # 构造可通过 PRAGMA quick_check 但含冲突 documents 表结构的恶意/损坏快照
+        bad_sqlite = tmp_path / "bad_schema.db"
+        conn = sqlite3.connect(str(bad_sqlite))
+        try:
+            conn.execute("CREATE TABLE documents (wrong_col INTEGER PRIMARY KEY)")
+            conn.execute("PRAGMA user_version = 1;")
+            conn.commit()
+        finally:
+            conn.close()
+
+        bad_schema_gz = tmp_path / "bad_schema.db.gz"
+        with bad_sqlite.open("rb") as src, gzip.open(bad_schema_gz, "wb") as dst:
+            dst.write(src.read())
+
+        with pytest.raises(ValueError, match="Schema 预检失败"):
+            kb.db.restore_from_gzip(bad_schema_gz)
+
+        assert kb.db.get_document(doc_id) is not None
+        assert list(db_dir.glob("*.rollback.*.tmp")) == []
+        assert list(db_dir.glob("*.restore.*.tmp")) == []
+    finally:
+        kb.close()
+
+
+def test_p1_6_snapshot_filename_boundaries_and_self_backup_rejected(tmp_path: Path) -> None:
+    for bad_name in (".", "..", "D:evil.db.gz", "bad/name.db.gz", "bad\x01name.db.gz"):
+        with pytest.raises(ValueError):
+            Settings(drive_snapshot_filename=bad_name)
+
+    db_path = tmp_path / "self.db"
+    db = Database(db_path)
+    try:
+        db.initialize()
+        with pytest.raises(ValueError, match="differ"):
+            db.backup_to_gzip(db_path)
+    finally:
+        db.close()
+
+
+def test_p2_1_to_p2_4_throttle_lru_mode_consistency_and_empty_doc_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # P2-1: verify_access_token 读路径对 SQLite 清理按 60 秒节流
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    db = Database(tmp_path / "p2.db")
+    db.initialize()
+    try:
+        prune_calls = [0]
+        orig_prune = db.prune_expired_mcp_oauth_revoked_tokens
+
+        def _counting_prune(*, now: float | None = None) -> int:
+            prune_calls[0] += 1
+            return orig_prune(now=now)
+
+        monkeypatch.setattr(db, "prune_expired_mcp_oauth_revoked_tokens", _counting_prune)
+        oauth = MCPOAuthServer(
+            Settings(
+                data_dir=tmp_path / "p2_oauth",
+                mcp_oauth_enabled=True,
+                mcp_oauth_admin_token=DEMO_ADMIN_TOKEN,
+                mcp_oauth_signing_key=DEMO_SIGNING_KEY,
+            ),
+            db=db,
+        )
+        # 初始附着时执行 1 次；连续校验 5 次读路径不得反复触发 DELETE 写事务
+        assert prune_calls[0] == 1
+        for _ in range(5):
+            assert oauth.verify_access_token("mcat_s.invalid.token") is None
+        assert prune_calls[0] == 1
+
+        # P2-2: BoundedSessionRegistry 队首有序淘汰
+        clock_val = [10.0]
+        reg = BoundedSessionRegistry(max_entries=5, ttl_seconds=5.0, clock=lambda: clock_val[0])
+        reg.add("a")
+        clock_val[0] = 12.0
+        reg.add("b")
+        clock_val[0] = 16.0
+        assert "a" not in reg
+        assert "b" in reg
+
+        # P2-3: 显式 deployment_mode="cloud_run"（无 K_SERVICE）同样强制管理员口令
+        with pytest.raises(ValueError, match="DOC_TOR_MCP_OAUTH_ADMIN_TOKEN"):
+            MCPOAuthServer(
+                Settings(
+                    data_dir=tmp_path / "p2_cloud_mode",
+                    deployment_mode="cloud_run",
+                    mcp_oauth_enabled=True,
+                    mcp_oauth_signing_key=DEMO_SIGNING_KEY,
+                    mcp_oauth_admin_token="",
+                )
+            )
+    finally:
+        db.close()
+
+    # P2-4: document_id="" 的 queued 项恢复为 pending_new
+    kb = KnowledgeBase(Settings(data_dir=tmp_path / "p2_stale", drive_auto_poll_enabled=False))
+    kb.initialize()
+    try:
+        watch = kb.db.upsert_drive_watch(
+            DriveWatchConfig(
+                id="watch-empty-doc",
+                name="空文档ID测试",
+                folder_ref=DEMO_FOLDER_ID,
+                provider="drive_api",
+            )
+        )
+        kb.db.upsert_drive_sync_item(
+            DriveSyncItem(
+                id="item-empty-doc-id",
+                watch_id=watch.id,
+                remote_file_id="rf-empty",
+                name="empty.md",
+                rel_path="empty.md",
+                sync_status="queued",
+                document_id="",
+            )
+        )
+        kb.drive.recover_stale_jobs()
+        recovered_item = kb.db.get_drive_sync_item("item-empty-doc-id")
+        assert recovered_item is not None
+        assert recovered_item.sync_status == "pending_new"
+    finally:
+        kb.close()
+

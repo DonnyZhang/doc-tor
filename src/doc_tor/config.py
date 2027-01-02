@@ -17,6 +17,20 @@ AuthMode = Literal["open_local", "api_token", "firebase_id_token"]
 DeploymentMode = Literal["auto", "local", "cloud_run"]
 WikiStorageMode = Literal["auto", "filesystem", "sqlite"]
 DEFAULT_DRIVE_SNAPSHOT_FILENAME = ".doc-tor-snapshot.db.gz"
+DEFAULT_DRIVE_SNAPSHOT_MAX_DECOMPRESSED_BYTES = 512 * 1024 * 1024
+DEFAULT_DRIVE_SNAPSHOT_MAX_COMPRESSED_BYTES = 128 * 1024 * 1024
+_EMPTY_UNSET_FIELDS: frozenset[str] = frozenset(
+    {
+        "drive_provider",
+        "drive_service_account_file",
+        "drive_auto_poll_enabled",
+        "drive_default_poll_seconds",
+        "drive_snapshot_max_decompressed_bytes",
+        "drive_snapshot_max_compressed_bytes",
+        "mcp_sessions_max_entries",
+        "mcp_sessions_ttl_seconds",
+    }
+)
 
 
 def is_cloud_run_env() -> bool:
@@ -115,6 +129,12 @@ class Settings(BaseSettings):
     drive_server_oauth_enabled: bool | None = None
     drive_snapshot_enabled: bool | None = None
     drive_snapshot_filename: str = DEFAULT_DRIVE_SNAPSHOT_FILENAME
+    drive_snapshot_max_compressed_bytes: int = Field(
+        default=DEFAULT_DRIVE_SNAPSHOT_MAX_COMPRESSED_BYTES, ge=1024
+    )
+    drive_snapshot_max_decompressed_bytes: int = Field(
+        default=DEFAULT_DRIVE_SNAPSHOT_MAX_DECOMPRESSED_BYTES, ge=1024
+    )
 
     mcp_oauth_enabled: bool = False
     mcp_oauth_client_id: str | None = None
@@ -161,6 +181,24 @@ class Settings(BaseSettings):
             return cleaned or "auto"
         return value
 
+    @model_validator(mode="before")
+    @classmethod
+    def _strip_empty_env_values(cls, data: Any) -> Any:
+        """在字段解析前剔除留空环境变量，确保未设置项不写入 model_fields_set。"""
+        if not isinstance(data, dict):
+            return data
+        cleaned: dict[Any, Any] = {}
+        for key, value in data.items():
+            norm_key = str(key).lower()
+            if (
+                norm_key in _EMPTY_UNSET_FIELDS
+                and isinstance(value, str)
+                and not value.strip()
+            ):
+                continue
+            cleaned[key] = value
+        return cleaned
+
     @field_validator("drive_snapshot_filename", mode="before")
     @classmethod
     def _normalize_snapshot_filename(cls, value: Any) -> str:
@@ -169,9 +207,18 @@ class Settings(BaseSettings):
         cleaned = str(value).strip()
         if not cleaned:
             return DEFAULT_DRIVE_SNAPSHOT_FILENAME
-        if "/" in cleaned or "\\" in cleaned or ".." in cleaned or "\x00" in cleaned:
+        if (
+            cleaned in {".", ".."}
+            or "/" in cleaned
+            or "\\" in cleaned
+            or ".." in cleaned
+            or ":" in cleaned
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
+            or (Path("dummy") / cleaned).name != cleaned
+        ):
             raise ValueError(
-                "DOC_TOR_DRIVE_SNAPSHOT_FILENAME must be a plain filename without path separators."
+                "DOC_TOR_DRIVE_SNAPSHOT_FILENAME must be a plain filename without path separators "
+                "or special characters."
             )
         return cleaned
 

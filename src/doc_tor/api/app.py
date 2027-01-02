@@ -344,9 +344,11 @@ def create_app(
             sid = incoming_sid if (incoming_sid and incoming_sid in sessions) else str(uuid.uuid4())
             sessions.add(sid)
             resp_headers["Mcp-Session-Id"] = sid
-        elif incoming_sid and incoming_sid in sessions:
-            if hasattr(sessions, "touch"):
-                sessions.touch(incoming_sid)
+        elif incoming_sid and (
+            sessions.touch(incoming_sid)
+            if hasattr(sessions, "touch")
+            else incoming_sid in sessions
+        ):
             resp_headers["Mcp-Session-Id"] = incoming_sid
 
         drive_token, drive_folder_id, drive_folder_name = extract_drive_headers(request)
