@@ -2,9 +2,9 @@
 title: Knowledge Base Wiki
 type: index
 created_at: '2026-12-24T16:38:35.140775+00:00'
-updated_at: '2027-01-01T10:05:35.705422+00:00'
-revision: 4
-body_hash: f5fdc572b7b032b8
+updated_at: '2027-01-02T03:12:06.920615+00:00'
+revision: 5
+body_hash: efb5bc6678f14b5d
 updated_by: doc-tor
 changelog:
 - rev: 1
@@ -27,6 +27,11 @@ changelog:
   by: doc-tor
   note: Rebuild Wiki index.
   body_hash: f5fdc572b7b032b8
+- rev: 5
+  at: '2027-01-02T03:12:06.920615+00:00'
+  by: doc-tor
+  note: Rebuild Wiki index.
+  body_hash: efb5bc6678f14b5d
 ---
 
 # Knowledge Base Wiki
@@ -46,6 +51,7 @@ _None yet._
 ## Concepts
 
 - [[concepts/architecture|Architecture]]
+- [[concepts/agent-engineering-linkml-models|智能体工程与开发者工具 LinkML 本体模型概览]]
 
 ## Operations
 

@@ -2,25 +2,19 @@
 title: Architecture
 type: concept
 created_at: '2026-12-24T16:38:35.132902+00:00'
-updated_at: '2027-01-01T11:50:52.747137+00:00'
-revision: 30
-body_hash: 0c7fd1f96f9675b0
+updated_at: '2027-01-02T03:12:10.239179+00:00'
+revision: 31
+body_hash: c03cf3f38c843342
 updated_by: manual
 origin: manual
 sources:
 - path: pyproject.toml
   content_hash: 08e0f2455498cb1acc91f50a90324a252f8924bb70f74ff228abd949da210c3c
 - path: src/doc_tor/pipeline.py
-  content_hash: c61d8d6a542a77e4ff15f83b0296793e84d52d951d7e0083bdc600de777bcd2a
+  content_hash: f032b85b255d1d07f435f32e0f4db273cd8f8f73eb102d522a83dfae01b8b316
 - path: src/doc_tor/wiki/linter.py
   content_hash: edff75dd4305f3cdfd4a39b9cc7699699965372b2b53072bf9af7ea1a6592cba
 changelog:
-- rev: 11
-  at: '2026-12-28T16:57:17.962732+00:00'
-  by: manual
-  note: Document schema v6 (DocumentOntologyDissector, ontology_rules, ontology_constraints,
-    stateful links)
-  body_hash: b9b2fa5ffc40a1f2
 - rev: 12
   at: '2026-12-28T17:40:13.239942+00:00'
   by: manual
@@ -127,6 +121,11 @@ changelog:
   by: manual
   note: 移除 pipeline.py 未使用导入后同步哈希印记
   body_hash: 0c7fd1f96f9675b0
+- rev: 31
+  at: '2027-01-02T03:12:10.239179+00:00'
+  by: manual
+  note: 同步 pipeline.py 与阶段 1 双源采集架构变更印记
+  body_hash: c03cf3f38c843342
 ---
 
 # Architecture
@@ -179,6 +178,7 @@ flowchart TD
   - `ConverterRegistry` maps extensions to `FormatConverter` implementations returning `(canonical_markdown, metadata)`.
   - `DocumentParser` extracts heading hierarchy (`Section`) and SHA-256 `content_hash`.
   - `HeadingAwareChunker` splits long sections with overlap while preserving `heading_path`.
+  - 双源采集与规范化入库：`KnowledgeBase.ingest_url` 会将 `url_loader.fetch()` 返回的规范化 `source_url` 统一回填至 `source_path` 与 `metadata["source_url"]`，确保微信公众号文章与 X/Twitter 链接入库及 Google Drive 同步时来源标识一致；配套的 `url_loader` 双源纯解析内核支持微信公众号、X/Twitter 与 X Articles 富媒体结构化解析及 `gdrive://file/<id>` 私有图片引用校验改写，并与统一客户端打包入库接口 `POST /api/v1/documents/ingest-captured`（`CapturedIngestRequest`，零外网二次抓取）及 Drive 私有附件代理下载安全响应头（`X-Content-Type-Options: nosniff` 与高危 MIME/扩展名强制附件下载）协同工作。
 - **`doc_tor.storage`**:
   - `Database` manages SQLite (schema v9) with WAL mode, `PRAGMA foreign_keys = ON`, `drive_watch_configs`/`drive_sync_items`/`drive_sync_jobs`, `entity_property_facts` multi-period provenance ledger, `entities_fts` & `entity_vectors` hybrid entity indexes, `ontology_domains`/`ontology_link_types`/`ontology_evolution_events`, `constraint_evaluations` cache, and WAL-safe `backup_to()`.
   - `drive_providers.py` provides `GoogleDriveRestProvider` (Drive REST API v3 over `httpx` with OAuth2 token/refresh, RS256 Service Account JWT, Shared Drives, and native Google Docs/Sheets/Slides export), `LocalMirrorDriveProvider` (Drive Desktop / rclone synced folders), and `GDriveCliFolderProvider`.
@@ -199,6 +199,7 @@ flowchart TD
   - `resolution.py`: 4-tier cross-document entity resolution (1,983-char CJK Traditional-to-Simplified folding, PDF whitespace normalization, corporate suffix stemming, n-gram & vector cosine matching with numeric/period non-collision guards) and duplicate merge governance.
   - `evolution.py`: Dynamic `BusinessDomain`, `ObjectType`, and `LinkType` evolution, dead-slot/empty-domain pruning on document update/delete, and unsupervised semantic domain clustering (`auto_cluster`).
   - `query.py`, `kinetic.py`, & `linkml.py`: Unified Palantir OSDK v2-style Query Engine with SQL index pushdown, 4-channel Hybrid RRF entity search, multi-period timelines, `ontology_revision` snapshot cursor pagination (`page_token`), chained `ObjectSet` algebraic pipelines, in-memory Kinetic What-If guardrail simulation (`simulate_change`), LinkML schema structural validation and Google Drive sync-import persistence (no local LinkML YAML generation), and MCP 2025-03-26 Streamable HTTP / stdio server exposing 20 standard tools (16 ontology + 4 Google Drive sync tools) and 5 resources (including `drive://inbox`).
+  - 当前仓库通过 Google Drive 同步导入的 LinkML 本体模型源页汇总见 [[concepts/agent-engineering-linkml-models|智能体工程与开发者工具 LinkML 本体模型概览]]。
 - **`doc_tor.retrieval`**:
   - `HybridRetriever` fuses `fulltext`, `vector`, and `graph` channels via Reciprocal Rank Fusion (`k = 60`) while preserving code provenance (`location`).
   - `RAGEngine` synthesizes cited responses with ontology entity context.

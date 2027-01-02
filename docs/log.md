@@ -72,3 +72,7 @@ updated_at: '2026-12-24T16:38:35.144406+00:00'
 - **[2027-01-01 11:12:12 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — 清理本地自动生成 LinkML YAML 逻辑，仅保留 Google Drive 同步校验导入
 
 - **[2027-01-01 11:50:52 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — 移除 pipeline.py 未使用导入后同步哈希印记
+
+- **[2027-01-02 03:12:06 UTC] `stamp`** | actor=`manual` | pages=`concepts/agent-engineering-linkml-models` — 创建已导入 LinkML 本体模型概览概念页并建立 3 篇源页入向引用
+
+- **[2027-01-02 03:12:10 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — 同步 pipeline.py 与阶段 1 双源采集架构变更印记
