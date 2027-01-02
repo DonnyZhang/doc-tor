@@ -483,6 +483,7 @@ pub(crate) fn is_tco_url(url: &Url) -> bool {
     host == "t.co" || host == "www.t.co"
 }
 
+#[cfg(test)]
 fn rewrite_url_origin(url: &Url, override_origin: &str) -> Result<Url, BridgeError> {
     let base = Url::parse(override_origin).map_err(|_| BridgeError::InvalidArgument {
         message: "测试覆盖基址格式无效。".to_string(),

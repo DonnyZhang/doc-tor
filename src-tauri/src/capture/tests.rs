@@ -723,6 +723,17 @@ async fn drive_creates_assets_and_uploads_private_multipart() {
         .get("content-type")
         .map(|ct| ct.starts_with("multipart/related; boundary="))
         .unwrap_or(false));
+    assert!(
+        upload_req
+            .body
+            .windows(VALID_WEBP.len())
+            .any(|window| window == VALID_WEBP),
+        "multipart 上传体应包含原始 WebP 图片字节"
+    );
+    assert!(
+        !String::from_utf8_lossy(&upload_req.body).contains("tok_create"),
+        "multipart 上传体不得包含明文访问令牌"
+    );
     assert!(!reqs.iter().any(|r| r.path.contains("/permissions")));
 }
 

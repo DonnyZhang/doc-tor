@@ -29,6 +29,10 @@ export type TauriBridgeErrorCode =
   | "network"
   | "native_bridge_unavailable"
   | "runtime_unavailable"
+  | "unsupported_platform"
+  | "oauth_error"
+  | "share_error"
+  | "webview_error"
   | "internal"
   | "unknown";
 
@@ -39,6 +43,10 @@ const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set<TauriBridgeErrorCode>([
   "network",
   "native_bridge_unavailable",
   "runtime_unavailable",
+  "unsupported_platform",
+  "oauth_error",
+  "share_error",
+  "webview_error",
   "internal",
   "unknown",
 ]);

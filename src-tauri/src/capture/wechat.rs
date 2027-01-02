@@ -281,13 +281,15 @@ pub(crate) async fn capture_wechat(
     let (html, final_url_str) = if let Some(provided) = override_html {
         (provided.to_string(), canonical_url.to_string())
     } else {
-        let mut target = Url::parse(fetch_url).map_err(|_| BridgeError::InvalidArgument {
+        let target = Url::parse(fetch_url).map_err(|_| BridgeError::InvalidArgument {
             message: "微信公众号文章地址格式无效。".to_string(),
         })?;
         #[cfg(test)]
-        if let Some(origin) = config.wechat_origin_override.as_deref() {
-            target = crate::capture::ssrf::rewrite_origin_for_test(&target, origin)?;
-        }
+        let target = if let Some(origin) = config.wechat_origin_override.as_deref() {
+            crate::capture::ssrf::rewrite_origin_for_test(&target, origin)?
+        } else {
+            target
+        };
 
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(WECHAT_MOBILE_UA));

@@ -202,6 +202,26 @@ export function mapAuthErrorToUserMessage(err: unknown, pick: PickFn): string {
         );
       case "invalid_argument":
         return getAndroidOAuthConfigMissingMessage(pick);
+      case "unsupported_platform":
+        return pick(
+          "当前设备或运行环境暂不支持本机 Google 账号授权，请在 Android 客户端中操作",
+          "Native Google sign-in is not supported in this environment. Please use the Android app.",
+        );
+      case "oauth_error":
+        return pick(
+          "Google 账号授权流程未能完成，请重新尝试登录",
+          "Google sign-in could not be completed. Please try signing in again.",
+        );
+      case "share_error":
+        return pick(
+          "未能读取系统分享内容，请重新发起分享或登录操作",
+          "Unable to read shared content from the system. Please try again.",
+        );
+      case "webview_error":
+        return pick(
+          "内置授权或验证页面加载异常，请稍后重试",
+          "The built-in page could not be loaded properly. Please try again.",
+        );
       default:
         return pick(
           "Google 账号授权未完成，请稍后重试",
@@ -243,6 +263,12 @@ export function mapCaptureErrorToUserMessage(
   pick: PickFn,
 ): CaptureErrorPresentation {
   if (isTauriBridgeError(err)) {
+    if (isCanceledText(err.message)) {
+      return {
+        message: getCaptureCanceledMessage(pick),
+        actionHint: "none",
+      };
+    }
     switch (err.code) {
       case "unauthorized":
         return {
@@ -269,6 +295,38 @@ export function mapCaptureErrorToUserMessage(
           message: pick(
             "分享链接格式无效，请检查内容后重试",
             "The shared link appears invalid. Please check and try again.",
+          ),
+          actionHint: "retry",
+        };
+      case "unsupported_platform":
+        return {
+          message: pick(
+            "当前设备或运行环境暂不支持本机原生采集能力，请在 Android 客户端中使用",
+            "Native capture is not supported in this environment. Please use the Android app.",
+          ),
+          actionHint: "acknowledge",
+        };
+      case "oauth_error":
+        return {
+          message: pick(
+            "Google 账号登录授权出现异常，请重新登录后再试",
+            "Google authorization failed. Please sign in again and retry.",
+          ),
+          actionHint: "relogin",
+        };
+      case "share_error":
+        return {
+          message: pick(
+            "未能读取系统分享传入的内容，请重新从微信或 X 发起分享后重试",
+            "Unable to read the shared content from the system. Please share again from WeChat or X.",
+          ),
+          actionHint: "retry",
+        };
+      case "webview_error":
+        return {
+          message: pick(
+            "内置验证或正文加载页面出现异常，请检查网络后重试",
+            "The built-in verification or article page failed to load. Check your connection and retry.",
           ),
           actionHint: "retry",
         };

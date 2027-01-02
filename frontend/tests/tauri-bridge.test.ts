@@ -125,7 +125,7 @@ describe("移动端配置占位值校验与纯中文错误映射", () => {
     });
   });
 
-  it("所有规格书第 1.2 节定稿纯中文文案与异常映射均不泄露内部错误码", () => {
+  it("所有规格书第 1.2 节定稿纯中文文案与异常映射均不泄露内部错误码", async () => {
     const fixedMessages = [
       getCaptureProgressMessage("wechat", pick),
       getCaptureProgressMessage("x", pick),
@@ -184,14 +184,91 @@ describe("移动端配置占位值校验与纯中文错误映射", () => {
       "network",
       "native_bridge_unavailable",
       "runtime_unavailable",
+      "unsupported_platform",
+      "oauth_error",
+      "share_error",
+      "webview_error",
       "internal",
       "unknown",
     ] as const;
 
     for (const code of authErrorCodes) {
-      const bridgeErr = new TauriBridgeError(code, `oauth_error: ${code}`);
+      const bridgeErr = new TauriBridgeError(code, `${code}: ya29.secret-token-demo Bearer abc`);
       assertNoInternalCodeLeak(mapAuthErrorToUserMessage(bridgeErr, pick));
       assertNoInternalCodeLeak(mapCaptureErrorToUserMessage(bridgeErr, pick).message);
+    }
+
+    const addedCodeCases = [
+      {
+        code: "unsupported_platform",
+        expectedAuth: "当前设备或运行环境暂不支持本机 Google 账号授权，请在 Android 客户端中操作",
+        expectedCapture: "当前设备或运行环境暂不支持本机原生采集能力，请在 Android 客户端中使用",
+        expectedHint: "acknowledge",
+      },
+      {
+        code: "oauth_error",
+        expectedAuth: "Google 账号授权流程未能完成，请重新尝试登录",
+        expectedCapture: "Google 账号登录授权出现异常，请重新登录后再试",
+        expectedHint: "relogin",
+      },
+      {
+        code: "share_error",
+        expectedAuth: "未能读取系统分享内容，请重新发起分享或登录操作",
+        expectedCapture: "未能读取系统分享传入的内容，请重新从微信或 X 发起分享后重试",
+        expectedHint: "retry",
+      },
+      {
+        code: "webview_error",
+        expectedAuth: "内置授权或验证页面加载异常，请稍后重试",
+        expectedCapture: "内置验证或正文加载页面出现异常，请检查网络后重试",
+        expectedHint: "retry",
+      },
+    ] as const;
+
+    const env = installTestEnv();
+    env.setTauriRuntime(true);
+    for (const item of addedCodeCases) {
+      env.setInvokeHandler(async () => {
+        throw {
+          code: item.code,
+          message: `raw ${item.code} ya29.secret-token-demo Bearer demo`,
+        };
+      });
+      await assert.rejects(
+        () => tauriBridge.consumePendingShare(),
+        (err: unknown) => {
+          if (!isTauriBridgeError(err)) {
+            return false;
+          }
+          assert.equal(err.code, item.code);
+          const authMsg = mapAuthErrorToUserMessage(err, pick);
+          assert.equal(authMsg, item.expectedAuth);
+          assertNoInternalCodeLeak(authMsg);
+
+          const captureRes = mapCaptureErrorToUserMessage(err, pick);
+          assert.equal(captureRes.message, item.expectedCapture);
+          assert.equal(captureRes.actionHint, item.expectedHint);
+          assertNoInternalCodeLeak(captureRes.message);
+          return true;
+        },
+      );
+    }
+
+    const cancelCases = [
+      "用户已取消授权或未收到回调结果",
+      "User canceled OAuth",
+      "Capture canceled",
+    ] as const;
+    for (const cancelMessage of cancelCases) {
+      const cancelErr = new TauriBridgeError("oauth_error", cancelMessage);
+      const authCancelMsg = mapAuthErrorToUserMessage(cancelErr, pick);
+      assert.equal(authCancelMsg, "已取消 Google 账号登录");
+      assertNoInternalCodeLeak(authCancelMsg);
+
+      const captureCancel = mapCaptureErrorToUserMessage(cancelErr, pick);
+      assert.equal(captureCancel.message, "已取消本次收录");
+      assert.equal(captureCancel.actionHint, "none");
+      assertNoInternalCodeLeak(captureCancel.message);
     }
 
     const deleted = mapCaptureErrorToUserMessage(

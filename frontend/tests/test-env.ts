@@ -146,6 +146,9 @@ const g = globalThis as unknown as GlobalWithTestState;
 const INTERNAL_LEAK_TOKENS = [
   "not_implemented",
   "oauth_error",
+  "unsupported_platform",
+  "share_error",
+  "webview_error",
   "wechat_captcha",
   "wechat_captcha_required",
   "wechat_article_deleted",
@@ -162,6 +165,8 @@ const INTERNAL_LEAK_TOKENS = [
   "open_capture_webview",
   "drive_file_id",
   "VITE_",
+  "ya29.",
+  "Bearer ",
 ] as const;
 
 export function assertNoInternalCodeLeak(message: string): void {
