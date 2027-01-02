@@ -3,16 +3,23 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
+import threading
+import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import yaml
 
 from doc_tor.ingestion.converter import extract_frontmatter
 from doc_tor.models.document import utc_now
 from doc_tor.models.wiki import WikiPage, WikiPageType
+from doc_tor.storage.database import normalize_and_validate_wiki_slug
+
+if TYPE_CHECKING:
+    from doc_tor.storage.database import Database
 
 _FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
@@ -33,6 +40,8 @@ _TRACKING_KEYS = frozenset(
     }
 )
 _MAX_CHANGELOG_ENTRIES = 20
+_WIKI_SEEDED_ONLY_META_KEY = "wiki_seeded_from_fs_only"
+_DEFAULT_SYSTEM_SLUGS = frozenset({"index", "schema", "log"})
 
 DEFAULT_SCHEMA_MARKDOWN = """# LLM Wiki Governance & Lint Schema
 
@@ -181,27 +190,141 @@ def _resolve_workspace_file(raw_path: str, workspace_root: Path | None) -> Path 
     return None
 
 
-class WikiStore:
-    """Manages Markdown Wiki pages, schema.md, index.md, and append-only log.md on disk."""
+def _infer_wiki_category(slug: str, page_type: WikiPageType | None = None) -> str:
+    clean = slug.removesuffix(".md").strip("/")
+    if page_type is not None:
+        return page_type.value
+    if clean == "index":
+        return WikiPageType.INDEX.value
+    if clean == "schema":
+        return WikiPageType.SCHEMA.value
+    if clean == "log":
+        return WikiPageType.LOG.value
+    if clean.startswith("sources/"):
+        return WikiPageType.SOURCE.value
+    if clean.startswith("entities/"):
+        return WikiPageType.ENTITY.value
+    return WikiPageType.CONCEPT.value
 
-    def __init__(self, wiki_dir: Path) -> None:
+
+class WikiStore:
+    """Manages Markdown Wiki pages across atomic filesystem or SQLite authoritative storage."""
+
+    def __init__(
+        self,
+        wiki_dir: Path,
+        *,
+        db: Database | None = None,
+        storage_backend: Literal["filesystem", "sqlite"] = "filesystem",
+    ) -> None:
         self.wiki_dir = Path(wiki_dir)
-        self.wiki_dir.mkdir(parents=True, exist_ok=True)
-        for sub in ("sources", "entities", "concepts"):
-            (self.wiki_dir / sub).mkdir(parents=True, exist_ok=True)
+        self.db = db
+        if storage_backend not in ("filesystem", "sqlite"):
+            raise ValueError(f"Unsupported Wiki storage backend: {storage_backend!r}")
+        if storage_backend == "sqlite" and db is None:
+            raise ValueError("WikiStore sqlite backend requires a Database instance.")
+        self.storage_backend: Literal["filesystem", "sqlite"] = storage_backend
+        self._lock = threading.RLock()
+        if self.storage_backend == "filesystem":
+            self.wiki_dir.mkdir(parents=True, exist_ok=True)
+            for sub in ("sources", "entities", "concepts"):
+                (self.wiki_dir / sub).mkdir(parents=True, exist_ok=True)
+
+    @property
+    def uses_sqlite(self) -> bool:
+        return self.storage_backend == "sqlite"
+
+    @staticmethod
+    def _normalize_and_validate_slug(slug: str) -> str:
+        """统一规范化并校验 Wiki slug，严禁路径穿越、盘符注入与 Zip Slip。"""
+        return normalize_and_validate_wiki_slug(slug)
 
     def _page_path(self, slug: str) -> Path:
-        clean = slug.removesuffix(".md").strip("/")
+        clean = self._normalize_and_validate_slug(slug)
         return self.wiki_dir / f"{clean}.md"
 
+    def _atomic_write_text_unlocked(self, path: Path, content: str) -> None:
+        """在同一目录下写入临时文件并执行 os.replace() 原子替换，避免并发撕裂。"""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+        try:
+            tmp_path.write_text(content, encoding="utf-8")
+            os.replace(tmp_path, path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    def page_exists(self, slug: str) -> bool:
+        clean = self._normalize_and_validate_slug(slug)
+        with self._lock:
+            if self.uses_sqlite:
+                assert self.db is not None
+                return self.db.get_wiki_page(clean) is not None
+            return self._page_path(clean).is_file()
+
+    def read_raw_markdown(self, slug: str) -> str | None:
+        """读取指定页面的原始 Markdown 文本（兼容 filesystem 与 sqlite 双后端）。"""
+        clean = self._normalize_and_validate_slug(slug)
+        with self._lock:
+            if self.uses_sqlite:
+                assert self.db is not None
+                rec = self.db.get_wiki_page(clean)
+                return str(rec["content"]) if rec is not None else None
+            path = self._page_path(clean)
+            if not path.is_file():
+                return None
+            return path.read_text(encoding="utf-8")
+
     def read_raw_page(self, slug: str) -> tuple[Path, dict[str, Any], str] | None:
-        """Read raw frontmatter dict and body string directly from disk without defaults."""
-        path = self._page_path(slug)
-        if not path.is_file():
-            return None
-        raw = path.read_text(encoding="utf-8")
-        body, fm = extract_frontmatter(raw)
-        return path, fm, body.strip()
+        """Read raw frontmatter dict and body string from authoritative backend without defaults."""
+        clean = self._normalize_and_validate_slug(slug)
+        with self._lock:
+            path = self._page_path(clean)
+            raw = self.read_raw_markdown(clean)
+            if raw is None:
+                return None
+            body, fm = extract_frontmatter(raw)
+            return path, fm, body.strip()
+
+    def delete_page(self, slug: str) -> bool:
+        """删除指定 Wiki 页面并返回是否实际删除。"""
+        clean = self._normalize_and_validate_slug(slug)
+        with self._lock:
+            if self.uses_sqlite:
+                assert self.db is not None
+                deleted = self.db.delete_wiki_page(clean)
+                if deleted:
+                    self.db.set_meta(_WIKI_SEEDED_ONLY_META_KEY, "0")
+                return deleted
+            path = self._page_path(clean)
+            if not path.is_file():
+                return False
+            path.unlink()
+            return True
+
+    def export_all_markdown(self) -> list[tuple[str, bytes]]:
+        """按相对 POSIX 路径升序返回全部 Markdown 页面字节内容（供 ZIP 导出，防 Zip Slip）。"""
+        with self._lock:
+            if self.uses_sqlite:
+                assert self.db is not None
+                sqlite_entries: list[tuple[str, bytes]] = []
+                for rec in self.db.list_wiki_pages():
+                    safe_slug = self._normalize_and_validate_slug(str(rec["slug"]))
+                    sqlite_entries.append((f"{safe_slug}.md", str(rec["content"]).encode("utf-8")))
+                return sqlite_entries
+            root = self.wiki_dir.resolve()
+            entries: list[tuple[str, bytes]] = []
+            if not root.is_dir():
+                return entries
+            for path in sorted(root.rglob("*.md")):
+                if path.is_symlink() or not path.is_file():
+                    continue
+                resolved = path.resolve()
+                if not resolved.is_relative_to(root):
+                    continue
+                arcname = resolved.relative_to(root).as_posix()
+                entries.append((arcname, resolved.read_bytes()))
+            return entries
 
     def write_page(
         self,
@@ -213,158 +336,184 @@ class WikiStore:
         force_revision: bool = False,
     ) -> Path:
         """Write a Wiki page with deterministic, idempotent change-tracking frontmatter."""
-        path = self._page_path(page.slug)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        body_clean = page.body.strip()
+        clean_slug = self._normalize_and_validate_slug(page.slug)
+        with self._lock:
+            path = self._page_path(clean_slug)
+            body_clean = page.body.strip()
 
-        prev_fm: dict[str, Any] = {}
-        if path.is_file():
-            raw_prev = path.read_text(encoding="utf-8")
-            _, prev_fm = extract_frontmatter(raw_prev)
+            raw_prev = self.read_raw_markdown(clean_slug)
+            prev_exists = raw_prev is not None
+            prev_fm: dict[str, Any] = {}
+            if raw_prev is not None:
+                _, prev_fm = extract_frontmatter(raw_prev)
 
-        now_iso = page.updated_at.isoformat()
+            now_iso = page.updated_at.isoformat()
 
-        if page.page_type == WikiPageType.LOG or not track_changes:
-            created_raw = prev_fm.get("created_at")
-            created_at = (
-                created_raw
-                if isinstance(created_raw, str) and created_raw.strip()
-                else now_iso
-            )
-            fm: dict[str, Any] = {
-                "title": page.title,
-                "type": page.page_type.value,
-                "created_at": created_at,
-                "updated_at": now_iso,
-                **{
-                    k: v
-                    for k, v in page.frontmatter.items()
-                    if k not in {"title", "type", "created_at", "updated_at"}
-                },
-            }
-        else:
-            new_hash = compute_body_hash(body_clean)
-            semantic_fm = {
-                k: v for k, v in page.frontmatter.items() if k not in _TRACKING_KEYS
-            }
-            prev_semantic = {
-                k: v for k, v in prev_fm.items() if k not in _TRACKING_KEYS
-            }
-            prev_rev = prev_fm.get("revision")
-            has_valid_rev = _is_valid_int_rev(prev_rev)
-            prev_hash = prev_fm.get("body_hash")
-            prev_changelog = prev_fm.get("changelog")
-            prev_created = prev_fm.get("created_at")
-            created_at = (
-                prev_created
-                if isinstance(prev_created, str) and prev_created.strip()
-                else now_iso
-            )
-
-            is_idempotent = (
-                not force_revision
-                and path.is_file()
-                and has_valid_rev
-                and prev_hash == new_hash
-                and prev_semantic == semantic_fm
-                and isinstance(prev_changelog, list)
-                and len(prev_changelog) > 0
-            )
-            if is_idempotent:
-                updated_at = (
-                    str(prev_fm["updated_at"])
-                    if prev_fm.get("updated_at")
+            if page.page_type == WikiPageType.LOG or not track_changes:
+                created_raw = prev_fm.get("created_at")
+                created_at = (
+                    created_raw
+                    if isinstance(created_raw, str) and created_raw.strip()
                     else now_iso
                 )
-                revision = int(prev_rev)
-                updated_by = str(prev_fm.get("updated_by") or actor)
-                changelog = prev_changelog
-            else:
-                revision = int(prev_rev) + 1 if has_valid_rev else 1
-                updated_at = now_iso
-                updated_by = actor
-                note = change_note or (
-                    "Initial revision" if revision == 1 else "Updated page content"
-                )
-                entry = {
-                    "rev": revision,
-                    "at": updated_at,
-                    "by": actor,
-                    "note": note,
-                    "body_hash": new_hash,
+                fm: dict[str, Any] = {
+                    "title": page.title,
+                    "type": page.page_type.value,
+                    "created_at": created_at,
+                    "updated_at": now_iso,
+                    **{
+                        k: v
+                        for k, v in page.frontmatter.items()
+                        if k not in {"title", "type", "created_at", "updated_at"}
+                    },
                 }
-                base_log = list(prev_changelog) if isinstance(prev_changelog, list) else []
-                changelog = [*base_log, entry][-_MAX_CHANGELOG_ENTRIES:]
+            else:
+                new_hash = compute_body_hash(body_clean)
+                semantic_fm = {
+                    k: v for k, v in page.frontmatter.items() if k not in _TRACKING_KEYS
+                }
+                prev_semantic = {
+                    k: v for k, v in prev_fm.items() if k not in _TRACKING_KEYS
+                }
+                prev_rev = prev_fm.get("revision")
+                has_valid_rev = _is_valid_int_rev(prev_rev)
+                prev_hash = prev_fm.get("body_hash")
+                prev_changelog = prev_fm.get("changelog")
+                prev_created = prev_fm.get("created_at")
+                created_at = (
+                    prev_created
+                    if isinstance(prev_created, str) and prev_created.strip()
+                    else now_iso
+                )
 
-            fm = {
-                "title": page.title,
-                "type": page.page_type.value,
-                "created_at": created_at,
-                "updated_at": updated_at,
-                "revision": revision,
-                "body_hash": new_hash,
-                "updated_by": updated_by,
-                **semantic_fm,
-                "changelog": changelog,
-            }
+                is_idempotent = (
+                    not force_revision
+                    and prev_exists
+                    and has_valid_rev
+                    and prev_hash == new_hash
+                    and prev_semantic == semantic_fm
+                    and isinstance(prev_changelog, list)
+                    and len(prev_changelog) > 0
+                )
+                if is_idempotent:
+                    updated_at = (
+                        str(prev_fm["updated_at"])
+                        if prev_fm.get("updated_at")
+                        else now_iso
+                    )
+                    revision = int(prev_rev)
+                    updated_by = str(prev_fm.get("updated_by") or actor)
+                    changelog = prev_changelog
+                else:
+                    revision = int(prev_rev) + 1 if has_valid_rev else 1
+                    updated_at = now_iso
+                    updated_by = actor
+                    note = change_note or (
+                        "Initial revision" if revision == 1 else "Updated page content"
+                    )
+                    entry = {
+                        "rev": revision,
+                        "at": updated_at,
+                        "by": actor,
+                        "note": note,
+                        "body_hash": new_hash,
+                    }
+                    base_log = list(prev_changelog) if isinstance(prev_changelog, list) else []
+                    changelog = [*base_log, entry][-_MAX_CHANGELOG_ENTRIES:]
 
-        yaml_block = yaml.safe_dump(fm, allow_unicode=True, sort_keys=False).strip()
-        content = f"---\n{yaml_block}\n---\n\n{body_clean}\n"
-        path.write_text(content, encoding="utf-8")
-        return path
+                fm = {
+                    "title": page.title,
+                    "type": page.page_type.value,
+                    "created_at": created_at,
+                    "updated_at": updated_at,
+                    "revision": revision,
+                    "body_hash": new_hash,
+                    "updated_by": updated_by,
+                    **semantic_fm,
+                    "changelog": changelog,
+                }
+
+            yaml_block = yaml.safe_dump(fm, allow_unicode=True, sort_keys=False).strip()
+            content = f"---\n{yaml_block}\n---\n\n{body_clean}\n"
+            if self.uses_sqlite:
+                assert self.db is not None
+                self.db.upsert_wiki_page(
+                    clean_slug,
+                    _infer_wiki_category(clean_slug, page.page_type),
+                    content,
+                    updated_at=str(fm.get("updated_at") or now_iso),
+                )
+                if clean_slug not in _DEFAULT_SYSTEM_SLUGS:
+                    self.db.set_meta(_WIKI_SEEDED_ONLY_META_KEY, "0")
+            else:
+                self._atomic_write_text_unlocked(path, content)
+            return path
 
     def read_page(self, slug: str) -> WikiPage | None:
-        raw_loaded = self.read_raw_page(slug)
-        if raw_loaded is None:
-            return None
-        path, fm, body = raw_loaded
-        rel_slug = path.relative_to(self.wiki_dir).with_suffix("").as_posix()
-
-        raw_type = str(fm.get("type", "")).lower()
-        try:
-            page_type = WikiPageType(raw_type)
-        except ValueError:
-            if rel_slug == "index":
-                page_type = WikiPageType.INDEX
-            elif rel_slug == "schema":
-                page_type = WikiPageType.SCHEMA
-            elif rel_slug == "log":
-                page_type = WikiPageType.LOG
-            elif rel_slug.startswith("sources/"):
-                page_type = WikiPageType.SOURCE
-            elif rel_slug.startswith("entities/"):
-                page_type = WikiPageType.ENTITY
+        clean = self._normalize_and_validate_slug(slug)
+        with self._lock:
+            raw_loaded = self.read_raw_page(clean)
+            if raw_loaded is None:
+                return None
+            path, fm, body = raw_loaded
+            if self.uses_sqlite:
+                rel_slug = clean
             else:
-                page_type = WikiPageType.CONCEPT
+                rel_slug = path.relative_to(self.wiki_dir).with_suffix("").as_posix()
 
-        title = str(fm.get("title") or path.stem)
-        updated_raw = fm.get("updated_at")
-        if isinstance(updated_raw, str):
+            raw_type = str(fm.get("type", "")).lower()
             try:
-                updated_at = datetime.fromisoformat(updated_raw)
+                page_type = WikiPageType(raw_type)
             except ValueError:
-                updated_at = utc_now()
-        else:
-            updated_at = utc_now()
+                if rel_slug == "index":
+                    page_type = WikiPageType.INDEX
+                elif rel_slug == "schema":
+                    page_type = WikiPageType.SCHEMA
+                elif rel_slug == "log":
+                    page_type = WikiPageType.LOG
+                elif rel_slug.startswith("sources/"):
+                    page_type = WikiPageType.SOURCE
+                elif rel_slug.startswith("entities/"):
+                    page_type = WikiPageType.ENTITY
+                else:
+                    page_type = WikiPageType.CONCEPT
 
-        return WikiPage(
-            slug=rel_slug,
-            title=title,
-            page_type=page_type,
-            frontmatter=fm,
-            body=body,
-            links=extract_wikilinks(body),
-            updated_at=updated_at,
-        )
+            title = str(fm.get("title") or Path(rel_slug).name)
+            updated_raw = fm.get("updated_at")
+            if isinstance(updated_raw, str):
+                try:
+                    updated_at = datetime.fromisoformat(updated_raw)
+                except ValueError:
+                    updated_at = utc_now()
+            else:
+                updated_at = utc_now()
+
+            return WikiPage(
+                slug=rel_slug,
+                title=title,
+                page_type=page_type,
+                frontmatter=fm,
+                body=body,
+                links=extract_wikilinks(body),
+                updated_at=updated_at,
+            )
 
     def list_pages(self) -> list[WikiPage]:
-        pages: list[WikiPage] = []
-        for path in sorted(self.wiki_dir.rglob("*.md")):
-            slug = path.relative_to(self.wiki_dir).with_suffix("").as_posix()
-            page = self.read_page(slug)
-            if page is not None:
-                pages.append(page)
-        return pages
+        with self._lock:
+            pages: list[WikiPage] = []
+            if self.uses_sqlite:
+                assert self.db is not None
+                for rec in self.db.list_wiki_pages():
+                    page = self.read_page(str(rec["slug"]))
+                    if page is not None:
+                        pages.append(page)
+                return pages
+            for path in sorted(self.wiki_dir.rglob("*.md")):
+                slug = path.relative_to(self.wiki_dir).with_suffix("").as_posix()
+                page = self.read_page(slug)
+                if page is not None:
+                    pages.append(page)
+            return pages
 
     def append_log(
         self,
@@ -374,29 +523,41 @@ class WikiStore:
         pages: list[str] | None = None,
         actor: str = "doc-tor",
     ) -> Path:
-        log_path = self.wiki_dir / "log.md"
-        if not log_path.exists():
-            self.write_page(
-                WikiPage(
-                    slug="log",
-                    title="Wiki Activity Log",
-                    page_type=WikiPageType.LOG,
-                    body="# Wiki Activity Log\n",
-                ),
-                track_changes=False,
-            )
-        timestamp = utc_now().strftime("%Y-%m-%d %H:%M:%S UTC")
-        if pages:
-            page_list = ", ".join(f"`{p}`" for p in pages)
-            entry = (
-                f"\n- **[{timestamp}] `{action}`** | actor=`{actor}` | "
-                f"pages={page_list} — {summary}\n"
-            )
-        else:
-            entry = f"\n- **[{timestamp}] `{action}`** | actor=`{actor}` — {summary}\n"
-        with log_path.open("a", encoding="utf-8") as fh:
-            fh.write(entry)
-        return log_path
+        with self._lock:
+            log_path = self.wiki_dir / "log.md"
+            if not self.page_exists("log"):
+                self.write_page(
+                    WikiPage(
+                        slug="log",
+                        title="Wiki Activity Log",
+                        page_type=WikiPageType.LOG,
+                        body="# Wiki Activity Log\n",
+                    ),
+                    track_changes=False,
+                )
+            timestamp = utc_now().strftime("%Y-%m-%d %H:%M:%S UTC")
+            if pages:
+                page_list = ", ".join(f"`{p}`" for p in pages)
+                entry = (
+                    f"\n- **[{timestamp}] `{action}`** | actor=`{actor}` | "
+                    f"pages={page_list} — {summary}\n"
+                )
+            else:
+                entry = f"\n- **[{timestamp}] `{action}`** | actor=`{actor}` — {summary}\n"
+
+            existing = self.read_raw_markdown("log") or ""
+            updated_content = existing + entry
+            if self.uses_sqlite:
+                assert self.db is not None
+                self.db.upsert_wiki_page(
+                    "log",
+                    WikiPageType.LOG.value,
+                    updated_content,
+                    updated_at=utc_now().isoformat(),
+                )
+            else:
+                self._atomic_write_text_unlocked(log_path, updated_content)
+            return log_path
 
     def write_default_schema(self) -> WikiPage:
         """Create or update docs/schema.md describing Wiki governance and Lint rules."""
@@ -481,7 +642,8 @@ class WikiStore:
         workspace_root: Path | None = None,
     ) -> WikiPage:
         """Record a manual/external update on a page, refresh hashes, and append to log.md."""
-        page = self.read_page(slug)
+        clean_slug = self._normalize_and_validate_slug(slug)
+        page = self.read_page(clean_slug)
         if page is None:
             raise FileNotFoundError(f"Wiki page not found: {slug}")
         if page.page_type == WikiPageType.LOG:
@@ -531,17 +693,61 @@ class WikiStore:
         )
         return self.read_page(updated_page.slug) or updated_page
 
-    def ensure_initialized(self) -> None:
-        init_pages: list[str] = []
-        if not (self.wiki_dir / "schema.md").exists():
-            self.write_default_schema()
-            init_pages.append("schema")
-        if not (self.wiki_dir / "index.md").exists():
-            self.rebuild_index()
-            init_pages.append("index")
-        if not (self.wiki_dir / "log.md").exists():
-            self.append_log(
-                "init",
-                "Initialized doc-tor LLM Wiki.",
-                pages=init_pages or ["index", "schema"],
+    def _seed_from_filesystem_once_unlocked(self) -> int:
+        """在 SQLite wiki_pages 表为空时，从镜像 docs/ 基线只读导入一次。"""
+        if not self.uses_sqlite or self.db is None:
+            return 0
+        if self.db.count_wiki_pages() > 0:
+            return 0
+        if not self.wiki_dir.is_dir():
+            return 0
+        root = self.wiki_dir.resolve()
+        imported = 0
+        for path in sorted(root.rglob("*.md")):
+            if path.is_symlink() or not path.is_file():
+                continue
+            resolved = path.resolve()
+            if not resolved.is_relative_to(root):
+                continue
+            slug = resolved.relative_to(root).with_suffix("").as_posix()
+            raw = resolved.read_text(encoding="utf-8")
+            _, fm = extract_frontmatter(raw)
+            raw_type = str(fm.get("type") or "").strip().lower()
+            try:
+                ptype: WikiPageType | None = WikiPageType(raw_type)
+            except ValueError:
+                ptype = None
+            updated_raw = fm.get("updated_at")
+            updated_at = (
+                updated_raw
+                if isinstance(updated_raw, str) and updated_raw.strip()
+                else utc_now().isoformat()
             )
+            self.db.upsert_wiki_page(
+                slug,
+                _infer_wiki_category(slug, ptype),
+                raw,
+                updated_at=updated_at,
+            )
+            imported += 1
+        if imported > 0:
+            self.db.set_meta(_WIKI_SEEDED_ONLY_META_KEY, "1")
+        return imported
+
+    def ensure_initialized(self) -> None:
+        with self._lock:
+            if self.uses_sqlite:
+                self._seed_from_filesystem_once_unlocked()
+            init_pages: list[str] = []
+            if not self.page_exists("schema"):
+                self.write_default_schema()
+                init_pages.append("schema")
+            if not self.page_exists("index"):
+                self.rebuild_index()
+                init_pages.append("index")
+            if not self.page_exists("log"):
+                self.append_log(
+                    "init",
+                    "Initialized doc-tor LLM Wiki.",
+                    pages=init_pages or ["index", "schema"],
+                )

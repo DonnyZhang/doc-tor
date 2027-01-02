@@ -641,9 +641,8 @@ def test_dual_layer_401_headers_public_routes_and_docs_switch(
             == 200
         )
         cb_resp = client.get("/api/v1/drive/oauth/callback", params={"error": "access_denied"})
-        assert cb_resp.status_code == 400
-        assert "window.opener.postMessage(data, window.location.origin)" in cb_resp.text
-        assert 'postMessage(data, "*")' not in cb_resp.text
+        assert cb_resp.status_code == 403
+        assert cb_resp.json()["detail"]["code"] == "drive_server_oauth_disabled"
 
         for docs_path in ("/docs", "/redoc", "/openapi.json"):
             assert client.get(docs_path).status_code == 404, docs_path
@@ -853,6 +852,7 @@ def test_mcp_rejects_firebase_token_and_cloud_run_requires_admin_token(
                 "firebase_allowed_emails": DEMO_OWNER_EMAIL,
                 "mcp_oauth_enabled": True,
                 "mcp_oauth_admin_token": DEMO_ADMIN_TOKEN,
+                "mcp_oauth_signing_key": "demo-mcp-signing-key-0000",
             }
         ),
         firebase_verifier=verifier,
@@ -1044,6 +1044,8 @@ def test_p0_2_oauth_callback_escapes_script_json_and_sets_security_headers(
         nonce_match = re.search(r"script-src 'nonce-([^']+)'", csp)
         assert nonce_match is not None
         assert f'<script nonce="{nonce_match.group(1)}">' in body
+        assert "window.opener.postMessage(data, window.location.origin)" in body
+        assert 'postMessage(data, "*")' not in body
         assert 'onclick="' not in body
 
 

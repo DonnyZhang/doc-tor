@@ -103,6 +103,8 @@ gcloud run services update "${SERVICE_NAME}" \
 | `DOC_TOR_CHUNK_SIZE` | `800` | 文档切片目标长度 |
 | `DOC_TOR_CHUNK_OVERLAP` | `120` | 相邻切片重叠长度 |
 | `DOC_TOR_VECTOR_BACKEND` | `sqlite` | 向量存储后端，可选 `sqlite` 或 `lancedb` |
+| `DOC_TOR_DEPLOYMENT_MODE` | `auto` | 部署模式：`auto`、`local` 或 `cloud_run`；`auto` 时依据 `K_SERVICE` 环境变量判定 |
+| `DOC_TOR_WIKI_STORAGE` | `auto` | Wiki 权威存储后端：`auto`、`filesystem` 或 `sqlite`；云端默认 `sqlite`，本地默认 `filesystem` |
 | `DOC_TOR_MAX_UPLOAD_BYTES` | `26214400` | 单文件上传大小上限（字节，默认 25 MiB） |
 | `DOC_TOR_MAX_PROXY_DOWNLOAD_BYTES` | `26214400` | Google Drive 代理下载单文件大小上限（字节，默认 25 MiB），超限返回 HTTP `413` |
 
@@ -164,12 +166,15 @@ gcloud run services update "${SERVICE_NAME}" \
 | `DOC_TOR_MCP_OAUTH_CLIENT_ID` | （留空） | 预注册 OAuth 客户端标识 |
 | `DOC_TOR_MCP_OAUTH_CLIENT_SECRET` | （留空，优先使用下方摘要变量） | 预注册客户端密钥（如需配置请经 Secret Manager 注入） |
 | `DOC_TOR_MCP_OAUTH_CLIENT_SECRET_SHA256` | （留空，建议经 Secret Manager 注入） | 客户端密钥的 SHA-256 十六进制摘要 |
-| `DOC_TOR_MCP_OAUTH_SIGNING_KEY` | （留空，建议经 Secret Manager 注入） | 访问令牌签名密钥 |
+| `DOC_TOR_MCP_OAUTH_SIGNING_KEY` | （留空，建议经 Secret Manager 注入；云端开启时必须提供任意稳定密钥） | 访问令牌 HMAC 签名密钥；Cloud Run 开启 MCP OAuth 时若缺少任何稳定密钥来源将拒绝启动 |
 | `DOC_TOR_MCP_OAUTH_ADMIN_TOKEN` | （留空，建议经 Secret Manager 注入；云端开启时必填 `<MCP_OAUTH_ADMIN_TOKEN>`） | 授权确认页管理员口令（本地未设置时回退使用 `DOC_TOR_API_TOKEN`；Cloud Run 启用 MCP OAuth 时必须显式独立配置） |
 | `DOC_TOR_MCP_OAUTH_ALLOWED_REDIRECT_URIS` | （留空） | 逗号分隔的允许回调地址列表（支持精确匹配或末尾 `*` 前缀） |
-| `DOC_TOR_MCP_OAUTH_ALLOW_DCR` | `true` | 是否允许动态客户端注册（DCR） |
+| `DOC_TOR_MCP_OAUTH_ALLOW_DCR` | `true` | 旧版 DCR 兼容开关（未设置 `DOC_TOR_MCP_OAUTH_DCR_ENABLED` 且显式指定本项时生效） |
+| `DOC_TOR_MCP_OAUTH_DCR_ENABLED` | （留空自动判定：本地 `true`，Cloud Run `false`） | 是否允许 RFC 7591 动态客户端注册；禁用时 `POST /oauth/register` 返回 `403` 且元数据省略 `registration_endpoint` |
 | `DOC_TOR_MCP_OAUTH_TOKEN_TTL_SECONDS` | `3600` | 访问令牌有效期（秒） |
 | `DOC_TOR_MCP_OAUTH_REFRESH_TTL_SECONDS` | `2592000` | 刷新令牌有效期（秒） |
+| `DOC_TOR_MCP_SESSIONS_MAX_ENTRIES` | `10000` | MCP Streamable HTTP 会话注册表容量上限（超出后按最近最少使用/最早活跃时间淘汰） |
+| `DOC_TOR_MCP_SESSIONS_TTL_SECONDS` | `3600` | MCP Streamable HTTP 会话存活过期时间（秒） |
 
 ### 6. Google Drive 同步配置（可选）
 
@@ -185,8 +190,13 @@ gcloud run services update "${SERVICE_NAME}" \
 | `DOC_TOR_DRIVE_CLIENT_SECRET` | （默认不设置，建议经 Secret Manager 注入） | Google OAuth 客户端密钥 |
 | `DOC_TOR_DRIVE_SERVICE_ACCOUNT_FILE` | （默认不设置） | 服务账号 JSON 文件路径（仅企业自托管按需挂载，切勿设为空字符串） |
 | `DOC_TOR_DRIVE_API_KEY` | （默认不设置，建议经 Secret Manager 注入） | 公开只读目录访问密钥 |
-| `DOC_TOR_DRIVE_AUTO_POLL_ENABLED` | `true`（不设置时生效，切勿设为空字符串） | 是否启用后台自动轮询 |
-| `DOC_TOR_DRIVE_DEFAULT_POLL_SECONDS` | `300`（不设置时生效，切勿设为空字符串） | 后台自动轮询间隔（秒） |
+| `DOC_TOR_DRIVE_AUTO_POLL_ENABLED` | （留空视同未设置：本地默认 `true`、Cloud Run 默认 `false`） | 是否启用进程内后台自动轮询守护线程 |
+| `DOC_TOR_DRIVE_DEFAULT_POLL_SECONDS` | `300`（留空视同未设置，使用默认值） | 后台自动轮询间隔（秒） |
+| `DOC_TOR_DRIVE_SERVER_OAUTH_ENABLED` | （留空自动判定：本地 `true`，Cloud Run `false`） | 是否允许服务端明文落盘 Drive OAuth 刷新令牌；禁用时相关路由返回 `403` |
+| `DOC_TOR_DRIVE_SNAPSHOT_ENABLED` | （留空自动判定：本地 `false`，Cloud Run `true`） | 是否启用 Google Drive 隐藏目录 `.doc-tor-system/` 压缩快照备份与恢复 |
+| `DOC_TOR_DRIVE_SNAPSHOT_FILENAME` | `.doc-tor-snapshot.db.gz` | 隐藏目录中的 SQLite gzip 快照文件名（禁止路径分隔符、`.`、`..`、冒号与控制字符） |
+| `DOC_TOR_DRIVE_SNAPSHOT_MAX_COMPRESSED_BYTES` | `134217728`（128 MiB，留空使用默认） | 远端快照压缩包有界流式下载字节上限 |
+| `DOC_TOR_DRIVE_SNAPSHOT_MAX_DECOMPRESSED_BYTES` | `536870912`（512 MiB，留空使用默认） | 快照解压后最大字节上限（防 Gzip 炸弹） |
 | `GOOGLE_APPLICATION_CREDENTIALS` | （默认不设置） | 标准 GCP 凭据文件路径；未设置 `DOC_TOR_DRIVE_SERVICE_ACCOUNT_FILE` 时用作兜底引用 |
 
 ## 六、本地构建与双端口自检命令
@@ -208,9 +218,16 @@ curl -fsS -o /dev/null -w "%{http_code}\n" http://127.0.0.1:19090/
 docker rm -f doc-tor-check-9090
 ```
 
-## 七、无状态存储与持久化提示
+## 七、零新增云存储可靠性加固与快照接口
 
-Cloud Run 实例本地文件系统属于临时内存存储：不仅编排模板中配置的 `DOC_TOR_DATA_DIR=/tmp/doc-tor`（本地 SQLite 数据库与原始文件副本）会在容器缩容或实例重建后清空，对 `DOC_TOR_WIKI_DIR=/app/docs` 的运行期 Wiki 增量写入同样仅驻留实例临时内存层，缩容或重建后会回退至镜像基线版本，并在运行期间占用实例内存配额（默认 `_MEMORY: "1Gi"`）。生产使用建议：
+在保持零新增付费云存储、不引入额外托管数据库或任务队列的前提下，Cloud Run 运行模式默认启用以下加固策略：
 
-- 优先采用端侧 Google Drive 持久化与同步架构；
-- 若需在服务端长期保存知识库与索引数据，请评估挂载 Cloud Storage 卷或其他外部持久化方案，并在修改前完成数据一致性与并发写入验证。
+- **SQLite 权威持久化（Schema v14）**：MCP OAuth 吊销/轮换黑名单（`mcp_oauth_revoked_tokens`）与 Wiki 手工/RAG 页面及 `log.md`（`wiki_pages`）均统一存入 SQLite，可随 `.doc-tor-snapshot.db.gz` 完整恢复；
+- **安全默认收敛**：云端默认关闭 RFC 7591 动态客户端注册（`DOC_TOR_MCP_OAUTH_DCR_ENABLED=false`）、关闭服务端明文 Drive OAuth 写盘路由（`DOC_TOR_DRIVE_SERVER_OAUTH_ENABLED=false`）、关闭进程内轮询守护线程（`DOC_TOR_DRIVE_AUTO_POLL_ENABLED=false`），并强制校验稳定 MCP 签名密钥；
+- **有界会话与僵尸作业自愈**：`/mcp` 会话集合采用带容量上限与 TTL 的 `BoundedSessionRegistry`；启动时自动扫描并收敛遗留 `running` 作业与 `queued`/`processing` 条目；
+- **Google Drive 隐藏目录快照**：依托用户自有目录 `.doc-tor-system/` 读写 `.doc-tor-snapshot.db.gz`（带 SHA-256 校验与元数据）。受网关鉴权保护的管理路由如下：
+  - `GET /api/v1/system/snapshot/status`：查询快照开关、目标配置与远端快照状态；
+  - `POST /api/v1/system/snapshot/backup`：触发 SQLite 在线备份、gzip 压缩并上传至隐藏目录（支持透传 `X-DocTor-Drive-Token` 与 `X-DocTor-Drive-Folder-Id`，严禁落盘短期令牌）；
+  - `POST /api/v1/system/snapshot/restore`：下载并校验 SHA-256、SQLite 文件魔数与 `PRAGMA quick_check` 后原子替换恢复当前库；
+  - 当同时配置服务端 Drive 凭据、目标目录且 `DOC_TOR_DRIVE_SNAPSHOT_ENABLED` 生效时，空库启动会自动尝试拉取恢复，停机前会限时执行一次优雅备份（失败仅记告警日志，不阻断启动或退出）；
+- **运维诊断**：`GET /api/v1/doctor` 返回 `cloud_reliability` 诊断块，集中呈现部署模式、各开关有效值、稳定签名密钥状态、启动修复僵尸作业计数及快照状态。
