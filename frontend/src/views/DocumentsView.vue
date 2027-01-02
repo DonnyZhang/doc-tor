@@ -27,6 +27,7 @@ import { useWikiStore } from "@/stores/wiki";
 import type { DocumentItem, ProcessingRunSummary } from "@/types/api";
 import { formatDateTime, getDocTags } from "@/utils/format";
 import { isInsideLinkMLDir, isTaskListFile } from "@/utils/linkmlDetect";
+import { isWeChatUrl } from "@/utils/shareUrl";
 
 const route = useRoute(); const router = useRouter();
 const { pick } = useI18n(); const toast = useToast();
@@ -44,6 +45,7 @@ const selectedTag = ref("");
 const recentRuns = ref<ProcessingRunSummary[]>([]);
 
 const ingestOpen = ref(false);
+const ingestPreset = ref<{ mode?: "file" | "url" | "text"; url?: string; title?: string; tags?: string }>({});
 const dissectOpen = ref(false);
 const dissectTarget = ref<{ id: string; title: string } | null>(null);
 const editOpen = ref(false);
@@ -187,6 +189,24 @@ watch(() => route.query.tab, (qTab) => {
 watch(() => route.query.doc, (qDoc) => { if (qDoc) openDocFromRouteQuery(qDoc); });
 
 const { shareState, consumeShareQuery, retryShare, dismissShare } = useShareIngest(handleShareIngested);
+function openDefaultIngest() {
+  ingestPreset.value = {};
+  ingestOpen.value = true;
+}
+function openManualPasteFromShare() {
+  const srcUrl = shareState.url || "";
+  ingestPreset.value = {
+    mode: "text",
+    url: srcUrl,
+    title: shareState.title || "",
+    tags: srcUrl && isWeChatUrl(srcUrl) ? "wechat-article, shared" : "shared",
+  };
+  ingestOpen.value = true;
+}
+function handleManualIngested() {
+  if (shareState.status === "error") dismissShare();
+  void refreshAll();
+}
 function triggerShareConsume() {
   if (route.query.share_url || route.query.share_text) activeTab.value = "list";
   void consumeShareQuery();
@@ -213,7 +233,7 @@ onMounted(() => {
         </p>
       </div>
       <div class="f-page-actions f-docs-desktop-cta">
-        <FluentButton appearance="primary" @click="ingestOpen = true">+ {{ pick("添加文档", "Add Document") }}</FluentButton>
+        <FluentButton appearance="primary" @click="openDefaultIngest">+ {{ pick("添加文档", "Add Document") }}</FluentButton>
       </div>
     </div>
 
@@ -249,7 +269,7 @@ onMounted(() => {
         @view-doc="openDissect"
         @retry="retryShare"
         @dismiss="dismissShare"
-        @manual-paste="ingestOpen = true"
+        @manual-paste="openManualPasteFromShare"
       />
 
       <FluentDataList :items="filteredDocs" :columns="docColumns" :aria-label="pick('文档数据列表', 'Documents data list')">
@@ -295,7 +315,7 @@ onMounted(() => {
             :description="pick('上传 PDF、财报、Markdown 或网页链接，即可自动建立知识库并剖析本体。', 'Upload files or URLs to build your knowledge base.')"
           >
             <template #action>
-              <FluentButton appearance="primary" @click="ingestOpen = true">+ {{ pick("添加首篇文档", "Add First Document") }}</FluentButton>
+              <FluentButton appearance="primary" @click="openDefaultIngest">+ {{ pick("添加首篇文档", "Add First Document") }}</FluentButton>
             </template>
           </FluentEmptyState>
         </template>
@@ -319,7 +339,11 @@ onMounted(() => {
 
     <DocumentIngestDrawer
       v-model:open="ingestOpen"
-      @ingested="refreshAll"
+      :initial-mode="ingestPreset.mode"
+      :initial-url="ingestPreset.url"
+      :initial-title="ingestPreset.title"
+      :initial-tags="ingestPreset.tags"
+      @ingested="handleManualIngested"
     />
     <DocumentDissectDrawer v-model:open="dissectOpen" :document-id="dissectTarget?.id ?? null" :document-title="dissectTarget?.title ?? ''" />
     <DocumentEditDrawer v-model:open="editOpen" :document="editTarget" @saved="refreshAll" />

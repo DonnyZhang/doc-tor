@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import codecs
 import html
 import ipaddress
+import logging
 import re
 from datetime import UTC, datetime
 from typing import Any
@@ -17,6 +19,8 @@ from doc_tor.ingestion.markdown_normalizer import (
     safe_http_url,
     strip_invisible_and_normalize_newlines,
 )
+
+logger = logging.getLogger("uvicorn.error")
 
 _ALLOWED_SCHEMES = frozenset({"http", "https"})
 _DEFAULT_MAX_BYTES = 5 * 1024 * 1024
@@ -569,6 +573,7 @@ def _extract_wechat_article_from_html(
     *,
     final_url: str,
     canonical_url: str,
+    diag: dict[str, Any] | None = None,
 ) -> tuple[str, str, dict[str, Any]] | None:
     """Parse a WeChat Official Account HTML page into (title, canonical_md, metadata)."""
     soup = BeautifulSoup(html_text, "html.parser")
@@ -593,9 +598,19 @@ def _extract_wechat_article_from_html(
                 raise UrlFetchError(f"该微信公众号文章无法读取：{marker}。")
         lowered_final = (final_url or "").lower()
         if any(marker in lowered_final for marker in _WECHAT_VERIFY_URL_MARKERS):
-            return None
-        if any(marker in body_text for marker in _WECHAT_VERIFY_TEXT_MARKERS):
-            return None
+            reason = "captcha_url"
+        elif any(marker in body_text for marker in _WECHAT_VERIFY_TEXT_MARKERS):
+            reason = "captcha_text"
+        else:
+            reason = "missing_content"
+        if diag is not None:
+            diag["page_title"] = (
+                soup.title.string.strip()[:120] if soup.title and soup.title.string else ""
+            )
+            diag["body_snippet"] = re.sub(r"\s+", " ", body_text)[:160]
+            diag["has_js_content"] = has_js_content
+            diag["has_image_desc"] = has_image_desc
+            diag["reason"] = reason
         return None
 
     title = ""
@@ -714,6 +729,8 @@ def _extract_wechat_article_from_html(
 
     body_md = "\n\n".join(blocks).strip()
     if not body_md:
+        if diag is not None:
+            diag["reason"] = "empty_body_md"
         return None
 
     resolved_title = title or author_label or "微信公众号文章"
@@ -1254,7 +1271,11 @@ class JinaReaderClient:
         return None
 
     def _fetch_wechat_article(
-        self, fetch_url: str, canonical_url: str
+        self,
+        fetch_url: str,
+        canonical_url: str,
+        *,
+        diag: dict[str, Any] | None = None,
     ) -> tuple[str, str, dict[str, Any]] | None:
         """Fetch and extract a WeChat Official Account article directly as clean Markdown."""
         bounded_timeout = min(float(self.timeout), _WECHAT_FETCH_MAX_TIMEOUT)
@@ -1267,9 +1288,18 @@ class JinaReaderClient:
             "User-Agent": _WECHAT_USER_AGENT,
             "Accept": (
                 "text/html,application/xhtml+xml,application/xml;q=0.9,"
-                "image/avif,image/webp,*/*;q=0.8"
+                "image/avif,image/webp,image/apng,*/*;q=0.8"
             ),
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Cache-Control": "max-age=0",
+            "Upgrade-Insecure-Requests": "1",
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "none",
+            "Sec-Fetch-User": "?1",
+            "sec-ch-ua": '"Chromium";v="131", "Not_A Brand";v="24"',
+            "sec-ch-ua-mobile": "?0",
+            "sec-ch-ua-platform": '"Windows"',
         }
         try:
             with (
@@ -1282,6 +1312,16 @@ class JinaReaderClient:
                 client.stream("GET", fetch_url) as response,
             ):
                 if response.status_code != 200:
+                    if diag is not None:
+                        diag["reason"] = f"http_{response.status_code}"
+                    final_parsed = urlparse(str(response.url))
+                    logger.warning(
+                        "WeChat direct fetch non-200: status=%s final_host=%s final_path=%s url=%s",
+                        response.status_code,
+                        final_parsed.hostname,
+                        final_parsed.path,
+                        canonical_url,
+                    )
                     return None
                 raw = bytearray()
                 for chunk in response.iter_bytes():
@@ -1292,17 +1332,67 @@ class JinaReaderClient:
                             f"({wechat_max_bytes})."
                         )
                 encoding = response.encoding or "utf-8"
+                try:
+                    codecs.lookup(encoding)
+                except LookupError:
+                    encoding = "utf-8"
                 html_text = raw.decode(encoding, errors="replace")
                 final_url = str(response.url)
+                status_code = response.status_code
+                content_type = response.headers.get("content-type", "")
+                retkey = response.headers.get("retkey", "")
+                logicret = response.headers.get("logicret", "")
         except UrlFetchError:
             raise
-        except httpx.RequestError:
+        except httpx.RequestError as exc:
+            if diag is not None:
+                diag["reason"] = f"request_error:{type(exc).__name__}"
+            logger.warning(
+                "WeChat direct fetch request error: err=%s(%s) url=%s",
+                type(exc).__name__,
+                exc,
+                canonical_url,
+            )
             return None
 
-        return _extract_wechat_article_from_html(
+        extracted = _extract_wechat_article_from_html(
             html_text,
             final_url=final_url,
             canonical_url=canonical_url,
+            diag=diag,
+        )
+        if extracted is None:
+            final_parsed = urlparse(final_url)
+            logger.warning(
+                "WeChat direct fetch unparsed: reason=%s status=%s final_host=%s final_path=%s "
+                "bytes=%d content_type=%r retkey=%r logicret=%r title=%r snippet=%r url=%s",
+                (diag or {}).get("reason", "unknown"),
+                status_code,
+                final_parsed.hostname,
+                final_parsed.path,
+                len(raw),
+                content_type,
+                retkey,
+                logicret,
+                (diag or {}).get("page_title", ""),
+                (diag or {}).get("body_snippet", ""),
+                canonical_url,
+            )
+        return extracted
+
+    @staticmethod
+    def _format_wechat_fetch_error(wx_diag: dict[str, Any]) -> str:
+        reason = str(wx_diag.get("reason") or "")
+        if reason in {"captcha_url", "captcha_text"}:
+            detail = "微信安全验证 wappoc_appmsgcaptcha"
+        elif reason:
+            detail = f"微信访问受限或解析失败：{reason}"
+        else:
+            detail = "微信触发了访问验证或网络受限"
+        return (
+            f"无法免登录读取该微信公众号文章（{detail}）。"
+            "请在微信中打开文章后复制正文，点击「手动粘贴全文」或通过「文本内容」"
+            "收录并同步至 Google Drive。"
         )
 
     def fetch(self, url: str) -> tuple[str, str, dict[str, Any]]:
@@ -1316,10 +1406,13 @@ class JinaReaderClient:
                 return x_result
 
         wx_info = _parse_wechat_article_url(cleaned_url)
+        wx_diag: dict[str, Any] = {}
         if wx_info is not None:
-            wx_result = self._fetch_wechat_article(*wx_info)
+            wx_result = self._fetch_wechat_article(*wx_info, diag=wx_diag)
             if wx_result is not None:
                 return wx_result
+            if wx_diag.get("reason") in {"captcha_url", "captcha_text"}:
+                raise UrlFetchError(self._format_wechat_fetch_error(wx_diag))
 
         target_url = f"{self.base_url.rstrip('/')}/{cleaned_url}"
 
@@ -1366,11 +1459,13 @@ class JinaReaderClient:
                     "请在 X App 中全选复制正文后，直接分享或粘贴文本收录到 doc-tor。"
                 ) from exc
             if wx_info is not None:
-                raise UrlFetchError(
-                    "无法免登录读取该微信公众号文章（微信触发了访问验证或网络受限）。"
-                    "请在微信中打开文章后复制正文，点击「手动粘贴全文」或通过「文本内容」"
-                    "收录并同步至 Google Drive。"
-                ) from exc
+                logger.warning(
+                    "WeChat Jina fallback failed: direct_reason=%s jina_reason=%s url=%s",
+                    wx_diag.get("reason", "none"),
+                    f"http_{status}",
+                    wx_info[1],
+                )
+                raise UrlFetchError(self._format_wechat_fetch_error(wx_diag)) from exc
             if status == 429:
                 raise UrlFetchError(
                     f"Jina Reader rate limit exceeded (HTTP 429) for {cleaned_url}. "
@@ -1386,21 +1481,25 @@ class JinaReaderClient:
                     "请在 X App 中复制正文后直接粘贴或分享文本收录到 doc-tor。"
                 ) from exc
             if wx_info is not None:
-                raise UrlFetchError(
-                    "无法免登录读取该微信公众号文章（微信触发了访问验证或网络受限）。"
-                    "请在微信中打开文章后复制正文，点击「手动粘贴全文」或通过「文本内容」"
-                    "收录并同步至 Google Drive。"
-                ) from exc
+                logger.warning(
+                    "WeChat Jina fallback failed: direct_reason=%s jina_reason=%s url=%s",
+                    wx_diag.get("reason", "none"),
+                    f"request_error:{type(exc).__name__}",
+                    wx_info[1],
+                )
+                raise UrlFetchError(self._format_wechat_fetch_error(wx_diag)) from exc
             raise UrlFetchError(
                 f"Failed to fetch {cleaned_url} via Jina Reader: {exc}"
             ) from exc
 
         if wx_info is not None and _is_wechat_blocked_response(response_text):
-            raise UrlFetchError(
-                "无法免登录读取该微信公众号文章（微信触发了访问验证或网络受限）。"
-                "请在微信中打开文章后复制正文，点击「手动粘贴全文」或通过「文本内容」"
-                "收录并同步至 Google Drive。"
+            logger.warning(
+                "WeChat Jina fallback failed: direct_reason=%s jina_reason=%s url=%s",
+                wx_diag.get("reason", "none"),
+                "blocked_response",
+                wx_info[1],
             )
+            raise UrlFetchError(self._format_wechat_fetch_error(wx_diag))
 
         envelope, raw_markdown = _parse_jina_envelope(response_text)
         if wx_info is not None:

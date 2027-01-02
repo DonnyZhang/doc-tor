@@ -165,8 +165,12 @@ def test_wechat_image_desc_fallback_and_errors() -> None:
     with pytest.raises(UrlFetchError, match="已被发布者删除"):
         JinaReaderClient(transport=httpx.MockTransport(deleted_handler)).fetch(SHORT_WX_URL)
 
+    jina_called = False
+
     def captcha_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal jina_called
         if str(request.url).startswith("https://r.jina.ai/"):
+            jina_called = True
             return httpx.Response(
                 200,
                 text=(
@@ -180,8 +184,10 @@ def test_wechat_image_desc_fallback_and_errors() -> None:
             text="<html><body>当前环境异常，完成验证后即可继续访问</body></html>",
         )
 
-    with pytest.raises(UrlFetchError, match="手动粘贴全文"):
+    with pytest.raises(UrlFetchError, match="wappoc_appmsgcaptcha") as exc_info:
         JinaReaderClient(transport=httpx.MockTransport(captcha_handler)).fetch(SHORT_WX_URL)
+    assert "手动粘贴全文" in str(exc_info.value)
+    assert not jina_called
 
 
 def test_share_target_and_drive_sync_parity_for_wechat(

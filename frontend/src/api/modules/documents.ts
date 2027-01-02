@@ -19,6 +19,7 @@ export interface IngestTextPayload {
   title: string;
   content: string;
   tags?: string[];
+  metadata?: Record<string, unknown>;
   saveToDrive?: boolean;
   deferOntology?: boolean;
 }
@@ -105,10 +106,14 @@ export const documentsApi = {
     });
   },
   ingestText(payload: IngestTextPayload): Promise<IngestDocumentResult> {
+    const mergedMetadata: Record<string, unknown> = {
+      ...(payload.metadata ?? {}),
+      ...(payload.tags?.length ? { tags: payload.tags } : {}),
+    };
     const body: Record<string, unknown> = {
       title: payload.title,
       content: payload.content,
-      metadata: payload.tags?.length ? { tags: payload.tags } : {},
+      metadata: mergedMetadata,
       ...(payload.tags?.length ? { tags: payload.tags } : {}),
       ...(payload.saveToDrive !== undefined ? { save_to_drive: payload.saveToDrive } : {}),
       ...(payload.deferOntology !== undefined ? { defer_ontology: payload.deferOntology } : {}),

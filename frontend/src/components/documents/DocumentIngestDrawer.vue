@@ -13,10 +13,14 @@ import { useToast } from "@/composables/useToast";
 import { useAuthStore } from "@/stores/auth";
 import { parseTagsCsv } from "@/utils/format";
 import { inspectFileForLinkML } from "@/utils/linkmlDetect";
-import { extractCleanUrl } from "@/utils/shareUrl";
+import { extractCleanUrl, isWeChatUrl } from "@/utils/shareUrl";
 
 const props = defineProps<{
   open: boolean;
+  initialMode?: "file" | "url" | "text";
+  initialUrl?: string;
+  initialTitle?: string;
+  initialTags?: string;
 }>();
 
 const emit = defineEmits<{
@@ -43,6 +47,7 @@ const text = ref("");
 const tagsInput = ref("");
 const saveToDrive = ref(true);
 const linkmlBlockedReason = ref("");
+const urlFetchError = ref("");
 const inspectingFile = ref(false);
 let fileCheckSeq = 0;
 
@@ -72,10 +77,26 @@ function clearFileInput() {
 
 function resetForm() {
   clearFileInput();
+  urlFetchError.value = "";
   url.value = "";
   title.value = "";
   text.value = "";
   tagsInput.value = "";
+}
+
+function switchToManualPaste() {
+  const cleaned = extractCleanUrl(url.value);
+  if (cleaned) {
+    url.value = cleaned;
+  }
+  if (cleaned && isWeChatUrl(cleaned)) {
+    const existing = parseTagsCsv(tagsInput.value);
+    if (!existing.some((t) => t.toLowerCase() === "wechat-article")) {
+      tagsInput.value = [...existing, "wechat-article"].join(", ");
+    }
+  }
+  urlFetchError.value = "";
+  mode.value = "text";
 }
 
 async function onFileChange(e: Event) {
@@ -112,11 +133,25 @@ watch(
   (isOpen) => {
     if (isOpen) {
       saveToDrive.value = authStore.isDriveStorageActive;
+      urlFetchError.value = "";
+      mode.value = props.initialMode ?? "file";
+      if (props.initialUrl !== undefined) url.value = props.initialUrl;
+      if (props.initialTitle !== undefined) title.value = props.initialTitle;
+      if (props.initialTags !== undefined) tagsInput.value = props.initialTags;
     } else if (!submitAction.loading.value) {
       clearFileInput();
+      urlFetchError.value = "";
     }
   },
 );
+
+watch(url, () => {
+  if (urlFetchError.value) urlFetchError.value = "";
+});
+
+watch(mode, (nextMode) => {
+  if (nextMode !== "url" && urlFetchError.value) urlFetchError.value = "";
+});
 
 const reconnectDriveAction = useAsyncAction(async () => {
   const ok = await authStore.reconnectDrive();
@@ -180,6 +215,7 @@ const submitAction = useAsyncAction(async () => {
       storedInDrive = Boolean(res.drive_sync?.uploaded ?? res.drive_file);
       if (res.drive_sync?.folder_name) uploadedFolderName = res.drive_sync.folder_name;
     } else if (mode.value === "url") {
+      urlFetchError.value = "";
       const cleanedUrl = extractCleanUrl(url.value);
       if (!cleanedUrl) {
         toast.warning(pick("请输入有效的网页地址", "Please enter a valid URL."));
@@ -195,14 +231,33 @@ const submitAction = useAsyncAction(async () => {
       storedInDrive = Boolean(res.drive_sync?.uploaded ?? res.drive_file);
       if (res.drive_sync?.folder_name) uploadedFolderName = res.drive_sync.folder_name;
     } else {
-      if (!title.value.trim() || !text.value.trim()) {
-        toast.warning(pick("请填写标题和正文内容", "Title and content are required."));
+      if (!text.value.trim()) {
+        toast.warning(pick("请粘贴正文内容", "Content is required."));
         return;
       }
+      const firstLine =
+        text.value
+          .split(/\r?\n/)
+          .map((line) => line.replace(/^#+\s*/, "").trim())
+          .find(Boolean) ?? "";
+      const resolvedTitle = title.value.trim() || firstLine.slice(0, 60).trim() || "未命名文档";
+      const cleanedSourceUrl = extractCleanUrl(url.value);
+      const effectiveTags = [...tags];
+      const metadata: Record<string, unknown> = {};
+      if (cleanedSourceUrl) {
+        metadata.source_url = cleanedSourceUrl;
+        if (isWeChatUrl(cleanedSourceUrl)) {
+          metadata.content_kind = "wechat_article";
+          if (!effectiveTags.some((t) => t.toLowerCase() === "wechat-article")) {
+            effectiveTags.push("wechat-article");
+          }
+        }
+      }
       const res = await documentsApi.ingestText({
-        title: title.value.trim(),
+        title: resolvedTitle,
         content: text.value,
-        tags,
+        tags: effectiveTags,
+        metadata,
         saveToDrive: useDrive,
         deferOntology: true,
       });
@@ -212,6 +267,11 @@ const submitAction = useAsyncAction(async () => {
   } catch (err) {
     if (err instanceof ApiError && err.status === 400 && err.code === "linkml_artifact_not_ingestible") {
       linkmlBlockedReason.value = err.message;
+      toast.warning(err.message);
+      return;
+    }
+    if (mode.value === "url" && err instanceof ApiError && err.status === 502) {
+      urlFetchError.value = err.message;
       toast.warning(err.message);
       return;
     }
@@ -358,12 +418,28 @@ const submitAction = useAsyncAction(async () => {
               name="url"
               type="text"
               inputmode="url"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
               enterkeyhint="go"
               class="f-input"
               placeholder="https://mp.weixin.qq.com/s/... 或 https://x.com/..."
               required
             />
           </label>
+          <div v-if="urlFetchError" class="f-linkml-alert" role="alert">
+            <div class="f-linkml-alert-text">
+              <span>{{ urlFetchError }}</span>
+            </div>
+            <FluentButton
+              type="button"
+              size="sm"
+              appearance="primary"
+              @click="switchToManualPaste"
+            >
+              {{ pick("改用「文本内容」粘贴正文", "Switch to Paste Text") }}
+            </FluentButton>
+          </div>
           <label class="f-field">
             <span class="f-label">{{ pick("自定义标题（可选）", "Title (optional)") }}</span>
             <input v-model="title" name="title" type="text" enterkeyhint="next" class="f-input" />
@@ -372,12 +448,34 @@ const submitAction = useAsyncAction(async () => {
 
         <template v-else>
           <label class="f-field">
-            <span class="f-label">{{ pick("文档标题", "Title") }}</span>
-            <input v-model="title" name="title" type="text" enterkeyhint="next" class="f-input" required />
+            <span class="f-label">{{ pick("文档标题（可选，留空自动提取首行）", "Title (optional, auto-derived from first line)") }}</span>
+            <input v-model="title" name="title" type="text" enterkeyhint="next" class="f-input" />
+          </label>
+          <label class="f-field">
+            <span class="f-label">{{ pick("原文链接（可选）", "Source URL (optional)") }}</span>
+            <input
+              v-model="url"
+              name="source_url"
+              type="text"
+              inputmode="url"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              enterkeyhint="next"
+              class="f-input"
+              placeholder="https://mp.weixin.qq.com/s/..."
+            />
           </label>
           <label class="f-field">
             <span class="f-label">{{ pick("Markdown / 正文", "Content") }}</span>
-            <textarea v-model="text" name="content" class="f-textarea" rows="8" required />
+            <textarea
+              v-model="text"
+              name="content"
+              class="f-textarea"
+              rows="8"
+              :placeholder="pick('在微信中打开文章 → 复制全文后粘贴到此处，系统会自动格式化为 Markdown 并同步至 Google Drive', 'Paste article text or Markdown here...')"
+              required
+            />
           </label>
         </template>
 
