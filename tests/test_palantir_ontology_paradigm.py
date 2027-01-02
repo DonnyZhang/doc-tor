@@ -257,7 +257,7 @@ def test_linkml_materialization_idempotency_retraction_and_export_roundtrip(
     db.initialize()
     store = OntologyGraphStore(db)
     try:
-        assert db.schema_version() == SCHEMA_VERSION == 13
+        assert db.schema_version() == SCHEMA_VERSION == 14
 
         importer = LinkMLImporter(store)
         res1 = importer.import_package(

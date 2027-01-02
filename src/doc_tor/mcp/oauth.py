@@ -9,15 +9,131 @@ import json
 import secrets
 import threading
 import time
+from collections import OrderedDict
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from doc_tor.config import is_cloud_run_env
 
+if TYPE_CHECKING:
+    from doc_tor.storage.database import Database
+
 OAUTH_STORE_FILENAME = "mcp_oauth.json"
 DEFAULT_SCOPES: tuple[str, ...] = ("mcp:read", "mcp:write")
 AUTH_CODE_TTL_SECONDS = 300.0
+_SIGNING_KEY_ATTRS: tuple[str, ...] = (
+    "mcp_oauth_signing_key",
+    "mcp_oauth_client_secret",
+    "mcp_oauth_client_secret_sha256",
+    "api_token",
+)
+
+
+def has_stable_mcp_signing_key(settings: Any) -> bool:
+    """判断配置中是否存在可用于签名 MCP OAuth 令牌的稳定密钥来源。"""
+    if settings is None:
+        return False
+    return any((getattr(settings, attr, None) or "").strip() for attr in _SIGNING_KEY_ATTRS)
+
+
+def _is_cloud_run_mode(settings: Any) -> bool:
+    eff = getattr(settings, "effective_deployment_mode", None)
+    if eff in ("local", "cloud_run"):
+        return eff == "cloud_run"
+    return is_cloud_run_env()
+
+
+class BoundedSessionRegistry:
+    """线程安全、支持 TTL 过期与 LRU 容量上限淘汰的 MCP 会话注册表。"""
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = 10000,
+        ttl_seconds: float = 3600.0,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.max_entries = max(1, int(max_entries))
+        self.ttl_seconds = max(1.0, float(ttl_seconds))
+        self._clock = clock or time.monotonic
+        self._lock = threading.RLock()
+        self._entries: OrderedDict[str, float] = OrderedDict()
+
+    def _prune_unlocked(self, now: float) -> None:
+        cutoff = now - self.ttl_seconds
+        expired = [sid for sid, seen_at in self._entries.items() if seen_at <= cutoff]
+        for sid in expired:
+            self._entries.pop(sid, None)
+
+    def add(self, session_id: str) -> None:
+        sid = (session_id or "").strip()
+        if not sid:
+            return
+        now = float(self._clock())
+        with self._lock:
+            self._prune_unlocked(now)
+            if sid in self._entries:
+                self._entries.move_to_end(sid)
+            self._entries[sid] = now
+            while len(self._entries) > self.max_entries:
+                self._entries.popitem(last=False)
+
+    def touch(self, session_id: str) -> bool:
+        """若会话仍有效则刷新活跃时间戳并移至 LRU 末尾。"""
+        sid = (session_id or "").strip()
+        if not sid:
+            return False
+        now = float(self._clock())
+        with self._lock:
+            self._prune_unlocked(now)
+            if sid not in self._entries:
+                return False
+            self._entries[sid] = now
+            self._entries.move_to_end(sid)
+            return True
+
+    def discard(self, session_id: str) -> None:
+        sid = (session_id or "").strip()
+        if not sid:
+            return
+        with self._lock:
+            self._entries.pop(sid, None)
+
+    def remove(self, session_id: str) -> None:
+        sid = (session_id or "").strip()
+        with self._lock:
+            self._prune_unlocked(float(self._clock()))
+            self._entries.pop(sid)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def __contains__(self, session_id: object) -> bool:
+        if not isinstance(session_id, str):
+            return False
+        sid = session_id.strip()
+        if not sid:
+            return False
+        now = float(self._clock())
+        with self._lock:
+            self._prune_unlocked(now)
+            return sid in self._entries
+
+    def __len__(self) -> int:
+        now = float(self._clock())
+        with self._lock:
+            self._prune_unlocked(now)
+            return len(self._entries)
+
+    def __iter__(self) -> Iterator[str]:
+        now = float(self._clock())
+        with self._lock:
+            self._prune_unlocked(now)
+            snapshot = list(self._entries.keys())
+        return iter(snapshot)
 
 
 class MCPOAuthError(RuntimeError):
@@ -76,13 +192,14 @@ def _is_valid_redirect_uri(uri: str, extra_allowed: list[str]) -> bool:
 class MCPOAuthServer:
     """轻量、零额外依赖的 OAuth 2.1（PKCE S256）授权服务器与令牌验证器。"""
 
-    def __init__(self, settings: Any) -> None:
+    def __init__(self, settings: Any, *, db: Database | None = None) -> None:
         self.settings = settings
         self.data_dir = Path(getattr(settings, "data_dir", Path(".doc-tor")))
         self.store_path = self.data_dir / OAUTH_STORE_FILENAME
         self._lock = threading.RLock()
         self._codes: dict[str, dict[str, Any]] = {}
         self._ephemeral_key = secrets.token_bytes(32)
+        self._db: Database | None = db
         self._state = self._load_store()
         if self.enabled and is_cloud_run_env():
             explicit_admin = (getattr(self.settings, "mcp_oauth_admin_token", None) or "").strip()
@@ -91,6 +208,55 @@ class MCPOAuthServer:
                     "Cloud Run environment (K_SERVICE) with mcp_oauth_enabled=true requires "
                     "an explicit non-empty DOC_TOR_MCP_OAUTH_ADMIN_TOKEN."
                 )
+        if self.enabled and _is_cloud_run_mode(self.settings) and not has_stable_mcp_signing_key(
+            self.settings
+        ):
+            raise ValueError(
+                "Cloud Run mode with mcp_oauth_enabled=true requires a stable signing key "
+                "(DOC_TOR_MCP_OAUTH_SIGNING_KEY, DOC_TOR_MCP_OAUTH_CLIENT_SECRET, "
+                "DOC_TOR_MCP_OAUTH_CLIENT_SECRET_SHA256, or DOC_TOR_API_TOKEN); "
+                "refusing ephemeral random key fallback."
+            )
+        if self._db is not None:
+            self._sync_memory_revocations_to_db_unlocked(time.time())
+
+    def attach_database(self, db: Database | None) -> None:
+        """在应用生命周期就绪后附着 SQLite 数据库作为吊销黑名单权威源。"""
+        with self._lock:
+            self._db = db
+            if self._db is not None:
+                self._sync_memory_revocations_to_db_unlocked(time.time())
+
+    def _sync_memory_revocations_to_db_unlocked(self, now: float) -> None:
+        if self._db is None:
+            return
+        revoked = self._state.get("revoked_tokens", {})
+        if not isinstance(revoked, dict):
+            return
+        for token_hash, exp in revoked.items():
+            exp_val = float(exp)
+            if exp_val > now:
+                self._db.revoke_mcp_oauth_token(str(token_hash), exp_val, revoked_at=now)
+        self._db.prune_expired_mcp_oauth_revoked_tokens(now=now)
+
+    def _is_token_revoked_unlocked(self, token_hash: str, now: float) -> bool:
+        if self._db is not None:
+            return self._db.is_mcp_oauth_token_revoked(token_hash, now=now)
+        exp = self._state.get("revoked_tokens", {}).get(token_hash)
+        if exp is None:
+            return False
+        return float(exp) > now
+
+    def _record_revoked_token_unlocked(
+        self,
+        token_hash: str,
+        expires_at: float,
+        now: float,
+    ) -> None:
+        if self._db is not None:
+            self._db.revoke_mcp_oauth_token(token_hash, expires_at, revoked_at=now)
+            return
+        self._state.setdefault("revoked_tokens", {})[token_hash] = float(expires_at)
 
     def _default_state(self) -> dict[str, Any]:
         return {
@@ -144,17 +310,14 @@ class MCPOAuthServer:
         for k in expired_rev:
             revoked.pop(k, None)
             changed = True
+        if self._db is not None:
+            self._db.prune_expired_mcp_oauth_revoked_tokens(now=now)
         if changed:
             self._persist_unlocked()
 
     def _signing_key(self) -> bytes:
         """Derive a stable HMAC signing key so tokens survive Cloud Run cold starts."""
-        for attr in (
-            "mcp_oauth_signing_key",
-            "mcp_oauth_client_secret",
-            "mcp_oauth_client_secret_sha256",
-            "api_token",
-        ):
+        for attr in _SIGNING_KEY_ATTRS:
             val = (getattr(self.settings, attr, None) or "").strip()
             if val:
                 return hashlib.sha256(f"doc-tor-mcp-oauth-v1:{attr}:{val}".encode()).digest()
@@ -228,6 +391,12 @@ class MCPOAuthServer:
 
     @property
     def allow_dcr(self) -> bool:
+        eff = getattr(self.settings, "effective_mcp_oauth_dcr_enabled", None)
+        if eff is not None:
+            return bool(eff)
+        explicit = getattr(self.settings, "mcp_oauth_dcr_enabled", None)
+        if explicit is not None:
+            return bool(explicit)
         return bool(getattr(self.settings, "mcp_oauth_allow_dcr", True))
 
     @property
@@ -656,12 +825,13 @@ class MCPOAuthServer:
         hashed = _sha256_hex(clean_rt)
         with self._lock:
             self._prune_unlocked(now)
-            revoked = self._state.setdefault("revoked_tokens", {})
+            if self._is_token_revoked_unlocked(hashed, now):
+                raise MCPOAuthError("invalid_grant", "refresh_token 无效、已过期或已撤销。")
             rec = self._state["refresh_tokens"].pop(hashed, None)
             is_signed = False
             if rec is None:
                 signed = self._verify_signed_token(clean_rt, expected_typ="refresh")
-                if signed is not None and hashed not in revoked:
+                if signed is not None:
                     rec = signed
                     is_signed = True
             if rec is None:
@@ -681,7 +851,11 @@ class MCPOAuthServer:
                     raise MCPOAuthError("invalid_scope", "请求范围超出原授权范围。")
                 effective_scope = " ".join(sorted(req))
             if clean_rt.startswith("mcrt_s."):
-                revoked[hashed] = float(rec.get("exp") or (now + self._refresh_ttl()))
+                self._record_revoked_token_unlocked(
+                    hashed,
+                    float(rec.get("exp") or (now + self._refresh_ttl())),
+                    now,
+                )
             return self._mint_token_pair_unlocked(
                 client_id=client["client_id"],
                 scope=effective_scope,
@@ -700,7 +874,7 @@ class MCPOAuthServer:
         hashed = _sha256_hex(clean)
         with self._lock:
             self._prune_unlocked(now)
-            if hashed in self._state.get("revoked_tokens", {}):
+            if self._is_token_revoked_unlocked(hashed, now):
                 return None
             rec = self._state["access_tokens"].get(hashed)
             if isinstance(rec, dict):
@@ -721,12 +895,15 @@ class MCPOAuthServer:
             for typ in ("access", "refresh"):
                 signed = self._verify_signed_token(clean, expected_typ=typ)
                 if signed is not None:
-                    self._state.setdefault("revoked_tokens", {})[hashed] = float(
-                        signed.get("exp") or (now + self._refresh_ttl())
+                    self._record_revoked_token_unlocked(
+                        hashed,
+                        float(signed.get("exp") or (now + self._refresh_ttl())),
+                        now,
                     )
                     revoked_signed = True
                     break
             if removed_a or removed_r or revoked_signed:
-                self._persist_unlocked()
+                if removed_a or removed_r or self._db is None:
+                    self._persist_unlocked()
                 return True
         return False

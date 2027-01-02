@@ -78,3 +78,5 @@ updated_at: '2026-12-24T16:38:35.144406+00:00'
 - **[2027-01-02 03:12:10 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — 同步 pipeline.py 与阶段 1 双源采集架构变更印记
 
 - **[2027-01-02 05:47:38 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — sync
+
+- **[2027-01-02 07:12:37 UTC] `stamp`** | actor=`manual` | pages=`concepts/architecture` — 同步 Issue #39 云端可靠性加固与 SQLite Wiki 存储后端变更

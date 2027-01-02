@@ -1754,6 +1754,87 @@ class GoogleDriveRestProvider(DriveFolderProvider):
             "mime_type": str(meta.get("mimeType") or effective_ct),
         }
 
+    def find_subfolder(self, folder_ref: str, rel_subdir: str) -> str | None:
+        """只读查找相对子目录（例如 `.doc-tor-system`），不存在时返回 None。"""
+        rel_parts = _sanitize_rel_subdir(rel_subdir)
+        current_id, _, _ = self._resolve_folder(folder_ref, fetch_metadata=False)
+        for seg in rel_parts:
+            escaped = seg.replace("\\", "\\\\").replace("'", "\\'")
+            resp = self._request(
+                "GET",
+                f"{self.api_base_url}/files",
+                params={
+                    "q": (
+                        f"'{current_id}' in parents and name = '{escaped}' "
+                        f"and mimeType = '{FOLDER_MIME}' and trashed = false"
+                    ),
+                    "fields": "files(id,name)",
+                    "pageSize": "5",
+                    "supportsAllDrives": "true",
+                    "includeItemsFromAllDrives": "true",
+                },
+            )
+            if resp.status_code != 200:
+                err_cls = DriveAuthError if resp.status_code in {401, 403} else DriveSyncError
+                raise err_cls(
+                    f"Failed to locate Drive subfolder '{seg}' ({_extract_http_error(resp)})"
+                )
+            existing = resp.json().get("files") or []
+            if not existing or not existing[0].get("id"):
+                return None
+            current_id = str(existing[0]["id"]).strip()
+        return current_id
+
+    def find_file_in_subdir(
+        self,
+        folder_ref: str,
+        rel_subdir: str,
+        filename: str,
+    ) -> dict[str, Any] | None:
+        """只读查找隐藏或普通子目录中指定文件名的元数据。"""
+        clean_name = _sanitize_filename(filename)
+        subdir_id = self.find_subfolder(folder_ref, rel_subdir)
+        if not subdir_id:
+            return None
+        found = self._find_file_in_parent(subdir_id, clean_name)
+        if found is None:
+            return None
+        return {
+            "file_id": found["file_id"],
+            "name": found["name"],
+            "size": found.get("size"),
+            "md5Checksum": found.get("md5Checksum", ""),
+            "modified_time": found["modified_time"],
+            "head_revision_id": found["head_revision_id"],
+            "version": found["version"],
+            "web_view_link": found["web_view_link"],
+            "mime_type": found["mime_type"],
+        }
+
+    def read_file_in_subdir(
+        self,
+        folder_ref: str,
+        rel_subdir: str,
+        filename: str,
+    ) -> tuple[bytes, dict[str, Any]] | None:
+        """只读下载子目录中的指定二进制文件字节及元数据。"""
+        meta = self.find_file_in_subdir(folder_ref, rel_subdir, filename)
+        if meta is None:
+            return None
+        fid = str(meta["file_id"])
+        resp = self._request(
+            "GET",
+            f"{self.api_base_url}/files/{fid}",
+            params={"alt": "media", "supportsAllDrives": "true"},
+        )
+        if resp.status_code != 200:
+            err_cls = DriveAuthError if resp.status_code in {401, 403} else DriveSyncError
+            raise err_cls(
+                f"Failed to download Google Drive file '{meta['name']}' ({fid}): "
+                f"{_extract_http_error(resp)}"
+            )
+        return resp.content, meta
+
 
 class LocalMirrorDriveProvider(DriveFolderProvider):
     """Local filesystem mirror provider (Google Drive for Desktop, rclone mount, or sync folder)."""

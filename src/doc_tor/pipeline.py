@@ -133,7 +133,11 @@ class KnowledgeBase:
             llm=self.llm,
             graph_store=self.graph_store,
         )
-        self.wiki_store = WikiStore(self.settings.wiki_dir)
+        self.wiki_store = WikiStore(
+            self.settings.wiki_dir,
+            db=self.db,
+            storage_backend=self.settings.effective_wiki_storage,
+        )
         self.wiki = WikiCompiler(
             wiki_store=self.wiki_store,
             db=self.db,
@@ -142,13 +146,24 @@ class KnowledgeBase:
             max_age_days=self.settings.wiki_stale_days,
         )
         from doc_tor.drive.service import DriveSyncService
+        from doc_tor.drive.snapshot import DriveSnapshotService
 
         self.drive = DriveSyncService(self)
+        self.snapshot = DriveSnapshotService(self)
+        self.last_stale_recovery: dict[str, int] = dict(self.drive.last_stale_recovery)
+
+    def invalidate_runtime_caches(self) -> None:
+        """在快照原子替换数据库后清理所有进程内图谱、推理与嗅探缓存。"""
+        with self.db.lock:
+            self.graph_store._invalidate_cache()
+        self.ontology_query.reasoner.invalidate_cache()
+        self.drive._yaml_sniff_cache.clear()
 
     def initialize(self) -> None:
         """Create directories, initialize SQLite tables, seed ontology types, and init Wiki."""
         self.settings.ensure_dirs()
         self.db.initialize()
+        self.last_stale_recovery = self.drive.recover_stale_jobs()
         self.ontology.seed_default_types()
         self.wiki_store.ensure_initialized()
         self.drive.ensure_default_watch_from_settings()
@@ -1137,6 +1152,7 @@ class KnowledgeBase:
                 "reranker_provider": self.settings.reranker_provider,
                 "jina_api_key_set": bool(self.settings.jina_api_key),
             },
+            "cloud_reliability": self._cloud_reliability_diagnostics(),
         }
         if check_network:
             report["network"] = {
@@ -1144,6 +1160,66 @@ class KnowledgeBase:
                 "jina_reader_base_url": self._probe_url(self.settings.jina_reader_base_url),
             }
         return report
+
+    def _cloud_reliability_diagnostics(self) -> dict[str, Any]:
+        from doc_tor.mcp.oauth import has_stable_mcp_signing_key
+
+        snap_status = self.snapshot.status(check_remote=False)
+        scheduler_thread = self.drive._scheduler_thread
+        return {
+            "deployment_mode": self.settings.effective_deployment_mode,
+            "mcp_oauth_enabled": bool(self.settings.mcp_oauth_enabled),
+            "mcp_oauth_dcr_enabled": self.settings.effective_mcp_oauth_dcr_enabled,
+            "mcp_oauth_has_stable_signing_key": has_stable_mcp_signing_key(self.settings),
+            "drive_server_oauth_enabled": self.settings.effective_drive_server_oauth_enabled,
+            "drive_auto_poll_enabled": self.settings.effective_drive_auto_poll_enabled,
+            "drive_scheduler_running": bool(
+                scheduler_thread is not None and scheduler_thread.is_alive()
+            ),
+            "wiki_storage": self.settings.effective_wiki_storage,
+            "schema_version": self.db.schema_version(),
+            "stale_recovery": dict(self.last_stale_recovery),
+            "snapshot": {
+                "enabled": snap_status["enabled"],
+                "hidden_dir": snap_status["hidden_dir"],
+                "filename": snap_status["filename"],
+                "folder_configured": snap_status["folder_configured"],
+                "has_server_credentials": snap_status["has_server_credentials"],
+                "last_backup": snap_status["last_backup"],
+                "last_restore": snap_status["last_restore"],
+                "last_error": snap_status["last_error"],
+            },
+        }
+
+    def _cloud_reliability_diagnostics(self) -> dict[str, Any]:
+        from doc_tor.mcp.oauth import has_stable_mcp_signing_key
+
+        snap_status = self.snapshot.status(check_remote=False)
+        scheduler_thread = self.drive._scheduler_thread
+        return {
+            "deployment_mode": self.settings.effective_deployment_mode,
+            "mcp_oauth_enabled": bool(self.settings.mcp_oauth_enabled),
+            "mcp_oauth_dcr_enabled": self.settings.effective_mcp_oauth_dcr_enabled,
+            "mcp_oauth_has_stable_signing_key": has_stable_mcp_signing_key(self.settings),
+            "drive_server_oauth_enabled": self.settings.effective_drive_server_oauth_enabled,
+            "drive_auto_poll_enabled": self.settings.effective_drive_auto_poll_enabled,
+            "drive_scheduler_running": bool(
+                scheduler_thread is not None and scheduler_thread.is_alive()
+            ),
+            "wiki_storage": self.settings.effective_wiki_storage,
+            "schema_version": self.db.schema_version(),
+            "stale_recovery": dict(self.last_stale_recovery),
+            "snapshot": {
+                "enabled": snap_status["enabled"],
+                "hidden_dir": snap_status["hidden_dir"],
+                "filename": snap_status["filename"],
+                "folder_configured": snap_status["folder_configured"],
+                "has_server_credentials": snap_status["has_server_credentials"],
+                "last_backup": snap_status["last_backup"],
+                "last_restore": snap_status["last_restore"],
+                "last_error": snap_status["last_error"],
+            },
+        }
 
     def search(
         self,

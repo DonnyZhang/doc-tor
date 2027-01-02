@@ -209,7 +209,7 @@ def test_schema_only_drive_auto_import_persists_linkml_and_populates_endpoints(
     app = _make_app(tmp_path)
     with TestClient(app) as client:
         kb = app.state.kb
-        assert kb.db.schema_version() == SCHEMA_VERSION == 13
+        assert kb.db.schema_version() == SCHEMA_VERSION == 14
 
         watch = kb.drive.create_watch(
             name="Bond Watch",

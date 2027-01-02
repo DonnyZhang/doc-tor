@@ -86,17 +86,11 @@ def list_pages(request: Request) -> list[WikiPage]:
 
 @router.get("/export")
 def export_wiki_zip(request: Request) -> StreamingResponse:
-    wiki_dir = _kb(request).wiki_store.wiki_dir.resolve()
+    store = _kb(request).wiki_store
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for path in sorted(wiki_dir.rglob("*.md")):
-            if path.is_symlink() or not path.is_file():
-                continue
-            resolved = path.resolve()
-            if not resolved.is_relative_to(wiki_dir):
-                continue
-            arcname = resolved.relative_to(wiki_dir).as_posix()
-            zf.writestr(arcname, resolved.read_bytes())
+        for arcname, raw_bytes in store.export_all_markdown():
+            zf.writestr(arcname, raw_bytes)
     buf.seek(0)
     return StreamingResponse(
         iter([buf.getvalue()]),
@@ -214,11 +208,13 @@ def delete_page(slug: str, request: Request) -> dict[str, Any]:
         )
 
     store = _kb(request).wiki_store
-    target = _resolve_safe_page_path(store.wiki_dir, clean_slug)
-    if not target.is_file():
+    if not store.uses_sqlite:
+        target = _resolve_safe_page_path(store.wiki_dir, clean_slug)
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="Wiki page not found")
+    deleted = store.delete_page(clean_slug)
+    if not deleted:
         raise HTTPException(status_code=404, detail="Wiki page not found")
-
-    target.unlink()
     store.rebuild_index()
     store.append_log(
         "delete_page",

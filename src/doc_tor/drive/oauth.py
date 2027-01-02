@@ -25,6 +25,23 @@ class DriveOAuthError(RuntimeError):
     """Google Drive OAuth 2.0 配置或授权流程异常。"""
 
 
+class DriveServerOAuthDisabledError(DriveOAuthError):
+    """当前运行模式已禁用服务端明文 Google Drive OAuth 写盘能力。"""
+
+
+def is_server_drive_oauth_enabled(settings: Any) -> bool:
+    """判断当前运行配置是否允许服务端明文持久化 Google Drive OAuth 凭据。"""
+    if settings is None:
+        return True
+    eff = getattr(settings, "effective_drive_server_oauth_enabled", None)
+    if eff is not None:
+        return bool(eff)
+    explicit = getattr(settings, "drive_server_oauth_enabled", None)
+    if explicit is not None:
+        return bool(explicit)
+    return True
+
+
 def _mask_secret(value: str | None) -> str:
     """对敏感字符串做脱敏展示，避免向前端或日志泄露完整凭据。"""
     cleaned = (value or "").strip()
@@ -100,7 +117,7 @@ class DriveOAuthManager:
 
     def apply_to_settings(self, settings: Any, *, override: bool = False) -> None:
         """将持久化文件中的 OAuth 凭据加载到运行时 Settings 对象。"""
-        if settings is None:
+        if settings is None or not is_server_drive_oauth_enabled(settings):
             return
         data = self._read_store()
         mapping = (
@@ -124,6 +141,10 @@ class DriveOAuthManager:
         client_secret: str | None = None,
     ) -> dict[str, Any]:
         """保存 Google OAuth 2.0 客户端 ID 与密钥并即时同步至运行时配置。"""
+        if not is_server_drive_oauth_enabled(settings):
+            raise DriveServerOAuthDisabledError(
+                "当前运行模式已禁用服务端 Google Drive OAuth 配置写入。"
+            )
         clean_id = (client_id or "").strip()
         if not clean_id:
             raise DriveOAuthError("请填写有效的 Google OAuth Client ID。")
@@ -154,6 +175,10 @@ class DriveOAuthManager:
         scope: str = DEFAULT_DRIVE_OAUTH_SCOPE,
     ) -> tuple[str, str]:
         """生成带离线访问与强制同意参数的 Google OAuth 2.0 授权地址。"""
+        if not is_server_drive_oauth_enabled(settings):
+            raise DriveServerOAuthDisabledError(
+                "当前运行模式已禁用服务端 Google Drive OAuth 授权流程。"
+            )
         self.apply_to_settings(settings)
         data = self._read_store()
         client_id = (
@@ -216,6 +241,10 @@ class DriveOAuthManager:
         redirect_uri: str | None = None,
     ) -> dict[str, Any]:
         """校验 state 并用授权码换取长期有效的 refresh_token。"""
+        if not is_server_drive_oauth_enabled(settings):
+            raise DriveServerOAuthDisabledError(
+                "当前运行模式已禁用服务端 Google Drive OAuth 回调处理。"
+            )
         clean_code = (code or "").strip()
         clean_state = (state or "").strip()
         if not clean_code:
@@ -318,6 +347,10 @@ class DriveOAuthManager:
         clear_client: bool = False,
     ) -> dict[str, Any]:
         """清除已保存的刷新令牌；可选一并清除客户端 ID 与密钥。"""
+        if not is_server_drive_oauth_enabled(settings):
+            raise DriveServerOAuthDisabledError(
+                "当前运行模式已禁用服务端 Google Drive OAuth 断开与写盘操作。"
+            )
         with self._lock:
             data = self._read_store()
             if clear_client:
@@ -343,6 +376,25 @@ class DriveOAuthManager:
         redirect_uri: str = "",
     ) -> dict[str, Any]:
         """返回脱敏后的长期 OAuth 授权状态。"""
+        if not is_server_drive_oauth_enabled(settings):
+            return {
+                "server_oauth_enabled": False,
+                "connected": False,
+                "configured": False,
+                "authorized": False,
+                "has_client_id": False,
+                "has_client_secret": False,
+                "has_refresh_token": False,
+                "client_id": "",
+                "client_secret_masked": "",
+                "refresh_token_masked": "",
+                "email": "",
+                "scope": DEFAULT_DRIVE_OAUTH_SCOPE,
+                "source": "disabled",
+                "authorized_at": "",
+                "redirect_uri": redirect_uri,
+                "store_path": "",
+            }
         data = self._read_store()
         client_id = (
             (getattr(settings, "drive_client_id", None) or "").strip()
@@ -363,9 +415,12 @@ class DriveOAuthManager:
                 if str(data.get("refresh_token") or "").strip() == refresh_token
                 else "env"
             )
+        authorized = bool(client_id and client_secret and refresh_token)
         return {
+            "server_oauth_enabled": True,
+            "connected": authorized,
             "configured": bool(client_id and client_secret),
-            "authorized": bool(client_id and client_secret and refresh_token),
+            "authorized": authorized,
             "has_client_id": bool(client_id),
             "has_client_secret": bool(client_secret),
             "has_refresh_token": bool(refresh_token),

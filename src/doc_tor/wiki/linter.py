@@ -58,11 +58,9 @@ def _strip_prose_for_citations(markdown: str) -> str:
 
 def _parse_log_metadata(wiki_store: WikiStore) -> tuple[bool, int, set[str], set[str]]:
     """Return (exists, entry_count, logged_tokens, deleted_doc_ids) from log.md."""
-    log_path = wiki_store.wiki_dir / "log.md"
-    if not log_path.is_file():
+    text = wiki_store.read_raw_markdown("log")
+    if text is None:
         return False, 0, set(), set()
-
-    text = log_path.read_text(encoding="utf-8")
     entry_count = len(_LOG_ENTRY_RE.findall(text))
     logged_tokens: set[str] = set()
     for match in _LOG_PAGES_RE.finditer(text):

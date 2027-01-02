@@ -579,6 +579,12 @@ class DriveSyncService:
         self._scheduler_stop = threading.Event()
         self._scheduler_thread: threading.Thread | None = None
         self._yaml_sniff_cache: dict[tuple[str, str, str], str] = {}
+        self.last_stale_recovery: dict[str, int] = {
+            "recovered_jobs": 0,
+            "recovered_items": 0,
+            "recovered_queued_items": 0,
+            "recovered_processing_items": 0,
+        }
 
     def _cleanup_finished_jobs_unlocked(self) -> None:
         stale_ids: list[str] = []
@@ -2472,12 +2478,132 @@ class DriveSyncService:
         }
 
     # ------------------------------------------------------------------
-    # Background Scheduled Polling Daemon
+    # Startup Stale Job Recovery & Background Scheduled Polling Daemon
     # ------------------------------------------------------------------
+
+    def recover_stale_jobs(self) -> dict[str, int]:
+        """在启动或快照恢复后收敛遗留的僵尸作业与排队/处理中同步条目。"""
+        now_iso = utc_now().isoformat()
+        job_reason = "服务实例重启导致运行中的同步作业中断，已自动标记为失败。"
+        processing_reason = "服务实例重启导致处理中的同步项中断，请重新触发处理。"
+        queued_reason = "服务实例重启导致排队中的同步项中断，已重置为待处理状态。"
+
+        recovered_jobs = 0
+        recovered_processing = 0
+        recovered_queued = 0
+
+        with self._job_lock:
+            alive_job_ids = {
+                jid
+                for jid, entry in self._active_jobs.items()
+                if (thread := entry.get("thread")) is not None and thread.is_alive()
+            }
+            alive_item_ids: set[str] = set()
+            alive_watch_all: set[str] = set()
+            for jid in alive_job_ids:
+                entry = self._active_jobs[jid]
+                item_ids = set(entry.get("item_ids") or ())
+                if item_ids:
+                    alive_item_ids.update(item_ids)
+                elif (wid := entry.get("watch_id")) is not None:
+                    alive_watch_all.add(str(wid))
+
+            with self.kb.db.lock, self.kb.db.conn:
+                running_rows = self.kb.db.conn.execute(
+                    "SELECT id, error FROM drive_sync_jobs WHERE status = 'running'"
+                ).fetchall()
+                for row in running_rows:
+                    jid = str(row["id"])
+                    if jid in alive_job_ids:
+                        continue
+                    prev_error = str(row["error"] or "").strip()
+                    new_error = f"{prev_error} | {job_reason}" if prev_error else job_reason
+                    self.kb.db.conn.execute(
+                        """
+                        UPDATE drive_sync_jobs
+                        SET status = 'failed',
+                            current_item_id = '',
+                            current_item_name = '',
+                            current_stage = '',
+                            error = ?,
+                            finished_at = ?
+                        WHERE id = ? AND status = 'running'
+                        """,
+                        (new_error, now_iso, jid),
+                    )
+                    recovered_jobs += 1
+
+                item_rows = self.kb.db.conn.execute(
+                    """
+                    SELECT id, watch_id, sync_status, document_id, last_processed_checksum
+                    FROM drive_sync_items
+                    WHERE sync_status IN ('queued', 'processing')
+                    """
+                ).fetchall()
+                for row in item_rows:
+                    item_id = str(row["id"])
+                    watch_id = str(row["watch_id"])
+                    if item_id in alive_item_ids or watch_id in alive_watch_all:
+                        continue
+                    status = str(row["sync_status"])
+                    if status == "processing":
+                        self.kb.db.conn.execute(
+                            """
+                            UPDATE drive_sync_items
+                            SET sync_status = 'failed',
+                                current_stage = '',
+                                last_error = ?,
+                                updated_at = ?
+                            WHERE id = ? AND sync_status = 'processing'
+                            """,
+                            (processing_reason, now_iso, item_id),
+                        )
+                        recovered_processing += 1
+                    else:
+                        has_prior = bool(
+                            row["document_id"] is not None
+                            or str(row["last_processed_checksum"] or "").strip()
+                        )
+                        target_status = "pending_updated" if has_prior else "pending_new"
+                        self.kb.db.conn.execute(
+                            """
+                            UPDATE drive_sync_items
+                            SET sync_status = ?,
+                                current_stage = '',
+                                last_error = ?,
+                                updated_at = ?
+                            WHERE id = ? AND sync_status = 'queued'
+                            """,
+                            (target_status, queued_reason, now_iso, item_id),
+                        )
+                        recovered_queued += 1
+
+        stats = {
+            "recovered_jobs": recovered_jobs,
+            "recovered_items": recovered_processing + recovered_queued,
+            "recovered_queued_items": recovered_queued,
+            "recovered_processing_items": recovered_processing,
+        }
+        self.last_stale_recovery = dict(stats)
+        if recovered_jobs or recovered_processing or recovered_queued:
+            logger.warning(
+                "drive_stale_jobs_recovered jobs=%d processing_items=%d queued_items=%d",
+                recovered_jobs,
+                recovered_processing,
+                recovered_queued,
+            )
+        return stats
 
     def start_background_scheduler(self, *, tick_seconds: float = 2.0) -> None:
         """Start daemon watcher polling enabled `scheduled_background` Drive directories."""
-        if not self.kb.settings.drive_auto_poll_enabled:
+        effective_poll = bool(
+            getattr(
+                self.kb.settings,
+                "effective_drive_auto_poll_enabled",
+                self.kb.settings.drive_auto_poll_enabled,
+            )
+        )
+        if not effective_poll:
             return
         with self._job_lock:
             if self._scheduler_thread is not None and self._scheduler_thread.is_alive():

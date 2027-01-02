@@ -174,7 +174,7 @@ def test_v12_to_v13_migration_and_relational_backfill(tmp_path: Path) -> None:
     db1 = Database(db_path)
     db1.initialize()
     try:
-        assert db1.schema_version() == SCHEMA_VERSION == 13
+        assert db1.schema_version() == SCHEMA_VERSION == 14
         store1 = OntologyGraphStore(db1)
 
         # 验证 ontology_domains 新列存在且旧记录保留
