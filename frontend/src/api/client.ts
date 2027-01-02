@@ -42,6 +42,14 @@ const GATEWAY_REAUTH_MESSAGE_ZH =
   "当前登录会话已失效，请重新使用 Google 账号登录后继续访问。";
 const GATEWAY_API_AUTH_REQUIRED_MESSAGE_ZH =
   "当前服务需要身份认证后方可访问，请先登录或填写有效的接口访问令牌。";
+const GATEWAY_TOKEN_INVALID_MESSAGE_ZH =
+  "接口访问令牌无效或已过期，请重新输入有效的接口访问令牌。";
+const GATEWAY_DRIVE_AUTH_REQUIRED_MESSAGE_ZH =
+  "Google Drive 授权已失效，请重新授权 Google Drive 后重试。";
+
+function isJsonContentType(contentType: string): boolean {
+  return contentType.toLowerCase().includes("json");
+}
 
 const VALID_AUTH_MODES: ReadonlySet<string> = new Set<GatewayAuthMode>([
   "open_local",
@@ -221,27 +229,33 @@ export async function fetchAuthStatus(
     if (!res.ok) {
       throw new ApiError(`HTTP ${res.status}`, res.status);
     }
-    const raw = (await res.json()) as {
-      auth_mode?: unknown;
-      auth_required?: unknown;
-      methods?: unknown;
-    };
-    const authMode: GatewayAuthMode =
-      typeof raw?.auth_mode === "string" && VALID_AUTH_MODES.has(raw.auth_mode)
-        ? (raw.auth_mode as GatewayAuthMode)
-        : "open_local";
-    const authRequired =
-      typeof raw?.auth_required === "boolean"
-        ? raw.auth_required
-        : authMode !== "open_local";
-    const methods = Array.isArray(raw?.methods)
-      ? raw.methods.filter(
-          (item): item is GatewayAuthMode =>
-            typeof item === "string" && VALID_AUTH_MODES.has(item),
-        )
-      : authRequired
-        ? [authMode]
-        : [];
+    const contentType = res.headers.get("content-type") ?? "";
+    if (!isJsonContentType(contentType)) {
+      throw new Error("服务端鉴权状态响应格式异常。");
+    }
+    const parsed: unknown = await res.json();
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("服务端鉴权状态响应结构无效。");
+    }
+    const raw = parsed as Record<string, unknown>;
+    if (typeof raw.auth_mode !== "string" || !VALID_AUTH_MODES.has(raw.auth_mode)) {
+      throw new Error("服务端鉴权模式字段无效。");
+    }
+    if (typeof raw.auth_required !== "boolean") {
+      throw new Error("服务端鉴权开关字段无效。");
+    }
+    if (!Array.isArray(raw.methods)) {
+      throw new Error("服务端鉴权方式列表字段无效。");
+    }
+    const authMode = raw.auth_mode as GatewayAuthMode;
+    const authRequired = raw.auth_required;
+    const methods = raw.methods.filter(
+      (item): item is GatewayAuthMode =>
+        typeof item === "string" && VALID_AUTH_MODES.has(item),
+    );
+    if (authRequired && methods.length === 0) {
+      throw new Error("服务端鉴权方式列表为空。");
+    }
     return {
       auth_mode: authMode,
       auth_required: authRequired,
@@ -447,40 +461,141 @@ export function registerDriveAuthRequiredHandler(
   driveAuthRequiredHandler = handler;
 }
 
-function extractPathname(pathOrUrl: string): string {
-  const trimmed = pathOrUrl.trim();
-  if (/^https?:\/\//i.test(trimmed)) {
+type RequestTargetKind = "public" | "mcp" | "gateway_api" | "other_internal" | "external";
+
+interface ClassifiedRequestTarget {
+  kind: RequestTargetKind;
+  pathname: string;
+}
+
+interface TrustedOriginAndPrefix {
+  origin: string;
+  basePrefix: string;
+}
+
+function getTrustedOriginAndPrefix(): TrustedOriginAndPrefix | null {
+  const configuredBase = getApiBaseUrl();
+  if (configuredBase) {
     try {
-      return new URL(trimmed).pathname;
+      const parsed = new URL(configuredBase);
+      return {
+        origin: parsed.origin,
+        basePrefix: parsed.pathname.replace(/\/+$/, ""),
+      };
     } catch {
-      return trimmed;
+      return null;
     }
   }
-  const withoutHash = trimmed.split("#", 1)[0] ?? trimmed;
+  if (typeof window !== "undefined" && window.location) {
+    const rawOrigin = window.location.origin;
+    if (typeof rawOrigin === "string" && rawOrigin && rawOrigin !== "null") {
+      return { origin: rawOrigin, basePrefix: "" };
+    }
+    if (typeof window.location.href === "string" && window.location.href) {
+      try {
+        const parsed = new URL(window.location.href);
+        if (parsed.origin && parsed.origin !== "null") {
+          return { origin: parsed.origin, basePrefix: "" };
+        }
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function normalizePathSegments(rawPath: string): string {
+  const withoutHash = rawPath.split("#", 1)[0] ?? rawPath;
   const withoutQuery = withoutHash.split("?", 1)[0] ?? withoutHash;
-  if (!withoutQuery) return "/";
-  return withoutQuery.startsWith("/") ? withoutQuery : `/${withoutQuery}`;
+  const collapsed = withoutQuery.replace(/\/{2,}/g, "/");
+  const withLeadingSlash = collapsed.startsWith("/") ? collapsed : `/${collapsed}`;
+  let resolvedPath = withLeadingSlash;
+  try {
+    resolvedPath = new URL(withLeadingSlash, "http://local.invalid").pathname;
+  } catch {
+    resolvedPath = withLeadingSlash;
+  }
+  const normalized = resolvedPath.replace(/\/{2,}/g, "/").toLowerCase();
+  if (normalized.length > 1) {
+    return normalized.replace(/\/+$/, "") || "/";
+  }
+  return normalized || "/";
 }
 
-function isPublicUnauthenticatedPath(pathname: string): boolean {
-  return (
-    pathname === "/health" ||
-    pathname === "/api/v1/auth/status" ||
-    pathname === "/api/v1/drive/oauth/callback"
-  );
+function classifyRequestTarget(pathOrUrl: string): ClassifiedRequestTarget {
+  const trimmed = pathOrUrl.trim();
+  let relativePath = "";
+
+  if (trimmed.startsWith("//")) {
+    return { kind: "external", pathname: "/" };
+  }
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return { kind: "external", pathname: "/" };
+    }
+    const trusted = getTrustedOriginAndPrefix();
+    if (!trusted || parsed.origin !== trusted.origin) {
+      return { kind: "external", pathname: normalizePathSegments(parsed.pathname) };
+    }
+    const normalizedFull = normalizePathSegments(parsed.pathname);
+    if (trusted.basePrefix) {
+      const normalizedPrefix = normalizePathSegments(trusted.basePrefix);
+      if (normalizedFull === normalizedPrefix) {
+        relativePath = "/";
+      } else if (normalizedFull.startsWith(`${normalizedPrefix}/`)) {
+        relativePath = normalizedFull.slice(normalizedPrefix.length) || "/";
+      } else {
+        return { kind: "external", pathname: normalizedFull };
+      }
+    } else {
+      relativePath = normalizedFull;
+    }
+  } else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    return { kind: "external", pathname: "/" };
+  } else {
+    relativePath = normalizePathSegments(trimmed);
+  }
+
+  if (
+    relativePath === "/health" ||
+    relativePath === "/api/v1/auth/status" ||
+    relativePath === "/api/v1/drive/oauth/callback"
+  ) {
+    return { kind: "public", pathname: relativePath };
+  }
+  if (relativePath === "/mcp" || relativePath.startsWith("/mcp/")) {
+    return { kind: "mcp", pathname: relativePath };
+  }
+  if (
+    relativePath === "/api/v1" ||
+    relativePath.startsWith("/api/v1/") ||
+    relativePath === "/api/v2" ||
+    relativePath.startsWith("/api/v2/")
+  ) {
+    return { kind: "gateway_api", pathname: relativePath };
+  }
+  return { kind: "other_internal", pathname: relativePath };
 }
 
-function isMcpPath(pathname: string): boolean {
-  return pathname === "/mcp" || pathname.startsWith("/mcp/");
+function isPassThroughBody(body: unknown): body is BodyInit {
+  if (typeof body === "string") return true;
+  if (typeof FormData !== "undefined" && body instanceof FormData) return true;
+  if (typeof Blob !== "undefined" && body instanceof Blob) return true;
+  if (typeof URLSearchParams !== "undefined" && body instanceof URLSearchParams) return true;
+  if (typeof ArrayBuffer !== "undefined" && (body instanceof ArrayBuffer || ArrayBuffer.isView(body))) {
+    return true;
+  }
+  if (typeof ReadableStream !== "undefined" && body instanceof ReadableStream) return true;
+  return false;
 }
 
-function isGatewayApiPath(pathname: string): boolean {
-  return (
-    pathname === "/api/v1" ||
-    (pathname.startsWith("/api/v1/") && !isPublicUnauthenticatedPath(pathname)) ||
-    pathname === "/api/v2" ||
-    pathname.startsWith("/api/v2/")
-  );
+function isNonReplayableBody(body: BodyInit | null | undefined): boolean {
+  return typeof ReadableStream !== "undefined" && body instanceof ReadableStream;
 }
 
 type BearerSource = "none" | "static_api_token" | "firebase_id_token";
@@ -502,10 +617,10 @@ async function resolveFirebaseBearerToken(): Promise<string> {
 }
 
 async function buildAuthHeaders(
-  pathname: string,
+  target: ClassifiedRequestTarget,
   overrideGatewayBearer?: string,
 ): Promise<BuiltAuthHeaders> {
-  if (isPublicUnauthenticatedPath(pathname)) {
+  if (target.kind === "public" || target.kind === "other_internal" || target.kind === "external") {
     return { headers: {}, bearerSource: "none", bearerToken: null };
   }
 
@@ -513,48 +628,49 @@ async function buildAuthHeaders(
   let bearerSource: BearerSource = "none";
   let bearerToken: string | null = null;
 
-  if (isMcpPath(pathname)) {
-    // MCP 边界严格独立，严禁注入 Firebase ID Token
+  if (target.kind === "mcp") {
+    // MCP 边界严格独立，严禁注入 Firebase ID Token 或 Drive 上下文请求头
     const staticToken = getApiToken();
     if (staticToken) {
       headers.Authorization = `Bearer ${staticToken}`;
       bearerSource = "static_api_token";
       bearerToken = staticToken;
     }
-  } else if (isGatewayApiPath(pathname) || !isPublicUnauthenticatedPath(pathname)) {
-    if (overrideGatewayBearer) {
-      headers.Authorization = `Bearer ${overrideGatewayBearer}`;
+    return { headers, bearerSource, bearerToken };
+  }
+
+  if (overrideGatewayBearer) {
+    headers.Authorization = `Bearer ${overrideGatewayBearer}`;
+    bearerSource = "firebase_id_token";
+    bearerToken = overrideGatewayBearer;
+  } else if (currentGatewayAuthMode === "firebase_id_token") {
+    const fbToken = await resolveFirebaseBearerToken();
+    if (fbToken) {
+      headers.Authorization = `Bearer ${fbToken}`;
       bearerSource = "firebase_id_token";
-      bearerToken = overrideGatewayBearer;
-    } else if (currentGatewayAuthMode === "firebase_id_token") {
-      const fbToken = await resolveFirebaseBearerToken();
-      if (fbToken) {
-        headers.Authorization = `Bearer ${fbToken}`;
-        bearerSource = "firebase_id_token";
-        bearerToken = fbToken;
-      }
-    } else if (currentGatewayAuthMode === "api_token") {
+      bearerToken = fbToken;
+    }
+  } else if (currentGatewayAuthMode === "api_token") {
+    const staticToken = getApiToken();
+    if (staticToken) {
+      headers.Authorization = `Bearer ${staticToken}`;
+      bearerSource = "static_api_token";
+      bearerToken = staticToken;
+    }
+  } else if (currentGatewayAuthMode === "open_local") {
+    // 本地免鉴权模式不注入 Firebase ID Token
+  } else {
+    const fbToken = await resolveFirebaseBearerToken();
+    if (fbToken) {
+      headers.Authorization = `Bearer ${fbToken}`;
+      bearerSource = "firebase_id_token";
+      bearerToken = fbToken;
+    } else {
       const staticToken = getApiToken();
       if (staticToken) {
         headers.Authorization = `Bearer ${staticToken}`;
         bearerSource = "static_api_token";
         bearerToken = staticToken;
-      }
-    } else if (currentGatewayAuthMode === "open_local") {
-      // 本地免鉴权模式不注入 Firebase ID Token
-    } else {
-      const fbToken = await resolveFirebaseBearerToken();
-      if (fbToken) {
-        headers.Authorization = `Bearer ${fbToken}`;
-        bearerSource = "firebase_id_token";
-        bearerToken = fbToken;
-      } else {
-        const staticToken = getApiToken();
-        if (staticToken) {
-          headers.Authorization = `Bearer ${staticToken}`;
-          bearerSource = "static_api_token";
-          bearerToken = staticToken;
-        }
       }
     }
   }
@@ -573,7 +689,7 @@ async function readAuthErrorCode(res: Response): Promise<string> {
   const headerCode = res.headers.get(AUTH_ERROR_HEADER)?.trim().toLowerCase();
   if (headerCode) return headerCode;
   const contentType = res.headers.get("content-type") ?? "";
-  if (!contentType.includes("application/json") || typeof res.clone !== "function") {
+  if (!isJsonContentType(contentType) || typeof res.clone !== "function") {
     return "";
   }
   try {
@@ -590,20 +706,21 @@ async function readAuthErrorCode(res: Response): Promise<string> {
 }
 
 async function fetchWithAuthRetry(
-  path: string,
   url: string,
   initFactory: (authHeaders: Record<string, string>) => RequestInit,
 ): Promise<Response> {
-  const pathname = extractPathname(path);
-  if (isPublicUnauthenticatedPath(pathname)) {
+  const target = classifyRequestTarget(url);
+  if (target.kind === "public" || target.kind === "other_internal" || target.kind === "external") {
     return fetch(url, initFactory({}));
   }
 
   const apiAuthGenBefore = apiAuthRefreshGeneration;
-  const initial = await buildAuthHeaders(pathname);
-  const firstRes = await fetch(url, initFactory(initial.headers));
+  const initial = await buildAuthHeaders(target);
+  const firstInit = initFactory(initial.headers);
+  const canReplay = !isNonReplayableBody(firstInit.body);
+  const firstRes = await fetch(url, firstInit);
 
-  if (isMcpPath(pathname)) {
+  if (target.kind === "mcp") {
     return firstRes;
   }
 
@@ -632,7 +749,10 @@ async function fetchWithAuthRetry(
       driveAuthRequiredHandler?.();
       return firstRes;
     }
-    const retryDrive = await buildAuthHeaders(pathname);
+    if (!canReplay) {
+      return firstRes;
+    }
+    const retryDrive = await buildAuthHeaders(target);
     const retryRes = await fetch(url, initFactory(retryDrive.headers));
     if (retryRes.status === 401) {
       const retryCode = await readAuthErrorCode(retryRes);
@@ -660,7 +780,10 @@ async function fetchWithAuthRetry(
       apiAuthFailureHandler?.("refresh_failed");
       return firstRes;
     }
-    const retryAuth = await buildAuthHeaders(pathname, refreshedToken);
+    if (!canReplay) {
+      return firstRes;
+    }
+    const retryAuth = await buildAuthHeaders(target, refreshedToken);
     const retryRes = await fetch(url, initFactory(retryAuth.headers));
     if (retryRes.status === 403) {
       const retryCode = await readAuthErrorCode(retryRes);
@@ -696,10 +819,10 @@ async function fetchWithAuthRetry(
     return firstRes;
   }
   const refreshed = await runSingleFlightForceRefresh();
-  if (!refreshed) {
+  if (!refreshed || !canReplay) {
     return firstRes;
   }
-  const retryHeaders = await buildAuthHeaders(pathname);
+  const retryHeaders = await buildAuthHeaders(target);
   return fetch(url, initFactory(retryHeaders.headers));
 }
 
@@ -770,7 +893,16 @@ function mapGatewayAuthErrorMessage(
     return GATEWAY_REAUTH_MESSAGE_ZH;
   }
   if (status === 401 && normalized === AUTH_ERROR_CODES.apiAuthRequired) {
+    if (currentGatewayAuthMode === "api_token") {
+      return GATEWAY_TOKEN_INVALID_MESSAGE_ZH;
+    }
+    if (currentGatewayAuthMode === "firebase_id_token") {
+      return GATEWAY_REAUTH_MESSAGE_ZH;
+    }
     return GATEWAY_API_AUTH_REQUIRED_MESSAGE_ZH;
+  }
+  if (status === 401 && normalized === AUTH_ERROR_CODES.driveAuthRequired) {
+    return GATEWAY_DRIVE_AUTH_REQUIRED_MESSAGE_ZH;
   }
   return null;
 }
@@ -781,7 +913,7 @@ async function extractErrorInfo(
   const fallback = `HTTP ${res.status}`;
   const headerCode = res.headers.get(AUTH_ERROR_HEADER)?.trim() || undefined;
   const contentType = res.headers.get("content-type") ?? "";
-  if (contentType.includes("application/json")) {
+  if (isJsonContentType(contentType)) {
     try {
       const errJson = (await res.json()) as { detail?: unknown; message?: unknown; code?: unknown };
       const detail = errJson?.detail;
@@ -849,14 +981,14 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
   const url = buildUrl(path, options.params);
   let payload: BodyInit | undefined;
   let isJsonBody = false;
-  if (options.body instanceof FormData || typeof options.body === "string") {
+  if (isPassThroughBody(options.body)) {
     payload = options.body;
   } else if (options.body && typeof options.body === "object") {
     isJsonBody = true;
     payload = JSON.stringify(options.body);
   }
 
-  const res = await fetchWithAuthRetry(path, url, (authHeaders) => {
+  const res = await fetchWithAuthRetry(url, (authHeaders) => {
     const headers: Record<string, string> = {
       ...authHeaders,
       ...(options.headers ?? {}),
@@ -879,7 +1011,7 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
 
   if (res.status === 204) return undefined as T;
   const contentType = res.headers.get("content-type") ?? "";
-  if (contentType.includes("application/json")) {
+  if (isJsonContentType(contentType)) {
     return (await res.json()) as T;
   }
   return (await res.text()) as T;
@@ -915,7 +1047,7 @@ export async function apiDownloadBlob(
   options?: DownloadBlobOptions,
 ): Promise<void | BlobFetchResult> {
   const url = buildUrl(path, params);
-  const res = await fetchWithAuthRetry(path, url, (authHeaders) => ({
+  const res = await fetchWithAuthRetry(url, (authHeaders) => ({
     method: "GET",
     headers: {
       ...authHeaders,
@@ -961,7 +1093,7 @@ export async function apiFetchText(
   params?: RequestOptions["params"],
 ): Promise<TextFetchResult> {
   const url = buildUrl(path, params);
-  const res = await fetchWithAuthRetry(path, url, (authHeaders) => ({
+  const res = await fetchWithAuthRetry(url, (authHeaders) => ({
     method: "GET",
     headers: {
       ...authHeaders,
@@ -992,7 +1124,7 @@ export async function apiStreamSse(
   signal?: AbortSignal,
 ): Promise<void> {
   const url = resolveApiUrl(path);
-  const res = await fetchWithAuthRetry(path, url, (authHeaders) => ({
+  const res = await fetchWithAuthRetry(url, (authHeaders) => ({
     method: "POST",
     headers: {
       "Content-Type": "application/json",

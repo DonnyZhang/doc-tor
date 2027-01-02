@@ -5,7 +5,7 @@
  * 并统一拦截内部错误码、命令名与异常堆栈，避免向界面泄露工程术语。
  */
 
-import { ApiError } from "@/api/client";
+import { ApiError, getGatewayAuthMode } from "@/api/client";
 import { type CaptureWebviewReason, isTauriBridgeError } from "@/tauri/bridge";
 
 export type PickFn = (zh: string, en: string) => string;
@@ -135,6 +135,13 @@ export function getGatewayAuthRequiredMessage(pick: PickFn): string {
   return pick(
     "当前服务需要身份认证后方可访问，请先登录或填写有效的接口访问令牌。",
     "Authentication is required to access this service. Please sign in or enter a valid API access token.",
+  );
+}
+
+export function getGatewayTokenInvalidMessage(pick: PickFn): string {
+  return pick(
+    "接口访问令牌无效或已过期，请重新输入有效的接口访问令牌。",
+    "The API access token is invalid or expired. Please enter a valid API access token.",
   );
 }
 
@@ -410,9 +417,28 @@ export function mapCaptureErrorToUserMessage(
     }
     if (err.status === 401) {
       const loweredCode = err.code?.toLowerCase() ?? "";
-      if (loweredCode === "api_auth_required" || loweredCode === "firebase_token_expired") {
+      if (loweredCode === "firebase_token_expired") {
         return {
           message: getGatewayReauthMessage(pick),
+          actionHint: "relogin",
+        };
+      }
+      if (loweredCode === "api_auth_required") {
+        const mode = getGatewayAuthMode();
+        if (mode === "api_token") {
+          return {
+            message: getGatewayTokenInvalidMessage(pick),
+            actionHint: "relogin",
+          };
+        }
+        if (mode === "firebase_id_token") {
+          return {
+            message: getGatewayReauthMessage(pick),
+            actionHint: "relogin",
+          };
+        }
+        return {
+          message: getGatewayAuthRequiredMessage(pick),
           actionHint: "relogin",
         };
       }

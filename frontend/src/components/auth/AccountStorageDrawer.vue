@@ -39,6 +39,28 @@ const apiTokenInput = ref("");
 const apiTokenVisible = ref(false);
 
 const gatewayAuthModeBadge = computed(() => {
+  if (authStore.authStatusLoading) {
+    return {
+      tone: "neutral" as const,
+      label: pick("正在探测", "Checking"),
+      desc: pick(
+        "正在核验当前服务端的鉴权配置，请稍候。",
+        "Checking the server authentication configuration.",
+      ),
+    };
+  }
+  if (authStore.authStatusFailed || !authStore.authStatusLoaded || !authStore.authMode) {
+    return {
+      tone: "danger" as const,
+      label: pick("探测失败（状态未知）", "Probe Failed (Unknown)"),
+      desc:
+        authStore.authStatusError ||
+        pick(
+          "未能确认服务端鉴权模式，已暂停加载工作台数据，请重试探测或检查服务地址。",
+          "Unable to confirm the server authentication mode. Workspace loading is paused.",
+        ),
+    };
+  }
   switch (authStore.authMode) {
     case "firebase_id_token":
       return {
@@ -73,15 +95,23 @@ const gatewayAuthModeBadge = computed(() => {
 watch(
   () => authStore.accountDrawerOpen,
   (isOpen) => {
+    apiTokenInput.value = "";
+    apiTokenVisible.value = false;
     if (isOpen) {
       const current = getApiBaseUrl();
       apiBaseUrlInput.value = current;
       savedApiBaseUrl.value = current;
       apiBaseUrlStatus.value = "idle";
       apiBaseUrlMessage.value = "";
-      apiTokenInput.value = "";
-      apiTokenVisible.value = false;
     }
+  },
+);
+
+watch(
+  [() => authStore.canAccessWorkspace, () => authStore.authMode],
+  () => {
+    apiTokenInput.value = "";
+    apiTokenVisible.value = false;
   },
 );
 
@@ -150,11 +180,24 @@ const saveAndTestApiBaseAction = useAsyncAction(async () => {
     const persisted = setApiBaseUrl(normalized);
     apiBaseUrlInput.value = persisted;
     savedApiBaseUrl.value = persisted;
+    apiTokenInput.value = "";
+    apiTokenVisible.value = false;
+    const status = await authStore.probeAuthStatus(persisted);
+    if (!status) {
+      apiBaseUrlStatus.value = "error";
+      apiBaseUrlMessage.value =
+        authStore.authStatusError ||
+        pick(
+          "已连通健康检查，但未能确认服务端鉴权状态，请稍后重试探测。",
+          "Health check passed, but server authentication status could not be verified.",
+        );
+      toast.warning(apiBaseUrlMessage.value);
+      return;
+    }
     apiBaseUrlStatus.value = "ok";
     apiBaseUrlMessage.value = persisted
       ? pick(`已保存并连接云端服务：${persisted}`, `Saved and connected: ${persisted}`)
       : pick("已恢复默认同源地址并验证连通", "Reset to default same-origin endpoint.");
-    await authStore.probeAuthStatus(persisted);
     toast.success(apiBaseUrlMessage.value);
     emit("synced");
   } catch {
@@ -171,9 +214,11 @@ async function handleResetApiBaseUrl(): Promise<void> {
   resetApiBaseUrl();
   apiBaseUrlInput.value = "";
   savedApiBaseUrl.value = "";
+  apiTokenInput.value = "";
+  apiTokenVisible.value = false;
   apiBaseUrlStatus.value = "idle";
   apiBaseUrlMessage.value = pick("已恢复默认服务地址", "Reset to default service URL.");
-  await authStore.probeAuthStatus();
+  await authStore.probeAuthStatus("");
   toast.info(apiBaseUrlMessage.value);
   emit("synced");
 }
@@ -380,8 +425,16 @@ const signOutAction = useAsyncAction(async () => {
             </div>
           </div>
 
-          <div v-if="authStore.authStatusError" class="f-acct-actions">
-            <p class="f-api-url-msg is-error" role="status">{{ authStore.authStatusError }}</p>
+          <div v-if="authStore.authStatusFailed || authStore.authStatusError" class="f-acct-actions">
+            <p class="f-api-url-msg is-error" role="status">
+              {{
+                authStore.authStatusError ||
+                  pick(
+                    "未能获取服务端鉴权状态，请检查网络连接与服务地址配置。",
+                    "Unable to reach the server authentication status endpoint.",
+                  )
+              }}
+            </p>
             <FluentButton
               type="button"
               appearance="subtle"

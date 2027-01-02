@@ -204,41 +204,55 @@ let hasApiTokenFn: typeof import("@/api/client").hasApiToken;
 let registerApiAuthProviderFn: typeof import("@/api/client").registerApiAuthProvider;
 let registerDriveContextProviderFn: typeof import("@/api/client").registerDriveContextProvider;
 let resetApiAuthRefreshCacheFn: typeof import("@/api/client").resetApiAuthRefreshCache;
+let setApiBaseUrlFn: typeof import("@/api/client").setApiBaseUrl;
 let setApiTokenFn: typeof import("@/api/client").setApiToken;
 let setGatewayAuthModeFn: typeof import("@/api/client").setGatewayAuthMode;
 let apiRequestFn: typeof import("@/api/client").apiRequest;
+let apiDownloadBlobFn: typeof import("@/api/client").apiDownloadBlob;
+let apiFetchTextFn: typeof import("@/api/client").apiFetchText;
+let apiStreamSseFn: typeof import("@/api/client").apiStreamSse;
 let mcpApiRef: typeof import("@/api/modules/mcp").mcpApi;
 let firebaseAuthInstance: typeof import("@/firebase").auth;
 let useAuthStoreFn: typeof import("@/stores/auth").useAuthStore;
 let clearAllToastsFn: typeof import("@/composables/useToast").clearAllToasts;
+let resetShareIngestForTestsFn: typeof import("@/composables/useShareIngest").resetShareIngestForTests;
+let mapCaptureErrorToUserMessageFn: typeof import("@/tauri/messages").mapCaptureErrorToUserMessage;
 let slotMountedCount = 0;
+let simulatedVisibilityState: "visible" | "hidden" = "visible";
 
 function mockWorkspaceJson(url: string): Response {
-  if (url === "/health") return jsonResponse({ status: "ok", version: "0.5.2" });
-  if (url === "/api/v1/presets") return jsonResponse({ llm: [], reranker: {} });
-  if (url.startsWith("/api/v2/ontologies/summary")) {
+  let pathname = url;
+  if (/^https?:\/\//i.test(url)) {
+    try {
+      pathname = new URL(url).pathname;
+    } catch {
+      pathname = url;
+    }
+  }
+  if (pathname === "/health") return jsonResponse({ status: "ok", version: "0.5.2" });
+  if (pathname === "/api/v1/presets") return jsonResponse({ llm: [], reranker: {} });
+  if (pathname.startsWith("/api/v2/ontologies/summary")) {
     return jsonResponse({ ontology_revision: 1, domains: [] });
   }
-  if (url.startsWith("/api/v2/ontologies/")) {
+  if (pathname.startsWith("/api/v2/ontologies/")) {
     return jsonResponse({ data: [] });
   }
-  if (url.startsWith("/api/v1/drive/status")) {
+  if (pathname.startsWith("/api/v1/drive/status")) {
     return jsonResponse({ counts: {} });
   }
-  if (url.startsWith("/api/v1/drive/items")) {
+  if (pathname.startsWith("/api/v1/drive/items")) {
     return jsonResponse({ data: [], counts: {} });
   }
   return jsonResponse([]);
 }
 
 function installCombinedEnv(): TestEnvController {
+  simulatedVisibilityState = "visible";
   const doc = domEnv.document;
-  if (!Object.prototype.hasOwnProperty.call(doc, "visibilityState")) {
-    Object.defineProperty(doc, "visibilityState", {
-      configurable: true,
-      get: () => "visible",
-    });
-  }
+  Object.defineProperty(doc, "visibilityState", {
+    configurable: true,
+    get: () => simulatedVisibilityState,
+  });
   const elProto = (globalThis as unknown as { Element?: { prototype?: Record<string, unknown> } })
     .Element?.prototype;
   if (elProto && typeof elProto.getBoundingClientRect !== "function") {
@@ -327,7 +341,7 @@ async function mountAppShell(): Promise<MountedShell> {
 before(async () => {
   installVueOverlayHooks();
   domEnv = installDomEnvironment();
-  const [piniaMod, vueMod, clientMod, mcpMod, fbMod, authMod, toastMod, shellMod] =
+  const [piniaMod, vueMod, clientMod, mcpMod, fbMod, authMod, toastMod, shareMod, messagesMod, shellMod] =
     await Promise.all([
       import("pinia"),
       import("vue"),
@@ -336,6 +350,8 @@ before(async () => {
       import("@/firebase"),
       import("@/stores/auth"),
       import("@/composables/useToast"),
+      import("@/composables/useShareIngest"),
+      import("@/tauri/messages"),
       import("@/components/layout/AppShell.vue"),
     ]);
   createPiniaFn = piniaMod.createPinia;
@@ -355,17 +371,24 @@ before(async () => {
   registerApiAuthProviderFn = clientMod.registerApiAuthProvider;
   registerDriveContextProviderFn = clientMod.registerDriveContextProvider;
   resetApiAuthRefreshCacheFn = clientMod.resetApiAuthRefreshCache;
+  setApiBaseUrlFn = clientMod.setApiBaseUrl;
   setApiTokenFn = clientMod.setApiToken;
   setGatewayAuthModeFn = clientMod.setGatewayAuthMode;
   apiRequestFn = clientMod.apiRequest;
+  apiDownloadBlobFn = clientMod.apiDownloadBlob;
+  apiFetchTextFn = clientMod.apiFetchText;
+  apiStreamSseFn = clientMod.apiStreamSse;
   mcpApiRef = mcpMod.mcpApi;
   firebaseAuthInstance = fbMod.auth;
   useAuthStoreFn = authMod.useAuthStore;
   clearAllToastsFn = toastMod.clearAllToasts;
+  resetShareIngestForTestsFn = shareMod.resetShareIngestForTests;
+  mapCaptureErrorToUserMessageFn = messagesMod.mapCaptureErrorToUserMessage;
   AppShellComp = shellMod.default;
 });
 
 beforeEach(() => {
+  resetShareIngestForTestsFn();
   clearAllToastsFn();
   setGatewayAuthModeFn(null);
   registerApiAuthProviderFn(null);
@@ -379,6 +402,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  resetShareIngestForTestsFn();
   clearAllToastsFn();
   setGatewayAuthModeFn(null);
   registerApiAuthProviderFn(null);
@@ -929,5 +953,631 @@ describe("Issue #40 前端鉴权状态探测、门禁阻断与双层 401/403 分
       headerValue(docCall.init?.headers, "X-DocTor-Drive-Token"),
       "mock-drive-access-token",
     );
+  });
+
+  it("回归 1（P0-1）：auth/status 超时、断网、5xx、非 JSON 与畸形 JSON 严格 Fail-Closed 并支持重新探测恢复", async () => {
+    const failureCases: Array<{ name: string; handler: () => Promise<Response> }> = [
+      {
+        name: "断网异常",
+        handler: async () => {
+          throw new TypeError("Failed to fetch");
+        },
+      },
+      {
+        name: "超时 AbortError",
+        handler: async () => {
+          const err = new Error("The operation was aborted.");
+          err.name = "AbortError";
+          throw err;
+        },
+      },
+      {
+        name: "HTTP 503",
+        handler: async () => new Response("Service Unavailable", { status: 503 }),
+      },
+      {
+        name: "HTTP 200 非 JSON HTML",
+        handler: async () =>
+          new Response("<html>gateway error</html>", {
+            status: 200,
+            headers: { "content-type": "text/html" },
+          }),
+      },
+      {
+        name: "畸形 JSON：未知 auth_mode",
+        handler: async () =>
+          jsonResponse({ auth_mode: "unknown_mode", auth_required: false, methods: [] }),
+      },
+      {
+        name: "畸形 JSON：缺少 auth_required",
+        handler: async () => jsonResponse({ auth_mode: "open_local", methods: [] }),
+      },
+      {
+        name: "畸形 JSON：methods 非数组",
+        handler: async () =>
+          jsonResponse({ auth_mode: "api_token", auth_required: true, methods: "api_token" }),
+      },
+      {
+        name: "畸形 JSON：auth_required=true 但 methods 为空",
+        handler: async () =>
+          jsonResponse({ auth_mode: "firebase_id_token", auth_required: true, methods: [] }),
+      },
+      {
+        name: "畸形 JSON：顶层数组",
+        handler: async () => jsonResponse([]),
+      },
+    ];
+
+    for (const tc of failureCases) {
+      env.setFetchHandler(tc.handler);
+      await assert.rejects(() => fetchAuthStatusFn(), `${tc.name} 必须抛出异常（Fail-Closed）`);
+    }
+
+    // UI 端到端验证：503 探测失败阻断首屏并发请求，且账号抽屉不误显「本地免鉴权模式」
+    const requestedPaths: string[] = [];
+    let recover = false;
+    env.setFetchHandler(async (url) => {
+      requestedPaths.push(url);
+      if (url === "/api/v1/auth/status") {
+        if (!recover) {
+          return new Response("Service Unavailable", { status: 503 });
+        }
+        return jsonResponse({
+          auth_mode: "open_local",
+          auth_required: false,
+          methods: [],
+        });
+      }
+      return mockWorkspaceJson(url);
+    });
+
+    const mounted = await mountAppShell();
+    try {
+      const authStore = useAuthStoreFn();
+      assert.deepEqual(requestedPaths, ["/api/v1/auth/status"]);
+      assert.equal(slotMountedCount, 0, "探测失败严禁挂载工作台视图");
+      assert.equal(authStore.authStatusFailed, true);
+      assert.equal(authStore.authStatusLoaded, false);
+      assert.equal(authStore.authMode, null);
+      assert.equal(authStore.isGatewayBlocked, true);
+      assert.equal(authStore.canAccessWorkspace, false);
+
+      const gate = mounted.root.querySelector('[data-testid="auth-gateway-gate"]');
+      assert.ok(gate, "探测失败应展示门禁失败卡片");
+      assert.ok(gate.textContent.includes("探测失败"));
+      assert.ok(gate.textContent.includes("无法确认服务端鉴权状态"));
+      assert.ok(gate.textContent.includes("重新探测"));
+      assert.ok(gate.textContent.includes("检查云端服务地址与账号设置"));
+      assertNoInternalCodeLeak(gate.textContent);
+
+      // 验证抽屉徽章不误显「本地免鉴权模式」
+      authStore.accountDrawerOpen = true;
+      await flushAsync(6, nextTickFn);
+      const badgeSection =
+        domEnv.document.querySelector('[data-testid="gateway-auth-mode-section"]') ??
+        mounted.root.querySelector('[data-testid="gateway-auth-mode-section"]');
+      assert.ok(badgeSection, "账号抽屉应渲染服务端鉴权模式区块");
+      assert.ok(badgeSection.textContent.includes("探测失败（状态未知）"));
+      assert.equal(badgeSection.textContent.includes("本地免鉴权模式"), false);
+
+      // 点击「重新探测」恢复服务后自动进入工作台
+      recover = true;
+      authStore.accountDrawerOpen = false;
+      await flushAsync(4, nextTickFn);
+      const retryBtn = Array.from(gate.querySelectorAll("button")).find((btn) =>
+        btn.textContent.includes("重新探测"),
+      );
+      assert.ok(retryBtn, "门禁卡片应提供重新探测按钮");
+      retryBtn.dispatchEvent(new TestEvent("click", { bubbles: true }));
+      await flushAsync(10, nextTickFn);
+
+      assert.equal(authStore.authStatusFailed, false);
+      assert.equal(authStore.authStatusLoaded, true);
+      assert.equal(authStore.canAccessWorkspace, true);
+      assert.equal(slotMountedCount, 1);
+      assert.equal(
+        requestedPaths.some((p) => p.startsWith("/api/v1/documents")),
+        true,
+      );
+    } finally {
+      await mounted.unmount();
+    }
+  });
+
+  it("回归 2（P0-2）：路径归一化、前缀/同源校验与严格白名单隔离（含 /mcp 变体与外部 URL）", async () => {
+    env.setEnv({ VITE_API_BASE_URL: "https://gateway.example.com/doc-tor" });
+    const authStore = useAuthStoreFn();
+    authStore.init();
+    setGatewayAuthModeFn("firebase_id_token");
+    authStore.authMode = "firebase_id_token";
+    authStore.authRequired = true;
+    authStore.authMethods = ["firebase_id_token"];
+    authStore.authStatusLoaded = true;
+
+    let refreshCount = 0;
+    let failureCount = 0;
+    let forbiddenCount = 0;
+    await env.emitAuthState(
+      createTokenUser("uid-path-1", "owner@example.com", async (force) => {
+        if (force) refreshCount += 1;
+        return "firebase-path-jwt";
+      }),
+    );
+    registerApiAuthProviderFn({
+      getToken: async (force) => {
+        if (force) refreshCount += 1;
+        return "firebase-path-jwt";
+      },
+      onAuthFailure: () => {
+        failureCount += 1;
+      },
+      onForbidden: () => {
+        forbiddenCount += 1;
+      },
+    });
+    registerDriveContextProviderFn({
+      priority: "web",
+      getHeaders: () => ({ "X-DocTor-Drive-Token": "drive-secret-token" }),
+    });
+
+    const isolatedPaths = [
+      "//mcp",
+      "/MCP",
+      "https://gateway.example.com/doc-tor/mcp",
+      "https://gateway.example.com/doc-tor//MCP/?a=1",
+      "/health/",
+      "/api/v1/auth/status/",
+      "/api/v1/drive/oauth/callback/",
+      "https://other.example.com/api/v1/documents",
+      "https://gateway.example.com/other-app/api/v1/documents",
+      "/static/app.js",
+    ];
+    const mcp401Paths = new Set([
+      "//mcp",
+      "/MCP",
+      "https://gateway.example.com/doc-tor/mcp",
+      "https://gateway.example.com/doc-tor//MCP/?a=1",
+    ]);
+
+    const observed = new Map<string, { auth: string; drive: string }>();
+    env.setFetchHandler(async (url, init) => {
+      observed.set(url, {
+        auth: headerValue(init?.headers, "Authorization"),
+        drive: headerValue(init?.headers, "X-DocTor-Drive-Token"),
+      });
+      if (url.toLowerCase().includes("/mcp")) {
+        return authErrorResponse(401, AUTH_ERROR_CODES_VAL.apiAuthRequired, {
+          detail: "Unauthorized",
+          code: AUTH_ERROR_CODES_VAL.apiAuthRequired,
+        });
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    for (const p of isolatedPaths) {
+      if (mcp401Paths.has(p)) {
+        await assert.rejects(() => apiRequestFn(p));
+      } else {
+        await apiRequestFn(p);
+      }
+    }
+
+    for (const call of env.fetchCalls) {
+      assert.equal(
+        headerValue(call.init?.headers, "Authorization"),
+        "",
+        `隔离或外部地址 ${call.url} 严禁注入 Authorization`,
+      );
+      assert.equal(
+        headerValue(call.init?.headers, "X-DocTor-Drive-Token"),
+        "",
+        `隔离或外部地址 ${call.url} 严禁注入 X-DocTor-Drive-Token`,
+      );
+    }
+    assert.equal(refreshCount, 0, "/mcp 变体 401 不得触发 Firebase 刷新");
+    assert.equal(failureCount, 0, "/mcp 变体 401 不得锁定工作台");
+    assert.equal(forbiddenCount, 0);
+
+    // 验证同源同前缀合法 API 地址正常注入网关令牌与 Drive 头
+    env.resetCounters();
+    await apiRequestFn("https://gateway.example.com/doc-tor/api/v1/documents");
+    await apiRequestFn("/api/v1/documents");
+    assert.equal(env.fetchCalls.length, 2);
+    for (const call of env.fetchCalls) {
+      assert.equal(
+        headerValue(call.init?.headers, "Authorization"),
+        "Bearer firebase-path-jwt",
+      );
+      assert.equal(
+        headerValue(call.init?.headers, "X-DocTor-Drive-Token"),
+        "drive-secret-token",
+      );
+    }
+    assert.ok(observed.size >= isolatedPaths.length);
+
+    // 验证未配置 VITE_API_BASE_URL 时，裸协议相对地址一律按外部地址拦截，严禁注入令牌
+    env.setEnv({});
+    env.resetCounters();
+    await apiRequestFn("//api/v1/documents");
+    await apiRequestFn("//evil.example.com/api/v1/documents");
+    assert.equal(env.fetchCalls.length, 2);
+    for (const call of env.fetchCalls) {
+      assert.equal(
+        headerValue(call.init?.headers, "Authorization"),
+        "",
+        `协议相对地址 ${call.url} 严禁注入 Authorization`,
+      );
+      assert.equal(
+        headerValue(call.init?.headers, "X-DocTor-Drive-Token"),
+        "",
+        `协议相对地址 ${call.url} 严禁注入 X-DocTor-Drive-Token`,
+      );
+    }
+  });
+
+  it("回归 3（P1-4 / P2-1）：全请求出口单飞刷新重试、BodyInit 透传与 ReadableStream 禁止重试", async () => {
+    const authStore = useAuthStoreFn();
+    authStore.init();
+    setGatewayAuthModeFn("firebase_id_token");
+    authStore.authMode = "firebase_id_token";
+    authStore.authRequired = true;
+    authStore.authMethods = ["firebase_id_token"];
+    authStore.authStatusLoaded = true;
+
+    let currentToken = "stale-multi-exit-tok";
+    let forceRefreshCount = 0;
+    await env.emitAuthState(
+      createTokenUser("uid-exit-1", "owner@example.com", async (force) => {
+        if (force) {
+          forceRefreshCount += 1;
+          await new Promise<void>((resolve) => setTimeout(resolve, 20));
+          currentToken = "fresh-multi-exit-tok";
+        }
+        return currentToken;
+      }),
+    );
+
+    const perUrlCount = new Map<string, number>();
+    env.setFetchHandler(async (url, init) => {
+      perUrlCount.set(url, (perUrlCount.get(url) ?? 0) + 1);
+      if (headerValue(init?.headers, "Authorization") !== "Bearer fresh-multi-exit-tok") {
+        return authErrorResponse(401, AUTH_ERROR_CODES_VAL.firebaseTokenExpired, {
+          detail: "Unauthorized",
+          code: AUTH_ERROR_CODES_VAL.firebaseTokenExpired,
+        });
+      }
+      if (url === "/api/v1/chat/stream") {
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode('event: done\ndata: {"ok":true}\n\n'));
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      if (url === "/api/v1/export/archive") {
+        return new Response("zip-bytes", {
+          status: 200,
+          headers: {
+            "content-type": "application/zip",
+            "content-disposition": 'attachment; filename="archive.zip"',
+          },
+        });
+      }
+      if (url === "/api/v1/export/yaml") {
+        return new Response("name: demo\n", {
+          status: 200,
+          headers: {
+            "content-type": "text/yaml; charset=utf-8",
+            "content-disposition": 'attachment; filename="model.yaml"',
+          },
+        });
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    const fd = new FormData();
+    fd.append("title", "测试上传");
+    const sseEvents: Array<{ event: string; data: unknown }> = [];
+
+    const [, blobRes, textRes, uploadRes] = await Promise.all([
+      apiStreamSseFn("/api/v1/chat/stream", { prompt: "你好" }, (evt) => sseEvents.push(evt)),
+      apiDownloadBlobFn("/api/v1/export/archive", "fallback.zip", undefined, {
+        triggerDownload: false,
+      }),
+      apiFetchTextFn("/api/v1/export/yaml", "fallback.yaml"),
+      apiRequestFn<{ ok: boolean }>("/api/v1/documents/upload", { method: "POST", body: fd }),
+    ]);
+
+    assert.equal(forceRefreshCount, 1, "4 类不同出口并发过期应复用 1 次单飞刷新");
+    assert.equal(sseEvents.length, 1);
+    assert.equal(sseEvents[0]?.event, "done");
+    assert.equal(blobRes.filename, "archive.zip");
+    assert.equal(textRes.filename, "model.yaml");
+    assert.equal(textRes.content, "name: demo\n");
+    assert.equal(uploadRes.ok, true);
+    assert.equal(perUrlCount.get("/api/v1/chat/stream"), 2);
+    assert.equal(perUrlCount.get("/api/v1/export/archive"), 2);
+    assert.equal(perUrlCount.get("/api/v1/export/yaml"), 2);
+    assert.equal(perUrlCount.get("/api/v1/documents/upload"), 2);
+
+    // 验证 P2-1：Blob、URLSearchParams、Uint8Array 直接透传，不误设 JSON Content-Type
+    env.resetCounters();
+    await apiRequestFn("/api/v1/upload/blob", {
+      method: "POST",
+      body: new Blob(["hello"], { type: "text/plain" }),
+    });
+    await apiRequestFn("/api/v1/upload/form-params", {
+      method: "POST",
+      body: new URLSearchParams({ a: "1" }),
+    });
+    await apiRequestFn("/api/v1/upload/bytes", {
+      method: "POST",
+      body: new Uint8Array([1, 2, 3]),
+    });
+    for (const call of env.fetchCalls) {
+      assert.equal(headerValue(call.init?.headers, "Content-Type"), "");
+      assert.equal(typeof call.init?.body === "string", false);
+    }
+
+    // 验证 P2-1：ReadableStream 请求体 401 仅刷新令牌但绝不重试二次 fetch
+    env.resetCounters();
+    currentToken = "stale-stream-tok";
+    let streamFetchCount = 0;
+    let streamRefreshCount = 0;
+    registerApiAuthProviderFn({
+      getToken: async (force) => {
+        if (force) {
+          streamRefreshCount += 1;
+          currentToken = "refreshed-after-stream";
+        }
+        return currentToken;
+      },
+    });
+    env.setFetchHandler(async () => {
+      streamFetchCount += 1;
+      return authErrorResponse(401, AUTH_ERROR_CODES_VAL.firebaseTokenExpired, {
+        detail: "Unauthorized",
+        code: AUTH_ERROR_CODES_VAL.firebaseTokenExpired,
+      });
+    });
+
+    const uploadStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1, 2, 3]));
+        controller.close();
+      },
+    });
+    await assert.rejects(
+      () =>
+        apiRequestFn("/api/v1/upload/stream", {
+          method: "POST",
+          body: uploadStream,
+        }),
+      (err: unknown) => err instanceof ApiErrorCtor && err.status === 401,
+    );
+    assert.equal(streamRefreshCount, 1);
+    assert.equal(streamFetchCount, 1, "ReadableStream 请求体禁止二次重试");
+  });
+
+  it("回归 4（P1-1）：跨实例切换与重探彻底清除旧 403 锁死态与单飞缓存", async () => {
+    env.setFetchHandler(async (url) => {
+      if (url === "https://instance-a.example.com/api/v1/auth/status") {
+        return jsonResponse({
+          auth_mode: "firebase_id_token",
+          auth_required: true,
+          methods: ["firebase_id_token"],
+        });
+      }
+      if (url === "https://instance-b.example.com/api/v1/auth/status") {
+        return jsonResponse({
+          auth_mode: "api_token",
+          auth_required: true,
+          methods: ["api_token"],
+        });
+      }
+      if (url === "https://instance-c.example.com/api/v1/auth/status") {
+        return new Response("Service Unavailable", { status: 503 });
+      }
+      if (url === "/api/v1/auth/status") {
+        return jsonResponse({
+          auth_mode: "firebase_id_token",
+          auth_required: true,
+          methods: ["firebase_id_token"],
+        });
+      }
+      if (url.includes("/api/v1/documents") && !url.includes("instance-b")) {
+        return authErrorResponse(403, AUTH_ERROR_CODES_VAL.firebaseUserForbidden, {
+          detail: "Forbidden",
+          code: AUTH_ERROR_CODES_VAL.firebaseUserForbidden,
+        });
+      }
+      return mockWorkspaceJson(url);
+    });
+
+    const mounted = await mountAppShell();
+    try {
+      const authStore = useAuthStoreFn();
+      await env.emitAuthState(
+        createTokenUser("uid-switch-1", "guest@example.com", async () => "tok-inst-a"),
+      );
+      await flushAsync(8, nextTickFn);
+
+      await assert.rejects(() => apiRequestFn("/api/v1/documents"));
+      await flushAsync(6, nextTickFn);
+      assert.equal(authStore.isGatewayForbidden, true);
+      assert.equal(authStore.onboardingOpen, false);
+
+      // 切换至 api_token 实例 B：旧 403 锁死态必须彻底清除，展示静态令牌输入框
+      setApiBaseUrlFn("https://instance-b.example.com");
+      await authStore.probeAuthStatus("https://instance-b.example.com");
+      await flushAsync(8, nextTickFn);
+      assert.equal(authStore.isGatewayForbidden, false);
+      assert.equal(authStore.gatewayReauthRequired, false);
+      assert.equal(authStore.gatewayAuthError, null);
+      assert.equal(authStore.authMode, "api_token");
+      assert.ok(mounted.root.querySelector('input[name="api_token"]'), "应展示静态令牌录入框");
+
+      assert.equal(authStore.saveApiToken("<instance-b-token>"), true);
+      await flushAsync(8, nextTickFn);
+      assert.equal(authStore.canAccessWorkspace, true);
+      assert.ok(mounted.root.querySelector('[data-testid="workspace-slot"]'));
+      assert.equal(slotMountedCount, 2, "切换至实例 B 并保存令牌后应重新挂载工作台插槽");
+
+      // 再切换至返回 503 的实例 C：严禁沿用旧实例可访问态
+      setApiBaseUrlFn("https://instance-c.example.com");
+      await authStore.probeAuthStatus("https://instance-c.example.com");
+      await flushAsync(6, nextTickFn);
+      assert.equal(authStore.authStatusFailed, true);
+      assert.equal(authStore.authStatusLoaded, false);
+      assert.equal(authStore.authMode, null);
+      assert.equal(authStore.isGatewayBlocked, true);
+      assert.equal(authStore.canAccessWorkspace, false);
+    } finally {
+      await mounted.unmount();
+    }
+  });
+
+  it("回归 5（P1-2 / P1-3 / P2-2 / P2-3）：阻断期零偷跑、Web 登录错误中文映射、顶栏禁用与错误文案细分", async () => {
+    // 5a. visibilitychange 回切在阻断态零 consume_pending_share 且零业务请求
+    env.setTauriRuntime(true);
+    env.setEnv({ VITE_API_BASE_URL: "https://cloudrun.example.com" });
+    const reqUrls: string[] = [];
+    env.setFetchHandler(async (url) => {
+      reqUrls.push(url);
+      if (url.endsWith("/api/v1/auth/status")) {
+        return jsonResponse({
+          auth_mode: "firebase_id_token",
+          auth_required: true,
+          methods: ["firebase_id_token"],
+        });
+      }
+      return mockWorkspaceJson(url);
+    });
+    env.setInvokeHandler(async (cmd) => {
+      if (cmd === "consume_pending_share") {
+        return { url: "https://example.com/a", text: "", title: "A" };
+      }
+      throw { code: "not_implemented", message: cmd };
+    });
+
+    const mountedBlocked = await mountAppShell();
+    try {
+      await env.emitAuthState(null);
+      await flushAsync(6, nextTickFn);
+      const searchBtn = mountedBlocked.root.querySelector("button.f-search-trigger");
+      assert.ok(searchBtn && searchBtn.disabled, "门禁阻断期顶栏搜索按钮应禁用");
+      const addBtns = mountedBlocked.root.querySelectorAll('button[aria-label="添加文档"]');
+      for (const btn of addBtns) {
+        assert.equal(btn.disabled, true, "门禁阻断期移动端添加按钮应禁用");
+      }
+
+      simulatedVisibilityState = "hidden";
+      domEnv.document.dispatchEvent(new TestEvent("visibilitychange"));
+      simulatedVisibilityState = "visible";
+      domEnv.document.dispatchEvent(new TestEvent("visibilitychange"));
+      await flushAsync(8, nextTickFn);
+
+      assert.equal(
+        env.invokeCalls.some((c) => c.command === "consume_pending_share"),
+        false,
+        "阻断态切回前台严禁提前消费原生待处理分享",
+      );
+      assert.deepEqual(reqUrls, ["https://cloudrun.example.com/api/v1/auth/status"]);
+    } finally {
+      await mountedBlocked.unmount();
+    }
+
+    // 5b. Tauri 未配置云端服务地址时严禁挂载业务视图插槽
+    env.resetCounters();
+    env.setTauriRuntime(true);
+    env.setEnv({});
+    const unconfiguredPaths: string[] = [];
+    env.setFetchHandler(async (url) => {
+      unconfiguredPaths.push(url);
+      return mockWorkspaceJson(url);
+    });
+    const mountedUnconfigured = await mountAppShell();
+    try {
+      assert.equal(slotMountedCount, 0, "Tauri 未配置云端地址时严禁挂载业务插槽");
+      assert.deepEqual(unconfiguredPaths, []);
+    } finally {
+      await mountedUnconfigured.unmount();
+    }
+
+    // 5c. Web 端门禁登录失败不泄露 auth/ 英文异常码，并验证错误文案细分
+    env.resetCounters();
+    env.setTauriRuntime(false);
+    env.setEnv({});
+    const authStore = useAuthStoreFn();
+    const errorCodes = [
+      "auth/popup-closed-by-user",
+      "auth/popup-blocked",
+      "auth/network-request-failed",
+    ];
+    for (const code of errorCodes) {
+      env.setFirebasePopupHandler(async () => {
+        const err = new Error(`Firebase: Error (${code}).`) as Error & { code: string };
+        err.code = code;
+        throw err;
+      });
+      const ok = await authStore.signInWithGoogle("drive");
+      assert.equal(ok, false);
+      assert.ok(authStore.authError && authStore.authError.length > 0);
+      assertNoInternalCodeLeak(authStore.authError);
+    }
+
+    // reconnectDrive 未返回 Drive 访问令牌时返回纯中文
+    env.setFirebasePopupHandler(async () => ({
+      user: {
+        uid: "uid-no-drv",
+        displayName: "测试成员",
+        email: "owner@example.com",
+        photoURL: "",
+      },
+      credential: { accessToken: null },
+    }));
+    const reconnected = await authStore.reconnectDrive("drive");
+    assert.equal(reconnected, false);
+    assert.ok(authStore.authError && authStore.authError.includes("Drive"));
+    assertNoInternalCodeLeak(authStore.authError);
+
+    // P2-3：api_token 模式下 api_auth_required 映射为令牌提示；drive_auth_required 中文兜底
+    setGatewayAuthModeFn("api_token");
+    env.setFetchHandler(async () =>
+      authErrorResponse(401, AUTH_ERROR_CODES_VAL.apiAuthRequired, {
+        detail: "Unauthorized",
+        code: AUTH_ERROR_CODES_VAL.apiAuthRequired,
+      }),
+    );
+    await assert.rejects(() => apiRequestFn("/api/v1/documents"), (err: unknown) => {
+      assert.ok(err instanceof ApiErrorCtor);
+      assert.ok(err.message.includes("接口访问令牌"));
+      assertNoInternalCodeLeak(err.message);
+      const presented = mapCaptureErrorToUserMessageFn(err, (zh) => zh);
+      assert.ok(presented.message.includes("接口访问令牌"));
+      assertNoInternalCodeLeak(presented.message);
+      return true;
+    });
+
+    env.setFetchHandler(async () =>
+      new Response(JSON.stringify({ detail: "Google Drive auth required" }), {
+        status: 401,
+        headers: {
+          "content-type": "Application/Problem+JSON",
+          [AUTH_ERROR_HEADER_VAL]: AUTH_ERROR_CODES_VAL.driveAuthRequired,
+        },
+      }),
+    );
+    await assert.rejects(() => apiRequestFn("/api/v1/drive/files"), (err: unknown) => {
+      assert.ok(err instanceof ApiErrorCtor);
+      assert.ok(err.message.includes("Google Drive"));
+      assertNoInternalCodeLeak(err.message);
+      return true;
+    });
   });
 });

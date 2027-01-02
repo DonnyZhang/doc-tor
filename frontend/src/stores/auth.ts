@@ -49,6 +49,7 @@ import {
   getGatewayAuthRequiredMessage,
   getGatewayForbiddenMessage,
   getGatewayReauthMessage,
+  getGatewayTokenInvalidMessage,
   mapAuthErrorToUserMessage,
 } from "@/tauri/messages";
 import type {
@@ -316,12 +317,14 @@ export const useAuthStore = defineStore("auth", () => {
   const popupFallbackUrl = ref<string | null>(null);
   const authError = ref<string | null>(null);
 
-  const authMode = ref<GatewayAuthMode>("open_local");
+  const authMode = ref<GatewayAuthMode | null>(null);
   const authRequired = ref(false);
   const authMethods = ref<GatewayAuthMode[]>([]);
   const authStatusLoaded = ref(false);
   const authStatusLoading = ref(false);
+  const authStatusFailed = ref(false);
   const authStatusError = ref<string | null>(null);
+  const authGateEnforced = ref(false);
   const apiTokenConfigured = ref(hasApiToken());
   const gatewayForbiddenMessage = ref<string | null>(null);
   const gatewayAuthError = ref<string | null>(null);
@@ -336,14 +339,21 @@ export const useAuthStore = defineStore("auth", () => {
   let currentFirebaseUser: User | null = null;
 
   const isSignedIn = computed(() => Boolean(user.value));
-  const supportsFirebaseAuth = computed(() =>
-    authMethods.value.includes("firebase_id_token") || authMode.value === "firebase_id_token",
+  const supportsFirebaseAuth = computed(
+    () =>
+      authStatusLoaded.value &&
+      !authStatusFailed.value &&
+      (authMethods.value.includes("firebase_id_token") || authMode.value === "firebase_id_token"),
   );
-  const supportsApiTokenAuth = computed(() =>
-    authMethods.value.includes("api_token") || authMode.value === "api_token",
+  const supportsApiTokenAuth = computed(
+    () =>
+      authStatusLoaded.value &&
+      !authStatusFailed.value &&
+      (authMethods.value.includes("api_token") || authMode.value === "api_token"),
   );
   const isGatewayForbidden = computed(() => Boolean(gatewayForbiddenMessage.value));
   const hasSatisfiedGatewayAuth = computed(() => {
+    if (!authStatusLoaded.value || authStatusFailed.value) return false;
     if (!authRequired.value) return true;
     if (isGatewayForbidden.value || gatewayReauthRequired.value) return false;
     if (supportsFirebaseAuth.value && isSignedIn.value) return true;
@@ -351,6 +361,7 @@ export const useAuthStore = defineStore("auth", () => {
     return false;
   });
   const isGatewayChecking = computed(() => {
+    if (authStatusFailed.value) return false;
     if (!authStatusLoaded.value) return true;
     if (
       authRequired.value &&
@@ -363,13 +374,14 @@ export const useAuthStore = defineStore("auth", () => {
     return false;
   });
   const isGatewayBlocked = computed(() => {
+    if (authStatusFailed.value) return true;
     if (!authStatusLoaded.value) return true;
     if (isGatewayChecking.value) return true;
-    if (isGatewayForbidden.value) return true;
+    if (isGatewayForbidden.value || gatewayReauthRequired.value) return true;
     return authRequired.value && !hasSatisfiedGatewayAuth.value;
   });
   const canAccessWorkspace = computed(
-    () => authStatusLoaded.value && !isGatewayBlocked.value,
+    () => authStatusLoaded.value && !authStatusFailed.value && !isGatewayBlocked.value,
   );
   const hasValidDriveToken = computed(
     () => Boolean(driveAccessToken.value && Date.now() < tokenExpiresAt.value),
@@ -505,16 +517,15 @@ export const useAuthStore = defineStore("auth", () => {
         }
       },
       onAuthFailure(): void {
+        onboardingOpen.value = false;
         if (
           authMode.value === "api_token" ||
           (supportsApiTokenAuth.value && !supportsFirebaseAuth.value)
         ) {
           clearApiToken();
+          resetApiAuthRefreshCache();
           apiTokenConfigured.value = false;
-          gatewayAuthError.value = pick(
-            "接口访问令牌无效或已过期，请重新输入有效令牌。",
-            "The API access token is invalid or expired. Please enter a valid token.",
-          );
+          gatewayAuthError.value = getGatewayTokenInvalidMessage(pick);
           return;
         }
         gatewayReauthRequired.value = true;
@@ -522,6 +533,7 @@ export const useAuthStore = defineStore("auth", () => {
         authError.value = gatewayAuthError.value;
       },
       onForbidden(): void {
+        onboardingOpen.value = false;
         const msg = getGatewayForbiddenMessage(pick);
         gatewayForbiddenMessage.value = msg;
         gatewayAuthError.value = msg;
@@ -575,8 +587,22 @@ export const useAuthStore = defineStore("auth", () => {
   registerStoreApiAuthProvider();
   registerStoreDriveContextProvider();
 
+  function enableGatewayGate(): void {
+    authGateEnforced.value = true;
+  }
+
   async function probeAuthStatus(overrideBaseUrl?: string): Promise<GatewayAuthStatus | null> {
+    authGateEnforced.value = true;
     authStatusLoading.value = true;
+    resetApiAuthRefreshCache();
+    clearGatewayErrorState();
+    if (overrideBaseUrl !== undefined) {
+      authStatusLoaded.value = false;
+      authStatusFailed.value = false;
+      authMode.value = null;
+      authMethods.value = [];
+      setGatewayAuthMode(null);
+    }
     try {
       const status = await fetchAuthStatus(overrideBaseUrl);
       authMode.value = status.auth_mode;
@@ -584,21 +610,18 @@ export const useAuthStore = defineStore("auth", () => {
       authMethods.value = status.methods;
       setGatewayAuthMode(status.auth_mode);
       authStatusError.value = null;
-      if (!status.auth_required) {
-        clearGatewayErrorState();
-      }
+      authStatusFailed.value = false;
       authStatusLoaded.value = true;
       return status;
     } catch {
+      authStatusFailed.value = true;
+      authStatusLoaded.value = false;
+      authMode.value = null;
+      authRequired.value = true;
+      authMethods.value = [];
+      setGatewayAuthMode(null);
       authStatusError.value = getGatewayAuthProbeErrorMessage(pick);
-      if (!authStatusLoaded.value) {
-        // 首次探测失败时优雅降级以保持本地开发与离线错误提示可用
-        authMode.value = "open_local";
-        authRequired.value = false;
-        authMethods.value = [];
-        setGatewayAuthMode(null);
-        authStatusLoaded.value = true;
-      }
+      onboardingOpen.value = false;
       return null;
     } finally {
       authStatusLoading.value = false;
@@ -611,6 +634,7 @@ export const useAuthStore = defineStore("auth", () => {
       gatewayAuthError.value = getGatewayAuthRequiredMessage(pick);
       return false;
     }
+    resetApiAuthRefreshCache();
     apiTokenConfigured.value = true;
     clearGatewayErrorState();
     return true;
@@ -618,6 +642,7 @@ export const useAuthStore = defineStore("auth", () => {
 
   function removeApiToken(): void {
     clearApiToken();
+    resetApiAuthRefreshCache();
     apiTokenConfigured.value = false;
     if (authRequired.value && supportsApiTokenAuth.value && !supportsFirebaseAuth.value) {
       gatewayAuthError.value = null;
@@ -845,7 +870,7 @@ export const useAuthStore = defineStore("auth", () => {
       }
 
       // First-time onboarding trigger: guide new Google users to bind Google Drive storage
-      if (!profile.driveStorageConfigured && !profile.driveOnboardingSkipped) {
+      if (canAccessWorkspace.value && !profile.driveStorageConfigured && !profile.driveOnboardingSkipped) {
         onboardingOpen.value = true;
       }
     });
@@ -897,10 +922,11 @@ export const useAuthStore = defineStore("auth", () => {
           );
         }
         const profile = await loadUserProfile(summary);
-        if (nativeResult.accessToken && (!authRequired.value || hasSatisfiedGatewayAuth.value)) {
+        authReady.value = true;
+        if (nativeResult.accessToken && canAccessWorkspace.value) {
           await fetchDriveAbout();
         }
-        if (!profile.driveStorageConfigured && !profile.driveOnboardingSkipped) {
+        if (canAccessWorkspace.value && !profile.driveStorageConfigured && !profile.driveOnboardingSkipped) {
           onboardingOpen.value = true;
         } else if (profile.driveScopeMode !== scopeMode && nativeResult.accessToken) {
           await persistProfilePatch({ driveScopeMode: scopeMode });
@@ -939,10 +965,11 @@ export const useAuthStore = defineStore("auth", () => {
         setDriveToken(summary.uid, accessToken, scopeMode);
       }
       const profile = await loadUserProfile(summary);
-      if (accessToken && (!authRequired.value || hasSatisfiedGatewayAuth.value)) {
+      authReady.value = true;
+      if (accessToken && canAccessWorkspace.value) {
         await fetchDriveAbout();
       }
-      if (!profile.driveStorageConfigured && !profile.driveOnboardingSkipped) {
+      if (canAccessWorkspace.value && !profile.driveStorageConfigured && !profile.driveOnboardingSkipped) {
         onboardingOpen.value = true;
       } else if (profile.driveScopeMode !== scopeMode && accessToken) {
         await persistProfilePatch({ driveScopeMode: scopeMode });
@@ -958,7 +985,7 @@ export const useAuthStore = defineStore("auth", () => {
       ) {
         popupFallbackUrl.value = getStandaloneBrowserUrl();
       }
-      authError.value = err instanceof Error ? err.message : String(err);
+      authError.value = mapAuthErrorToUserMessage(err, pick);
       return false;
     } finally {
       authBusy.value = false;
@@ -1005,7 +1032,11 @@ export const useAuthStore = defineStore("auth", () => {
       const summary = toUserSummary(result.user);
       user.value = summary;
       if (!accessToken) {
-        throw new Error("Google did not return a Drive access token. Please allow Google Drive permission.");
+        authError.value = pick(
+          "Google 未返回 Drive 访问令牌，请重新授权并允许 Google Drive 权限。",
+          "Google did not return a Drive access token. Please allow Google Drive permission.",
+        );
+        return false;
       }
       setDriveToken(summary.uid, accessToken, targetScope);
       if (storageProfile.value && storageProfile.value.driveScopeMode !== targetScope) {
@@ -1023,7 +1054,7 @@ export const useAuthStore = defineStore("auth", () => {
       ) {
         popupFallbackUrl.value = getStandaloneBrowserUrl();
       }
-      authError.value = err instanceof Error ? err.message : String(err);
+      authError.value = mapAuthErrorToUserMessage(err, pick);
       return false;
     } finally {
       authBusy.value = false;
@@ -1214,7 +1245,9 @@ export const useAuthStore = defineStore("auth", () => {
     authMethods,
     authStatusLoaded,
     authStatusLoading,
+    authStatusFailed,
     authStatusError,
+    authGateEnforced,
     apiTokenConfigured,
     gatewayForbiddenMessage,
     gatewayAuthError,
@@ -1234,6 +1267,7 @@ export const useAuthStore = defineStore("auth", () => {
     isDriveStorageReady,
     init,
     dispose,
+    enableGatewayGate,
     probeAuthStatus,
     saveApiToken,
     removeApiToken,

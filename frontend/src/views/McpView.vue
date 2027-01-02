@@ -105,6 +105,23 @@ const resourceRows = computed(() => {
   }));
 });
 
+function handleMcpAuthBoundaryError(err: unknown): boolean {
+  if (
+    err instanceof ApiError &&
+    err.status === 401 &&
+    authStore.authMode === "firebase_id_token"
+  ) {
+    toast.warning(
+      pick(
+        "当前服务端采用独立 MCP 鉴权边界，不接受浏览器 Google 登录凭证；请使用独立的 MCP OAuth 2.1 或静态接口访问令牌接入。",
+        "/mcp does not accept browser Firebase ID tokens. Configure standalone MCP OAuth 2.1 or a static API token.",
+      ),
+    );
+    return true;
+  }
+  return false;
+}
+
 const pingAction = useAsyncAction(async () => {
   try {
     const info = await mcpApi.inspect();
@@ -116,17 +133,7 @@ const pingAction = useAsyncAction(async () => {
       ),
     );
   } catch (err) {
-    if (
-      err instanceof ApiError &&
-      err.status === 401 &&
-      authStore.authMode === "firebase_id_token"
-    ) {
-      toast.warning(
-        pick(
-          "当前服务端采用独立 MCP 鉴权边界，不接受浏览器 Google 登录凭证；请使用独立的 MCP OAuth 2.1 或静态接口访问令牌接入。",
-          "/mcp does not accept browser Firebase ID tokens. Configure standalone MCP OAuth 2.1 or a static API token.",
-        ),
-      );
+    if (handleMcpAuthBoundaryError(err)) {
       return;
     }
     throw err;
@@ -149,6 +156,9 @@ async function runExample(ex: McpExampleDoc) {
     };
     toast.success(pick(`${ex.toolName} 执行成功`, `${ex.toolName} succeeded`));
   } catch (err) {
+    if (handleMcpAuthBoundaryError(err)) {
+      return;
+    }
     toast.error(err instanceof Error ? err.message : String(err));
   } finally {
     runningExampleId.value = "";

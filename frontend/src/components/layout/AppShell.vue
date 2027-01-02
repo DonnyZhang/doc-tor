@@ -47,12 +47,15 @@ const gateNativeOAuthConfigured = computed(() =>
 
 const appStore = useAppStore();
 const authStore = useAuthStore();
+authStore.enableGatewayGate();
 const docsStore = useDocumentsStore();
 const driveStore = useDriveStore();
 const ontologyStore = useOntologyStore();
 const wikiStore = useWikiStore();
 const convStore = useConversationsStore();
 const { consumeNativePendingShare } = useShareIngest();
+
+let workspaceRefreshInFlight: Promise<void> | null = null;
 
 const searchOpen = ref(false);
 const ingestOpen = ref(false);
@@ -187,7 +190,7 @@ async function refreshDriveWorkspace() {
   ]);
 }
 
-async function refreshWorkspace() {
+async function refreshWorkspace(): Promise<void> {
   cloudApiConfigured.value = hasConfiguredCloudApiBaseUrl();
   if (inTauri && !cloudApiConfigured.value) {
     return;
@@ -195,14 +198,25 @@ async function refreshWorkspace() {
   if (!authStore.canAccessWorkspace) {
     return;
   }
-  await Promise.allSettled([
+  if (workspaceRefreshInFlight) {
+    return workspaceRefreshInFlight;
+  }
+  const task = Promise.allSettled([
     appStore.refreshSystem(),
     docsStore.fetchAll(),
     refreshDriveWorkspace(),
     ontologyStore.fetchAll(),
     wikiStore.fetchAll(),
     convStore.fetchAll(),
-  ]);
+  ]).then(() => undefined);
+  workspaceRefreshInFlight = task;
+  try {
+    await task;
+  } finally {
+    if (workspaceRefreshInFlight === task) {
+      workspaceRefreshInFlight = null;
+    }
+  }
 }
 
 async function bootstrapWorkspace() {
@@ -225,12 +239,22 @@ async function handleAccountSynced() {
   if (inTauri && !cloudApiConfigured.value) {
     return;
   }
-  if (!authStore.authStatusLoaded) {
+  if (!authStore.authStatusLoaded && !authStore.authStatusFailed && !authStore.authStatusLoading) {
     await authStore.probeAuthStatus();
   }
   if (authStore.canAccessWorkspace) {
     void refreshWorkspace();
   }
+}
+
+function openSearch(): void {
+  if (!authStore.canAccessWorkspace) return;
+  searchOpen.value = true;
+}
+
+function openIngest(): void {
+  if (!authStore.canAccessWorkspace) return;
+  ingestOpen.value = true;
 }
 
 const gateSignInAction = useAsyncAction(async () => {
@@ -303,8 +327,16 @@ watch(
 );
 
 watch(
-  () => authStore.canAccessWorkspace,
-  (allowed, prevAllowed) => {
+  [() => authStore.canAccessWorkspace, () => authStore.authMode],
+  ([allowed, nextMode], [prevAllowed, prevMode]) => {
+    if (!allowed) {
+      searchOpen.value = false;
+      ingestOpen.value = false;
+    }
+    if (allowed || nextMode !== prevMode) {
+      gateTokenInput.value = "";
+      gateTokenVisible.value = false;
+    }
     if (allowed && !prevAllowed) {
       void refreshWorkspace();
       if (inTauri) {
@@ -363,7 +395,12 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- Desktop centered search bar -->
-      <button type="button" class="f-search-trigger f-desktop-only" @click="searchOpen = true">
+      <button
+        type="button"
+        class="f-search-trigger f-desktop-only"
+        :disabled="!authStore.canAccessWorkspace"
+        @click="openSearch"
+      >
         <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
           <circle cx="9" cy="9" r="6" />
           <path d="M13.5 13.5L17.5 17.5" stroke-linecap="round" />
@@ -377,8 +414,9 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="f-mobile-icon-btn"
+          :disabled="!authStore.canAccessWorkspace"
           :aria-label="pick('全局搜索', 'Search')"
-          @click="searchOpen = true"
+          @click="openSearch"
         >
           <svg width="19" height="19" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
             <circle cx="9" cy="9" r="6" />
@@ -389,8 +427,9 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="f-mobile-icon-btn is-accent"
+          :disabled="!authStore.canAccessWorkspace"
           :aria-label="pick('添加文档', 'Add Document')"
-          @click="ingestOpen = true"
+          @click="openIngest"
         >
           <svg width="19" height="19" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
             <path d="M10 4v12M4 10h12" stroke-linecap="round" />
@@ -398,7 +437,13 @@ onBeforeUnmount(() => {
         </button>
 
         <!-- Desktop utility controls -->
-        <FluentButton class="f-desktop-only" appearance="secondary" size="sm" @click="ingestOpen = true">
+        <FluentButton
+          class="f-desktop-only"
+          appearance="secondary"
+          size="sm"
+          :disabled="!authStore.canAccessWorkspace"
+          @click="openIngest"
+        >
           + {{ t("add_cta") }}
         </FluentButton>
         <FluentButton
@@ -561,26 +606,52 @@ onBeforeUnmount(() => {
             data-testid="auth-gateway-gate"
             :aria-labelledby="gateHeadingId"
           >
-            <div class="f-auth-gate-head">
-              <FluentBadge :tone="authStore.isGatewayForbidden ? 'danger' : 'warning'">
+            <template v-if="authStore.authStatusFailed">
+              <div class="f-auth-gate-head">
+                <FluentBadge tone="danger">
+                  {{ pick("探测失败", "Probe Failed") }}
+                </FluentBadge>
+                <h1 :id="gateHeadingId" class="f-auth-gate-title">
+                  {{ pick("无法确认服务端鉴权状态", "Unable to verify server authentication status") }}
+                </h1>
+              </div>
+              <p class="f-auth-gate-desc" role="alert">
                 {{
-                  authStore.isGatewayForbidden
-                    ? pick("访问受限", "Access Denied")
-                    : authStore.gatewayReauthRequired
-                      ? pick("会话已失效", "Session Expired")
-                      : pick("需要身份验证", "Authentication Required")
+                  authStore.authStatusError ||
+                    pick(
+                      "未能获取服务端鉴权状态，请检查网络连接与服务地址配置。",
+                      "Unable to reach the server authentication status endpoint. Check your network and service URL.",
+                    )
                 }}
-              </FluentBadge>
-              <h1 :id="gateHeadingId" class="f-auth-gate-title">
-                {{
-                  authStore.isGatewayForbidden
-                    ? pick("当前账号无权访问此实例", "This account is not authorized")
-                    : pick("请先完成身份验证", "Sign in to continue")
-                }}
-              </h1>
-            </div>
+              </p>
+              <div class="f-auth-gate-actions">
+                <FluentButton
+                  type="button"
+                  appearance="primary"
+                  :loading="gateRetryProbeAction.loading.value"
+                  @click="gateRetryProbeAction.run()"
+                >
+                  {{ pick("重新探测", "Retry Status Check") }}
+                </FluentButton>
+                <FluentButton
+                  type="button"
+                  appearance="secondary"
+                  @click="authStore.accountDrawerOpen = true"
+                >
+                  {{ pick("检查云端服务地址与账号设置", "Check Cloud Service & Account Settings") }}
+                </FluentButton>
+              </div>
+            </template>
 
-            <template v-if="authStore.isGatewayForbidden">
+            <template v-else-if="authStore.isGatewayForbidden">
+              <div class="f-auth-gate-head">
+                <FluentBadge tone="danger">
+                  {{ pick("访问受限", "Access Denied") }}
+                </FluentBadge>
+                <h1 :id="gateHeadingId" class="f-auth-gate-title">
+                  {{ pick("当前账号无权访问此实例", "This account is not authorized") }}
+                </h1>
+              </div>
               <p class="f-auth-gate-desc" role="alert">
                 {{
                   authStore.gatewayForbiddenMessage ||
@@ -614,6 +685,18 @@ onBeforeUnmount(() => {
             </template>
 
             <template v-else>
+              <div class="f-auth-gate-head">
+                <FluentBadge tone="warning">
+                  {{
+                    authStore.gatewayReauthRequired
+                      ? pick("会话已失效", "Session Expired")
+                      : pick("需要身份验证", "Authentication Required")
+                  }}
+                </FluentBadge>
+                <h1 :id="gateHeadingId" class="f-auth-gate-title">
+                  {{ pick("请先完成身份验证", "Sign in to continue") }}
+                </h1>
+              </div>
               <p class="f-auth-gate-desc">
                 {{
                   pick(
@@ -728,7 +811,7 @@ onBeforeUnmount(() => {
             </template>
           </section>
 
-          <slot v-else />
+          <slot v-else-if="(!inTauri || cloudApiConfigured) && authStore.canAccessWorkspace" />
         </div>
       </main>
     </div>
