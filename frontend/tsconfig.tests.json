@@ -6,14 +6,9 @@
     "types": ["node"]
   },
   "include": [
-    "src/vite-env.d.ts",
-    "src/api/**/*.ts",
-    "src/composables/**/*.ts",
-    "src/stores/**/*.ts",
-    "src/tauri/**/*.ts",
-    "src/types/**/*.ts",
-    "src/utils/**/*.ts",
-    "src/firebase.ts",
+    "src/**/*.ts",
+    "src/**/*.d.ts",
+    "src/**/*.vue",
     "tests/**/*.ts",
     "../firebase-applet-config.json"
   ]

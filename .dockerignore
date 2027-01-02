@@ -1,13 +1,47 @@
-.venv
+# 版本控制与本地协作配置
 .git
 .github
-.doc-tor
-data
+.githooks
+.agents
+.vscode
+.idea
+
+# Python 环境、缓存、测试与工具脚本
+.venv
 __pycache__
+**/__pycache__
 *.py[cod]
+**/*.py[cod]
 .pytest_cache
 .ruff_cache
+.mypy_cache
+.coverage
+htmlcov
 tests
-node_modules
-.quartz
+scripts
+
+# 本地运行时数据与环境敏感文件
+.doc-tor
+data
 .env
+.env.*
+
+# 前端依赖缓存、跨端壳工程与安装包产物
+node_modules
+frontend/node_modules
+frontend/dist-tauri
+src-tauri
+*.apk
+**/*.apk
+*.aab
+**/*.aab
+*.ipa
+**/*.ipa
+
+# 部署编排与非构建必需文件（保留 firebase-applet-config.json 供前端构建引用）
+deploy
+cloudbuild.yaml
+docker-compose.yml
+.firebaserc
+firebase-blueprint.json
+firestore.rules
