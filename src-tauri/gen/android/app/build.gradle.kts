@@ -14,11 +14,24 @@ val tauriProperties = Properties().apply {
     }
 }
 
+val googleOAuthScheme = providers.gradleProperty("googleOAuthScheme")
+    .orElse(providers.environmentVariable("DOC_TOR_GOOGLE_OAUTH_SCHEME"))
+    .map { it.trim() }
+    .orNull
+    ?.takeIf { it.isNotEmpty() }
+    ?: "com.googleusercontent.apps.placeholder-doc-tor"
+
 android {
     compileSdk = 37
     namespace = "com.doctor.app"
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
+        manifestPlaceholders["googleOAuthScheme"] = googleOAuthScheme
+        buildConfigField(
+            "String",
+            "GOOGLE_OAUTH_SCHEME",
+            "\"${googleOAuthScheme.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+        )
         applicationId = "com.doctor.app"
         minSdk = 24
         targetSdk = 37
@@ -71,6 +84,7 @@ rust {
 
 dependencies {
     implementation("androidx.webkit:webkit:1.14.0")
+    implementation("androidx.browser:browser:1.8.0")
     implementation("androidx.appcompat:appcompat:1.7.1")
     implementation("androidx.activity:activity-ktx:1.10.1")
     implementation("com.google.android.material:material:1.12.0")

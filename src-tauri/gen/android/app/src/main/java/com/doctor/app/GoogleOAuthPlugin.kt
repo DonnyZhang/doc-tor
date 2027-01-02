@@ -1,0 +1,351 @@
+package com.doctor.app
+
+import android.app.Activity
+import android.content.Intent
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import androidx.activity.result.ActivityResult
+import androidx.appcompat.app.AppCompatActivity
+import androidx.browser.customtabs.CustomTabsIntent
+import app.tauri.annotation.ActivityCallback
+import app.tauri.annotation.Command
+import app.tauri.annotation.InvokeArg
+import app.tauri.annotation.TauriPlugin
+import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSObject
+import app.tauri.plugin.Plugin
+import java.util.UUID
+
+// Tauri 2.13.1 Jackson 未引入 Kotlin 模块，所有 @InvokeArg 必须使用带无参构造函数的可空 var 属性类。
+@InvokeArg
+class LaunchCustomTabArgs {
+    var authUrl: String? = null
+    var expectedScheme: String? = null
+    var expectedPath: String? = null
+}
+
+@InvokeArg
+class StoreRefreshTokenArgs {
+    var refreshToken: String? = null
+    var clientId: String? = null
+    var email: String? = null
+}
+
+@InvokeArg
+class OpenCaptureWebviewArgs {
+    var url: String? = null
+    var reason: String? = null
+}
+
+/**
+ * Doc-Tor Android 原生桥接插件。
+ *
+ * 提供 Custom Tabs Google OAuth PKCE 授权跳转与单次回调消费、
+ * Android Keystore `refresh_token` 加密读写清理、分享意图原子消费以及受控 WebView 兜底采集。
+ */
+@TauriPlugin
+class GoogleOAuthPlugin(private val activity: Activity) : Plugin(activity) {
+    private val tokenStore = KeystoreTokenStore(activity)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pausedDuringOAuth = false
+    private var cancelCheckRunnable: Runnable? = null
+
+    @Command
+    fun launchCustomTab(invoke: Invoke) {
+        val args = invoke.parseArgs(LaunchCustomTabArgs::class.java)
+        val authUrl = args.authUrl?.trim().orEmpty()
+        val expectedScheme = args.expectedScheme?.trim()?.lowercase().orEmpty()
+        val expectedPath = args.expectedPath?.trim().orEmpty().ifEmpty { OAUTH_REDIRECT_PATH }
+
+        if (!authUrl.startsWith("https://")) {
+            invoke.reject("Google 授权页面地址必须使用 HTTPS 协议", "INVALID_AUTH_URL")
+            return
+        }
+        if (expectedScheme.isEmpty()) {
+            invoke.reject("缺少预期的 OAuth 回调协议前缀", "INVALID_SCHEME")
+            return
+        }
+
+        val pending = PendingOAuthRequest(
+            invoke = invoke,
+            expectedScheme = expectedScheme,
+            expectedPath = expectedPath
+        )
+
+        val previous = synchronized(callbackLock) {
+            val prev = pendingOAuth
+            pendingOAuth = pending
+            prev
+        }
+        previous?.invoke?.reject("新的登录请求已覆盖未完成的授权会话", "OAUTH_SUPERSEDED")
+
+        pausedDuringOAuth = false
+        clearCancelCheck()
+
+        activity.runOnUiThread {
+            try {
+                val customTabsIntent = CustomTabsIntent.Builder()
+                    .setShowTitle(true)
+                    .build()
+                customTabsIntent.launchUrl(activity, Uri.parse(authUrl))
+            } catch (_: Exception) {
+                val removed = synchronized(callbackLock) {
+                    if (pendingOAuth === pending) {
+                        pendingOAuth = null
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (removed) {
+                    invoke.reject("无法唤起系统浏览器完成 Google 登录，请确认已安装浏览器", "CUSTOM_TAB_FAILED")
+                }
+            }
+        }
+    }
+
+    @Command
+    fun storeRefreshToken(invoke: Invoke) {
+        val args = invoke.parseArgs(StoreRefreshTokenArgs::class.java)
+        val refreshToken = args.refreshToken.orEmpty()
+        val clientId = args.clientId.orEmpty()
+        val email = args.email.orEmpty()
+        if (refreshToken.isBlank() || clientId.isBlank()) {
+            invoke.reject("保存凭据失败：缺少必要的授权字段", "INVALID_ARGUMENT")
+            return
+        }
+        try {
+            tokenStore.saveSession(
+                StoredOAuthSession(
+                    refreshToken = refreshToken,
+                    clientId = clientId,
+                    email = email
+                )
+            )
+            invoke.resolve(JSObject().put("stored", true))
+        } catch (_: Exception) {
+            invoke.reject("Android Keystore 加密保存授权凭据失败", "KEYSTORE_WRITE_FAILED")
+        }
+    }
+
+    @Command
+    fun loadRefreshToken(invoke: Invoke) {
+        try {
+            val session = tokenStore.loadSession()
+            if (session == null) {
+                invoke.resolve(JSObject().put("hasToken", false))
+            } else {
+                invoke.resolve(
+                    JSObject()
+                        .put("hasToken", true)
+                        .put("refreshToken", session.refreshToken)
+                        .put("clientId", session.clientId)
+                        .put("email", session.email)
+                )
+            }
+        } catch (ex: Exception) {
+            val msg = ex.message?.takeIf { it.isNotBlank() } ?: "读取 Android Keystore 凭据失败"
+            invoke.reject(msg, "KEYSTORE_READ_FAILED")
+        }
+    }
+
+    @Command
+    fun clearRefreshToken(invoke: Invoke) {
+        try {
+            val cleared = tokenStore.clearSession()
+            invoke.resolve(JSObject().put("cleared", cleared))
+        } catch (_: Exception) {
+            invoke.reject("清理 Android Keystore 凭据失败", "KEYSTORE_CLEAR_FAILED")
+        }
+    }
+
+    @Command
+    fun consumePendingShare(invoke: Invoke) {
+        val record = ShareIntentStore.consume()
+        if (record == null) {
+            invoke.resolve(JSObject().put("hasShare", false))
+            return
+        }
+        val payload = JSObject()
+            .put("hasShare", true)
+            .put("sourceAction", record.sourceAction)
+        if (record.url != null) {
+            payload.put("url", record.url)
+        }
+        if (record.text != null) {
+            payload.put("text", record.text)
+        }
+        if (record.title != null) {
+            payload.put("title", record.title)
+        }
+        invoke.resolve(payload)
+    }
+
+    @Command
+    fun openCaptureWebview(invoke: Invoke) {
+        val args = invoke.parseArgs(OpenCaptureWebviewArgs::class.java)
+        val url = args.url?.trim().orEmpty()
+        val reason = args.reason?.trim().orEmpty()
+        val lower = url.lowercase()
+        if (!lower.startsWith("https://") && !lower.startsWith("http://")) {
+            invoke.reject("受控网页视图仅支持 http 或 https 链接", "INVALID_URL")
+            return
+        }
+        if (reason != CaptureWebViewActivity.REASON_WECHAT_CAPTCHA &&
+            reason != CaptureWebViewActivity.REASON_X_LOGIN_OR_ARTICLE
+        ) {
+            invoke.reject("不支持的受控网页视图原因参数", "INVALID_REASON")
+            return
+        }
+
+        val requestId = UUID.randomUUID().toString()
+        val intent = Intent(activity, CaptureWebViewActivity::class.java).apply {
+            putExtra(CaptureWebViewActivity.EXTRA_URL, url)
+            putExtra(CaptureWebViewActivity.EXTRA_REASON, reason)
+            putExtra(CaptureWebViewActivity.EXTRA_REQUEST_ID, requestId)
+        }
+
+        activity.runOnUiThread {
+            try {
+                startActivityForResult(invoke, intent, "handleCaptureWebviewResult")
+            } catch (_: Exception) {
+                CaptureWebViewResultBridge.discard(requestId)
+                invoke.reject("启动受控网页视图失败", "WEBVIEW_LAUNCH_FAILED")
+            }
+        }
+    }
+
+    @ActivityCallback
+    private fun handleCaptureWebviewResult(invoke: Invoke, result: ActivityResult) {
+        val requestId = result.data?.getStringExtra(CaptureWebViewActivity.EXTRA_REQUEST_ID)
+        if (result.resultCode == Activity.RESULT_OK) {
+            val captured = CaptureWebViewResultBridge.take(requestId)
+            if (captured != null && captured.html.isNotBlank()) {
+                invoke.resolve(
+                    JSObject()
+                        .put("status", "captured")
+                        .put("html", captured.html)
+                        .put("finalUrl", captured.finalUrl)
+                )
+                return
+            }
+        }
+        CaptureWebViewResultBridge.discard(requestId)
+        invoke.resolve(JSObject().put("status", "canceled"))
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (handleOAuthCallbackIntent(intent)) {
+            clearCancelCheck()
+            pausedDuringOAuth = false
+        }
+    }
+
+    override fun onPause(activity: AppCompatActivity) {
+        super.onPause(activity)
+        val hasPending = synchronized(callbackLock) { pendingOAuth != null }
+        if (hasPending) {
+            pausedDuringOAuth = true
+            clearCancelCheck()
+        }
+    }
+
+    override fun onResume(activity: AppCompatActivity) {
+        super.onResume(activity)
+        val snapshot = synchronized(callbackLock) { pendingOAuth }
+        if (snapshot != null && pausedDuringOAuth) {
+            clearCancelCheck()
+            val runnable = Runnable {
+                val canceled = synchronized(callbackLock) {
+                    if (pendingOAuth === snapshot) {
+                        pendingOAuth = null
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (canceled) {
+                    pausedDuringOAuth = false
+                    snapshot.invoke.reject("用户已取消授权或未收到回调结果", "OAUTH_CANCELED")
+                }
+            }
+            cancelCheckRunnable = runnable
+            mainHandler.postDelayed(runnable, OAUTH_CANCEL_GRACE_MS)
+        }
+    }
+
+    override fun onDestroy(activity: AppCompatActivity) {
+        clearCancelCheck()
+        val pending = synchronized(callbackLock) {
+            val current = pendingOAuth
+            pendingOAuth = null
+            current
+        }
+        pending?.invoke?.reject("应用页面已关闭，授权流程已中止", "OAUTH_ABORTED")
+        super.onDestroy(activity)
+    }
+
+    private fun clearCancelCheck() {
+        cancelCheckRunnable?.let { mainHandler.removeCallbacks(it) }
+        cancelCheckRunnable = null
+    }
+
+    private class PendingOAuthRequest(
+        val invoke: Invoke,
+        val expectedScheme: String,
+        val expectedPath: String
+    )
+
+    companion object {
+        private const val OAUTH_REDIRECT_PATH = "/oauth2redirect"
+        private const val OAUTH_CANCEL_GRACE_MS = 600L
+
+        private val callbackLock = Any()
+        private var pendingOAuth: PendingOAuthRequest? = null
+
+        /**
+         * 判断 Intent 是否为 Google OAuth 反转客户端 ID 回调意图。
+         */
+        fun isOAuthRedirectIntent(intent: Intent?): Boolean {
+            if (intent == null || intent.action != Intent.ACTION_VIEW) {
+                return false
+            }
+            val data = intent.data ?: return false
+            val scheme = data.scheme?.lowercase() ?: return false
+            val path = data.path ?: return false
+            if (path != OAUTH_REDIRECT_PATH) {
+                return false
+            }
+            val configuredScheme = BuildConfig.GOOGLE_OAUTH_SCHEME.lowercase()
+            return scheme == configuredScheme || scheme.startsWith("com.googleusercontent.apps.")
+        }
+
+        /**
+         * 原子消费单次 OAuth 回调 URI，严格校验 scheme 与 path，避免重复触发。
+         */
+        fun handleOAuthCallbackIntent(intent: Intent?): Boolean {
+            if (!isOAuthRedirectIntent(intent)) {
+                return false
+            }
+            val uri = intent?.data ?: return false
+            val callbackUri = uri.toString()
+            val actualScheme = uri.scheme?.lowercase().orEmpty()
+            val actualPath = uri.path.orEmpty()
+
+            val matched = synchronized(callbackLock) {
+                val pending = pendingOAuth ?: return@synchronized null
+                if (actualScheme == pending.expectedScheme && actualPath == pending.expectedPath) {
+                    pendingOAuth = null
+                    pending
+                } else {
+                    null
+                }
+            } ?: return false
+
+            matched.invoke.resolve(JSObject().put("callbackUri", callbackUri))
+            return true
+        }
+    }
+}

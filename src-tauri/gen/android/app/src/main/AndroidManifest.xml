@@ -5,6 +5,13 @@
     <!-- AndroidTV support -->
     <uses-feature android:name="android.software.leanback" android:required="false" />
 
+    <!-- Android 11+ 查询支持 Custom Tabs 的系统浏览器服务 -->
+    <queries>
+        <intent>
+            <action android:name="android.support.customtabs.action.CustomTabsService" />
+        </intent>
+    </queries>
+
     <application
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
@@ -22,7 +29,46 @@
                 <!-- AndroidTV support -->
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
+
+            <!-- 微信公众号与 X / Twitter 链接直达打开 -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" />
+                <data android:scheme="http" />
+                <data android:host="mp.weixin.qq.com" />
+                <data android:host="x.com" />
+                <data android:host="twitter.com" />
+                <data android:host="m.x.com" />
+                <data android:host="mobile.twitter.com" />
+                <data android:host="t.co" />
+            </intent-filter>
+
+            <!-- 系统分享面板纯文本与链接接收 -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+
+            <!-- Google OAuth 2.0 反转客户端 ID 回调 -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="${googleOAuthScheme}"
+                    android:path="/oauth2redirect" />
+            </intent-filter>
         </activity>
+
+        <!-- 受控网页视图兜底采集页面（仅内部调用，不对外暴露） -->
+        <activity
+            android:name=".CaptureWebViewActivity"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode"
+            android:exported="false"
+            android:theme="@style/Theme.doc_tor" />
 
         <provider
           android:name="androidx.core.content.FileProvider"

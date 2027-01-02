@@ -8,12 +8,14 @@ pub mod share;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(oauth::init_plugin())
         .invoke_handler(tauri::generate_handler![
             commands::oauth_sign_in_google,
             commands::oauth_get_valid_access_token,
             commands::oauth_sign_out_google,
             commands::consume_pending_share,
             commands::capture_and_sync_shared_content,
+            commands::open_capture_webview,
         ])
         .run(tauri::generate_context!())
         .expect("启动 Doc-Tor Tauri 应用失败");
