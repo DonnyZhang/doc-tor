@@ -1,0 +1,65 @@
+# Google Cloud Build 标准化脱敏部署编排模板（Cloud Run）
+# 注意：严禁在本文件中写入任何真实项目编号、线上域名、访问令牌或密钥明文。
+# 敏感环境变量请通过 Google Secret Manager 或运行时 --update-secrets 注入。
+# 提交构建时请通过 --substitutions 覆盖占位变量，例如：
+#   gcloud builds submit --config cloudbuild.yaml \
+#     --substitutions=_SERVICE_NAME=YOUR_SERVICE_NAME,_REGION=YOUR_REGION,_IMAGE=YOUR_REGION-docker.pkg.dev/YOUR_GCP_PROJECT_ID/YOUR_REPO/doc-tor:TAG
+
+substitutions:
+  _SERVICE_NAME: "doc-tor"
+  _REGION: "asia-east1"
+  _IMAGE: "asia-east1-docker.pkg.dev/YOUR_GCP_PROJECT_ID/doc-tor/doc-tor:latest"
+  # 传递多个扩展时，gcloud --substitutions 须使用 ^;^ 自定义分隔符（如 ^;^...;_INSTALL_EXTRAS=pdf,office）或改用空格分隔（如 _INSTALL_EXTRAS=pdf office）
+  _INSTALL_EXTRAS: ""
+  _MEMORY: "1Gi"
+  _CPU: "1"
+  _MIN_INSTANCES: "0"
+  _MAX_INSTANCES: "3"
+  _CONCURRENCY: "80"
+  _TIMEOUT: "300"
+  # 需关闭匿名公网访问时，请通过 --substitutions 覆盖为 --no-allow-unauthenticated
+  _AUTH_FLAG: "--allow-unauthenticated"
+
+steps:
+  - id: "build-image"
+    name: "gcr.io/cloud-builders/docker"
+    args:
+      - "build"
+      - "--build-arg"
+      - "INSTALL_EXTRAS=${_INSTALL_EXTRAS}"
+      - "-t"
+      - "${_IMAGE}"
+      - "."
+
+  - id: "push-image"
+    name: "gcr.io/cloud-builders/docker"
+    args:
+      - "push"
+      - "${_IMAGE}"
+
+  - id: "deploy-cloud-run"
+    name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
+    entrypoint: "gcloud"
+    args:
+      - "run"
+      - "deploy"
+      - "${_SERVICE_NAME}"
+      - "--image=${_IMAGE}"
+      - "--region=${_REGION}"
+      - "--platform=managed"
+      - "--memory=${_MEMORY}"
+      - "--cpu=${_CPU}"
+      - "--min-instances=${_MIN_INSTANCES}"
+      - "--max-instances=${_MAX_INSTANCES}"
+      - "--concurrency=${_CONCURRENCY}"
+      - "--timeout=${_TIMEOUT}"
+      # 使用 --update-env-vars 增量更新，避免覆盖控制台或 Secret Manager 中已配置的变量与密钥
+      - "--update-env-vars=DOC_TOR_DATA_DIR=/tmp/doc-tor,DOC_TOR_WIKI_DIR=/app/docs"
+      - "--quiet"
+      - "${_AUTH_FLAG}"
+
+images:
+  - "${_IMAGE}"
+
+options:
+  logging: CLOUD_LOGGING_ONLY
