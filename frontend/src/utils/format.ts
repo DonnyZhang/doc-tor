@@ -129,6 +129,19 @@ function decodeBasicEntities(escaped: string): string {
     .replace(/&#39;/g, "'");
 }
 
+const GDRIVE_IMAGE_URI_RE = /^gdrive:\/\/file\/([A-Za-z0-9_-]{8,128})$/;
+
+/**
+ * 校验并提取私有 Google Drive 图片引用中的 file_id。
+ * 仅允许严格匹配 gdrive://file/<id> 的格式，拒绝控制字符与空白。
+ */
+export function extractGdriveImageFileId(raw: unknown): string | null {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed || /[\u0000-\u001f\u007f\s]/.test(trimmed)) return null;
+  const match = trimmed.match(GDRIVE_IMAGE_URI_RE);
+  return match?.[1] ?? null;
+}
+
 /**
  * Strictly validate a link or image URL.
  * Allows only http:, https:, or relative #/ wiki hash routes (when allowed).
@@ -221,11 +234,15 @@ function renderInlineMarkdown(text: string): string {
   out = out.replace(
     /\[!\[([^\]]*)\]\(((?:[^\s()]+|\([^\s()]*\))+)\)\]\(((?:[^\s()]+|\([^\s()]*\))+)\)/g,
     (_match, alt: string, rawImgUrl: string, rawLinkUrl: string) => {
-      const safeImg = sanitizeUrl(decodeBasicEntities(rawImgUrl), false);
+      const decodedImgUrl = decodeBasicEntities(rawImgUrl);
+      const gdriveFileId = extractGdriveImageFileId(decodedImgUrl);
+      const safeImg = gdriveFileId ? "" : sanitizeUrl(decodedImgUrl, false);
       const safeLink = sanitizeUrl(decodeBasicEntities(rawLinkUrl), true);
       const cleanAlt = resolveAlt(alt);
-      if (safeImg) {
-        const imgHtml = `<img class="f-md-img" src="${escapeHtml(safeImg)}" alt="${cleanAlt}" loading="lazy" decoding="async" referrerpolicy="no-referrer" />`;
+      if (gdriveFileId || safeImg) {
+        const imgHtml = gdriveFileId
+          ? `<img class="f-md-img" data-gdrive-file-id="${escapeHtml(gdriveFileId)}" alt="${cleanAlt}" loading="lazy" decoding="async" />`
+          : `<img class="f-md-img" src="${escapeHtml(safeImg)}" alt="${cleanAlt}" loading="lazy" decoding="async" referrerpolicy="no-referrer" />`;
         if (!safeLink) return pushLinkToken(imgHtml);
         if (safeLink.startsWith("#/")) {
           return pushLinkToken(`<a class="f-wikilink" href="${escapeHtml(safeLink)}">${imgHtml}</a>`);
@@ -251,8 +268,15 @@ function renderInlineMarkdown(text: string): string {
   out = out.replace(
     /!\[([^\]]*)\]\(((?:[^\s()]+|\([^\s()]*\))+)\)/g,
     (_match, alt: string, rawImgUrl: string) => {
-      const safeImg = sanitizeUrl(decodeBasicEntities(rawImgUrl), false);
+      const decodedImgUrl = decodeBasicEntities(rawImgUrl);
+      const gdriveFileId = extractGdriveImageFileId(decodedImgUrl);
       const cleanAlt = resolveAlt(alt);
+      if (gdriveFileId) {
+        return pushLinkToken(
+          `<img class="f-md-img" data-gdrive-file-id="${escapeHtml(gdriveFileId)}" alt="${cleanAlt}" loading="lazy" decoding="async" />`,
+        );
+      }
+      const safeImg = sanitizeUrl(decodedImgUrl, false);
       if (!safeImg) return cleanAlt;
       return pushLinkToken(
         `<img class="f-md-img" src="${escapeHtml(safeImg)}" alt="${cleanAlt}" loading="lazy" decoding="async" referrerpolicy="no-referrer" />`,
@@ -393,10 +417,14 @@ function renderStandaloneImage(trimmed: string): string | null {
     /^\[!\[([^\]]*)\]\(((?:[^\s()]+|\([^\s()]*\))+)\)\]\(((?:[^\s()]+|\([^\s()]*\))+)\)$/,
   );
   if (linkedMatch) {
-    const safeImg = sanitizeUrl(decodeBasicEntities(linkedMatch[2]), false);
-    if (!safeImg) return null;
+    const decodedImgUrl = decodeBasicEntities(linkedMatch[2]);
+    const gdriveFileId = extractGdriveImageFileId(decodedImgUrl);
+    const safeImg = gdriveFileId ? "" : sanitizeUrl(decodedImgUrl, false);
+    if (!gdriveFileId && !safeImg) return null;
     const safeLink = sanitizeUrl(decodeBasicEntities(linkedMatch[3]), true);
-    const imgHtml = `<img src="${escapeHtml(safeImg)}" alt="${escapeHtml(linkedMatch[1])}" loading="lazy" decoding="async" referrerpolicy="no-referrer" />`;
+    const imgHtml = gdriveFileId
+      ? `<img data-gdrive-file-id="${escapeHtml(gdriveFileId)}" alt="${escapeHtml(linkedMatch[1])}" loading="lazy" decoding="async" />`
+      : `<img src="${escapeHtml(safeImg)}" alt="${escapeHtml(linkedMatch[1])}" loading="lazy" decoding="async" referrerpolicy="no-referrer" />`;
     if (!safeLink) {
       return `<figure class="f-md-figure">${imgHtml}</figure>`;
     }
@@ -408,7 +436,12 @@ function renderStandaloneImage(trimmed: string): string | null {
 
   const imgMatch = trimmed.match(/^!\[([^\]]*)\]\(((?:[^\s()]+|\([^\s()]*\))+)\)$/);
   if (imgMatch) {
-    const safeImg = sanitizeUrl(decodeBasicEntities(imgMatch[2]), false);
+    const decodedImgUrl = decodeBasicEntities(imgMatch[2]);
+    const gdriveFileId = extractGdriveImageFileId(decodedImgUrl);
+    if (gdriveFileId) {
+      return `<figure class="f-md-figure"><img data-gdrive-file-id="${escapeHtml(gdriveFileId)}" alt="${escapeHtml(imgMatch[1])}" loading="lazy" decoding="async" /></figure>`;
+    }
+    const safeImg = sanitizeUrl(decodedImgUrl, false);
     if (!safeImg) return null;
     return `<figure class="f-md-figure"><img src="${escapeHtml(safeImg)}" alt="${escapeHtml(imgMatch[1])}" loading="lazy" decoding="async" referrerpolicy="no-referrer" /></figure>`;
   }

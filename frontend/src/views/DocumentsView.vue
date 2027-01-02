@@ -27,7 +27,7 @@ import { useWikiStore } from "@/stores/wiki";
 import type { DocumentItem, ProcessingRunSummary } from "@/types/api";
 import { formatDateTime, getDocTags } from "@/utils/format";
 import { isInsideLinkMLDir, isTaskListFile } from "@/utils/linkmlDetect";
-import { isWeChatUrl } from "@/utils/shareUrl";
+import { isWeChatUrl, isXUrl } from "@/utils/shareUrl";
 
 const route = useRoute(); const router = useRouter();
 const { pick } = useI18n(); const toast = useToast();
@@ -128,14 +128,6 @@ async function refreshAll() {
 
 async function handleShareIngested() {
   activeTab.value = "list";
-  await docsStore.fetchAll();
-  void Promise.all([
-    driveStore.fetchStatus(),
-    driveStore.fetchWatches(),
-    driveStore.fetchItems(),
-    ontologyStore.fetchAll(),
-    wikiStore.fetchAll(),
-  ]);
 }
 
 function openDissect(doc: { id: string; title: string }) { dissectTarget.value = { id: doc.id, title: doc.title }; dissectOpen.value = true; }
@@ -195,11 +187,18 @@ function openDefaultIngest() {
 }
 function openManualPasteFromShare() {
   const srcUrl = shareState.url || "";
+  const tags = srcUrl
+    ? isWeChatUrl(srcUrl)
+      ? "wechat-article, shared"
+      : isXUrl(srcUrl)
+        ? "x-article, shared"
+        : "shared"
+    : "shared";
   ingestPreset.value = {
     mode: "text",
     url: srcUrl,
     title: shareState.title || "",
-    tags: srcUrl && isWeChatUrl(srcUrl) ? "wechat-article, shared" : "shared",
+    tags,
   };
   ingestOpen.value = true;
 }

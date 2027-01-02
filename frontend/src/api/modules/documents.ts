@@ -1,5 +1,7 @@
-import { apiDownloadBlob, apiRequest } from "@/api/client";
+import { apiDownloadBlob, apiRequest, resolveApiUrl } from "@/api/client";
 import type {
+  CapturedIngestRequest,
+  CapturedIngestResult,
   ComplianceReport,
   DocumentDissection,
   DocumentItem,
@@ -123,6 +125,12 @@ export const documentsApi = {
       body,
     });
   },
+  ingestCaptured(payload: CapturedIngestRequest): Promise<CapturedIngestResult> {
+    return apiRequest<CapturedIngestResult>("/api/v1/documents/ingest-captured", {
+      method: "POST",
+      body: payload as unknown as Record<string, unknown>,
+    });
+  },
   getLogs(docId: string, runId?: string | null): Promise<DocumentLogsResponse> {
     return apiRequest<DocumentLogsResponse>(
       `/api/v1/documents/${encodeURIComponent(docId)}/logs`,
@@ -153,6 +161,6 @@ export const documentsApi = {
     );
   },
   downloadLinkMLUrl(docId: string, kind: "schema" | "data" = "schema"): string {
-    return `/api/v1/documents/${encodeURIComponent(docId)}/linkml?download=${kind}`;
+    return resolveApiUrl(`/api/v1/documents/${encodeURIComponent(docId)}/linkml?download=${kind}`);
   },
 };

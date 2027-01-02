@@ -378,6 +378,49 @@ pre code {
   margin: 2px 0;
 }
 
+.f-gdrive-img-fallback {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  margin: 4px 0;
+  border-radius: var(--radius-large);
+  border: 1px dashed var(--color-neutral-stroke-1);
+  background: var(--color-neutral-background-2);
+  color: var(--color-neutral-foreground-3);
+  font-size: var(--font-size-200);
+  line-height: 1.45;
+  max-width: 100%;
+}
+
+.f-gdrive-img-retry-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 10px;
+  min-height: 28px;
+  border-radius: var(--radius-medium);
+  border: 1px solid var(--color-neutral-stroke-1);
+  background: var(--color-neutral-background-1);
+  color: var(--color-brand-foreground-link);
+  font-family: inherit;
+  font-size: var(--font-size-200);
+  font-weight: var(--font-weight-medium);
+  cursor: pointer;
+}
+
+.f-gdrive-img-retry-btn:hover {
+  background: var(--color-neutral-background-3);
+}
+
+@media (pointer: coarse), (max-width: 640px) {
+  .f-gdrive-img-retry-btn {
+    min-height: 36px;
+    padding: 6px 12px;
+  }
+}
+
 .f-md-codeblock {
   margin: 12px 0;
   max-width: 100%;

@@ -27,12 +27,71 @@ export interface DocumentItem {
 
 export interface DriveSyncMeta {
   uploaded: boolean;
+  reused?: boolean;
   folder_id?: string;
   folder_name?: string;
   file_id?: string;
   filename?: string;
   temp_file_deleted?: boolean;
   reason?: string | null;
+}
+
+export type CapturedPayloadKind =
+  | "wechat_html"
+  | "x_fxtwitter_json"
+  | "x_html"
+  | "markdown";
+
+export interface CapturedImageAsset {
+  original_url: string;
+  drive_file_id: string;
+  rel_path: string;
+  mime_type: "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/avif";
+  sha256?: string;
+  size_bytes?: number;
+}
+
+export interface CapturedIngestBasePayload {
+  url: string;
+  final_url?: string | null;
+  title?: string | null;
+  author?: string | null;
+  published_time?: string | null;
+  tags?: string[] | null;
+  metadata?: Record<string, unknown>;
+  image_assets?: CapturedImageAsset[];
+  failed_image_urls?: string[];
+  compile_wiki?: boolean;
+  save_to_drive?: boolean | null;
+  drive_folder_id?: string | null;
+  drive_folder_name?: string | null;
+  defer_ontology?: boolean;
+}
+
+export type CapturedIngestRequest =
+  | (CapturedIngestBasePayload & {
+      payload_kind: "wechat_html" | "x_html";
+      html: string;
+      x_payload?: never;
+      markdown?: never;
+    })
+  | (CapturedIngestBasePayload & {
+      payload_kind: "x_fxtwitter_json";
+      x_payload: Record<string, unknown>;
+      html?: never;
+      markdown?: never;
+    })
+  | (CapturedIngestBasePayload & {
+      payload_kind: "markdown";
+      markdown: string;
+      html?: never;
+      x_payload?: never;
+    });
+
+export interface CapturedIngestResult extends IngestDocumentResult {
+  images_saved: number;
+  images_failed: number;
+  canonical_url: string;
 }
 
 export interface IngestDocumentResult {

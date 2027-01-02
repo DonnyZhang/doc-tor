@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, useId, watch } from "vue";
 import FluentBadge from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
+import { useGdriveImages } from "@/composables/useGdriveImages";
 import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
 import { copyToClipboard, renderMarkdown, sanitizeUrl } from "@/utils/format";
@@ -49,12 +50,13 @@ const MARKDOWN_SANITIZER_CONFIG = {
   attributes: [
     "class", "href", "target", "rel",
     "src", "alt", "loading", "decoding", "referrerpolicy",
-    "role", "aria-label", "data-label", "data-lang",
+    "role", "aria-label", "data-label", "data-lang", "data-gdrive-file-id",
   ],
 };
 
 const { pick, t } = useI18n();
 const toast = useToast();
+const { hydrateGdriveImages, revokeAll } = useGdriveImages();
 
 const uid = useId();
 const renderedTabId = `${uid}-tab-rendered`;
@@ -84,6 +86,7 @@ function hydrateRendered() {
   } else {
     el.innerHTML = html;
   }
+  void hydrateGdriveImages(el);
 }
 
 onMounted(hydrateRendered);
@@ -92,6 +95,8 @@ watch(
   () => {
     if (mode.value === "rendered") {
       hydrateRendered();
+    } else {
+      revokeAll();
     }
   },
   { flush: "post" },

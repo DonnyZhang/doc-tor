@@ -21,6 +21,7 @@ IGNORED_DIRS: frozenset[str] = frozenset(
         "node_modules",
         "dist",
         "build",
+        "assets",
         ".idea",
         ".vscode",
     }

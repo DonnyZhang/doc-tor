@@ -34,6 +34,17 @@ from doc_tor.storage.gdrive import DriveSyncError
 
 router = APIRouter(prefix="/drive", tags=["drive-sync"])
 
+# 禁止内联渲染的可执行或高危文档类型，防止通过私有文件代理触发脚本执行。
+_UNSAFE_INLINE_MIMES: frozenset[str] = frozenset(
+    {
+        "image/svg+xml",
+        "text/html",
+        "application/xhtml+xml",
+        "application/javascript",
+        "text/javascript",
+    }
+)
+
 
 def _build_content_disposition(filename: str, *, inline: bool = False) -> str:
     disposition = "inline" if inline else "attachment"
@@ -590,11 +601,20 @@ async def download_drive_storage_file(
     except DriveSyncError as exc:
         raise _map_drive_error(exc) from exc
     media_type = _guess_artifact_content_type(filename, fallback=mime_type) if inline else mime_type
+    base_media_type = (media_type or "").split(";", 1)[0].strip().lower()
+    base_raw_mime = (mime_type or "").split(";", 1)[0].strip().lower()
+    effective_inline = bool(
+        inline
+        and base_media_type not in _UNSAFE_INLINE_MIMES
+        and base_raw_mime not in _UNSAFE_INLINE_MIMES
+    )
     return Response(
         content=data,
         media_type=media_type,
         headers={
-            "Content-Disposition": _build_content_disposition(filename, inline=inline),
+            "Content-Disposition": _build_content_disposition(filename, inline=effective_inline),
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, max-age=3600",
         },
     )
 

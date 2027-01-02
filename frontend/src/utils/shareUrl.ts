@@ -1,9 +1,9 @@
 const ZERO_WIDTH_RE = /[\u200b\u200c\u200d\u2060\ufeff]/g;
-const URL_EXTRACT_RE = /https?:\/\/[^\s"'<>）】》。，、！？；：”’》〉」』]+/i;
+const URL_EXTRACT_ALL_RE = /https?:\/\/[^\s"'<>）】》。，、！？；：”’》〉」』]+/gi;
 const LEADING_URL_PUNCT = "\"'“‘([<{（【《〈「『";
 const TRAILING_URL_PUNCT = ".,;:!?)]}>）】》。，、！？；：\"'”’》〉」』";
-const X_HOST_RE = /(?:^|\.)(?:x|twitter|fxtwitter|fixupx|vxtwitter|twittpr)\.com$/i;
-const WECHAT_HOST_RE = /(?:^|\.)mp\.weixin\.qq\.com$/i;
+const X_HOST_RE = /^(?:(?:[a-z0-9-]+\.)*(?:x|twitter|fxtwitter|fixupx|vxtwitter|twittpr)\.com|t\.co)$/i;
+const WECHAT_HOST_RE = /^(?:[a-z0-9-]+\.)*mp\.weixin\.qq\.com$/i;
 const GENERIC_SHARE_TITLES = new Set([
   "微信",
   "wechat",
@@ -54,8 +54,12 @@ export function cleanSharedUrl(raw: string): string {
 
 export function extractCleanUrl(raw: string): string {
   const normalized = (raw || "").replace(ZERO_WIDTH_RE, "").trim();
-  const match = normalized.match(URL_EXTRACT_RE);
-  return match ? cleanSharedUrl(match[0]) : "";
+  const matches = normalized.match(URL_EXTRACT_ALL_RE);
+  if (!matches || matches.length === 0) return "";
+  const cleanedCandidates = matches.map((item) => cleanSharedUrl(item)).filter(Boolean);
+  if (cleanedCandidates.length === 0) return "";
+  const prioritized = cleanedCandidates.find((item) => isWeChatUrl(item) || isXUrl(item));
+  return prioritized ?? cleanedCandidates[0] ?? "";
 }
 
 export function isXUrl(raw: string): boolean {

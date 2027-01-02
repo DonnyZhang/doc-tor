@@ -11,7 +11,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -158,9 +158,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         CORSMiddleware,
         allow_origins=["*"],
         allow_credentials=False,
-        allow_methods=["GET", "POST", "DELETE", "HEAD", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
         allow_headers=["*"],
-        expose_headers=["Mcp-Session-Id", "MCP-Protocol-Version", "WWW-Authenticate"],
+        expose_headers=[
+            "Mcp-Session-Id",
+            "MCP-Protocol-Version",
+            "WWW-Authenticate",
+            "Content-Disposition",
+        ],
     )
 
     @application.get("/health", tags=["system"])
@@ -378,6 +383,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             break
         return cleaned.replace("&amp;", "&")
 
+    _share_priority_x_host_re = re.compile(
+        r"^(?:(?:[a-z0-9-]+\.)*(?:x|twitter|fxtwitter|fixupx|vxtwitter|twittpr)\.com|t\.co)$",
+        re.IGNORECASE,
+    )
+    _share_priority_wx_host_re = re.compile(
+        r"^(?:[a-z0-9-]+\.)*mp\.weixin\.qq\.com$",
+        re.IGNORECASE,
+    )
+    _share_url_find_re = re.compile(r"https?://[^\s\"'<>）】》。，、！？；：”’》〉」』]+")
+
+    def _is_priority_share_url(candidate: str) -> bool:
+        try:
+            host = (urlparse(candidate).hostname or "").strip().lower().rstrip(".")
+        except ValueError:
+            return False
+        if not host:
+            return False
+        return bool(
+            _share_priority_wx_host_re.match(host)
+            or _share_priority_x_host_re.match(host)
+        )
+
+    def _extract_priority_shared_url(raw_text: str) -> str:
+        candidates = [
+            _clean_shared_url(raw_match)
+            for raw_match in _share_url_find_re.findall(raw_text)
+        ]
+        cleaned_candidates = [c for c in candidates if c]
+        if not cleaned_candidates:
+            return ""
+        for candidate in cleaned_candidates:
+            if _is_priority_share_url(candidate):
+                return candidate
+        return cleaned_candidates[0]
+
     @application.get("/share", include_in_schema=False)
     def web_share_target(
         url: str = "",
@@ -392,8 +432,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if raw_url:
             params["share_url"] = raw_url
         elif raw_text:
-            m = re.search(r"https?://[^\s\"'<>）】》。，、！？；：”’》〉」』]+", raw_text)
-            extracted = _clean_shared_url(m.group(0)) if m else ""
+            extracted = _extract_priority_shared_url(raw_text)
             if extracted:
                 params["share_url"] = extracted
             else:

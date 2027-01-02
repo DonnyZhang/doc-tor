@@ -1,5 +1,12 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref, watch } from "vue";
+import {
+  getApiBaseUrl,
+  probeServerHealth,
+  resetApiBaseUrl,
+  setApiBaseUrl,
+  validateApiBaseUrl,
+} from "@/api/client";
 import DriveOAuthPanel from "@/components/auth/DriveOAuthPanel.vue";
 import FluentBadge from "@/components/ui/FluentBadge.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
@@ -8,6 +15,7 @@ import { useAsyncAction } from "@/composables/useAsyncAction";
 import { useI18n } from "@/composables/useI18n";
 import { useToast } from "@/composables/useToast";
 import { useAuthStore } from "@/stores/auth";
+import { isTauriRuntime } from "@/utils/runtime";
 
 const emit = defineEmits<{
   (e: "synced"): void;
@@ -16,6 +24,74 @@ const emit = defineEmits<{
 const { pick } = useI18n();
 const toast = useToast();
 const authStore = useAuthStore();
+const inTauri = isTauriRuntime();
+
+const apiBaseUrlInput = ref(getApiBaseUrl());
+const savedApiBaseUrl = ref(getApiBaseUrl());
+const apiBaseUrlStatus = ref<"idle" | "ok" | "error">("idle");
+const apiBaseUrlMessage = ref("");
+
+watch(
+  () => authStore.accountDrawerOpen,
+  (isOpen) => {
+    if (isOpen) {
+      const current = getApiBaseUrl();
+      apiBaseUrlInput.value = current;
+      savedApiBaseUrl.value = current;
+      apiBaseUrlStatus.value = "idle";
+      apiBaseUrlMessage.value = "";
+    }
+  },
+);
+
+const saveAndTestApiBaseAction = useAsyncAction(async () => {
+  apiBaseUrlStatus.value = "idle";
+  apiBaseUrlMessage.value = "";
+  let normalized = "";
+  try {
+    normalized = validateApiBaseUrl(apiBaseUrlInput.value);
+  } catch (err) {
+    apiBaseUrlStatus.value = "error";
+    apiBaseUrlMessage.value =
+      err instanceof Error
+        ? err.message
+        : pick(
+            "无法连接云端服务，请检查网络及服务地址配置后重试",
+            "Unable to reach cloud service. Check network and URL.",
+          );
+    toast.warning(apiBaseUrlMessage.value);
+    return;
+  }
+
+  try {
+    await probeServerHealth(normalized);
+    const persisted = setApiBaseUrl(normalized);
+    apiBaseUrlInput.value = persisted;
+    savedApiBaseUrl.value = persisted;
+    apiBaseUrlStatus.value = "ok";
+    apiBaseUrlMessage.value = persisted
+      ? pick(`已保存并连接云端服务：${persisted}`, `Saved and connected: ${persisted}`)
+      : pick("已恢复默认同源地址并验证连通", "Reset to default same-origin endpoint.");
+    toast.success(apiBaseUrlMessage.value);
+    emit("synced");
+  } catch {
+    apiBaseUrlStatus.value = "error";
+    apiBaseUrlMessage.value = pick(
+      "无法连接云端服务，请检查网络及服务地址配置后重试",
+      "Unable to reach cloud service. Check network and URL.",
+    );
+    toast.warning(apiBaseUrlMessage.value);
+  }
+});
+
+function handleResetApiBaseUrl(): void {
+  resetApiBaseUrl();
+  apiBaseUrlInput.value = "";
+  savedApiBaseUrl.value = "";
+  apiBaseUrlStatus.value = "idle";
+  apiBaseUrlMessage.value = pick("已恢复默认服务地址", "Reset to default service URL.");
+  toast.info(apiBaseUrlMessage.value);
+}
 
 function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return "0 B";
@@ -91,6 +167,76 @@ const signOutAction = useAsyncAction(async () => {
     @update:open="authStore.accountDrawerOpen = $event"
   >
     <div class="f-acct-stack">
+      <section class="f-acct-section">
+        <div class="f-acct-sec-head">
+          <h4>{{ pick("云端服务地址", "Cloud Service URL") }}</h4>
+          <FluentBadge
+            :tone="
+              apiBaseUrlStatus === 'ok'
+                ? 'success'
+                : apiBaseUrlStatus === 'error'
+                  ? 'danger'
+                  : 'neutral'
+            "
+          >
+            {{
+              apiBaseUrlStatus === "ok"
+                ? pick("已连通", "Connected")
+                : apiBaseUrlStatus === "error"
+                  ? pick("连接失败", "Failed")
+                  : savedApiBaseUrl
+                    ? pick("已自定义", "Custom")
+                    : pick("默认同源", "Same Origin")
+            }}
+          </FluentBadge>
+        </div>
+
+        <div class="f-acct-card">
+          <div class="f-field">
+            <label class="f-label" for="cloud-api-base-url">
+              {{ pick("云端服务地址", "Cloud Service URL") }}
+            </label>
+            <input
+              id="cloud-api-base-url"
+              v-model="apiBaseUrlInput"
+              class="f-input"
+              type="url"
+              inputmode="url"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              :placeholder="pick('请输入部署在 Google Cloud Run 的完整访问地址', 'Enter full Cloud Run service URL')"
+            />
+          </div>
+          <p
+            v-if="apiBaseUrlMessage"
+            class="f-api-url-msg"
+            :class="`is-${apiBaseUrlStatus}`"
+            role="status"
+          >
+            {{ apiBaseUrlMessage }}
+          </p>
+          <div class="f-acct-actions">
+            <FluentButton
+              appearance="primary"
+              size="sm"
+              :loading="saveAndTestApiBaseAction.loading.value"
+              @click="saveAndTestApiBaseAction.run()"
+            >
+              {{ pick("保存并测试连接", "Save & Test Connection") }}
+            </FluentButton>
+            <FluentButton
+              v-if="savedApiBaseUrl || apiBaseUrlInput"
+              appearance="subtle"
+              size="sm"
+              @click="handleResetApiBaseUrl"
+            >
+              {{ pick("恢复默认", "Reset") }}
+            </FluentButton>
+          </div>
+        </div>
+      </section>
+
       <div v-if="authStore.popupFallbackUrl" class="f-acct-card">
         <strong>{{ pick("无法在嵌入式窗口打开 Google 登录弹窗", "Unable to open sign-in popup here") }}</strong>
         <a :href="authStore.popupFallbackUrl" target="_blank" rel="noopener noreferrer" class="f-link">
@@ -229,7 +375,7 @@ const signOutAction = useAsyncAction(async () => {
         </section>
       </template>
 
-      <DriveOAuthPanel />
+      <DriveOAuthPanel v-if="!inTauri" />
     </div>
 
     <template #footer>
@@ -380,5 +526,20 @@ const signOutAction = useAsyncAction(async () => {
   margin: 0;
   font-size: var(--font-size-200);
   color: var(--color-neutral-foreground-3);
+}
+
+.f-api-url-msg {
+  margin: 0;
+  font-size: var(--font-size-200);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.f-api-url-msg.is-ok {
+  color: var(--color-status-success-fg);
+}
+
+.f-api-url-msg.is-error {
+  color: var(--color-status-danger-fg);
 }
 </style>

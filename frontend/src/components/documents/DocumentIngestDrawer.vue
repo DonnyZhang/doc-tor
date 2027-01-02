@@ -13,7 +13,7 @@ import { useToast } from "@/composables/useToast";
 import { useAuthStore } from "@/stores/auth";
 import { parseTagsCsv } from "@/utils/format";
 import { inspectFileForLinkML } from "@/utils/linkmlDetect";
-import { extractCleanUrl, isWeChatUrl } from "@/utils/shareUrl";
+import { extractCleanUrl, isWeChatUrl, isXUrl } from "@/utils/shareUrl";
 
 const props = defineProps<{
   open: boolean;
@@ -93,6 +93,11 @@ function switchToManualPaste() {
     const existing = parseTagsCsv(tagsInput.value);
     if (!existing.some((t) => t.toLowerCase() === "wechat-article")) {
       tagsInput.value = [...existing, "wechat-article"].join(", ");
+    }
+  } else if (cleaned && isXUrl(cleaned)) {
+    const existing = parseTagsCsv(tagsInput.value);
+    if (!existing.some((t) => t.toLowerCase() === "x-article")) {
+      tagsInput.value = [...existing, "x-article"].join(", ");
     }
   }
   urlFetchError.value = "";
@@ -250,6 +255,11 @@ const submitAction = useAsyncAction(async () => {
           metadata.content_kind = "wechat_article";
           if (!effectiveTags.some((t) => t.toLowerCase() === "wechat-article")) {
             effectiveTags.push("wechat-article");
+          }
+        } else if (isXUrl(cleanedSourceUrl)) {
+          metadata.content_kind = "x_article";
+          if (!effectiveTags.some((t) => t.toLowerCase() === "x-article")) {
+            effectiveTags.push("x-article");
           }
         }
       }

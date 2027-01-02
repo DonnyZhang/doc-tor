@@ -81,16 +81,31 @@ async function handleSignIn() {
   <div class="f-auth-trigger-wrap">
     <span v-if="!authStore.authReady" class="f-auth-skeleton" aria-hidden="true" />
 
-    <FluentButton
-      v-else-if="!authStore.isSignedIn"
-      appearance="secondary"
-      size="sm"
-      class="f-signin-trigger"
-      :loading="authStore.authBusy"
-      :title="storageTooltip"
-      :aria-label="pick('使用 Google 账号登录', 'Sign in with Google')"
-      @click="handleSignIn"
-    >
+    <template v-else-if="!authStore.isSignedIn">
+      <FluentButton
+        appearance="subtle"
+        size="sm"
+        icon-only
+        class="f-settings-trigger"
+        data-testid="open-settings-drawer"
+        :title="pick('云端服务地址与账号设置', 'Cloud service URL & account settings')"
+        :aria-label="pick('云端服务地址与账号设置', 'Cloud service URL & account settings')"
+        @click="authStore.accountDrawerOpen = true"
+      >
+        <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+          <circle cx="10" cy="10" r="2.6" />
+          <path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4" stroke-linecap="round" />
+        </svg>
+      </FluentButton>
+      <FluentButton
+        appearance="secondary"
+        size="sm"
+        class="f-signin-trigger"
+        :loading="authStore.authBusy"
+        :title="storageTooltip"
+        :aria-label="pick('使用 Google 账号登录', 'Sign in with Google')"
+        @click="handleSignIn"
+      >
       <svg class="f-google-icon" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
         <path
           fill="#4285F4"
@@ -110,7 +125,8 @@ async function handleSignIn() {
         />
       </svg>
       <span class="f-auth-btn-label">{{ pick("Google 登录", "Sign in") }}</span>
-    </FluentButton>
+      </FluentButton>
+    </template>
 
     <button
       v-else
@@ -142,6 +158,11 @@ async function handleSignIn() {
 .f-auth-trigger-wrap {
   display: inline-flex;
   align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.f-settings-trigger {
   flex-shrink: 0;
 }
 

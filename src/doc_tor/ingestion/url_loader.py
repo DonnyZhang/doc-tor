@@ -7,6 +7,7 @@ import html
 import ipaddress
 import logging
 import re
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import parse_qsl, quote, urlencode, urlparse
@@ -36,9 +37,11 @@ _X_HOSTS = frozenset(
         "x.com",
         "www.x.com",
         "mobile.x.com",
+        "m.x.com",
         "twitter.com",
         "www.twitter.com",
         "mobile.twitter.com",
+        "m.twitter.com",
         "fxtwitter.com",
         "www.fxtwitter.com",
         "fixupx.com",
@@ -49,9 +52,65 @@ _X_HOSTS = frozenset(
     }
 )
 _X_STATUS_RE = re.compile(
-    r"^/(?:i/web|[A-Za-z0-9_]{1,32})/status/(\d+)(?:/|$)", re.IGNORECASE
+    r"^/(?:i/web|[A-Za-z0-9_]{1,32})/status(?:es)?/(\d+)(?:/|$)", re.IGNORECASE
 )
-_X_ARTICLE_RE = re.compile(r"^/i/article/(\d+)(?:/|$)", re.IGNORECASE)
+_X_ARTICLE_RE = re.compile(
+    r"^/(i|[A-Za-z0-9_]{1,32})/articles?/(\d+)(?:/|$)", re.IGNORECASE
+)
+ImageUrlMapper = Callable[[str], str]
+GDRIVE_FILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+GDRIVE_IMAGE_URI_RE = re.compile(r"^gdrive://file/([A-Za-z0-9_-]{8,128})$")
+_X_BLOCKED_URL_MARKERS = ("/i/flow/login", "/login", "/account/access")
+_X_BLOCKED_TEXT_MARKERS = (
+    "log in to x",
+    "sign in to x",
+    "don't miss what's happening",
+    "don’t miss what’s happening",
+    "people on x are the first to know",
+    "javascript is not available",
+    "we’ve detected that javascript is disabled",
+    "we've detected that javascript is disabled",
+    "something went wrong. try reloading",
+    "this page doesn’t exist",
+    "this page doesn't exist",
+    "登录 x",
+    "立即登录",
+    "不要错过正在发生的事",
+)
+_X_GENERIC_TITLES = frozenset(
+    {
+        "x",
+        "twitter",
+        "x. it’s what’s happening / x",
+        "x. it's what's happening / x",
+        "log in to x / x",
+        "sign in to x",
+    }
+)
+_X_HTML_NOISE_SELECTORS = (
+    "nav",
+    "footer",
+    "button",
+    "script",
+    "style",
+    "noscript",
+    "svg",
+    "template",
+    "[role='group']",
+    "[data-testid='caret']",
+    "[data-testid='reply']",
+    "[data-testid='retweet']",
+    "[data-testid='like']",
+    "[data-testid='bookmark']",
+    "[data-testid='share']",
+    "[data-testid='app-bar-back']",
+)
+_X_NOISE_IMG_MARKERS = (
+    "pbs.twimg.com/profile_images/",
+    "pbs.twimg.com/profile_banners/",
+    "abs-0.twimg.com/emoji/",
+    "abs.twimg.com/emoji/",
+)
 _WECHAT_HOSTS = frozenset({"mp.weixin.qq.com"})
 _WECHAT_SHORT_PATH_RE = re.compile(r"^/s/([A-Za-z0-9_-]+)(?:/|$)")
 _WECHAT_FETCH_MAX_TIMEOUT = 20.0
@@ -200,11 +259,48 @@ def _validate_url(url: str, allow_private: bool = False) -> tuple[str, str]:
     return cleaned, fallback_title
 
 
+def _resolve_mapped_image_url(
+    raw_url: str,
+    image_url_mapper: ImageUrlMapper | None = None,
+) -> str:
+    """校验原始图片地址，并仅在映射结果符合 gdrive://file/<id> 或 http(s) 时采用替换值。"""
+    url = safe_http_url(raw_url)
+    if not url:
+        return ""
+    if image_url_mapper is None:
+        return url
+    mapped = (image_url_mapper(url) or "").strip()
+    if not mapped:
+        return url
+    if GDRIVE_IMAGE_URI_RE.match(mapped):
+        return mapped
+    safe_mapped = safe_http_url(mapped)
+    return safe_mapped or url
+
+
+def _is_x_host(host: str) -> bool:
+    normalized = (host or "").strip().lower().rstrip(".")
+    return bool(
+        normalized in _X_HOSTS
+        or normalized.endswith(".x.com")
+        or normalized.endswith(".twitter.com")
+    )
+
+
+def is_x_domain_url(url: str) -> bool:
+    """判断 URL 是否属于 X / Twitter 及其常见镜像域名。"""
+    try:
+        parsed = urlparse(_clean_url(url))
+    except ValueError:
+        return False
+    return parsed.scheme.lower() in _ALLOWED_SCHEMES and _is_x_host(parsed.hostname or "")
+
+
 def _parse_x_status_url(url: str) -> tuple[str, str, str] | None:
     """Return (handle, status_id, canonical_url) if url is an X/Twitter status link."""
-    parsed = urlparse(url)
+    parsed = urlparse(_clean_url(url))
     host = (parsed.hostname or "").strip().lower().rstrip(".")
-    if host not in _X_HOSTS:
+    if not _is_x_host(host):
         return None
     m = _X_STATUS_RE.match(parsed.path or "")
     if not m:
@@ -221,9 +317,29 @@ def _parse_x_status_url(url: str) -> tuple[str, str, str] | None:
 
 
 def _is_x_article_url(url: str) -> bool:
-    parsed = urlparse(url)
+    parsed = urlparse(_clean_url(url))
     host = (parsed.hostname or "").strip().lower().rstrip(".")
-    return host in _X_HOSTS and bool(_X_ARTICLE_RE.match(parsed.path or ""))
+    return _is_x_host(host) and bool(_X_ARTICLE_RE.match(parsed.path or ""))
+
+
+def canonicalize_x_url(url: str) -> str:
+    """将 X / Twitter 状态或文章链接归一化为不含追踪参数的标准 x.com 地址。"""
+    cleaned = _clean_url(url)
+    status_info = _parse_x_status_url(cleaned)
+    if status_info is not None:
+        return status_info[2]
+    parsed = urlparse(cleaned)
+    if _is_x_host(parsed.hostname or ""):
+        m = _X_ARTICLE_RE.match(parsed.path or "")
+        if m:
+            scope = m.group(1)
+            article_id = m.group(2)
+            return (
+                f"https://x.com/i/article/{article_id}"
+                if scope.lower() == "i"
+                else f"https://x.com/{scope}/article/{article_id}"
+            )
+    return cleaned
 
 
 def _parse_wechat_article_url(url: str) -> tuple[str, str] | None:
@@ -284,11 +400,14 @@ def _normalize_wechat_img_url(raw: Any) -> str:
     return safe_http_url(cleaned)
 
 
-def _extract_wechat_img_src(tag: Tag) -> str:
+def _extract_wechat_img_src(
+    tag: Tag,
+    image_url_mapper: ImageUrlMapper | None = None,
+) -> str:
     for attr in ("data-src", "data-original", "data-actualsrc", "src"):
         resolved = _normalize_wechat_img_url(tag.get(attr))
         if resolved:
-            return resolved
+            return _resolve_mapped_image_url(resolved, image_url_mapper)
     return ""
 
 
@@ -323,7 +442,10 @@ def _is_wechat_code_snippet(tag: Tag) -> bool:
     return False
 
 
-def _render_wechat_inline_node(node: Any) -> str:
+def _render_wechat_inline_node(
+    node: Any,
+    image_url_mapper: ImageUrlMapper | None = None,
+) -> str:
     if isinstance(node, Comment):
         return ""
     if isinstance(node, NavigableString):
@@ -338,14 +460,17 @@ def _render_wechat_inline_node(node: Any) -> str:
         return "\n"
     if name == "a":
         label = _clean_wechat_inline_ws(
-            "".join(_render_wechat_inline_node(c) for c in node.children)
+            "".join(
+                _render_wechat_inline_node(c, image_url_mapper=image_url_mapper)
+                for c in node.children
+            )
         )
         href = safe_http_url(node.get("href"))
         if href:
             return f"[{label or href}]({_escape_wechat_md_url(href)})"
         return label
     if name == "img":
-        src = _extract_wechat_img_src(node)
+        src = _extract_wechat_img_src(node, image_url_mapper=image_url_mapper)
         if not src:
             return ""
         alt = _clean_wechat_md_alt(node.get("alt"))
@@ -357,7 +482,10 @@ def _render_wechat_inline_node(node: Any) -> str:
         return f"`` {code_text} ``" if "`" in code_text else f"`{code_text}`"
     if name in {"strong", "b"} or (name == "span" and _is_wechat_bold_span(node)):
         inner = _clean_wechat_inline_ws(
-            "".join(_render_wechat_inline_node(c) for c in node.children)
+            "".join(
+                _render_wechat_inline_node(c, image_url_mapper=image_url_mapper)
+                for c in node.children
+            )
         )
         if not inner:
             return ""
@@ -368,26 +496,48 @@ def _render_wechat_inline_node(node: Any) -> str:
         return f"**{inner}**"
     if name in {"em", "i"}:
         inner = _clean_wechat_inline_ws(
-            "".join(_render_wechat_inline_node(c) for c in node.children)
+            "".join(
+                _render_wechat_inline_node(c, image_url_mapper=image_url_mapper)
+                for c in node.children
+            )
         )
         return f"*{inner}*" if inner else ""
     if name in {"del", "s"}:
         inner = _clean_wechat_inline_ws(
-            "".join(_render_wechat_inline_node(c) for c in node.children)
+            "".join(
+                _render_wechat_inline_node(c, image_url_mapper=image_url_mapper)
+                for c in node.children
+            )
         )
         return f"~~{inner}~~" if inner else ""
-    return "".join(_render_wechat_inline_node(c) for c in node.children)
+    return "".join(
+        _render_wechat_inline_node(c, image_url_mapper=image_url_mapper)
+        for c in node.children
+    )
 
 
-def _render_wechat_inline_html(tag: Tag) -> str:
-    return _clean_wechat_inline_ws("".join(_render_wechat_inline_node(c) for c in tag.children))
+def _render_wechat_inline_html(
+    tag: Tag,
+    image_url_mapper: ImageUrlMapper | None = None,
+) -> str:
+    return _clean_wechat_inline_ws(
+        "".join(
+            _render_wechat_inline_node(c, image_url_mapper=image_url_mapper)
+            for c in tag.children
+        )
+    )
 
 
-def _render_wechat_table(table: Tag) -> str:
+def _render_wechat_table(
+    table: Tag,
+    image_url_mapper: ImageUrlMapper | None = None,
+) -> str:
     rows: list[list[str]] = []
     for tr in table.find_all("tr"):
         cells = [
-            _render_wechat_inline_html(cell).replace("\n", " ").replace("|", "\\|")
+            _render_wechat_inline_html(cell, image_url_mapper=image_url_mapper)
+            .replace("\n", " ")
+            .replace("|", "\\|")
             for cell in tr.find_all(["th", "td"])
         ]
         if cells:
@@ -455,7 +605,11 @@ def _has_wechat_block_descendant(tag: Tag) -> bool:
     return False
 
 
-def _render_wechat_blocks(container: Tag, heading_offset: int = 0) -> list[str]:
+def _render_wechat_blocks(
+    container: Tag,
+    heading_offset: int = 0,
+    image_url_mapper: ImageUrlMapper | None = None,
+) -> list[str]:
     blocks: list[str] = []
     inline_buf: list[str] = []
 
@@ -471,7 +625,7 @@ def _render_wechat_blocks(container: Tag, heading_offset: int = 0) -> list[str]:
         if isinstance(child, Comment):
             continue
         if isinstance(child, NavigableString):
-            inline_buf.append(_render_wechat_inline_node(child))
+            inline_buf.append(_render_wechat_inline_node(child, image_url_mapper=image_url_mapper))
             continue
         if not isinstance(child, Tag):
             continue
@@ -490,7 +644,11 @@ def _render_wechat_blocks(container: Tag, heading_offset: int = 0) -> list[str]:
             continue
         if name in {"h1", "h2", "h3", "h4", "h5", "h6"}:
             _flush_inline()
-            text = _render_wechat_inline_html(child).replace("\n", " ").strip()
+            text = (
+                _render_wechat_inline_html(child, image_url_mapper=image_url_mapper)
+                .replace("\n", " ")
+                .strip()
+            )
             if text:
                 level = min(6, int(name[1]) + heading_offset)
                 blocks.append(f"{'#' * level} {text}")
@@ -501,8 +659,14 @@ def _render_wechat_blocks(container: Tag, heading_offset: int = 0) -> list[str]:
             continue
         if name == "blockquote":
             _flush_inline()
-            inner_blocks = _render_wechat_blocks(child, heading_offset=heading_offset)
-            raw_quote = "\n\n".join(inner_blocks).strip() or _render_wechat_inline_html(child)
+            inner_blocks = _render_wechat_blocks(
+                child,
+                heading_offset=heading_offset,
+                image_url_mapper=image_url_mapper,
+            )
+            raw_quote = "\n\n".join(inner_blocks).strip() or _render_wechat_inline_html(
+                child, image_url_mapper=image_url_mapper
+            )
             if raw_quote:
                 quoted = "\n".join(
                     f"> {line}" if line.strip() else ">" for line in raw_quote.splitlines()
@@ -513,7 +677,11 @@ def _render_wechat_blocks(container: Tag, heading_offset: int = 0) -> list[str]:
             _flush_inline()
             items: list[str] = []
             for idx, li in enumerate(child.find_all("li", recursive=False), start=1):
-                item_text = _render_wechat_inline_html(li).replace("\n", " ").strip()
+                item_text = (
+                    _render_wechat_inline_html(li, image_url_mapper=image_url_mapper)
+                    .replace("\n", " ")
+                    .strip()
+                )
                 if not item_text:
                     continue
                 prefix = f"{idx}." if name == "ol" else "-"
@@ -523,19 +691,19 @@ def _render_wechat_blocks(container: Tag, heading_offset: int = 0) -> list[str]:
             continue
         if name == "table":
             _flush_inline()
-            table_md = _render_wechat_table(child)
+            table_md = _render_wechat_table(child, image_url_mapper=image_url_mapper)
             if table_md:
                 blocks.append(table_md)
             continue
         if name == "p":
             _flush_inline()
-            text = _render_wechat_inline_html(child)
+            text = _render_wechat_inline_html(child, image_url_mapper=image_url_mapper)
             if text:
                 blocks.append(text)
             continue
         if name == "img":
             _flush_inline()
-            src = _extract_wechat_img_src(child)
+            src = _extract_wechat_img_src(child, image_url_mapper=image_url_mapper)
             if src:
                 alt = _clean_wechat_md_alt(child.get("alt"))
                 blocks.append(f"![{alt}]({_escape_wechat_md_url(src)})")
@@ -543,13 +711,19 @@ def _render_wechat_blocks(container: Tag, heading_offset: int = 0) -> list[str]:
         if name in _WECHAT_BLOCK_TAGS or (name == "span" and _has_wechat_block_descendant(child)):
             _flush_inline()
             if _has_wechat_block_descendant(child):
-                blocks.extend(_render_wechat_blocks(child, heading_offset=heading_offset))
+                blocks.extend(
+                    _render_wechat_blocks(
+                        child,
+                        heading_offset=heading_offset,
+                        image_url_mapper=image_url_mapper,
+                    )
+                )
             else:
-                text = _render_wechat_inline_html(child)
+                text = _render_wechat_inline_html(child, image_url_mapper=image_url_mapper)
                 if text:
                     blocks.append(text)
             continue
-        inline_buf.append(_render_wechat_inline_node(child))
+        inline_buf.append(_render_wechat_inline_node(child, image_url_mapper=image_url_mapper))
 
     _flush_inline()
     return blocks
@@ -574,6 +748,7 @@ def _extract_wechat_article_from_html(
     final_url: str,
     canonical_url: str,
     diag: dict[str, Any] | None = None,
+    image_url_mapper: ImageUrlMapper | None = None,
 ) -> tuple[str, str, dict[str, Any]] | None:
     """Parse a WeChat Official Account HTML page into (title, canonical_md, metadata)."""
     soup = BeautifulSoup(html_text, "html.parser")
@@ -595,6 +770,8 @@ def _extract_wechat_article_from_html(
         )
         for marker in _WECHAT_DELETED_TEXT_MARKERS:
             if marker in body_text:
+                if diag is not None:
+                    diag["reason"] = "deleted"
                 raise UrlFetchError(f"该微信公众号文章无法读取：{marker}。")
         lowered_final = (final_url or "").lower()
         if any(marker in lowered_final for marker in _WECHAT_VERIFY_URL_MARKERS):
@@ -713,11 +890,19 @@ def _extract_wechat_article_from_html(
     blocks: list[str] = []
     if content_el is not None:
         heading_offset = 1 if content_el.find("h1") is not None else 0
-        blocks = _render_wechat_blocks(content_el, heading_offset=heading_offset)
+        blocks = _render_wechat_blocks(
+            content_el,
+            heading_offset=heading_offset,
+            image_url_mapper=image_url_mapper,
+        )
 
     if not blocks:
         if image_desc_el is not None:
-            desc_blocks = _render_wechat_blocks(image_desc_el, heading_offset=0)
+            desc_blocks = _render_wechat_blocks(
+                image_desc_el,
+                heading_offset=0,
+                image_url_mapper=image_url_mapper,
+            )
             blocks.extend(desc_blocks)
         if not blocks and description:
             blocks.append(description)
@@ -725,7 +910,8 @@ def _extract_wechat_article_from_html(
         if og_image is not None and og_image.get("content"):
             img_url = _normalize_wechat_img_url(str(og_image["content"]))
             if img_url:
-                blocks.append(f"![cover]({_escape_wechat_md_url(img_url)})")
+                resolved_cover = _resolve_mapped_image_url(img_url, image_url_mapper)
+                blocks.append(f"![cover]({_escape_wechat_md_url(resolved_cover)})")
 
     body_md = "\n\n".join(blocks).strip()
     if not body_md:
@@ -757,6 +943,14 @@ def _extract_wechat_article_from_html(
         ensure_heading=True,
     )
     return resolved_title, md, merged_meta
+
+
+# 公开导出别名，供客户端打包入库路由复用纯解析内核。
+clean_url = _clean_url
+parse_wechat_article_url = _parse_wechat_article_url
+parse_x_status_url = _parse_x_status_url
+is_x_article_url = _is_x_article_url
+extract_wechat_article_from_html = _extract_wechat_article_from_html
 
 
 def _normalize_entity_map(raw_map: Any) -> dict[str, dict[str, Any]]:
@@ -880,39 +1074,225 @@ def _apply_draftjs_formatting(
     return out
 
 
-def _format_photo_block(photo: dict[str, Any]) -> str | None:
-    url = safe_http_url(photo.get("url"))
+def _extract_media_url(obj: Any) -> str:
+    if not isinstance(obj, dict):
+        return ""
+    media_info = obj.get("media_info") if isinstance(obj.get("media_info"), dict) else {}
+    for candidate in (
+        media_info.get("original_img_url"),
+        media_info.get("url"),
+        obj.get("original_img_url"),
+        obj.get("url"),
+        obj.get("media_url_https"),
+        obj.get("media_url"),
+        obj.get("src"),
+    ):
+        url = safe_http_url(candidate)
+        if url:
+            return url
+    return ""
+
+
+def _format_photo_block(
+    photo: dict[str, Any],
+    *,
+    image_url_mapper: ImageUrlMapper | None = None,
+) -> str | None:
+    url = _extract_media_url(photo)
     if not url:
         return None
+    resolved = _resolve_mapped_image_url(url, image_url_mapper)
     raw_alt = str(photo.get("altText") or photo.get("alt") or "").strip()
     alt = re.sub(r"\s+", " ", raw_alt).replace("[", "").replace("]", "") or "image"
-    safe_target = url.replace("(", "%28").replace(")", "%29")
+    safe_target = _escape_wechat_md_url(resolved)
     return f"![{alt}]({safe_target})"
 
 
-def _extract_x_article_markdown(tweet: dict[str, Any]) -> tuple[str, str] | None:
+def _build_x_media_entities_map(article: dict[str, Any]) -> dict[str, tuple[str, str]]:
+    """索引 X Article 的 media_entities 列表或字典为 media_id -> (url, alt)。"""
+    media_map: dict[str, tuple[str, str]] = {}
+    raw_entities = article.get("media_entities")
+    if isinstance(raw_entities, list):
+        for entry in raw_entities:
+            if not isinstance(entry, dict):
+                continue
+            mid = str(entry.get("media_id") or entry.get("id") or "").strip()
+            url = _extract_media_url(entry)
+            alt = str(
+                entry.get("altText")
+                or entry.get("alt")
+                or (
+                    entry.get("media_info", {}).get("alt_text")
+                    if isinstance(entry.get("media_info"), dict)
+                    else ""
+                )
+                or ""
+            ).strip()
+            if mid and url:
+                media_map[mid] = (url, alt)
+    elif isinstance(raw_entities, dict):
+        for key, entry in raw_entities.items():
+            if not isinstance(entry, dict):
+                continue
+            mid = str(entry.get("media_id") or entry.get("id") or key or "").strip()
+            url = _extract_media_url(entry)
+            alt = str(entry.get("altText") or entry.get("alt") or "").strip()
+            if mid and url:
+                media_map[mid] = (url, alt)
+    return media_map
+
+
+def _render_x_atomic_block(
+    block: dict[str, Any],
+    entity_map: dict[str, dict[str, Any]],
+    media_entities: dict[str, tuple[str, str]],
+    *,
+    image_url_mapper: ImageUrlMapper | None = None,
+) -> list[str]:
+    """解析 Draft.js atomic 块中的图片、富文本代码块、分割线与嵌入推文。"""
+    raw_ranges = block.get("entityRanges")
+    if not isinstance(raw_ranges, list):
+        return []
+    out: list[str] = []
+    for er in raw_ranges:
+        if not isinstance(er, dict) or er.get("key") is None:
+            continue
+        entity = entity_map.get(str(er["key"]))
+        if not isinstance(entity, dict):
+            continue
+        etype = str(entity.get("type") or "").strip().upper()
+        data = entity.get("data") if isinstance(entity.get("data"), dict) else {}
+
+        if etype in {"MEDIA", "IMAGE"}:
+            rendered_media = False
+            media_items = data.get("mediaItems")
+            if isinstance(media_items, list):
+                for mi in media_items:
+                    if not isinstance(mi, dict):
+                        continue
+                    mid = str(mi.get("mediaId") or mi.get("media_id") or mi.get("id") or "").strip()
+                    direct_url = _extract_media_url(mi)
+                    if mid and mid in media_entities:
+                        url, ent_alt = media_entities[mid]
+                        alt = str(mi.get("altText") or mi.get("alt") or ent_alt or "").strip()
+                    elif direct_url:
+                        url = direct_url
+                        alt = str(mi.get("altText") or mi.get("alt") or "").strip()
+                    else:
+                        continue
+                    photo_md = _format_photo_block(
+                        {"url": url, "altText": alt},
+                        image_url_mapper=image_url_mapper,
+                    )
+                    if photo_md:
+                        out.append(photo_md)
+                        rendered_media = True
+            if not rendered_media:
+                mid = str(data.get("mediaId") or data.get("media_id") or "").strip()
+                if mid and mid in media_entities:
+                    url, ent_alt = media_entities[mid]
+                    photo_md = _format_photo_block(
+                        {"url": url, "altText": data.get("altText") or data.get("alt") or ent_alt},
+                        image_url_mapper=image_url_mapper,
+                    )
+                    if photo_md:
+                        out.append(photo_md)
+                        rendered_media = True
+            if not rendered_media:
+                photo_md = _format_photo_block(data, image_url_mapper=image_url_mapper)
+                if photo_md:
+                    out.append(photo_md)
+        elif etype == "MARKDOWN":
+            raw_md = str(
+                data.get("markdown") or data.get("content") or data.get("text") or ""
+            )
+            cleaned_md = strip_invisible_and_normalize_newlines(raw_md).strip()
+            if cleaned_md:
+                out.append(cleaned_md)
+        elif etype == "DIVIDER":
+            out.append("---")
+        elif etype in {"TWEET", "EMBEDDED_POST"}:
+            tweet_url = safe_http_url(data.get("url"))
+            if not tweet_url:
+                tid = str(data.get("tweetId") or data.get("tweet_id") or data.get("id") or "")
+                tid = tid.strip()
+                if tid.isdigit():
+                    tweet_url = f"https://x.com/i/web/status/{tid}"
+            if tweet_url:
+                safe_target = _escape_wechat_md_url(canonicalize_x_url(tweet_url))
+                out.append(f"> [{safe_target}]({safe_target})")
+    return out
+
+
+def _join_x_article_blocks(entries: list[tuple[str, str]]) -> str:
+    """将 X Article 块序列连接为规范 Markdown，使相邻列表项保持紧凑。"""
+    if not entries:
+        return ""
+    parts: list[str] = [entries[0][1]]
+    prev_kind = entries[0][0]
+    for kind, text in entries[1:]:
+        sep = "\n" if kind == "list" and prev_kind == "list" else "\n\n"
+        parts.append(f"{sep}{text}")
+        prev_kind = kind
+    return "".join(parts)
+
+
+def _extract_x_article_markdown(
+    tweet: dict[str, Any],
+    *,
+    image_url_mapper: ImageUrlMapper | None = None,
+) -> tuple[str, str] | None:
     """Extract (title, body_md) from an FxTwitter tweet.article object if present."""
     article = tweet.get("article")
     if not isinstance(article, dict):
         return None
     art_title = strip_invisible_and_normalize_newlines(str(article.get("title") or "")).strip()
-    body_parts: list[str] = []
+    entries: list[tuple[str, str]] = []
+
+    cover_url = _extract_media_url(article.get("cover_media"))
+    if cover_url:
+        cover_md = _format_photo_block(
+            {"url": cover_url, "altText": "cover"},
+            image_url_mapper=image_url_mapper,
+        )
+        if cover_md:
+            entries.append(("block", cover_md))
+
+    media_entities = _build_x_media_entities_map(article)
     content = article.get("content")
+    if not (isinstance(content, dict) and isinstance(content.get("blocks"), list)):
+        alt_content = article.get("content_state")
+        if isinstance(alt_content, dict):
+            content = alt_content
     entity_map = _normalize_entity_map(
         content.get("entityMap") if isinstance(content, dict) else None
     )
+
+    ordered_counters: dict[int, int] = {}
     if isinstance(content, dict) and isinstance(content.get("blocks"), list):
         for block in content["blocks"]:
             if not isinstance(block, dict):
                 continue
             btype = str(block.get("type") or "").lower()
             raw_text = str(block.get("text") or "")
+            if btype != "ordered-list-item":
+                ordered_counters.clear()
+
+            if btype == "atomic":
+                for atomic_md in _render_x_atomic_block(
+                    block,
+                    entity_map,
+                    media_entities,
+                    image_url_mapper=image_url_mapper,
+                ):
+                    entries.append(("block", atomic_md))
+                continue
             if btype == "code-block":
                 cleaned_code = raw_text.replace("\r\n", "\n").replace("\r", "\n")
                 if cleaned_code.strip():
-                    body_parts.append(_format_code_block(cleaned_code))
+                    entries.append(("block", _format_code_block(cleaned_code)))
                 continue
-            if not raw_text.strip() or btype == "atomic":
+            if not raw_text.strip():
                 continue
             formatted = strip_invisible_and_normalize_newlines(
                 _apply_draftjs_formatting(raw_text, block, entity_map)
@@ -920,36 +1300,50 @@ def _extract_x_article_markdown(tweet: dict[str, Any]) -> tuple[str, str] | None
             if not formatted:
                 continue
             if btype in {"header-one", "header"}:
-                body_parts.append(f"## {formatted}")
+                entries.append(("block", f"## {formatted}"))
             elif btype in {"header-two", "sub-header"}:
-                body_parts.append(f"### {formatted}")
+                entries.append(("block", f"### {formatted}"))
             elif btype == "header-three":
-                body_parts.append(f"#### {formatted}")
+                entries.append(("block", f"#### {formatted}"))
             elif btype == "header-four":
-                body_parts.append(f"##### {formatted}")
+                entries.append(("block", f"##### {formatted}"))
+            elif btype in {"header-five", "header-six"}:
+                entries.append(("block", f"###### {formatted}"))
             elif btype == "blockquote":
                 quoted = "\n".join(
                     f"> {line}" if line.strip() else ">" for line in formatted.splitlines()
                 )
-                body_parts.append(quoted)
+                entries.append(("block", quoted))
             elif btype == "unordered-list-item":
-                body_parts.append(f"- {formatted}")
+                raw_depth = block.get("depth")
+                depth = max(0, min(6, raw_depth)) if isinstance(raw_depth, int) else 0
+                entries.append(("list", f"{'  ' * depth}- {formatted}"))
             elif btype == "ordered-list-item":
-                body_parts.append(f"1. {formatted}")
+                raw_depth = block.get("depth")
+                depth = max(0, min(6, raw_depth)) if isinstance(raw_depth, int) else 0
+                for existing_depth in [d for d in ordered_counters if d > depth]:
+                    del ordered_counters[existing_depth]
+                next_num = ordered_counters.get(depth, 0) + 1
+                ordered_counters[depth] = next_num
+                entries.append(("list", f"{'  ' * depth}{next_num}. {formatted}"))
             else:
-                body_parts.append(formatted)
-    if not body_parts:
+                entries.append(("block", formatted))
+    if not entries:
         preview = strip_invisible_and_normalize_newlines(
             str(article.get("preview_text") or "")
         ).strip()
         if preview:
-            body_parts.append(preview)
-    if not body_parts:
+            entries.append(("block", preview))
+    if not entries:
         return None
-    return art_title, "\n\n".join(body_parts)
+    return art_title, _join_x_article_blocks(entries)
 
 
-def _format_fxtwitter_tweet(tweet: dict[str, Any]) -> tuple[str, str, str, dict[str, Any]] | None:
+def _format_fxtwitter_tweet(
+    tweet: dict[str, Any],
+    *,
+    image_url_mapper: ImageUrlMapper | None = None,
+) -> tuple[str, str, str, dict[str, Any]] | None:
     """Format an FxTwitter tweet dict into (title, body_md, author_label, extra_meta)."""
     author = tweet.get("author") if isinstance(tweet.get("author"), dict) else {}
     author_name = strip_invisible_and_normalize_newlines(str(author.get("name") or "")).strip()
@@ -965,7 +1359,7 @@ def _format_fxtwitter_tweet(tweet: dict[str, Any]) -> tuple[str, str, str, dict[
         str(tweet.get("created_at") or "")
     ).strip()
 
-    article_data = _extract_x_article_markdown(tweet)
+    article_data = _extract_x_article_markdown(tweet, image_url_mapper=image_url_mapper)
     if article_data is not None:
         art_title, art_body = article_data
         title = art_title or f"{author_label} · X Article"
@@ -990,18 +1384,31 @@ def _format_fxtwitter_tweet(tweet: dict[str, Any]) -> tuple[str, str, str, dict[
             str(q_author.get("screen_name") or "")
         ).strip()
         q_text = strip_invisible_and_normalize_newlines(str(quote_obj.get("text") or "")).strip()
+        quote_segments: list[str] = []
         if q_text:
             prefix = f"@{q_handle}: " if q_handle else ""
+            quote_segments.append(f"{prefix}{q_text}")
+        elif q_handle:
+            quote_segments.append(f"@{q_handle}:")
+        q_media = quote_obj.get("media") if isinstance(quote_obj.get("media"), dict) else {}
+        q_photos = q_media.get("photos")
+        if isinstance(q_photos, list):
+            for q_photo in q_photos:
+                if isinstance(q_photo, dict):
+                    q_photo_md = _format_photo_block(q_photo, image_url_mapper=image_url_mapper)
+                    if q_photo_md:
+                        quote_segments.append(q_photo_md)
+        if quote_segments:
+            combined_quote = "\n\n".join(quote_segments)
             quoted_lines = "\n".join(
-                f"> {line}" if line.strip() else ">"
-                for line in f"{prefix}{q_text}".splitlines()
+                f"> {line}" if line.strip() else ">" for line in combined_quote.splitlines()
             )
             parts.append(quoted_lines)
 
     media = tweet.get("media") if isinstance(tweet.get("media"), dict) else {}
     for photo in (media.get("photos") or []) if isinstance(media.get("photos"), list) else []:
         if isinstance(photo, dict):
-            photo_md = _format_photo_block(photo)
+            photo_md = _format_photo_block(photo, image_url_mapper=image_url_mapper)
             if photo_md:
                 parts.append(photo_md)
 
@@ -1014,6 +1421,505 @@ def _format_fxtwitter_tweet(tweet: dict[str, Any]) -> tuple[str, str, str, dict[
     if created_at:
         extra["published_time"] = created_at
     return title, body_md, author_label, extra
+
+
+def _x_tags_for_content_kind(content_kind: str) -> list[str]:
+    return ["x-article"] if content_kind == "x_article" else ["x-post"]
+
+
+def extract_x_payload_to_markdown(
+    payload: dict[str, Any],
+    *,
+    canonical_url: str,
+    image_url_mapper: ImageUrlMapper | None = None,
+    fetcher: str = "x-client-json",
+) -> tuple[str, str, dict[str, Any]] | None:
+    """将 FxTwitter/vxTwitter JSON 载荷纯解析为 (标题, 规范化 Markdown, 元数据)。"""
+    if not isinstance(payload, dict):
+        return None
+
+    # 1. FxTwitter thread[] 结构
+    raw_thread = payload.get("thread")
+    if isinstance(raw_thread, list) and raw_thread:
+        formatted_items = [
+            item
+            for t in raw_thread
+            if isinstance(t, dict)
+            and (item := _format_fxtwitter_tweet(t, image_url_mapper=image_url_mapper)) is not None
+        ]
+        if formatted_items:
+            first_title, _, _, extra = formatted_items[0]
+            bodies = [b for _, b, _, _ in formatted_items]
+            if len(bodies) > 1:
+                extra["content_kind"] = "x_thread"
+                extra["tweet_count"] = len(bodies)
+            content_kind = str(extra.get("content_kind") or "x_post")
+            merged_meta: dict[str, Any] = {
+                "source_url": canonical_url,
+                "fetcher": fetcher,
+                "tags": _x_tags_for_content_kind(content_kind),
+                **extra,
+            }
+            md = normalize_to_markdown(
+                "\n\n---\n\n".join(bodies),
+                title=first_title,
+                fmt="markdown",
+                metadata=merged_meta,
+                ensure_heading=True,
+            )
+            return first_title, md, merged_meta
+
+    # 2. FxTwitter tweet 包裹结构
+    single = payload.get("tweet")
+    if isinstance(single, dict):
+        fmt_single = _format_fxtwitter_tweet(single, image_url_mapper=image_url_mapper)
+        if fmt_single is not None:
+            title, body_md, _, extra = fmt_single
+            content_kind = str(extra.get("content_kind") or "x_post")
+            merged_meta = {
+                "source_url": canonical_url,
+                "fetcher": fetcher,
+                "tags": _x_tags_for_content_kind(content_kind),
+                **extra,
+            }
+            md = normalize_to_markdown(
+                body_md,
+                title=title,
+                fmt="markdown",
+                metadata=merged_meta,
+                ensure_heading=True,
+            )
+            return title, md, merged_meta
+
+    # 3. 直接传入 FxTwitter 单推字典（如包含 article / author / media）
+    if any(k in payload for k in ("article", "author", "media", "quote")):
+        fmt_direct = _format_fxtwitter_tweet(payload, image_url_mapper=image_url_mapper)
+        if fmt_direct is not None:
+            title, body_md, _, extra = fmt_direct
+            content_kind = str(extra.get("content_kind") or "x_post")
+            merged_meta = {
+                "source_url": canonical_url,
+                "fetcher": fetcher,
+                "tags": _x_tags_for_content_kind(content_kind),
+                **extra,
+            }
+            md = normalize_to_markdown(
+                body_md,
+                title=title,
+                fmt="markdown",
+                metadata=merged_meta,
+                ensure_heading=True,
+            )
+            return title, md, merged_meta
+
+    # 4. vxTwitter 单推 JSON 结构
+    vx_text = strip_invisible_and_normalize_newlines(str(payload.get("text") or "")).strip()
+    if vx_text:
+        user_name = strip_invisible_and_normalize_newlines(
+            str(payload.get("user_name") or "")
+        ).strip()
+        screen_name = strip_invisible_and_normalize_newlines(
+            str(payload.get("user_screen_name") or "")
+        ).strip()
+        author_label = (
+            f"{user_name} (@{screen_name})"
+            if user_name and screen_name
+            else (f"@{screen_name}" if screen_name else user_name or "X Author")
+        )
+        vx_parts = [vx_text]
+        media_ext = payload.get("media_extended")
+        if isinstance(media_ext, list):
+            for item in media_ext:
+                if (
+                    isinstance(item, dict)
+                    and str(item.get("type") or "").lower() == "image"
+                ):
+                    photo_md = _format_photo_block(item, image_url_mapper=image_url_mapper)
+                    if photo_md:
+                        vx_parts.append(photo_md)
+        snippet = re.sub(r"\s+", " ", vx_text)[:48].strip()
+        title = f"{author_label}: {snippet}" if snippet else author_label
+        created_at = strip_invisible_and_normalize_newlines(
+            str(payload.get("date") or "")
+        ).strip()
+        extra = {"author": author_label, "content_kind": "x_post"}
+        if created_at:
+            extra["published_time"] = created_at
+        merged_meta = {
+            "source_url": canonical_url,
+            "fetcher": fetcher,
+            "tags": ["x-post"],
+            **extra,
+        }
+        md = normalize_to_markdown(
+            "\n\n".join(vx_parts),
+            title=title,
+            fmt="markdown",
+            metadata=merged_meta,
+            ensure_heading=True,
+        )
+        return title, md, merged_meta
+
+    return None
+
+
+def _is_x_blocked_response(text: str) -> bool:
+    """判断 X / Twitter 的 Jina Reader 返回或页面文本是否为登录墙或错误脏页。"""
+    raw = text or ""
+    lowered = raw.lower()
+    if any(marker in lowered for marker in _X_BLOCKED_URL_MARKERS):
+        return True
+    if any(marker in lowered for marker in _X_BLOCKED_TEXT_MARKERS):
+        return True
+    envelope, body = _parse_jina_envelope(raw)
+    title_l = str(envelope.get("title") or "").strip().lower()
+    stripped_body = body.strip()
+    if title_l in _X_GENERIC_TITLES and len(stripped_body) < 300:
+        return True
+    return len(stripped_body) < 40 and ("x.com" in lowered or "twitter.com" in lowered)
+
+
+def _is_x_noise_img(url: str) -> bool:
+    lowered = (url or "").lower()
+    return any(marker in lowered for marker in _X_NOISE_IMG_MARKERS)
+
+
+def _extract_x_html_img_src(
+    tag: Tag,
+    image_url_mapper: ImageUrlMapper | None = None,
+) -> str:
+    for attr in ("data-src", "src"):
+        resolved = _normalize_wechat_img_url(tag.get(attr))
+        if resolved and not _is_x_noise_img(resolved):
+            return _resolve_mapped_image_url(resolved, image_url_mapper)
+    return ""
+
+
+def _render_x_html_blocks(
+    container: Tag,
+    *,
+    image_url_mapper: ImageUrlMapper | None = None,
+) -> list[str]:
+    """将 X Articles 或推文 DOM 容器转换为规范 Markdown 块列表。"""
+    blocks: list[str] = []
+    inline_buf: list[str] = []
+
+    def _x_mapper(url: str) -> str:
+        if _is_x_noise_img(url):
+            return ""
+        return _resolve_mapped_image_url(url, image_url_mapper)
+
+    def _render_inline(node: Any) -> str:
+        if isinstance(node, Comment):
+            return ""
+        if isinstance(node, NavigableString):
+            text = strip_invisible_and_normalize_newlines(str(node)).replace("\xa0", " ")
+            return re.sub(r"[ \t\n]+", " ", text)
+        if not isinstance(node, Tag):
+            return ""
+        name = node.name.lower()
+        if name in _WECHAT_SKIP_TAGS or _is_wechat_display_none(node):
+            return ""
+        if name == "br":
+            return "\n"
+        if name == "a":
+            label = _clean_wechat_inline_ws("".join(_render_inline(c) for c in node.children))
+            href = safe_http_url(node.get("href"))
+            if href:
+                return f"[{label or href}]({_escape_wechat_md_url(href)})"
+            return label
+        if name == "img":
+            src = _extract_x_html_img_src(node, image_url_mapper=image_url_mapper)
+            if not src:
+                return ""
+            alt = _clean_wechat_md_alt(node.get("alt"))
+            return f"![{alt}]({_escape_wechat_md_url(src)})"
+        if name == "code":
+            code_text = re.sub(r"\s+", " ", node.get_text("")).strip()
+            if not code_text:
+                return ""
+            return f"`` {code_text} ``" if "`" in code_text else f"`{code_text}`"
+        if name in {"strong", "b"}:
+            inner = _clean_wechat_inline_ws("".join(_render_inline(c) for c in node.children))
+            return f"**{inner}**" if inner else ""
+        if name in {"em", "i"}:
+            inner = _clean_wechat_inline_ws("".join(_render_inline(c) for c in node.children))
+            return f"*{inner}*" if inner else ""
+        if name in {"del", "s"}:
+            inner = _clean_wechat_inline_ws("".join(_render_inline(c) for c in node.children))
+            return f"~~{inner}~~" if inner else ""
+        return "".join(_render_inline(c) for c in node.children)
+
+    def _flush_inline() -> None:
+        if not inline_buf:
+            return
+        text = _clean_wechat_inline_ws("".join(inline_buf))
+        inline_buf.clear()
+        if text:
+            blocks.append(text)
+
+    for child in container.children:
+        if isinstance(child, Comment):
+            continue
+        if isinstance(child, NavigableString):
+            inline_buf.append(_render_inline(child))
+            continue
+        if not isinstance(child, Tag):
+            continue
+        name = child.name.lower()
+        if name in _WECHAT_SKIP_TAGS or _is_wechat_display_none(child):
+            continue
+        if name == "pre":
+            _flush_inline()
+            code_md = _render_wechat_code_block(child)
+            if code_md:
+                blocks.append(code_md)
+            continue
+        if name in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            _flush_inline()
+            text = _clean_wechat_inline_ws(
+                "".join(_render_inline(c) for c in child.children)
+            ).replace("\n", " ").strip()
+            if text:
+                level = min(6, max(2, int(name[1])))
+                blocks.append(f"{'#' * level} {text}")
+            continue
+        if name == "hr":
+            _flush_inline()
+            blocks.append("---")
+            continue
+        if name == "blockquote":
+            _flush_inline()
+            inner_blocks = _render_x_html_blocks(child, image_url_mapper=image_url_mapper)
+            raw_quote = "\n\n".join(inner_blocks).strip()
+            if raw_quote:
+                quoted = "\n".join(
+                    f"> {line}" if line.strip() else ">" for line in raw_quote.splitlines()
+                )
+                blocks.append(quoted)
+            continue
+        if name in {"ul", "ol"}:
+            _flush_inline()
+            items: list[str] = []
+            for idx, li in enumerate(child.find_all("li", recursive=False), start=1):
+                item_text = _clean_wechat_inline_ws(
+                    "".join(_render_inline(c) for c in li.children)
+                ).replace("\n", " ").strip()
+                if item_text:
+                    prefix = f"{idx}." if name == "ol" else "-"
+                    items.append(f"{prefix} {item_text}")
+            if items:
+                blocks.append("\n".join(items))
+            continue
+        if name == "table":
+            _flush_inline()
+            table_md = _render_wechat_table(child, image_url_mapper=_x_mapper)
+            if table_md:
+                blocks.append(table_md)
+            continue
+        if name == "img":
+            _flush_inline()
+            src = _extract_x_html_img_src(child, image_url_mapper=image_url_mapper)
+            if src:
+                alt = _clean_wechat_md_alt(child.get("alt"))
+                blocks.append(f"![{alt}]({_escape_wechat_md_url(src)})")
+            continue
+        if name == "p":
+            _flush_inline()
+            text = _clean_wechat_inline_ws("".join(_render_inline(c) for c in child.children))
+            if text:
+                blocks.append(text)
+            continue
+        if name in _WECHAT_BLOCK_TAGS:
+            _flush_inline()
+            if _has_wechat_block_descendant(child):
+                blocks.extend(_render_x_html_blocks(child, image_url_mapper=image_url_mapper))
+            else:
+                text = _clean_wechat_inline_ws("".join(_render_inline(c) for c in child.children))
+                if text:
+                    blocks.append(text)
+            continue
+        inline_buf.append(_render_inline(child))
+
+    _flush_inline()
+    return blocks
+
+
+def extract_x_article_from_html(
+    html_text: str,
+    *,
+    final_url: str,
+    canonical_url: str,
+    diag: dict[str, Any] | None = None,
+    image_url_mapper: ImageUrlMapper | None = None,
+) -> tuple[str, str, dict[str, Any]] | None:
+    """解析移动端受控网页视图抽取的 X / X Articles 完整页面 DOM，并严格拦截登录墙。"""
+    lowered_final = (final_url or "").lower()
+    if any(marker in lowered_final for marker in _X_BLOCKED_URL_MARKERS):
+        if diag is not None:
+            diag["reason"] = "x_login_wall"
+        return None
+
+    soup = BeautifulSoup(html_text or "", "html.parser")
+    if soup.select_one('input[autocomplete="username"], form[action*="login"]'):
+        article_probe = soup.select_one(
+            '[data-testid="twitterArticleReadView"], [data-testid="longformRichTextComponent"]'
+        )
+        if article_probe is None:
+            if diag is not None:
+                diag["reason"] = "x_login_wall"
+            return None
+
+    article_root = soup.select_one(
+        '[data-testid="twitterArticleReadView"], [data-testid="longformRichTextComponent"]'
+    )
+    tweet_nodes = soup.select('article[data-testid="tweet"]')
+    is_article_view = article_root is not None or _is_x_article_url(canonical_url)
+
+    container: Tag | None = None
+    content_kind = "x_post"
+    if article_root is not None:
+        rich_body = article_root.select_one('[data-testid="longformRichTextComponent"]')
+        container = rich_body if rich_body is not None else article_root
+        content_kind = "x_article"
+    elif tweet_nodes:
+        container = tweet_nodes[0]
+        content_kind = "x_article" if is_article_view else "x_post"
+    else:
+        container = soup.select_one("main article") or soup.select_one("article")
+        if container is not None and is_article_view:
+            content_kind = "x_article"
+
+    if container is None:
+        body_text = (
+            soup.body.get_text(" ", strip=True) if soup.body else soup.get_text(" ", strip=True)
+        )
+        if diag is not None:
+            diag["reason"] = (
+                "x_login_wall"
+                if any(marker in body_text.lower() for marker in _X_BLOCKED_TEXT_MARKERS)
+                else "missing_content"
+            )
+            diag["page_title"] = (
+                soup.title.string.strip()[:120] if soup.title and soup.title.string else ""
+            )
+            diag["body_snippet"] = re.sub(r"\s+", " ", body_text)[:160]
+        return None
+
+    # 提取标题、作者、发布时间与封面图（在清理噪声节点前读取元信息）。
+    title = ""
+    title_el = soup.select_one('[data-testid="twitterArticleTitle"]') or container.find("h1")
+    if title_el is not None:
+        title = strip_invisible_and_normalize_newlines(title_el.get_text(" ", strip=True)).strip()
+        if title_el.parent is not None and title_el.name.lower() == "h1":
+            title_el.decompose()
+    if not title or title.lower() in _X_GENERIC_TITLES:
+        og_title = soup.select_one('meta[property="og:title"]')
+        if og_title is not None and og_title.get("content"):
+            cand = strip_invisible_and_normalize_newlines(str(og_title["content"])).strip()
+            cand = re.sub(r"\s*/\s*(?:X|Twitter)\s*$", "", cand).strip()
+            if cand and cand.lower() not in _X_GENERIC_TITLES:
+                title = cand
+    if (not title or title.lower() in _X_GENERIC_TITLES) and soup.title and soup.title.string:
+        cand = strip_invisible_and_normalize_newlines(soup.title.string).strip()
+        cand = re.sub(r"\s*/\s*(?:X|Twitter)\s*$", "", cand).strip()
+        if cand and cand.lower() not in _X_GENERIC_TITLES:
+            title = cand
+
+    author_label = ""
+    user_name_el = soup.select_one('[data-testid="User-Name"]')
+    if user_name_el is not None:
+        author_label = strip_invisible_and_normalize_newlines(
+            re.sub(r"\s+", " ", user_name_el.get_text(" ", strip=True))
+        ).strip()
+    if not author_label:
+        meta_author = soup.select_one('meta[name="author"]')
+        if meta_author is not None and meta_author.get("content"):
+            author_label = strip_invisible_and_normalize_newlines(
+                str(meta_author["content"])
+            ).strip()
+    if not author_label:
+        status_info = _parse_x_status_url(canonical_url)
+        if status_info and status_info[0] != "i":
+            author_label = f"@{status_info[0]}"
+
+    published_time = ""
+    time_el = container.find("time") or soup.find("time")
+    if time_el is not None and time_el.get("datetime"):
+        published_time = strip_invisible_and_normalize_newlines(str(time_el["datetime"])).strip()
+    if not published_time:
+        meta_pub = soup.select_one('meta[property="article:published_time"]')
+        if meta_pub is not None and meta_pub.get("content"):
+            published_time = strip_invisible_and_normalize_newlines(
+                str(meta_pub["content"])
+            ).strip()
+
+    cover_md = ""
+    cover_img = soup.select_one('[data-testid="twitterArticleCoverImage"] img')
+    if cover_img is not None:
+        cover_src = _extract_x_html_img_src(cover_img, image_url_mapper=image_url_mapper)
+        if cover_src:
+            cover_md = f"![cover]({_escape_wechat_md_url(cover_src)})"
+    if not cover_md:
+        og_img = soup.select_one('meta[property="og:image"]')
+        if og_img is not None and og_img.get("content"):
+            raw_og = _normalize_wechat_img_url(str(og_img["content"]))
+            if raw_og and not _is_x_noise_img(raw_og):
+                mapped_og = _resolve_mapped_image_url(raw_og, image_url_mapper)
+                cover_md = f"![cover]({_escape_wechat_md_url(mapped_og)})"
+
+    # 清除页面交互按钮、操作栏等噪声节点，避免污染正文 Markdown。
+    for selector in _X_HTML_NOISE_SELECTORS:
+        for noise in container.select(selector):
+            noise.decompose()
+
+    if len(tweet_nodes) > 1 and article_root is None:
+        content_kind = "x_thread"
+        thread_parts: list[str] = []
+        for idx, tnode in enumerate(tweet_nodes):
+            if idx > 0:
+                for selector in _X_HTML_NOISE_SELECTORS:
+                    for noise in tnode.select(selector):
+                        noise.decompose()
+            part_blocks = _render_x_html_blocks(tnode, image_url_mapper=image_url_mapper)
+            if part_blocks:
+                thread_parts.append("\n\n".join(part_blocks))
+        body_md = "\n\n---\n\n".join(thread_parts).strip()
+    else:
+        body_blocks = _render_x_html_blocks(container, image_url_mapper=image_url_mapper)
+        if cover_md and not any(cover_md in blk for blk in body_blocks[:2]):
+            body_blocks.insert(0, cover_md)
+        body_md = "\n\n".join(body_blocks).strip()
+
+    if not body_md or any(marker in body_md.lower() for marker in _X_BLOCKED_TEXT_MARKERS):
+        if diag is not None:
+            diag["reason"] = "x_login_wall"
+        return None
+
+    resolved_canonical = canonicalize_x_url(canonical_url)
+    resolved_title = title or (f"{author_label} · X Article" if author_label else "X 文章")
+    merged_meta: dict[str, Any] = {
+        "source_url": resolved_canonical,
+        "fetcher": "x-client-html",
+        "content_kind": content_kind,
+        "tags": _x_tags_for_content_kind(content_kind),
+    }
+    if author_label:
+        merged_meta["author"] = author_label
+    if published_time:
+        merged_meta["published_time"] = published_time
+
+    md = normalize_to_markdown(
+        body_md,
+        title=resolved_title,
+        fmt="markdown",
+        metadata=merged_meta,
+        ensure_heading=True,
+    )
+    return resolved_title, md, merged_meta
+
+
+_extract_x_article_from_html = extract_x_article_from_html
 
 
 def _parse_jina_envelope(raw_text: str) -> tuple[dict[str, str], str]:
@@ -1111,127 +2017,44 @@ class JinaReaderClient:
                 client, f"https://api.fxtwitter.com/2/thread/{status_id}"
             )
             if thread_data:
-                raw_thread = thread_data.get("thread")
-                if isinstance(raw_thread, list) and raw_thread:
-                    formatted_items = [
-                        item
-                        for t in raw_thread
-                        if isinstance(t, dict) and (item := _format_fxtwitter_tweet(t)) is not None
-                    ]
-                    if formatted_items:
-                        first_title, _, author_label, extra = formatted_items[0]
-                        bodies = [b for _, b, _, _ in formatted_items]
-                        if len(bodies) > 1:
-                            extra["content_kind"] = "x_thread"
-                            extra["tweet_count"] = len(bodies)
-                        merged_meta: dict[str, Any] = {
-                            "source_url": canonical_url,
-                            "fetcher": "fxtwitter-thread",
-                            "tags": ["x-post"],
-                            **extra,
-                        }
-                        body_md = "\n\n---\n\n".join(bodies)
-                        md = normalize_to_markdown(
-                            body_md,
-                            title=first_title,
-                            fmt="markdown",
-                            metadata=merged_meta,
-                            ensure_heading=True,
-                        )
-                        return first_title, md, merged_meta
-                single = thread_data.get("tweet")
-                if isinstance(single, dict):
-                    fmt_single = _format_fxtwitter_tweet(single)
-                    if fmt_single is not None:
-                        title, body_md, _, extra = fmt_single
-                        merged_meta = {
-                            "source_url": canonical_url,
-                            "fetcher": "fxtwitter-status",
-                            "tags": ["x-post"],
-                            **extra,
-                        }
-                        md = normalize_to_markdown(
-                            body_md,
-                            title=title,
-                            fmt="markdown",
-                            metadata=merged_meta,
-                            ensure_heading=True,
-                        )
-                        return title, md, merged_meta
+                fetcher_name = (
+                    "fxtwitter-thread"
+                    if isinstance(thread_data.get("thread"), list) and thread_data.get("thread")
+                    else "fxtwitter-status"
+                )
+                extracted = extract_x_payload_to_markdown(
+                    thread_data,
+                    canonical_url=canonical_url,
+                    fetcher=fetcher_name,
+                )
+                if extracted is not None:
+                    return extracted
 
             # 2. FxTwitter legacy /{handle}/status/{id}
             fx_data = self._get_json(
                 client, f"https://api.fxtwitter.com/{handle}/status/{status_id}"
             )
             if fx_data and isinstance(fx_data.get("tweet"), dict):
-                fmt_fx = _format_fxtwitter_tweet(fx_data["tweet"])
-                if fmt_fx is not None:
-                    title, body_md, _, extra = fmt_fx
-                    merged_meta = {
-                        "source_url": canonical_url,
-                        "fetcher": "fxtwitter-status",
-                        "tags": ["x-post"],
-                        **extra,
-                    }
-                    md = normalize_to_markdown(
-                        body_md,
-                        title=title,
-                        fmt="markdown",
-                        metadata=merged_meta,
-                        ensure_heading=True,
-                    )
-                    return title, md, merged_meta
+                extracted = extract_x_payload_to_markdown(
+                    fx_data,
+                    canonical_url=canonical_url,
+                    fetcher="fxtwitter-status",
+                )
+                if extracted is not None:
+                    return extracted
 
             # 3. vxTwitter fallback
             vx_data = self._get_json(
                 client, f"https://api.vxtwitter.com/{handle}/status/{status_id}"
             )
-            if vx_data and str(vx_data.get("text") or "").strip():
-                text = strip_invisible_and_normalize_newlines(str(vx_data["text"])).strip()
-                user_name = strip_invisible_and_normalize_newlines(
-                    str(vx_data.get("user_name") or "")
-                ).strip()
-                screen_name = strip_invisible_and_normalize_newlines(
-                    str(vx_data.get("user_screen_name") or "")
-                ).strip()
-                author_label = (
-                    f"{user_name} (@{screen_name})"
-                    if user_name and screen_name
-                    else (f"@{screen_name}" if screen_name else user_name or "X Author")
+            if vx_data:
+                extracted = extract_x_payload_to_markdown(
+                    vx_data,
+                    canonical_url=canonical_url,
+                    fetcher="vxtwitter",
                 )
-                vx_parts = [text]
-                media_ext = vx_data.get("media_extended")
-                if isinstance(media_ext, list):
-                    for item in media_ext:
-                        if (
-                            isinstance(item, dict)
-                            and str(item.get("type") or "").lower() == "image"
-                        ):
-                            photo_md = _format_photo_block(item)
-                            if photo_md:
-                                vx_parts.append(photo_md)
-                snippet = re.sub(r"\s+", " ", text)[:48].strip()
-                title = f"{author_label}: {snippet}" if snippet else author_label
-                created_at = strip_invisible_and_normalize_newlines(
-                    str(vx_data.get("date") or "")
-                ).strip()
-                extra = {"author": author_label, "content_kind": "x_post"}
-                if created_at:
-                    extra["published_time"] = created_at
-                merged_meta = {
-                    "source_url": canonical_url,
-                    "fetcher": "vxtwitter",
-                    "tags": ["x-post"],
-                    **extra,
-                }
-                md = normalize_to_markdown(
-                    "\n\n".join(vx_parts),
-                    title=title,
-                    fmt="markdown",
-                    metadata=merged_meta,
-                    ensure_heading=True,
-                )
-                return title, md, merged_meta
+                if extracted is not None:
+                    return extracted
 
             # 4. Official Twitter oEmbed fallback
             encoded_url = quote(canonical_url, safe="")
@@ -1491,6 +2314,14 @@ class JinaReaderClient:
             raise UrlFetchError(
                 f"Failed to fetch {cleaned_url} via Jina Reader: {exc}"
             ) from exc
+
+        if (x_info is not None or _is_x_article_url(cleaned_url)) and _is_x_blocked_response(
+            response_text
+        ):
+            raise UrlFetchError(
+                "无法免登录读取该 X 链接（页面返回登录墙或错误提示）。"
+                "请在 X App 中全选复制正文后，直接分享或粘贴文本收录到 doc-tor。"
+            )
 
         if wx_info is not None and _is_wechat_blocked_response(response_text):
             logger.warning(
