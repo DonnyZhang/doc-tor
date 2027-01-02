@@ -9,6 +9,7 @@ import GlobalSearchDrawer from "@/components/layout/GlobalSearchDrawer.vue";
 import FluentButton from "@/components/ui/FluentButton.vue";
 import FluentToastHost from "@/components/ui/FluentToastHost.vue";
 import { useI18n } from "@/composables/useI18n";
+import { useShareIngest } from "@/composables/useShareIngest";
 import { useAppStore } from "@/stores/app";
 import { useAuthStore } from "@/stores/auth";
 import { useConversationsStore } from "@/stores/conversations";
@@ -16,10 +17,15 @@ import { useDocumentsStore } from "@/stores/documents";
 import { useDriveStore } from "@/stores/drive";
 import { useOntologyStore } from "@/stores/ontology";
 import { useWikiStore } from "@/stores/wiki";
+import { hasConfiguredCloudApiBaseUrl } from "@/tauri/config";
+import { getCloudServiceUnconfiguredMessage } from "@/tauri/messages";
+import { isTauriRuntime } from "@/utils/runtime";
 
 const route = useRoute();
 const router = useRouter();
 const { pick, t } = useI18n();
+const inTauri = isTauriRuntime();
+const cloudApiConfigured = ref(hasConfiguredCloudApiBaseUrl());
 
 const appStore = useAppStore();
 const authStore = useAuthStore();
@@ -28,6 +34,7 @@ const driveStore = useDriveStore();
 const ontologyStore = useOntologyStore();
 const wikiStore = useWikiStore();
 const convStore = useConversationsStore();
+const { consumeNativePendingShare } = useShareIngest();
 
 const searchOpen = ref(false);
 const ingestOpen = ref(false);
@@ -140,10 +147,19 @@ function syncMobileViewport(evt?: MediaQueryListEvent) {
 }
 
 async function refreshDriveWorkspace() {
-  if (authStore.authReady && authStore.isDriveStorageActive) {
-    await driveStore.ensureBoundFolderWatch(authStore);
+  if (inTauri && !hasConfiguredCloudApiBaseUrl()) {
+    cloudApiConfigured.value = false;
+    return;
   }
-  await Promise.all([
+  cloudApiConfigured.value = hasConfiguredCloudApiBaseUrl();
+  if (authStore.authReady && authStore.isDriveStorageActive) {
+    try {
+      await driveStore.ensureBoundFolderWatch(authStore);
+    } catch {
+      // 忽略启动期目录自动恢复异常，避免影响主界面可用性
+    }
+  }
+  await Promise.allSettled([
     driveStore.fetchStatus(),
     driveStore.fetchWatches(),
     driveStore.fetchItems(),
@@ -151,7 +167,11 @@ async function refreshDriveWorkspace() {
 }
 
 async function refreshWorkspace() {
-  await Promise.all([
+  cloudApiConfigured.value = hasConfiguredCloudApiBaseUrl();
+  if (inTauri && !cloudApiConfigured.value) {
+    return;
+  }
+  await Promise.allSettled([
     appStore.refreshSystem(),
     docsStore.fetchAll(),
     refreshDriveWorkspace(),
@@ -200,7 +220,13 @@ onMounted(() => {
     mobileMediaQuery.addEventListener("change", syncMobileViewport);
   }
   authStore.init();
-  void refreshWorkspace();
+  cloudApiConfigured.value = hasConfiguredCloudApiBaseUrl();
+  if (!inTauri || cloudApiConfigured.value) {
+    void refreshWorkspace();
+  }
+  if (inTauri) {
+    void consumeNativePendingShare();
+  }
   window.addEventListener("keydown", onGlobalKeydown);
 });
 
@@ -389,6 +415,22 @@ onBeforeUnmount(() => {
       <!-- Single clean elevated Fluent 2 canvas — no nested boxes inside -->
       <main id="main-content" ref="mainRef" class="f-main" tabindex="-1">
         <div class="f-workspace">
+          <section
+            v-if="inTauri && !cloudApiConfigured"
+            class="f-setup-banner"
+            role="status"
+          >
+            <span class="f-setup-banner-text">
+              {{ getCloudServiceUnconfiguredMessage(pick) }}
+            </span>
+            <FluentButton
+              appearance="primary"
+              size="sm"
+              @click="authStore.accountDrawerOpen = true"
+            >
+              {{ pick("前往配置", "Configure") }}
+            </FluentButton>
+          </section>
           <slot />
         </div>
       </main>
@@ -592,6 +634,27 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.f-setup-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-m);
+  flex-wrap: wrap;
+  margin-bottom: var(--space-l);
+  padding: var(--space-m) var(--space-l);
+  border-radius: var(--radius-xlarge);
+  border: 1px solid var(--color-status-warning-border);
+  background: var(--color-status-warning-bg);
+}
+
+.f-setup-banner-text {
+  flex: 1 1 220px;
+  min-width: 0;
+  font-size: var(--font-size-200);
+  line-height: 1.5;
+  color: var(--color-neutral-foreground-1);
+}
+
 .f-skip-link:focus-visible {
   position: fixed;
   top: 8px;

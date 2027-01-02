@@ -144,13 +144,17 @@ type ExtraHeaderMap = Record<string, string>;
 type ExtraHeaderProvider = () => ExtraHeaderMap | Promise<ExtraHeaderMap>;
 type ForceRefreshHandler = () => Promise<boolean>;
 
+export type DriveContextProviderPriority = "web" | "native";
+
 export interface DriveContextProviderRegistration {
   getHeaders: ExtraHeaderProvider;
   forceRefresh?: ForceRefreshHandler;
+  priority?: DriveContextProviderPriority;
 }
 
 let driveContextHeaderProvider: ExtraHeaderProvider | null = null;
 let driveForceRefreshHandler: ForceRefreshHandler | null = null;
+let driveContextProviderPriority: DriveContextProviderPriority | null = null;
 let inFlightForceRefresh: Promise<boolean> | null = null;
 
 function runSingleFlightForceRefresh(): Promise<boolean> {
@@ -179,18 +183,36 @@ export function registerDriveContextProvider(
   if (!provider) {
     driveContextHeaderProvider = null;
     driveForceRefreshHandler = null;
+    driveContextProviderPriority = null;
     inFlightForceRefresh = null;
     return;
   }
   if (typeof provider === "function") {
+    // 若已锁定原生提供器，禁止后续 Web 逻辑将其覆盖。
+    if (driveContextProviderPriority === "native") {
+      return;
+    }
     driveContextHeaderProvider = provider;
+    driveContextProviderPriority = "web";
+    return;
+  }
+  const nextPriority: DriveContextProviderPriority = provider.priority ?? "web";
+  if (driveContextProviderPriority === "native" && nextPriority !== "native") {
     return;
   }
   driveContextHeaderProvider = provider.getHeaders;
   driveForceRefreshHandler = provider.forceRefresh ?? null;
+  driveContextProviderPriority = nextPriority;
 }
 
-export function registerDriveForceRefreshHandler(handler: ForceRefreshHandler | null): void {
+export function registerDriveForceRefreshHandler(
+  handler: ForceRefreshHandler | null,
+  priority: DriveContextProviderPriority = "web",
+): void {
+  // 若已锁定原生提供器，禁止后续低优先级逻辑覆盖或清空 401 强制续期处理器。
+  if (driveContextProviderPriority === "native" && priority !== "native") {
+    return;
+  }
   driveForceRefreshHandler = handler;
 }
 
